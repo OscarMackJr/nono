@@ -40,7 +40,7 @@ Sequencing rationale: **115** drains the v3.6 findings first because DRAIN-03 cl
 - [x] **Phase 116: Tool-Sandbox Divergence Audit + Disposition ADR** — 6/6 plans (2026-08-09)
 - [x] **Phase 117: Fail-Direction Contract + Startup Self-Attestation** — 34/34 plans executed. Gap-closure round 3 EXECUTED 2026-08-11 (waves 12-14), closing CR-03 (BLOCKER) and WR-12..WR-21; D-37 implemented as the three-arm ancestor classification. Full suite 1624 passed / 12 failed = the 11 documented Windows-host baseline + **one intentional host-blocked test** (117-30's WR-20 pin needs an elevated/CI runner — `SeTakeOwnershipPrivilege` absent here, so WR-20 is authored-but-unverified). Code review ran to round 9; re-verified 2026-08-15 (117-VERIFICATION.md, status: human_needed): SC1/SC2 VERIFIED, SC3 ACCEPTED via operator override (still factually 10/13), SC4 VERIFIED with disclosed limits — its recording gap closed the same day by quick task 260815-b0s. One human item open: the WR-20 CI run.
 - [x] **Phase 118: Per-Session Enforcement Receipts** — 10/10 plans (2026-09-06; 1 item open — RCPT-02 text divergence, see Progress)
-- [ ] **Phase 119: Security-Model Boundary Statement + State-of-the-Art Decision Log** — 0/? plans
+- [ ] **Phase 119: Security-Model Boundary Statement + State-of-the-Art Decision Log** — 0/6 plans
 - [ ] **Phase 120: Tool-Sandbox Verdict Execution** — 0/? plans
 
 </details>
@@ -418,6 +418,14 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
   2. The filesystem guarantee is stated in terms of the shipped mechanism, with per-file read policy inside one directory (`src/` yes, `.env` no) explicitly named as not enforced and ADR-65 cited as the standing reason.
   3. Each of the six §4 techniques — Windows Sandbox/HCS, PPL for protecting nono's own supervisor, WFP ALE layers beyond connect-time, ETW escape-attempt detection, AppContainer capability grants, WDAC exec gating — carries a written ruled-in or ruled-out decision with reasoning.
   4. The PPL item specifically records the supervisor's own protection posture, since a contained process that can tamper with its supervisor is a containment escape.
+
+**Plans**: 6 plans in 3 waves
+- [ ] 119-01-PLAN.md — D-15 class-based discovery test + perturbation proof for BOUND-01's per-path payload claim (crates/nono-proxy/tests/payload_surface_scan.rs)
+- [ ] 119-02-PLAN.md — D-08 live PPL/supervisor-posture probe under BrokerLaunchNoPty (crates/nono-cli/examples/ppl_supervisor_probe.rs) + recorded transcript
+- [ ] 119-03-PLAN.md — D-10/D-11/D-12: root-cause the carried nono shell render defect, establish blast radius, execute the fix-or-record branch
+- [ ] 119-04-PLAN.md — D-04: one durable product pointer (run banner) to the boundary page + subprocess-capture test
+- [ ] 119-05-PLAN.md — D-05/D-06/D-07/D-08: proj/ADR-119-windows-technique-decision-log.md, six rulings with reversal triggers
+- [ ] 119-06-PLAN.md — D-01/D-02/D-03/D-09: docs/cli/internals/security-boundary.mdx + cross-links + docs.json nav entry + phase-gate verification
 
 ### Phase 120: Tool-Sandbox Verdict Execution
 **Goal**: Phase 116's verdict is carried out, so the tool-sandbox divergence is closed by decision — either absorbed, or formalized as a permanent named boundary a future absorb can reconcile against.
