@@ -311,20 +311,34 @@ LayerRegistryEntry {
 
 ## Open Questions
 
-1. **Which exact flag/profile field flips `prefers_low_il_broker` to true?**
-   - What we know: `select_windows_token_arm`'s signature takes it as a `bool` parameter (`launch.rs:1399`); Phase 51 D-06 is cited as introducing "non-PTY supervised launch with profile opt-in."
-   - What's unclear: the caller-side wiring (profile field name, CLI flag name) was not traced this session.
-   - Recommendation: the plan's first D-08 task should `grep -rn "prefers_low_il_broker" crates/nono-cli/src/` to find the caller before designing the repro command line.
+1. **Which exact flag/profile field flips `prefers_low_il_broker` to true?** — **RESOLVED.**
+   Sources from profile field `windows_low_il_broker`
+   (`crates/nono-cli/src/execution_runtime.rs:618-620`), read via a fail-safe `is_some_and` check
+   so an absent profile yields `false` and the `WriteRestricted` arm, never a silent
+   `BrokerLaunchNoPty` upgrade. `select_windows_token_arm`'s `BrokerLaunchNoPty` arm additionally
+   requires `prefers_low_il_broker && has_session_sid`
+   (`crates/nono-cli/src/exec_strategy_windows/launch.rs:1414`). The probe profile to use is
+   `nono-ts-default` (`crates/nono-cli/data/policy.json:997-1014`), which sets the field. Verified
+   live by the orchestrator during Plan 119-03 planning and independently re-confirmed by the
+   plan-checker.
 
-2. **Does the D-15 discovery test belong in `crates/nono-proxy/tests/` as a brand-new file, or should it extend `spiffe_integration.rs`?**
-   - What we know: `nono-proxy/tests/` currently holds exactly one file, `spiffe_integration.rs`, whose scope is SPIFFE-specific integration behavior, not source-scanning.
-   - What's unclear: whether the project's convention favors one file per concern (matching `nono-cli/tests/`'s many single-purpose files) or consolidation.
-   - Recommendation: new file (`crates/nono-proxy/tests/payload_boundary_scan.rs` or similar), matching the `nono-cli/tests/` convention of one file per discovery concern.
+2. **Does the D-15 discovery test belong in `crates/nono-proxy/tests/` as a brand-new file, or
+   should it extend `spiffe_integration.rs`?** — **RESOLVED:** new file, per Plan 119-01:
+   `crates/nono-proxy/tests/payload_surface_scan.rs` (package `nono-sandbox-proxy`), matching the
+   `nono-cli/tests/` convention of one file per discovery concern.
 
-3. **Is the D-10 shell-rendering defect's blast radius (D-12) "every Windows broker-path user" or "this host only"?**
-   - What we know: the evidence doc (`broker-receipt-not-written.md` §Residual item 2) only reports this one host's observation.
-   - What's unclear: whether this reproduces on a clean Windows host/VM.
-   - Recommendation: D-12 requires this be established as part of root cause — the plan should include an explicit clean-host or second-machine check (the reviewed-but-not-folded todo `20260611-poc-cert-broker-clean-host.md` is directly relevant and may supply a clean-host data point without needing new infrastructure).
+3. **Is the D-10 shell-rendering defect's blast radius (D-12) "every Windows broker-path user" or
+   "this host only"?** — **PARTIALLY RESOLVED ONLY.** Plan 119-03 splits this into two distinct
+   axes: workload-generality (does the defect reproduce with a minimal `cmd.exe`/`powershell`
+   target, not just a heavyweight TUI client, on this host) and host-generality (does it reproduce
+   on a second, independent Windows machine). The workload-generality axis is answered by Plan
+   119-03's Task 1. **The host-generality axis remains genuinely open** — no second Windows
+   machine was confirmed available this session — and is handled by an explicit caveat requirement
+   in Plan 119-03 (Task 1 must record "host-generality UNCONFIRMED — no second Windows machine
+   available this session" rather than inferring a universal-or-this-host-only claim from
+   single-host workload variation alone). Do not treat Q3 as fully resolved; the honest outcome for
+   the host-generality sub-question may remain "unconfirmed," and that is the correct deliverable,
+   not a gap to be papered over.
 
 ## Environment Availability
 
