@@ -10,6 +10,38 @@ D-07 feasibility tally above. -->
 
 ---
 
+## Operator Ratification (D-11 gate)
+
+**Ratified:** 2026-09-08, by the operator (Oscar Mack Jr).
+
+**Operator's stated rationale, verbatim:** "I approve the Pole B approach - Windows Native. The
+Linux/Mac OS approaches rely on features that are O/S features with no Windows analogy."
+
+This is the second, distinct gate Consequences item 5 (below) names: `Status: Accepted` above
+records the executor's derivation of the verdict from evidence; this section records the
+operator's separate sign-off. With this ratification, Phase 120 planning is unblocked per D-11,
+and the `## Phase 120 Scope (D-14/D-15)` section below has been applied to `.planning/ROADMAP.md`
+and `.planning/REQUIREMENTS.md`.
+
+**Precision preserved, so this record does not contradict the Decision section below:** the
+operator's rationale is exactly right for the one capability class it describes — the D-07/D-08
+feasibility matrix's **2 of 11** `structurally-blocked` rows (dynamic, per-open file-policy
+decisions: what Landlock/Seatbelt do natively as an OS primitive, and what Windows DACLs +
+mandatory integrity labels cannot express, gated on ADR-65's standing minifilter No-go/
+Conditional-go verdict for *either* pole). It is not a finding that Pole A was infeasible as a
+whole: the same matrix rates the other **9 of 11** capabilities (5 `implementable-on-fork-
+primitives`, 4 `implementable-but-new-work`) buildable on the fork's existing AppContainer /
+Low-IL / WFP / broker primitives — the Decision section below states this explicitly rules out
+treating Pole A as infeasible. Pole B was chosen because three of the D-09 table's seven criteria
+state a concrete, unsoftened Pole-B advantage (**enforcement depth**, **fail-direction under layer
+failure**, **ongoing divergence + maintenance cost**), **not** because Pole A could not be built.
+The operator's "no Windows analogy" point is precisely true of the structurally-blocked 2-of-11
+class and is the correct plain-language summary of why that gap can never close under either pole;
+it should not be read as a broader claim that the other 9 capabilities lack a Windows
+implementation path, since the matrix rates them buildable.
+
+---
+
 ## Context
 
 Upstream `nolabs-ai/nono` shipped a `tool-sandbox/` subsystem at v0.65.0 (PR #1105) and has grown
