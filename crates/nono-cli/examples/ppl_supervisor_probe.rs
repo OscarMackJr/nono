@@ -313,6 +313,14 @@ mod ppl_probe {
         Granted,
         /// The call failed; the verbatim `GetLastError()` value is recorded.
         Denied(String),
+        /// The access was NEVER ATTEMPTED — a prerequisite (e.g. discovering a
+        /// thread id to pass to `OpenThread`) failed first. This is NOT a
+        /// denial and MUST NOT be counted as one: reporting an unattempted
+        /// probe as "denied" would overstate the measured protection, which is
+        /// precisely the "spoofing of a security claim" risk (T-119-02) the
+        /// ADR-119 plan names. Kept distinct so the ADR can only quote what was
+        /// actually measured.
+        NotAttempted(String),
     }
 
     impl AccessOutcome {
@@ -320,6 +328,7 @@ mod ppl_probe {
             match self {
                 AccessOutcome::Granted => "GRANTED",
                 AccessOutcome::Denied(_) => "DENIED",
+                AccessOutcome::NotAttempted(_) => "NOT ATTEMPTED",
             }
         }
     }
@@ -369,7 +378,7 @@ mod ppl_probe {
     fn print_outcome(label: &str, outcome: &AccessOutcome) {
         match outcome {
             AccessOutcome::Granted => println!("  {label:<28} : {}", outcome.label()),
-            AccessOutcome::Denied(err) => {
+            AccessOutcome::Denied(err) | AccessOutcome::NotAttempted(err) => {
                 println!("  {label:<28} : {} ({err})", outcome.label())
             }
         }
@@ -390,40 +399,85 @@ mod ppl_probe {
             }
         };
 
+        // Plan 119-02 re-run, 2026-09-08: enumeration and access are DISTINCT
+        // privileges. Under `BrokerLaunchNoPty` the confined child's
+        // `CreateToolhelp32Snapshot` view contains essentially only itself, so
+        // `find_supervisor`'s upward walk cannot confirm an ancestor's integrity
+        // level. Aborting there measured nothing — and the three access attempts
+        // this probe EXISTS to perform never need the snapshot: they need a PID,
+        // which the child already has from its own `th32ParentProcessID`.
+        // So a failed walk now DEGRADES to probing the known parent pid rather
+        // than returning early. The target is labelled UNVERIFIED because its
+        // integrity level genuinely could not be read; that caveat must survive
+        // into the ADR rather than being smoothed away.
         let supervisor = match find_supervisor(&procs, self_pid) {
-            Ok(s) => s,
+            Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("FATAL: could not identify a Medium-or-higher-integrity ancestor: {e}");
-                eprintln!(
-                    "This is itself a finding, per D-11's evidence-based framing — record the \
-                     diagnostic detail above rather than fabricating a result."
+                println!("NOTE: could not identify a Medium-or-higher-integrity ancestor: {e}");
+                println!(
+                    "Per D-11 this is recorded as a finding in its own right (the confined child \
+                     cannot enumerate the process list). Continuing with the known parent pid so \
+                     the three access attempts are still MEASURED rather than skipped."
                 );
-                return ExitCode::from(2);
+                println!();
+                None
             }
         };
-        println!(
-            "Supervisor PID     : {} (image: {}, integrity RID: 0x{:04x})",
-            supervisor.pid, supervisor.exe_name, supervisor.rid
-        );
+
+        let target_pid = match &supervisor {
+            Some(s) => {
+                println!(
+                    "Supervisor PID     : {} (image: {}, integrity RID: 0x{:04x})",
+                    s.pid, s.exe_name, s.rid
+                );
+                Some(s.pid)
+            }
+            None => match procs.get(&self_pid).map(|e| e.parent_pid) {
+                Some(ppid) if ppid != 0 && ppid != self_pid => {
+                    println!(
+                        "Supervisor PID     : {ppid} (UNVERIFIED — parent pid from this process's \
+                         own snapshot entry; the process is not visible in the snapshot, so its \
+                         image name and integrity RID could NOT be read)"
+                    );
+                    Some(ppid)
+                }
+                _ => {
+                    eprintln!(
+                        "FATAL: no candidate supervisor pid — this process's own snapshot entry \
+                         carries no usable parent pid, so there is nothing to attempt access \
+                         against. Record this verbatim; do not fabricate a result."
+                    );
+                    None
+                }
+            },
+        };
+
+        let Some(supervisor_pid) = target_pid else {
+            return ExitCode::from(2);
+        };
         println!();
 
-        let vm_write = probe_open_process(supervisor.pid, PROCESS_VM_WRITE, "PROCESS_VM_WRITE");
+        let vm_write = probe_open_process(supervisor_pid, PROCESS_VM_WRITE, "PROCESS_VM_WRITE");
         print_outcome("PROCESS_VM_WRITE", &vm_write);
 
-        let terminate = probe_open_process(supervisor.pid, PROCESS_TERMINATE, "PROCESS_TERMINATE");
+        let terminate = probe_open_process(supervisor_pid, PROCESS_TERMINATE, "PROCESS_TERMINATE");
         print_outcome("PROCESS_TERMINATE", &terminate);
 
-        let thread_outcome = match first_thread_of(supervisor.pid) {
+        let thread_outcome = match first_thread_of(supervisor_pid) {
             Ok(Some(tid)) => {
                 println!("Supervisor thread  : {tid} (first thread found owned by supervisor pid)");
                 probe_open_thread(tid, THREAD_SET_CONTEXT, "THREAD_SET_CONTEXT")
             }
-            Ok(None) => AccessOutcome::Denied(
+            Ok(None) => AccessOutcome::NotAttempted(
                 "no thread owned by the supervisor pid was found in the TH32CS_SNAPTHREAD \
-                 snapshot — cannot attempt OpenThread"
+                 snapshot — OpenThread was NEVER CALLED, so this is a discovery failure, not \
+                 a measured denial"
                     .to_string(),
             ),
-            Err(e) => AccessOutcome::Denied(format!("thread enumeration failed: {e}")),
+            Err(e) => AccessOutcome::NotAttempted(format!(
+                "thread enumeration failed: {e} — OpenThread was NEVER CALLED, so this is a \
+                 discovery failure, not a measured denial"
+            )),
         };
         print_outcome("OpenThread(SET_CONTEXT)", &thread_outcome);
 
@@ -451,17 +505,34 @@ mod ppl_probe {
                  token arm, not assume MIC's write-deny extends to self-protection."
             );
         } else {
+            let probes = [vm_write, terminate, thread_ctx];
+            let attempted = probes
+                .iter()
+                .filter(|o| !matches!(o, AccessOutcome::NotAttempted(_)))
+                .count();
+            let skipped = probes.len() - attempted;
             println!(
-                "  ALL three access attempts were DENIED. This is consistent with (but does not \
-                 by itself prove the mechanism of) Mandatory Integrity Control's NO_WRITE_UP \
-                 rule protecting the Medium-IL supervisor from a Low-IL child's write-oriented \
-                 process/thread handle requests under BrokerLaunchNoPty. Record this measurement \
-                 verbatim in the PPL ruling — it supports (does not by itself fully establish, \
-                 since PROCESS_QUERY_INFORMATION-class read access was not probed here and MIC \
-                 has known scoped exceptions) treating today's posture as adequate without PPL, \
-                 while still naming the measured scope precisely rather than the general MIC \
-                 claim."
+                "  {attempted} of {} access attempts were actually ATTEMPTED, and ALL {attempted} \
+                 were DENIED. {skipped} were NOT ATTEMPTED (a prerequisite discovery step failed) \
+                 and are NOT evidence of protection either way — do not report them as denials.",
+                probes.len()
             );
+            println!(
+                "  The denials are consistent with (but do not by themselves prove the mechanism \
+                 of) Mandatory Integrity Control's NO_WRITE_UP rule protecting the Medium-IL \
+                 supervisor from a Low-IL child's write-oriented process handle requests under \
+                 BrokerLaunchNoPty. Record this measurement verbatim in the PPL ruling — it \
+                 supports (does not fully establish, since PROCESS_QUERY_INFORMATION-class read \
+                 access was not probed here and MIC has known scoped exceptions) treating today's \
+                 posture as adequate without PPL, while naming the measured scope precisely \
+                 rather than the general MIC claim."
+            );
+            if skipped > 0 {
+                println!(
+                    "  SCOPE LIMIT the ADR MUST carry: thread-context hijack \
+                     (THREAD_SET_CONTEXT) remains UNMEASURED on this arm."
+                );
+            }
         }
     }
 }

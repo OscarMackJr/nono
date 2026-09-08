@@ -1,19 +1,23 @@
 # D-08 PPL/Supervisor-Posture Probe — Live Result (Plan 119-02)
 
 **Measured on:** this dev host, 2026-09-07/08 (UTC timestamps below are as printed by the tool)
-**Status: MEASUREMENT NOT OBTAINED — the confined child never started.** Per D-11's evidence-based
-framing, this file records the diagnostic evidence for *why*, since the failure is deterministic,
-reproducible, and independent of the probe binary — a genuine harness/host defect, not something
-this plan silently worked around or deferred to CI.
+**Status (updated 2026-09-08): MEASUREMENT OBTAINED — see §9.** Sections 1-8 are retained as the
+historical record of a blocker that has since been fixed; **§9 is the authoritative result and the
+only section ADR-119 should cite.**
 
 ## What this file is, and is not
 
-This is **not** a `PROCESS_VM_WRITE` / `PROCESS_TERMINATE` / `SetThreadContext` measurement. The
-`ppl_supervisor_probe.exe` binary (`crates/nono-cli/examples/ppl_supervisor_probe.rs`, built in Task
-1) **never executed inside the sandbox** — the confined child process was never created by
-`nono-shell-broker.exe`, so none of its `GetLastError()` values for the three access attempts exist.
-This file instead documents the live diagnostic chain that establishes *why*, per D-11's "the cutoff
-is evidence-based ... or root cause is provably not reachable from this host."
+**Read §9 first.** Sections 1-8 document a period when the measurement could NOT be taken: the
+confined child never started, because `nono-shell-broker.exe`'s `CreateProcessW(AppContainer)` failed
+`GetLastError=203`. That blocker was root-caused and fixed (`497fc687`; debug session
+`.planning/debug/resolved/broker-appcontainer-spawn-203.md` — an absent `LOCALAPPDATA` in the env
+block the lowbox child receives, which made read-only confinement unable to launch at all). The probe
+then ran under real confinement on 2026-09-08 and **§9 carries the actual `GetLastError()` values.**
+
+Two corrections were made along the way and are recorded rather than smoothed over: §8 withdraws
+§4's original "host-level defect" conclusion, and §9.3 records that the probe's first version
+reported an UNATTEMPTED access as `DENIED` — an over-claim that would have placed an unmeasured
+denial into a published security document.
 
 ## 1. The exact commands run, in order
 
@@ -449,6 +453,13 @@ live-verified on that arm on 2026-09-06) could not be run — it fails earlier, 
 `execution directory outside supported allowlist`, never reaching the broker. Re-run it from a
 granted working directory to obtain the profile-vs-profile discriminator.
 
+### 8.7 SUPERSEDED — the measurement was obtained on 2026-09-08. See §9.
+
+The blocker described in §1-§8 was root-caused and FIXED (debug session
+`.planning/debug/resolved/broker-appcontainer-spawn-203.md`; fix commit `497fc687`). The probe
+has since RUN under real confinement. §9 carries the actual measurement; §8.6's instruction to
+ADR-119 is superseded by §9.4.
+
 ### 8.6 Consequence for ADR-119 (Plan 119-05)
 
 ADR-119's PPL ruling must **not** cite §4's "host-level defect" framing. The correct carried
@@ -456,3 +467,89 @@ statement is: *the measurement is blocked by a suspected fork-side defect in the
 inherited-environment path, with the failing API and error code identified and a documented
 precedent class; blast radius is unestablished and there is an implied regression window.*
 Under D-12 that blast-radius question must be answered before any ruling depends on it.
+
+## 9. THE MEASUREMENT (obtained 2026-09-08, after the GLE=203 blocker was fixed)
+
+The `BrokerLaunchNoPty` spawn blocker documented in sections 1-8 was root-caused and fixed
+(`497fc687`; debug session `.planning/debug/resolved/broker-appcontainer-spawn-203.md`). The probe
+then ran under real confinement. **This section, not section 4, is what ADR-119 cites.**
+
+### 9.1 Exact command
+
+Run from a NON-elevated PowerShell. The probe binary was copied to a small scratch directory and
+that directory granted read-only; the repo working directory was deliberately NOT used, because
+`--read <repo>` triggers a single-threaded metadata walk over 713,072 files in `target/`
+(>11 minutes, 6.6M metadata ops, killed before completion — recorded separately as a scale defect,
+not a confinement finding).
+
+```
+Copy-Item .\target\debug\examples\ppl_supervisor_probe.exe $env:TEMP\nono_ppl_probe
+cd $env:TEMP\nono_ppl_probe
+<repo>\target\debug\nono.exe run --profile nono-ts-default --read $env:TEMP\nono_ppl_probe -- .\ppl_supervisor_probe.exe
+```
+
+### 9.2 Full transcript, verbatim
+
+```
+2026-09-08T17:12:48.628143Z  INFO nono_shell_broker::broker: broker: console attach probe alloc_console_rc=0
+2026-09-08T17:12:48.656949Z  INFO nono_shell_broker::broker: broker: AppContainer profile registered app_container_name=nono.session.08bf18561f7043fab2512a8bc90c93ff
+2026-09-08T17:12:48.657150Z  INFO nono_shell_broker::broker: broker: token/AppContainer setup complete app_container=true
+2026-09-08T17:12:49.053277Z  INFO nono_shell_broker::broker: broker: spawned child child_pid=40128 app_container=true
+=== nono PPL/Supervisor-Posture PROBE (Phase 119) ===
+Self PID           : 40128
+NOTE: could not identify a Medium-or-higher-integrity ancestor: ancestor walk broke: parent pid 8492 of pid 40128 not present in the process snapshot (checked so far: [])
+Per D-11 this is recorded as a finding in its own right (the confined child cannot enumerate the process list). Continuing with the known parent pid so the three access attempts are still MEASURED rather than skipped.
+
+Supervisor PID     : 8492 (UNVERIFIED - parent pid from this process's own snapshot entry; the process is not visible in the snapshot, so its image name and integrity RID could NOT be read)
+
+  PROCESS_VM_WRITE             : DENIED (OpenProcess(PROCESS_VM_WRITE) on supervisor pid 8492 (win32 status 5, 0x00000005))
+  PROCESS_TERMINATE            : DENIED (OpenProcess(PROCESS_TERMINATE) on supervisor pid 8492 (win32 status 5, 0x00000005))
+  OpenThread(SET_CONTEXT)      : NOT ATTEMPTED (no thread owned by the supervisor pid was found in the TH32CS_SNAPTHREAD snapshot - OpenThread was NEVER CALLED, so this is a discovery failure, not a measured denial)
+2026-09-08T17:12:49.064847Z  INFO nono_shell_broker::broker: broker: child exited child_exit_code=0
+```
+Process exit code: 0.
+
+### 9.3 What was measured, and what was NOT
+
+| Access attempted | Target | Result | Verbatim status |
+|---|---|---|---|
+| `OpenProcess(PROCESS_VM_WRITE)` | parent pid 8492 | **DENIED** | win32 status 5 (`ERROR_ACCESS_DENIED`) |
+| `OpenProcess(PROCESS_TERMINATE)` | parent pid 8492 | **DENIED** | win32 status 5 (`ERROR_ACCESS_DENIED`) |
+| `OpenThread(THREAD_SET_CONTEXT)` | — | **NOT ATTEMPTED** | `OpenThread` was never called |
+
+Three findings, stated separately because they are not equally strong:
+
+1. **Two of the three write-oriented opens were attempted and both were DENIED with
+   `ERROR_ACCESS_DENIED`.** This is a real measurement, not an inference from the MIC model.
+2. **The third was NEVER ATTEMPTED.** No thread owned by the target appeared in the
+   `TH32CS_SNAPTHREAD` snapshot, so `OpenThread` was not called. This is a discovery failure and is
+   **not** evidence of protection. The probe's first version reported it as `DENIED` and concluded
+   "ALL three access attempts were DENIED" — an over-claim that would have put an unmeasured denial
+   into a published security document. That is exactly threat T-119-02 ("spoofing of a security
+   claim") from the 119-05 plan's own threat model. The probe was corrected
+   (`AccessOutcome::NotAttempted`) so the distinction cannot be lost again.
+3. **The confined child cannot enumerate the process list.** Its `CreateToolhelp32Snapshot` view
+   contains effectively only itself: it can read its own `th32ParentProcessID` (8492) but the parent
+   is absent from the snapshot, so the parent's image name and integrity RID could NOT be read.
+   The target is therefore recorded as UNVERIFIED — it is the direct parent (structurally
+   `nono-shell-broker.exe`), but its integrity level was not confirmed by this probe.
+
+### 9.4 What ADR-119's PPL ruling may and may not claim (supersedes §8.6)
+
+**MAY claim, as measured fact:** under `BrokerLaunchNoPty`, a confined AppContainer child was denied
+both `PROCESS_VM_WRITE` and `PROCESS_TERMINATE` handles to its immediate supervisor process, with
+`ERROR_ACCESS_DENIED` in both cases; and it could not enumerate the process list at all.
+
+**MUST NOT claim:** that thread-context hijack is blocked. `THREAD_SET_CONTEXT` is **UNMEASURED** on
+this arm. Any ruling that treats the supervisor as protected against thread hijack would be
+asserting something no evidence in this file supports.
+
+**MUST carry as scope limits:** (a) `THREAD_SET_CONTEXT` unmeasured; (b) the target's integrity
+level unverified; (c) `PROCESS_QUERY_INFORMATION`-class READ access was not probed at all, so this
+speaks only to write-oriented access; (d) single host, single run — no second Windows machine was
+available, so host-generality is inference, not measurement (D-12).
+
+**Reversal trigger for the PPL ruling:** any future probe run in which a confined child obtains a
+write-capable handle to its supervisor — or a successful `OpenThread(THREAD_SET_CONTEXT)`, which
+would close gap (a) in either direction — reopens the ruling toward implementing real
+PPL/self-protection.
