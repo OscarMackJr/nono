@@ -7014,6 +7014,182 @@ mod env_filter_tests {
             }
         }
     }
+
+    /// Regression guard for debug session `broker-appcontainer-spawn-203` — the
+    /// bug itself.
+    ///
+    /// # What actually broke
+    ///
+    /// On the `BrokerLaunchNoPty` arm the broker spawns the lowbox child with
+    /// `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and
+    /// `lpEnvironment = NULL`, so the child inherits the broker's environment —
+    /// which is a clone of the CONFINED CHILD's sanitized environment. Windows
+    /// refuses that spawn with `ERROR_ENVVAR_NOT_FOUND` (203) unless a
+    /// `LOCALAPPDATA` entry is PRESENT in it. `build_child_env`'s skip-list
+    /// drops the inherited copy, and `append_windows_runtime_env` used to
+    /// re-add it only AFTER its `choose_windows_runtime_root` early return —
+    /// which fires whenever the launch has NO user-intent writable directory
+    /// grant. Read-only confinement, the strictest posture, was therefore the
+    /// exact posture that could not launch at all.
+    ///
+    /// # This test pins the RIGHT gate
+    ///
+    /// A read grant on a SCRATCH directory does NOT reach `CreateProcessW`: it
+    /// is stopped EARLIER, by the execution-directory allowlist
+    /// (`Platform not supported: ... execution directory outside supported
+    /// allowlist`). Only a read grant COVERING THE EXECUTION DIRECTORY reaches
+    /// the 203. So the capability shape below grants read on `current_dir`
+    /// itself, and the test asserts (fact 0) that this shape really does land
+    /// in the no-writable-runtime-root branch — without that assertion the test
+    /// could pass vacuously by exercising the granted-runtime-root path
+    /// instead.
+    ///
+    /// # Perturbation
+    ///
+    /// Deleting the sentinel export fails fact 1 — and that same deletion
+    /// reproduces `GetLastError=203` live. Replacing the sentinel with a fixed
+    /// path fails fact 4. Adding it to the `create_dir_all` loop fails fact 2.
+    /// Restoring a real user path instead fails facts 3 and 5.
+    #[test]
+    fn read_only_grant_still_defines_localappdata_so_the_lowbox_spawn_can_be_created() {
+        let _lock = lock_env();
+
+        // The EXECUTION DIRECTORY, granted READ-ONLY. Nothing writable.
+        let exec_dir = tempfile::tempdir().unwrap();
+        let exec_dir_path = exec_dir.path().canonicalize().unwrap();
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(nono::FsCapability::new_dir(&exec_dir_path, nono::AccessMode::Read).unwrap());
+
+        let command: Vec<String> = vec![];
+        let resolved_program = exec_dir_path.join("agent.exe");
+        let config = make_minimal_exec_config(
+            &command,
+            &resolved_program,
+            &caps,
+            &exec_dir_path,
+            /* allowed */ None,
+            /* denied */ None,
+            /* env_vars */ vec![],
+        );
+
+        // Fact 0: this capability shape really is the no-writable-runtime-root
+        // branch. If a future change makes a read-only grant resolve a runtime
+        // root, the rest of this test would pass for the wrong reason.
+        assert!(
+            super::choose_windows_runtime_root(&config).is_none(),
+            "test fixture must exercise the runtime_root == None branch; a read-only \
+             grant must not resolve a writable runtime root"
+        );
+
+        let env_pairs = build_child_env(&config);
+        let localappdata: Vec<&String> = env_pairs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
+            .map(|(_, v)| v)
+            .collect();
+
+        // Fact 1: LOCALAPPDATA is DEFINED. This is the whole bug. Without it
+        // the broker's AppContainer CreateProcessW fails GetLastError=203 and
+        // no confined child is ever created.
+        assert_eq!(
+            localappdata.len(),
+            1,
+            "exactly one LOCALAPPDATA entry must reach the child env block; \
+             absent => the AppContainer spawn fails ERROR_ENVVAR_NOT_FOUND (203). \
+             got: {localappdata:?}"
+        );
+        let sentinel = localappdata[0].clone();
+        assert!(
+            !sentinel.trim().is_empty(),
+            "LOCALAPPDATA must not be empty: {sentinel:?}"
+        );
+
+        // Fact 2: the sentinel is NEVER materialised. It grants nothing, and
+        // `append_windows_runtime_env` must not pass it to the `create_dir_all`
+        // loop that builds the granted-runtime-root tree.
+        let sentinel_path = std::path::Path::new(&sentinel);
+        assert!(
+            !sentinel_path.exists(),
+            "the sentinel must never be created on disk: {sentinel}"
+        );
+        let sentinel_root = sentinel_path
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("sentinel has <root>/<nonce>/local shape");
+        assert!(
+            !sentinel_root.exists(),
+            "the sentinel's per-launch root must never be created on disk: {}",
+            sentinel_root.display()
+        );
+
+        // Fact 3: no real user path is handed to the sandbox. The broker spawns
+        // with lpEnvironment=NULL, so anything set here reaches the confined
+        // child; un-redirecting a real path would weaken confinement.
+        assert!(
+            sentinel.contains(super::NO_WRITABLE_STORAGE_SENTINEL_DIR),
+            "the sentinel must be the self-describing synthetic path, not a real \
+             user location: {sentinel}"
+        );
+        for real in ["LOCALAPPDATA", "USERPROFILE", "APPDATA"] {
+            if let Some(value) = std::env::var_os(real) {
+                let value = value.to_string_lossy().to_ascii_lowercase();
+                if value.is_empty() {
+                    continue;
+                }
+                assert!(
+                    !sentinel.to_ascii_lowercase().starts_with(&value),
+                    "the sentinel must not be rooted at the real %{real}% ({value}): {sentinel}"
+                );
+            }
+        }
+
+        // Fact 4: UNPREDICTABILITY IS A SECURITY PROPERTY. A stable, shared
+        // sentinel could be pre-created by an unrestricted Medium-IL sibling,
+        // silently turning "grants nothing" into a real directory the confined
+        // child's %LOCALAPPDATA% names. Two launches must never collide.
+        let second = build_child_env(&config);
+        let second_sentinel = second
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
+            .map(|(_, v)| v.clone())
+            .expect("second launch must also define LOCALAPPDATA");
+        assert_ne!(
+            sentinel, second_sentinel,
+            "the sentinel MUST be per-launch and unpredictable — a predictable \
+             shared path is squattable by a Medium-IL sibling"
+        );
+
+        // Fact 5: the sentinel's root is one a non-elevated Medium-IL sibling
+        // cannot create into (defence 2 behind the entropy). It lives under
+        // %SystemRoot%.
+        let system_root = env_pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("SystemRoot"))
+            .map(|(_, v)| v.clone())
+            .expect("SystemRoot must be present");
+        assert!(
+            sentinel
+                .to_ascii_lowercase()
+                .starts_with(&system_root.to_ascii_lowercase()),
+            "the sentinel must be rooted under SystemRoot ({system_root}), which a \
+             non-elevated Medium-IL process cannot write into: {sentinel}"
+        );
+
+        // Fact 6: the no-storage branch must not smuggle in the other
+        // runtime-root redirects. Only the name Windows structurally requires
+        // is defined; the child genuinely has no storage.
+        for leaked in ["TEMP", "TMP", "APPDATA", "USERPROFILE", "HOME"] {
+            assert!(
+                !env_pairs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(leaked)),
+                "{leaked} must stay undefined in the no-writable-storage branch"
+            );
+        }
+    }
+
     /// Regression guard for E12 of debug session `broker-appcontainer-spawn-203`
     /// — a PRE-EXISTING defect that is NOT the cause of that bug (it was equally
     /// present in the runs that succeeded and the runs that failed).
