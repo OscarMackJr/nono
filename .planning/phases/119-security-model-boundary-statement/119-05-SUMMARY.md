@@ -86,3 +86,10 @@ None - no external service configuration required.
 ---
 *Phase: 119-security-model-boundary-statement*
 *Completed: 2026-09-08*
+
+## Self-Check: PASSED
+
+- FOUND: `proj/ADR-119-windows-technique-decision-log.md`
+- FOUND: `.planning/phases/119-security-model-boundary-statement/119-05-SUMMARY.md`
+- FOUND commit: `dea5f78a` (ADR-119 content)
+- FOUND commit: `a70c10ba` (this summary)
