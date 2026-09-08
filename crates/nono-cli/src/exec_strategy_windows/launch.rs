@@ -863,7 +863,28 @@ fn append_windows_runtime_env(env_pairs: &mut Vec<(String, String)>, config: &Ex
         .or_else(|_| std::env::var("windir"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"));
-    let windows_system32 = system_root.join("System32");
+    // `%SystemDrive%` is the DRIVE the system root lives on (`C:`), not a
+    // directory under it. Derived from `system_root`'s path prefix so it stays
+    // correct on a host whose Windows lives on a non-`C:` volume, with a `C:`
+    // fallback matching the `system_root` fallback above.
+    //
+    // Bug `broker-appcontainer-spawn-203` E12 (PRE-EXISTING DEFECT, unrelated
+    // to that bug's root cause): this used to be `system_root.join("System32")`,
+    // which a live probe of the confined child's environment measured as
+    // `SystemDrive=C:\Windows\System32`. Anything in the sandbox that composes
+    // a path as `%SystemDrive%\...` therefore built it under System32. Present
+    // in both the failing and the succeeding runs of that bug, so it is
+    // provably independent of it.
+    let system_drive = system_root
+        .components()
+        .next()
+        .and_then(|component| match component {
+            std::path::Component::Prefix(prefix) => {
+                Some(prefix.as_os_str().to_string_lossy().into_owned())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| r"C:".to_string());
 
     // Base curated PATH: deterministic system locations only. The inherited
     // user PATH is deliberately dropped by `build_child_env` (PATH is in its
@@ -912,10 +933,7 @@ fn append_windows_runtime_env(env_pairs: &mut Vec<(String, String)>, config: &Ex
         "windir".to_string(),
         system_root.to_string_lossy().into_owned(),
     ));
-    env_pairs.push((
-        "SystemDrive".to_string(),
-        windows_system32.display().to_string(),
-    ));
+    env_pairs.push(("SystemDrive".to_string(), system_drive));
     env_pairs.push((
         "NoDefaultCurrentDirectoryInExePath".to_string(),
         "1".to_string(),
@@ -6876,6 +6894,69 @@ mod env_filter_tests {
                 );
             }
         }
+    }
+
+    /// Regression guard for E12 of debug session `broker-appcontainer-spawn-203`
+    /// — a PRE-EXISTING defect that is NOT the cause of that bug (it was equally
+    /// present in the runs that succeeded and the runs that failed).
+    ///
+    /// `%SystemDrive%` names the VOLUME the system root lives on (`C:`).
+    /// `append_windows_runtime_env` used to set it to `system_root.join("System32")`,
+    /// which a live probe of the confined child's environment measured as
+    /// `SystemDrive=C:\Windows\System32`. Any sandboxed tool composing
+    /// `%SystemDrive%\<something>` therefore resolved it under System32.
+    #[test]
+    fn system_drive_is_the_volume_root_not_a_directory_under_it() {
+        let _lock = lock_env();
+
+        let command: Vec<String> = vec![];
+        let resolved_program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let current_dir = Path::new(r"C:\workspace");
+        let config = make_minimal_exec_config(
+            &command,
+            resolved_program,
+            &caps,
+            current_dir,
+            /* allowed */ None,
+            /* denied */ None,
+            /* env_vars */ vec![],
+        );
+
+        let env_pairs = build_child_env(&config);
+        let system_drive = env_pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("SystemDrive"))
+            .map(|(_, v)| v.clone())
+            .expect("SystemDrive must be present in the curated child environment");
+
+        assert!(
+            !system_drive.to_ascii_lowercase().contains("system32"),
+            "SystemDrive must be the volume root, never a directory under it \
+             (E12 regression): {system_drive}"
+        );
+        // A drive prefix is exactly `X:` — no separator, no trailing component.
+        assert!(
+            system_drive.len() == 2
+                && system_drive.ends_with(':')
+                && system_drive.starts_with(|c: char| c.is_ascii_alphabetic()),
+            "SystemDrive must be a bare `X:` drive prefix; got: {system_drive}"
+        );
+
+        // And it must agree with the SystemRoot this same call emitted.
+        let system_root = env_pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("SystemRoot"))
+            .map(|(_, v)| v.clone())
+            .expect("SystemRoot must be present in the curated child environment");
+        assert!(
+            system_root
+                .to_ascii_lowercase()
+                .starts_with(&system_drive.to_ascii_lowercase()),
+            "SystemDrive ({system_drive}) must be the drive SystemRoot ({system_root}) lives on"
+        );
     }
 }
 
