@@ -327,6 +327,38 @@ Orthogonal but worth folding into whichever option is chosen: the `GetLastError=
 should get a `diagnostic_code`/`remediation` mapping so this never again presents as an
 uninterpretable Win32 code.
 
+## OPERATOR DECISION — 2026-09-08: Option A (synthetic sentinel) — RULED, implement it
+
+Operator selected **Option A**. Option B is formally REJECTED for the reason stated above
+(Low-IL writable storage handed to a child whose policy grants none, plus username leakage).
+Options C and D are not taken.
+
+Implementation requirements, binding:
+
+1. In the `runtime_root == None` branch of `append_windows_runtime_env`, export `LOCALAPPDATA`
+   pointing at a per-launch sentinel path. Do NOT pass it to the `create_dir_all` loop at
+   `launch.rs:1084-1091`.
+2. **The sentinel MUST be un-squattable.** This is the one residual the analysis named, so it is
+   the part most likely to be done carelessly. A predictable shared path is creatable by a
+   Medium-IL sibling process, which would turn a "grants nothing" sentinel into a real directory
+   the confined child can reach. Make it per-launch and unpredictable, and state in a code comment
+   why predictability is a security property here, not a style preference.
+3. Do NOT restore or un-redirect any real user path. The confined child's environment IS the
+   broker's environment (`lpEnvironment = NULL`), so anything added here reaches the sandbox.
+4. Fold in the orthogonal `diagnostic_code`/`remediation` mapping for `GetLastError=203`.
+5. Fix the separate pre-existing `SystemDrive` defect at `launch.rs:915-918` (currently
+   `windows_system32.display()`, measured `C:\Windows\System32`; correct value is `C:`) as its own
+   atomic commit, clearly labelled as an unrelated pre-existing bug rather than part of this fix.
+6. **Regression test must pin the right gate.** Per the orchestrator verification section: a read
+   grant on a scratch directory exercises the execution-directory ALLOWLIST gate (exit 1), not the
+   203 path. The test must use a read grant covering the EXECUTION DIRECTORY, which is what
+   actually reaches `CreateProcessW`. Perturbation-prove it: revert the fix, confirm the test
+   fails with 203; restore, confirm it passes.
+7. Verify the fix restores the posture end-to-end:
+   `nono run --profile nono-ts-default --read <cwd> -- whoami.exe` must reach `child exited
+   child_exit_code=0` (it currently exits 2 with `GetLastError=203`), and the writable-grant case
+   (`--allow-cwd`) must remain unregressed.
+
 ## Resolution
 
 root_cause: >
