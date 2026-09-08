@@ -1,6 +1,6 @@
 ---
 slug: broker-appcontainer-spawn-203
-status: blocked-on-operator-decision
+status: resolved
 trigger: "nono-shell-broker's CreateProcessW(AppContainer) fails deterministically with GetLastError=203 (ERROR_ENVVAR_NOT_FOUND), so no confined child ever spawns on the BrokerLaunchNoPty arm"
 created: 2026-09-08
 updated: 2026-09-08
@@ -223,7 +223,12 @@ Reproduced with three independent child binaries (`ppl_supervisor_probe.exe`, `c
 
 ## Current Focus
 
-status: **ROOT CAUSE CONFIRMED. Fix direction is BLOCKED on an operator decision** — the fix shape
+status: **RESOLVED 2026-09-08.** Option A implemented, verified end-to-end, perturbation-proved in
+  both directions, and landed in three atomic commits (`e1f7bf77`, `497fc687`, `2c9d59dd`) on
+  `milestone/v2.13-carryforward-closeout`. See `## Resolution` for the full record.
+  Historical state of this section, preserved for the audit trail, follows.
+
+historical_status: **ROOT CAUSE CONFIRMED. Fix direction is BLOCKED on an operator decision** — the fix shape
   this file's own Constraints section prescribes has been empirically falsified (E10), and the
   remaining options differ in security posture, not just implementation.
 
@@ -266,8 +271,15 @@ reasoning_checkpoint:
     - "The knock-on effect of a child running with LOCALAPPDATA pointing at an unusable path was
        not exercised beyond whoami.exe / cmd.exe."
 
-next_action: **Operator decision required** on which of the fix options below to take.
-  Do not implement until ratified — see `## Open Decision`.
+next_action: NONE — session resolved and archived. Two follow-ups are RECORDED, NOT BLOCKING:
+  (a) blind spot still open — the PTY arm (`BrokerLaunch`) inherits the same
+      `LOCALAPPDATA`-less environment but creates no lowbox, so it never hit 203; whether its
+      absent `TEMP`/`TMP`/`APPDATA` causes separate breakage was not tested, and this fix
+      deliberately did not widen the no-storage branch beyond the one variable the operator
+      ruled on;
+  (b) E6's profile-vs-profile cross-check (`-p claude-code` from a granted working directory)
+      was never re-run; the fix is profile-independent by construction (it sits in the shared
+      `append_windows_runtime_env` branch), so this is confirmatory only.
 
 ## Constraints (read before acting)
 
@@ -392,13 +404,161 @@ blast_radius: >
   gate profiles) can never produce a writable rule at all, though on this host they are stopped by
   an earlier execution-directory-allowlist gate before reaching the broker.
 
-fix: NOT APPLIED — blocked on the operator decision in `## Open Decision` above.
+fix: >
+  APPLIED 2026-09-08 per the operator ruling — Option A (synthetic sentinel). Three atomic
+  commits on `milestone/v2.13-carryforward-closeout`:
+
+  1. `e1f7bf77` fix(windows): set SystemDrive to the drive root, not System32.
+     The SEPARATE PRE-EXISTING E12 defect, committed on its own and labelled as unrelated
+     to the 203 bug. `launch.rs` no longer sets `SystemDrive` to
+     `system_root.join("System32")`; it derives the volume from `system_root`'s path prefix
+     (`C:`), with a `C:` fallback matching the existing `system_root` fallback.
+
+  2. `497fc687` fix(windows): define a synthetic LOCALAPPDATA so read-only confinement can
+     spawn. In `append_windows_runtime_env`'s `runtime_root == None` branch
+     (`launch.rs`, the `choose_windows_runtime_root` early return), export `LOCALAPPDATA`
+     — AND NOTHING ELSE — pointing at a per-launch synthetic sentinel produced by the new
+     `windows_no_storage_localappdata_sentinel()`. Also folds in the
+     `diagnostic_code`/`remediation` mapping for GLE=203.
+
+  3. `2c9d59dd` test(windows): pin the GLE=203 lowbox-spawn regression at the right gate.
+
+  SENTINEL SHAPE
+    <%SystemRoot%>\nono-sandbox-no-writable-storage\<32 lowercase hex>\local
+  e.g. `C:\Windows\nono-sandbox-no-writable-storage\9f3c…a41d\local`.
+
+  WHY IT GRANTS NOTHING
+    * E11 — the value is inert at spawn. Windows only requires the NAME to be defined; it
+      resolves, validates and creates nothing. Verified again post-fix: after ~10 confined
+      launches, `C:\Windows\nono-sandbox-no-writable-storage` does NOT exist.
+    * The sentinel is deliberately NOT passed to the `create_dir_all` loop that materialises
+      the granted-runtime-root tree.
+    * No real user path is restored or un-redirected (operator requirement 3). The branch
+      exports ONE variable; `TEMP`/`TMP`/`APPDATA`/`USERPROFILE`/`HOME` stay undefined, which
+      the regression test's fact 6 pins.
+    * The child has zero writable capability in this branch by construction, so the
+      enforcement layer denies the path whatever it names.
+
+  WHY IT IS UN-SQUATTABLE (operator requirement 2 — the one named residual)
+    Two independent defences, both load-bearing, both documented in-code as SECURITY
+    properties rather than style:
+      1. Per-launch 128-bit `getrandom` nonce. Two launches never collide, so a Medium-IL
+         sibling cannot pre-create or guess the path. Pinned by regression-test fact 4.
+      2. Rooted under `%SystemRoot%`, which a NON-ELEVATED Medium-IL process cannot write
+         into. Even a leaked nonce cannot be squatted without administrator rights. Pinned
+         by regression-test fact 5.
+    FAIL-CLOSED: if `getrandom` fails there is no unpredictable nonce to be had, so NOTHING
+    is exported. The launch then fails with the (now interpretable) 203 rather than degrading
+    to a predictable, squattable path.
+
+  DIAGNOSTIC MAPPING (operator requirement 4)
+    New LOCKED marker `nono::WINDOWS_APPCONTAINER_ENV_INCOMPLETE` in `crates/nono/src/error.rs`.
+    `nono-shell-broker` embeds it in a self-explaining 203 message;
+    `NonoError::diagnostic_code()` maps it to `ConfigurationError` (previously
+    `SandboxDeniedPath`, which was actively misleading — no path is ever evaluated on this
+    failure) and `NonoError::remediation()` maps it to `AllowCwd`, the empirically measured
+    escape. A marker rather than a new enum variant keeps `NonoRemediation` — which is NOT
+    `#[non_exhaustive]` and is mirrored in the C FFI — free of a shape change.
+    Rendered live (perturbed build):
+      "CreateProcessW (AppContainer) failed (GetLastError=203, ERROR_ENVVAR_NOT_FOUND): the
+       environment block the AppContainer child would receive has no LOCALAPPDATA entry.
+       Windows requires that name to be PRESENT in the block the lowbox child will receive —
+       it reads it from the CHILD's environment, not the creating process's, and the broker
+       spawns with lpEnvironment=NULL so the broker's environment IS the child's. No child was
+       created; this is not a denied path. The supervisor normally supplies a synthetic
+       per-launch value here even when the launch grants no writable storage. Workaround:
+       re-run with a writable directory grant (e.g. --allow-cwd)."
+
+  Option B remains formally REJECTED and was not implemented; C and D not taken.
+
 verification: >
-  Root cause verified by one-variable perturbation on a single host/binary/profile/cwd: absent
-  `LOCALAPPDATA` => GLE=203 (B0, D0, D1, G1); present `LOCALAPPDATA` => child exits 0
-  (B1, D2, D3, G3). All temporary instrumentation was reverted (`git checkout --`) and the
-  clean-tree G1/G3 re-run reproduced the identical split, confirming no measurement artifact.
-files_changed: [] # none — investigation only; working tree left clean
+  ROOT CAUSE (unchanged, from the investigation): one-variable perturbation on a single
+  host/binary/profile/cwd — absent `LOCALAPPDATA` => GLE=203 (B0, D0, D1, G1); present
+  `LOCALAPPDATA` => child exits 0 (B1, D2, D3, G3).
+
+  PERTURBATION PROOF OF THE FIX (operator requirement 6 — run both directions on this host,
+  PowerShell, non-elevated, Win11 26200).
+
+  The regression test pins the RIGHT gate. Per the orchestrator's correction, a read grant on
+  a SCRATCH directory is stopped EARLIER by the execution-directory allowlist and never
+  reaches `CreateProcessW`; only a read grant COVERING THE EXECUTION DIRECTORY reaches the
+  203. The test therefore grants read on `current_dir` itself, and its fact 0 asserts
+  `choose_windows_runtime_root(&config).is_none()` so it cannot pass vacuously by exercising
+  the granted-runtime-root path.
+
+  DIRECTION 1 — fix REVERTED (sentinel export replaced by
+  `let _ = windows_no_storage_localappdata_sentinel(&system_root);`):
+    unit:  `cargo test -p nono-sandbox-cli --bin nono read_only_grant_still_defines_localappdata`
+           => FAILED, exit 101, 0 passed / 1 failed. Panic at launch.rs fact 1:
+           "exactly one LOCALAPPDATA entry must reach the child env block; absent => the
+            AppContainer spawn fails ERROR_ENVVAR_NOT_FOUND (203). got: []  left: 0 right: 1"
+    live:  `nono run --profile nono-ts-default --read <cwd> -- whoami.exe`
+           => "broker: fatal error error=Sandbox initialization failed: CreateProcessW
+              (AppContainer) failed (GetLastError=203, ERROR_ENVVAR_NOT_FOUND) ...", EXIT 2.
+           `--allow-cwd` in the same perturbed build still EXIT 0 — confirming the
+           discriminator is exactly the capability shape (E9), not the build.
+
+  DIRECTION 2 — fix RESTORED (`git checkout --`):
+    unit:  same command => ok, exit 0, 1 passed / 0 failed.
+           Whole module: `cargo test -p nono-sandbox-cli --bin nono env_filter_tests`
+           => 8 passed; 0 failed.
+    live:  see END-TO-END below.
+
+  END-TO-END (operator requirement 7), from PowerShell with `Remove-Item Env:PWD`, a real
+  console, and `whoami.exe` resolving to `C:\Windows\system32\whoami.exe`:
+    `nono run --profile nono-ts-default --read <cwd> -- whoami.exe`
+       BEFORE (HEAD, pre-fix): "broker: fatal error ... GetLastError=203", EXIT 2
+       AFTER : "broker: spawned child child_pid=... app_container=true"
+               "broker: child exited child_exit_code=0", stdout `twgglobal\omack`, EXIT 0
+    `nono run --profile nono-ts-default --allow-cwd -- whoami.exe`
+       UNREGRESSED: "broker: child exited child_exit_code=0", stdout `twgglobal\omack`, EXIT 0
+    HARNESS NOTE: the `--allow-cwd` case was run from a small working directory. Run against
+    this repo it takes >15 min because the writable grant triggers a rollback baseline
+    snapshot of the multi-GB `target/` tree — a scale artifact of this checkout, not of the
+    confined-spawn path, which is identical. The pre-fix repo-root run did reach
+    `broker: child exited child_exit_code=0` before that snapshot dominated.
+
+  RESIDUE CHECK: after all confined launches, `C:\Windows\nono-sandbox-no-writable-storage`
+  does NOT exist — the sentinel is never materialised, as E11 predicted.
+
+  CROSS-TARGET CLIPPY (CLAUDE.md mandatory; `error.rs` carries
+  `#[cfg(target_os = "linux")]` arms and `launch.rs` lives under `exec_strategy_windows/`).
+  Both gates RUN LOCALLY, both clean — Docker daemon was stopped and was STARTED rather than
+  dispositioned PARTIAL, per the checklist's anti-pattern 5:
+    `cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used`
+       => "Finished `dev` profile ... in 3m 58s", LINUX_GNU_GATE_EXIT=0
+    `cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used`
+       (SDKROOT verified `<unset>`) => "Finished `dev` profile ... in 39.43s",
+       APPLE_DARWIN_GATE_EXIT=0
+
+  VERIFY GATE (`make` is not installed on this host; equivalent cargo commands run directly):
+    `cargo fmt --all -- --check`                                            => exit 0
+    `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` => exit 0
+
+  TEST COUNTS (selector discipline: `-p nono` / `-p nono-cli` do NOT resolve; `nono-cli` has
+  no lib target, so its unit tests run under `--bin nono`. Every run below exited on a real
+  result with >= 1 test executed — no silent zero-test pass):
+    `cargo test -p nono-sandbox --lib`                    => 869 passed; 0 failed
+    `cargo test -p nono-shell-broker`                     =>   2 passed; 0 failed
+    `cargo test -p nono-sandbox-cli --bin nono env_filter_tests` => 8 passed; 0 failed
+    `cargo test -p nono-sandbox-cli --bin nono` (full)    => 1740 passed; 9 failed; 2 ignored
+      The same 9 failures, by name, occur at the pre-work baseline `e4fcc402`
+      (1738 passed; 9 failed) — `config::tests::*` (poisoned ENV_LOCK cascade),
+      `audit_session::tests::discover_sessions_does_not_warn_when_legacy_audit_root_is_empty`,
+      `exec_strategy::labels_guard::tests::non_owned_path_with_a_foreign_label_is_exempt_not_a_coverage_gap`
+      (documented D-31 non-elevated SeRestorePrivilege gap), and
+      `profile_cmd::tests::test_init_allowed_when_pack_has_same_short_name`.
+      ZERO REGRESSIONS; the +2 delta in passes is exactly the two new tests. One extra
+      failure seen in an earlier run
+      (`output::tests::attestation_downgrade_banner_cold_vs_warm_dedup_marker_latency`,
+      "warm dedup marker stat took 158.406ms, exceeding the generous 100ms sanity bound")
+      was a machine-load timing flake and passes in isolation at HEAD.
+
+files_changed:
+  - crates/nono-cli/src/exec_strategy_windows/launch.rs   # SystemDrive fix; sentinel branch + windows_no_storage_localappdata_sentinel() + NO_WRITABLE_STORAGE_SENTINEL_DIR; 2 regression tests
+  - crates/nono/src/error.rs                              # WINDOWS_APPCONTAINER_ENV_INCOMPLETE marker; diagnostic_code()/remediation() guard arms; mapping test
+  - crates/nono/src/lib.rs                                # re-export the marker
+  - crates/nono-shell-broker/src/main.rs                  # self-explaining GLE=203 message embedding the marker; ERROR_ENVVAR_NOT_FOUND import
 
 ## Orchestrator independent verification (2026-09-08)
 
