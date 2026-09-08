@@ -45,6 +45,13 @@ pub fn print_banner(silent: bool) {
         theme::fg("nono", t.brand).bold(),
         theme::fg(&format!("v{version}"), t.subtext),
     );
+    eprintln!(
+        "  {}",
+        theme::fg(
+            "security model & limits: https://nono.sh/docs/cli/internals/security-boundary",
+            t.subtext,
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------
