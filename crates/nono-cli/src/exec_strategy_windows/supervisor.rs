@@ -25,10 +25,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
-use windows_sys::Win32::System::Console::{
-    GetConsoleScreenBufferInfo, GetStdHandle, ResizePseudoConsole, SetConsoleCtrlHandler,
-    CONSOLE_SCREEN_BUFFER_INFO, COORD, CTRL_C_EVENT, STD_OUTPUT_HANDLE,
-};
+use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_C_EVENT};
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -975,17 +972,40 @@ impl WindowsSupervisorRuntime {
         Ok(())
     }
 
+    // Debug session 119-03
+    // (`.planning/phases/119-security-model-boundary-statement/119-D10-SHELL-DEFECT-DIAGNOSIS.md`):
+    // the `WindowsTokenArm::BrokerLaunch` grandchild is NEVER attached to this
+    // process's ConPTY. `nono-shell-broker` never sets
+    // `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` when spawning the confined
+    // grandchild (doing so at Low integrity reproduces the historical
+    // `STATUS_DLL_INIT_FAILED` CSRSS-ALPC-connect-denied class root-caused in
+    // `.planning/debug/resolved/nono-shell-status-dll-init-failed.md`).
+    // Interactivity for that arm instead comes from the grandchild inheriting
+    // the broker's (and therefore this supervisor's) already-attached real
+    // console directly — the Phase 31 broker-pattern design, field-validated
+    // 2026-05-08/09 (same file, "Postscript"). `pty.output_read` therefore
+    // never receives a byte (nothing ever writes the ConPTY's child-side
+    // `h_output_write`), and forwarding this supervisor's OWN stdin into
+    // `pty.input_write` only steals keystrokes away from the SAME shared
+    // console the grandchild is trying to read directly — confirmed live: a
+    // `nono shell --shell cmd.exe` repro hangs forever with the grandchild
+    // never receiving input, because this relay thread wins the race for
+    // every console-input event. That theft, not a ConPTY rendering bug, was
+    // the root cause of the carried "keystrokes never echo" defect. Only the
+    // ctrl-handler below is live and correct (it lets the grandchild, not
+    // this supervisor, absorb Ctrl-C on the shared console); the historical
+    // I/O relay and resize-poll threads are intentionally NOT started here —
+    // they were provably-dead code racing against an unattached
+    // pseudoconsole. `self.pty` (the `PtyPair`, including `hpcon`) is still
+    // allocated and kept alive for the lifetime of the session (its `Drop`
+    // closes the pseudoconsole and pipe handles); nothing further reads or
+    // writes it.
     fn start_interactive_terminal_io(&self) -> Result<()> {
-        let pty = self.pty.as_ref().ok_or_else(|| {
-            NonoError::SandboxInit(
+        if self.pty.is_none() {
+            return Err(NonoError::SandboxInit(
                 "interactive_shell requires a PTY pair but none was provided".to_string(),
-            )
-        })?;
-
-        let session_id = self.session_id.clone();
-        let output_read = pty.output_read as usize;
-        let input_write = pty.input_write as usize;
-        let hpcon = pty.hpcon;
+            ));
+        }
 
         unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
             if ctrl_type == CTRL_C_EVENT {
@@ -999,109 +1019,6 @@ impl WindowsSupervisorRuntime {
             // SAFETY: `ctrl_handler` has the correct ABI and remains valid for
             // the process lifetime.
             SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-        }
-
-        {
-            let output_session_id = session_id.clone();
-            std::thread::spawn(move || {
-                let log_path = crate::session::session_log_path(&output_session_id).ok();
-                let mut log_file = log_path.and_then(|path| {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .ok()
-                });
-
-                let mut pty_out = ManuallyDrop::new(unsafe {
-                    // SAFETY: `output_read` is owned by the PTY pair; ManuallyDrop
-                    // avoids double-closing the handle.
-                    std::fs::File::from_raw_handle(output_read as _)
-                });
-                let mut stdout = std::io::stdout();
-                let mut buf = [0u8; 4096];
-
-                while let Ok(n) = pty_out.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-
-                    let _ = stdout.write_all(&buf[..n]);
-                    let _ = stdout.flush();
-                    if let Some(ref mut file) = log_file {
-                        let _ = file.write_all(&buf[..n]);
-                    }
-                }
-            });
-        }
-
-        {
-            std::thread::spawn(move || {
-                let mut pty_in = ManuallyDrop::new(unsafe {
-                    // SAFETY: `input_write` is owned by the PTY pair; ManuallyDrop
-                    // avoids double-closing the handle.
-                    std::fs::File::from_raw_handle(input_write as _)
-                });
-                let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 4096];
-
-                loop {
-                    match stdin.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if pty_in.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        {
-            std::thread::spawn(move || {
-                let h_stdout = unsafe {
-                    // SAFETY: GetStdHandle returns either a valid handle or an
-                    // invalid sentinel, which we check before use.
-                    GetStdHandle(STD_OUTPUT_HANDLE)
-                };
-                if h_stdout.is_null() || h_stdout == INVALID_HANDLE_VALUE {
-                    return;
-                }
-
-                let mut last_size = COORD { X: 0, Y: 0 };
-
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-
-                    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe {
-                        // SAFETY: CONSOLE_SCREEN_BUFFER_INFO is a plain Win32 FFI
-                        // struct; zero-init is valid.
-                        std::mem::zeroed()
-                    };
-                    let ok = unsafe {
-                        // SAFETY: `h_stdout` is a live console handle after the
-                        // sentinel checks above.
-                        GetConsoleScreenBufferInfo(h_stdout, &mut info)
-                    };
-                    if ok == 0 {
-                        break;
-                    }
-
-                    let cols = info.srWindow.Right - info.srWindow.Left + 1;
-                    let rows = info.srWindow.Bottom - info.srWindow.Top + 1;
-                    let new_size = COORD { X: cols, Y: rows };
-
-                    if new_size.X != last_size.X || new_size.Y != last_size.Y {
-                        last_size = new_size;
-                        unsafe {
-                            // SAFETY: `hpcon` belongs to the live PTY pair and
-                            // remains valid for the lifetime of this thread.
-                            let _ = ResizePseudoConsole(hpcon, new_size);
-                        }
-                    }
-                }
-            });
         }
 
         Ok(())

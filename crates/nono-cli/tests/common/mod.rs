@@ -39,8 +39,8 @@ pub mod test_env;
 /// every downstream assertion meaningless.
 ///
 /// Per-target dead-code justification: see `is_ident_boundary` below — only
-/// `env_vars.rs` calls this, and each `tests/<name>.rs` is its own compilation
-/// unit.
+/// `env_vars.rs` and `windows_shell_interactive.rs` (Plan 119-03) call this,
+/// and each `tests/<name>.rs` is its own compilation unit.
 #[cfg(windows)]
 #[allow(dead_code)]
 pub fn take_ownership_for_current_user(path: &std::path::Path) {
