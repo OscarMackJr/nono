@@ -40,7 +40,7 @@ Sequencing rationale: **115** drains the v3.6 findings first because DRAIN-03 cl
 - [x] **Phase 116: Tool-Sandbox Divergence Audit + Disposition ADR** — 6/6 plans (2026-08-09)
 - [x] **Phase 117: Fail-Direction Contract + Startup Self-Attestation** — 34/34 plans executed. Gap-closure round 3 EXECUTED 2026-08-11 (waves 12-14), closing CR-03 (BLOCKER) and WR-12..WR-21; D-37 implemented as the three-arm ancestor classification. Full suite 1624 passed / 12 failed = the 11 documented Windows-host baseline + **one intentional host-blocked test** (117-30's WR-20 pin needs an elevated/CI runner — `SeTakeOwnershipPrivilege` absent here, so WR-20 is authored-but-unverified). Code review ran to round 9; re-verified 2026-08-15 (117-VERIFICATION.md, status: human_needed): SC1/SC2 VERIFIED, SC3 ACCEPTED via operator override (still factually 10/13), SC4 VERIFIED with disclosed limits — its recording gap closed the same day by quick task 260815-b0s. One human item open: the WR-20 CI run.
 - [x] **Phase 118: Per-Session Enforcement Receipts** — 10/10 plans (2026-09-06; 1 item open — RCPT-02 text divergence, see Progress)
-- [ ] **Phase 119: Security-Model Boundary Statement + State-of-the-Art Decision Log** — 1/6 plans
+- [ ] **Phase 119: Security-Model Boundary Statement + State-of-the-Art Decision Log** — 4/6 plans
 - [ ] **Phase 120: Tool-Sandbox Verdict Execution** — 0/? plans
 
 </details>
@@ -423,7 +423,7 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
 - [x] 119-01-PLAN.md — D-15 class-based discovery test + perturbation proof for BOUND-01's per-path payload claim (crates/nono-proxy/tests/payload_surface_scan.rs) — COMPLETE 2026-09-07 (`f83a8ccc`, `43e07af2`)
 - [x] 119-02-PLAN.md — D-08 live PPL/supervisor-posture probe under BrokerLaunchNoPty (crates/nono-cli/examples/ppl_supervisor_probe.rs) + recorded transcript — COMPLETE 2026-09-08 (`debd03c1` probe binary, `54b487a1` live-run result) — **measurement NOT obtained: `BrokerLaunchNoPty`'s confined child cannot spawn on this host (`nono-shell-broker` `CreateProcessW(AppContainer)` fails `GetLastError=203`, reproduced probe-independently); recorded honestly per D-11 in `119-D08-PPL-PROBE-RESULT.md` for Plan 119-05/ADR-119 to carry forward**
 - [x] 119-03-PLAN.md — D-10/D-11/D-12: root-cause the carried nono shell render defect, establish blast radius, execute the fix-or-record branch
-- [ ] 119-04-PLAN.md — D-04: one durable product pointer (run banner) to the boundary page + subprocess-capture test
+- [x] 119-04-PLAN.md — D-04: one durable product pointer (run banner) to the boundary page + subprocess-capture test — COMPLETE 2026-09-08 (`7039a23a` feat, `09368027` test); both cross-target clippy gates GREEN (`cross` linux-gnu, `cargo-zigbuild` apple-darwin, `SDKROOT` unset)
 - [ ] 119-05-PLAN.md — D-05/D-06/D-07/D-08: proj/ADR-119-windows-technique-decision-log.md, six rulings with reversal triggers
 - [ ] 119-06-PLAN.md — D-01/D-02/D-03/D-09: docs/cli/internals/security-boundary.mdx + cross-links + docs.json nav entry + phase-gate verification
 
@@ -475,5 +475,5 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
 | 116. Tool-Sandbox Divergence Audit + Disposition ADR | v3.7 | 6/6 | Complete (verdict: formalize fork-native) | 2026-08-09 |
 | 117. Fail-Direction Contract + Startup Self-Attestation | v3.7 | 34/34 | Complete (SC3 via operator override; 1 human item open) | 2026-08-15 |
 | 118. Per-Session Enforcement Receipts | v3.7 | 10/10 | Complete with 2 items OPEN — Task 3's human-verify gate FAILED and narrowed D-08 to write-integrity only (receipts are NOT read-confidential); code review found 6 Criticals, all fixed + re-verified; verifier 4/4 SC, status `human_needed`. CR-05 closed on all 3 producers 2026-09-06 (a583566e, live-verified on the AppContainer arm). OPEN: RCPT-02 requirement text says "HMAC-chained" but a KEYLESS SHA-256 chain shipped (D-25) — needs amendment or an accepted-divergence record | 2026-09-06 |
-| 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 3/6 | In progress — planned 2026-09-07 (6 plans / 3 waves); Wave 1 underway: 119-01 complete, 119-02 complete (measurement not obtained — host broker defect, recorded per D-11), 119-03 complete (nono shell render defect root-caused + FIXED, regression-tested), 119-04 not started | - |
+| 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 4/6 | In progress — planned 2026-09-07 (6 plans / 3 waves); Wave 1 COMPLETE: 119-01 complete, 119-02 complete (measurement not obtained — host broker defect, recorded per D-11), 119-03 complete (nono shell render defect root-caused + FIXED, regression-tested), 119-04 complete (D-04 run-banner pointer + subprocess-capture test, both cross-target clippy gates GREEN); Wave 2 (119-05) next | - |
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
