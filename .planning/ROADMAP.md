@@ -428,14 +428,49 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
 - [x] 119-06-PLAN.md — D-01/D-02/D-03/D-09: docs/cli/internals/security-boundary.mdx + cross-links + docs.json nav entry + phase-gate verification — COMPLETE 2026-09-08 (`afa254b3`); BOUND-01/BOUND-02 flipped to Complete in REQUIREMENTS.md; phase gate PASSED (all 4 ROADMAP success criteria confirmed TRUE against live tree state — see `119-06-SUMMARY.md`)
 
 ### Phase 120: Tool-Sandbox Verdict Execution
-**Goal**: Phase 116's verdict is carried out, so the tool-sandbox divergence is closed by decision — either absorbed, or formalized as a permanent named boundary a future absorb can reconcile against.
-**Depends on**: Phase 116 (scope is defined by its verdict — this phase is deliberately provisional until then)
+**Goal**: ADR-116's ratified verdict — **formalize fork-native (Pole B)**, operator sign-off
+2026-09-08 — is carried out: the PreToolUse-hook + Low-IL-broker path (PR #4) is named as a
+permanent, named scope boundary in the ADR-111/ADR-113 shape, and every one of
+`116-DIVERGENCE-LEDGER.md`'s 38 dispositioned tool-sandbox rows is closed against that verdict.
+Per ADR-116's `## Phase 120 Scope (D-14/D-15)`, this is the smaller "close the divergence by
+naming the boundary" shape, not a row-by-row build-out of the feasibility matrix — the matrix's 9
+non-`structurally-blocked` rows describe capabilities a from-scratch `platform/windows.rs`
+(Pole A) would need to build, and under Pole B none of that build-out happens.
+**Depends on**: Phase 116 (ratified 2026-09-08 by operator sign-off, D-11 gate — verdict
+**formalize fork-native, Pole B**; see `proj/ADR-116-tool-sandbox-disposition.md`'s Operator
+Ratification section)
 **Requirements**: TSBX-03
+**Deliverables** (per ADR-116 D-14/D-15; banding: S = wraps/extends an existing fork primitive, no
+new OS surface — M = a new fork primitive, no new kernel/OS mechanism — L = a new OS-mechanism
+integration; commit counts are explicitly not the sizing basis):
+  1. **(S)** Formalize PR #4's PreToolUse-hook + Low-IL-broker path as a permanent, named scope
+     boundary in a standalone operator-facing artifact — a `116-DIVERGENCE-LEDGER.md` carry-forward
+     note plus this ROADMAP/REQUIREMENTS amendment.
+  2. **(S)** Close every one of `116-DIVERGENCE-LEDGER.md`'s 38 dispositioned tool-sandbox rows
+     against this verdict — each row's disposition becomes "will not absorb, see ADR-116" rather
+     than an open question.
+  3. **(S)** Apply ADR-116's proposed ROADMAP.md/REQUIREMENTS.md amendment — documentation only;
+     this entry and TSBX-03's completion condition are that application, now ratified.
+  4. **(M)** Name the engine-agnosticism gap (D-09's one Pole-A-favoring criterion) as its own
+     tracked item: decouple `nono run`'s confinement primitive from the PreToolUse hook's
+     Claude-Code-specific contract. The one genuine build item in this list — the underlying
+     primitive (`nono run --profile ... -- <engine.exe>`) is already proven engine-neutral
+     (Spike 003), but its entry point is not.
 **Success Criteria** (what must be TRUE):
-  1. The verdict is executed as written — if *adopt*, the subsystem is absorbed with a `platform/windows.rs` driver and the 7 refinement PRs dispositioned; if *formalize*, the fork-native path is named as a permanent scope boundary in the ADR-111/ADR-113 shape.
-  2. A future reader encountering upstream's `tool-sandbox/` finds a recorded decision explaining its absence or its adapted form — not silence.
-  3. The divergence ledger's tool-sandbox rows are all closed, with no row left in an open or deferred state without a named successor.
-  4. If the verdict cannot be fully executed inside v3.7, the remainder is recorded as FUT-09 with its scope sized from the verdict — never left as an implicit carry-forward.
+  1. The verdict is executed as written: the fork-native path (PreToolUse hook + `nono run` +
+     Low-IL primary-token broker) is named as a permanent scope boundary in the ADR-111/ADR-113
+     shape. (The *adopt*-branch phrasing this criterion previously carried no longer applies —
+     ADR-116 is ratified **formalize**.)
+  2. A future reader encountering upstream's `tool-sandbox/` finds a recorded decision explaining
+     its absence — not silence.
+  3. The divergence ledger's tool-sandbox rows (all 38, per `116-DIVERGENCE-LEDGER.md`) are all
+     closed, with no row left in an open or deferred state without a named successor.
+  4. If deliverable 4 (the engine-agnosticism decoupling) cannot land inside Phase 120's v3.7 slot,
+     the overflow is recorded under its own future-work name, distinct from FUT-09 — FUT-09's text
+     is conditioned on an *adopt* verdict ("only exists as future work if TSBX-02 returns *adopt*
+     and TSBX-03 cannot fully land inside v3.7") and does not apply verbatim to this Pole-B
+     outcome, a correction ADR-116 flags explicitly (`## Phase 120 Scope (D-14/D-15)`,
+     "In-v3.7 vs. FUT-09").
 
 ## Progress
 

@@ -136,7 +136,11 @@ Phase numbering continues from Phase 100 → Phase 101+.
 
 - [ ] **TSBX-01**: A per-commit divergence ledger covers upstream's `tool-sandbox/` subsystem (PR #1105, introduced v0.65.0, never absorbed) and the 7 refinement PRs Phase 108 fenced (#1280 / #1322 / #1325 / #1384 / #1394 / #1413 / #1417), with `windows-touch` flags and per-cluster dispositions — the Phase 108 / 98 / 94 / 85 ledger shape.
 - [ ] **TSBX-02**: An ADR records the adopt-vs-formalize verdict, evaluating the fork's own independently-built answer (PreToolUse hook → `nono run` + Low-IL primary-token broker, PR #4) as a genuine alternative rather than a fallback. Every confidence rating is grounded in symbol-level verification of what exists in the fork — the types, functions and fields actually greppable — not file presence.
-- [ ] **TSBX-03**: The verdict is executed. Either the subsystem is absorbed with a `platform/windows.rs` driver, or fork-native is formalized as a permanent, named scope boundary that a future absorb has something to reconcile against (ADR-111 / ADR-113 shape). Either way the divergence is closed by recorded decision and stops being a silent standing gap.
+- [ ] **TSBX-03**: The ratified verdict (ADR-116, Pole B — formalize fork-native, operator
+  sign-off 2026-09-08) is executed: the fork-native path is formalized as a permanent, named scope
+  boundary that a future absorb has something to reconcile against (ADR-111 / ADR-113 shape), and
+  every dispositioned tool-sandbox row in `116-DIVERGENCE-LEDGER.md` is closed against it. The
+  divergence is closed by recorded decision and stops being a silent standing gap.
 
 ### v3.6 Carry-Forward Drain (DRAIN)
 
@@ -152,7 +156,14 @@ Phase numbering continues from Phase 100 → Phase 101+.
 Tracked, not in this milestone.
 
 - **FUT-08**: **UPST13** — the next upstream-sync cadence past `nolabs-ai/nono` v0.69.0. Offered as a fourth v3.7 workstream and deliberately declined to keep an already-three-workstream milestone bounded. Leading candidate for the milestone after v3.7.
-- **FUT-09**: `platform/windows.rs` tool-sandbox driver build-out — **conditional**: only exists as future work if TSBX-02 returns *adopt* and TSBX-03 cannot fully land inside v3.7. Sized from the verdict, never pre-committed.
+- **FUT-09**: `platform/windows.rs` tool-sandbox driver build-out — **conditional**: only exists as
+  future work if TSBX-02 returns *adopt* and TSBX-03 cannot fully land inside v3.7. Sized from the
+  verdict, never pre-committed. **Does not fire for this Pole-B outcome** — ADR-116 ratified
+  *formalize* on 2026-09-08, not *adopt*, so this entry's trigger condition cannot be satisfied
+  under that verdict. If Phase 120 deliverable 4 (the engine-agnosticism decoupling, per ADR-116's
+  `## Phase 120 Scope (D-14/D-15)`) cannot land inside Phase 120's v3.7 slot, that overflow needs
+  its own future-work entry sized from deliverable 4's actual scope — not this one, whose literal
+  text and trigger condition were written for the adopt branch this milestone did not take.
 - **FUT-10**: Payload inspection / TLS interception. A large, CA-distribution-shaped project. BOUND-01 states the boundary rather than building it; if payload inspection is ever needed it is scoped as its own milestone, never retrofitted.
 
 ## Out of Scope
@@ -192,4 +203,4 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 | BOUND-01 | Phase 119 | Complete |
 | BOUND-02 | Phase 119 | Complete |
 | BOUND-03 | Phase 119 | Complete |
-| TSBX-03 | Phase 120 | Pending |
+| TSBX-03 | Phase 120 | Pending — verdict ratified 2026-09-08 (ADR-116, Pole B); execution not yet planned |
