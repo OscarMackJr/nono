@@ -69,6 +69,7 @@
           "cli/internals/index",
           "cli/features/execution-modes",
           "cli/internals/security-model",
+          "cli/internals/security-boundary",
           "cli/internals/landlock",
           "cli/internals/seatbelt",
           "cli/internals/wsl2",

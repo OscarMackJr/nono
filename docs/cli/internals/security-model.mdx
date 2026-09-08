@@ -7,6 +7,8 @@ nono's security model is built on a single premise: **the sandboxed process is u
 
 This page explains the layered enforcement architecture, the trust boundaries between components, and why specific mechanisms were chosen.
 
+This page describes the Unix backends (Landlock, Seatbelt); see [Windows Security Model](/cli/development/windows-security-model) for the Windows implementation. See [Security Boundary](/cli/internals/security-boundary) for what nono does and does not confine across all platforms.
+
 ## Trust Boundaries
 
 ![Trust boundaries: kernel space (Landlock, seccomp, Seatbelt), sandboxed child (untrusted), and supervisor (trusted)](/assets/kernel-space.png)

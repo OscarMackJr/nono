@@ -9,6 +9,10 @@ This design note locks the current model for the Windows port and the remaining 
 
 It is the implementation baseline for `WIN-701` and the first backend stories that follow it.
 
+See [Security Boundary](/cli/internals/security-boundary) for what nono governs (destination,
+credential, containment) and what it does not (payload) across all platforms, including this
+port's filesystem-guarantee scope limit.
+
 ## Security Bar
 
 The target is **functionally equivalent Windows security**.

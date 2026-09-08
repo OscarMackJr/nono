@@ -1,0 +1,141 @@
+---
+title: Security Boundary
+description: What nono governs (destination, credential, containment) and what it does not (payload) — plus the filesystem guarantee's actual shipped scope
+---
+
+This page states two limits directly, so a downstream consumer never has to read the proxy
+source or a platform backend to find them. Both limits are grounded in shipped code and tests,
+not intent: BOUND-01 (what the network proxy sees and does not see) and BOUND-02 (what the
+filesystem guarantee actually claims on Windows). A third section (BOUND-03) links to the
+written technique-by-technique decision log for Windows state-of-the-art isolation mechanisms
+nono does not use.
+
+## What nono governs — and what it does not
+
+nono governs **destination**, **credential**, and **containment**. It does not govern
+**payload content**. That distinction is not uniform across every network path — stating it
+flatly would be disprovable by reading `crates/nono-proxy/src/reverse.rs`, so this section
+splits the claim per path, matching the two routes the proxy actually implements.
+
+### CONNECT / tunneled routes — payload-blind by construction
+
+When the sandboxed child's traffic goes over a CONNECT tunnel, nono relays encrypted bytes. It
+never terminates TLS on this path and never parses request or response content. There is
+nothing to inspect: the proxy is a byte pipe between the child and the upstream host, filtered
+only by destination (host allowlist/denylist) and credential (session token). This is the
+strongest form of the claim, and it is true only for this path.
+
+### Reverse-proxy routes — specific declared fields only
+
+When a route is configured for reverse-proxy mode, nono **does** terminate TLS. On this path,
+nono reads and rewrites exactly two kinds of declared fields, and nothing else:
+
+- **Credential injection** — the proxy adds `Authorization: Bearer …` when forwarding to the
+  upstream, so a real API key never has to live in the sandboxed child's environment.
+- **Capture resolution** (Phase 114) — `resolve_capture_request_body()`, called from
+  `handle_reverse_proxy` in `crates/nono-proxy/src/reverse.rs`, rewrites a small set of declared
+  OAuth-shaped fields in the real request body path.
+
+Outside those declared fields, nono inspects and polices **no content** on this path either. It
+does not scan for secrets, does not block on message content, and does not make any decision
+based on what the payload says.
+
+### The claim this implies, stated in the requirement's own words
+
+**A prompt that exfiltrates a secret to an allowlisted host is invisible to nono.** nono filters
+at the host level, not the content level. On the CONNECT path, nono never sees the payload at
+all. On the reverse-proxy path, nono looks only at the specific declared fields listed above —
+any other content, including a secret typed into a request body field nono does not declare, is
+carried through unexamined. No downstream consumer should read this page, or any other nono
+document, as a content-control or DLP claim. nono was never designed to be one.
+
+### How this claim stays tied to code
+
+This per-path split is not just prose. `crates/nono-proxy/tests/payload_surface_scan.rs` is a
+discovery-based scan — built by *class* (any `serde_json` parse/mutate/reserialize call site
+touching a request or response body), never by naming known functions — over
+`crates/nono-proxy/src/reverse.rs` and `crates/nono-proxy/src/capture.rs`. It pins today's
+5-site payload-touching set and is perturbation-proved: a synthetic new payload-touching call
+site makes the scan fail. If a future change adds a body-touching call site outside this
+documented set, the test goes red before this page's claim becomes stale — not after.
+
+The scan's own honest scope limit, carried forward rather than rounded away: it proves the
+absence of the `serde_json` parse-mutate-reserialize mechanism specifically. It does not, and
+cannot, catch a hypothetical future payload-touching mechanism that does not go through
+`serde_json` at all — for example, a raw byte splice or a different serialization library. That
+gap is accepted, not further mitigated (see the phase's own threat register, T-119-03).
+
+### A separate, already-accepted limitation: receipt tail-deletion (RCPT-02)
+
+This is a distinct limitation from the payload boundary above, named here because it shares the
+same shape RCPT-02 exists to prevent: a real, accepted limit whose text lived only in planning
+docs and was never disclosed to an operator. **A clean tail-record deletion is undetectable by
+nono's keyless audit chain, because the chain has no external anchor.** `nono receipt verify`
+does not disclose this to an operator today. If an attacker with host access can rewrite both
+the session files and the tail of the audit ledger, the resulting history is self-consistent —
+verification would pass. This is accepted, not closed; a future external anchor or timestamping
+mechanism would close it.
+
+## The filesystem guarantee, stated in terms of the shipped mechanism
+
+nono's filesystem guarantee is enforced by different mechanisms per platform: Landlock allow-lists
+on Linux, Seatbelt allow-lists on macOS, and mandatory integrity levels + DACLs on Windows. All
+three enforce **which paths** a confined process may reach. None of the three — and this is the
+limit this section exists to state plainly — can express **per-file read policy inside a single
+directory**. A grant of `src/` as readable cannot, on any of these three mechanisms, exclude a
+sibling file such as `.env` in the same directory. The mechanisms available to nono operate at
+path-allow-list granularity, not per-file content policy within an already-granted directory.
+
+### Why this is not a roadmap item
+
+This is not an oversight awaiting a future fix. `.planning/architecture/adr-65-minifilter-go-no-go.md`
+§6 is the fork's standing Go/No-Go verdict on the one Windows mechanism that could express
+per-file policy inside a directory — a kernel minifilter. Its literal verdict, quoted rather
+than paraphrased:
+
+> lean **No-go / Conditional-go** for a *near-term* production-driver milestone
+
+The reasoning: the existing WFP + AppContainer/Low-IL composition already delivers
+kernel-enforced isolation, and a production minifilter would be an incremental security gain
+bought at high recurring cost (EV/WHQL signing, Microsoft Partner Center), high maintenance
+burden (kernel-version tracking), and a real fragility signal (18 defects on a single-slot
+feasibility spike). ADR-65 stands; this page does not reopen it, and per-file read policy inside
+one directory is explicitly **not claimed** by nono on any platform today.
+
+### The code anchor for this claim
+
+This claim is pinned in code, not only in this page. `crates/nono-cli/src/exec_strategy_windows/layer_registry.rs`
+carries a `MinifilterAbsence` registry row (around line 1010-1020) whose fail-open justification
+string reads verbatim:
+
+> "ADR-65: no minifilter exists; per-file read policy inside one directory is explicitly not
+> claimed"
+
+A companion assertion, `minifilter_absence_classifies_not_applicable_never_unconfirmed` in
+`crates/nono-cli/src/agent_daemon/launch.rs` (around line 3833-3854), pins that this row must
+always classify `NotApplicable` — never `Unconfirmed` — so a future refactor cannot silently
+turn a structural absence into an ambiguous probe result.
+
+## Windows state-of-the-art technique rulings (BOUND-03)
+
+Six Windows isolation techniques the fork does not use today are each ruled in or out, with
+reasoning and a named reversal trigger, in `proj/ADR-119-windows-technique-decision-log.md`. The
+full reasoning lives there; this table is a pointer, not a restatement.
+
+| Technique | Verdict | Full reasoning |
+|-----------|---------|----------------|
+| Windows Sandbox / Windows Server Containers (HCS) | Ruled out | see proj/ADR-119-windows-technique-decision-log.md §1 |
+| PPL / Restricted User Mode (supervisor self-protection) | Ruled out for now, on measured evidence — with a named, unmeasured gap (`THREAD_SET_CONTEXT` never attempted) | see proj/ADR-119-windows-technique-decision-log.md §2 |
+| WFP ALE layers beyond connect-time | Ruled out for this milestone | see proj/ADR-119-windows-technique-decision-log.md §3 |
+| ETW as an enforcement-adjacent escape-attempt signal | Ruled out for the general form; a narrower instance already ships separately | see proj/ADR-119-windows-technique-decision-log.md §4 |
+| AppContainer capability profiles as positive grants | Ruled out | see proj/ADR-119-windows-technique-decision-log.md §5 |
+| WDAC (Windows Defender Application Control) for exec gating | Ruled out | see proj/ADR-119-windows-technique-decision-log.md §6 |
+
+The PPL ruling is worth flagging specifically: it is the one ruling in that document backed by a
+live measurement rather than source-code grounding alone. A confined AppContainer child was
+denied both `PROCESS_VM_WRITE` and `PROCESS_TERMINATE` on its supervisor (`win32 status 5`,
+`ERROR_ACCESS_DENIED`, both measured). The third access class, `OpenThread(THREAD_SET_CONTEXT)`,
+was **never attempted** — no thread owned by the supervisor was discoverable in the confined
+child's process/thread snapshot — and the ADR is explicit that this is an unmeasured gap, not a
+measured denial. Do not read the PPL row above as "thread-context hijack is blocked"; nothing
+in this codebase's testing supports that claim.
