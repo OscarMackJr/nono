@@ -130,7 +130,7 @@ Phase numbering continues from Phase 100 → Phase 101+.
 
 - [ ] **BOUND-01**: The security model documents what nono governs — destination, credential, containment — and what it does not: payload contents. It states explicitly that because the fork tunnels TLS transparently and filters at the host level, a prompt exfiltrating a secret to an **allowlisted** host is invisible to nono, so no downstream consumer can over-claim content control.
 - [ ] **BOUND-02**: The filesystem guarantee is stated in terms of the shipped mechanism. Per-file read policy within a single directory (`src/` readable, `.env` not) is explicitly named as **not enforced**, citing ADR-65's standing No-go/Conditional-go verdict as the reason — so the 1.0 guarantee describes what ships, not what the design intends.
-- [ ] **BOUND-03**: Each of the six state-of-the-art techniques is ruled in or out **in writing**, with reasoning: Windows Sandbox / Server Containers (HCS) as a strong-isolation tier; PPL / Restricted User Mode for protecting nono's **own supervisor** from the process it contains; WFP ALE layers beyond connect-time; ETW as an enforcement-adjacent escape-attempt signal; AppContainer capability profiles as declarative positive grants; and WDAC for exec gating. The output is a set of decisions, not a set of omissions.
+- [x] **BOUND-03**: Each of the six state-of-the-art techniques is ruled in or out **in writing**, with reasoning: Windows Sandbox / Server Containers (HCS) as a strong-isolation tier; PPL / Restricted User Mode for protecting nono's **own supervisor** from the process it contains; WFP ALE layers beyond connect-time; ETW as an enforcement-adjacent escape-attempt signal; AppContainer capability profiles as declarative positive grants; and WDAC for exec gating. The output is a set of decisions, not a set of omissions. **COMPLETE 2026-09-08** — `proj/ADR-119-windows-technique-decision-log.md` (Plan 119-05, commit `dea5f78a`).
 
 ### Tool-Sandbox Disposition (TSBX)
 
@@ -191,5 +191,5 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 | RCPT-03 | Phase 118 | Complete 2026-09-06 — three-state rendering is compile-time exhaustive. WR-02 fixed during close-out (06393e57): an overlap between the two broker wire channels resolved permissively, letting a required layer read as "not expected in this configuration" — the exact misreading this requirement forbids |
 | BOUND-01 | Phase 119 | Pending |
 | BOUND-02 | Phase 119 | Pending |
-| BOUND-03 | Phase 119 | Pending |
+| BOUND-03 | Phase 119 | Complete |
 | TSBX-03 | Phase 120 | Pending |
