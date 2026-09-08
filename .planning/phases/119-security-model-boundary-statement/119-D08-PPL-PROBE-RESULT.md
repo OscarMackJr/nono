@@ -369,3 +369,90 @@ would repeat exactly the honesty gap D-08 exists to prevent.
 - Re-attempt this probe once the broker defect is fixed, ideally on a second host to establish
   whether this is host-specific (per D-12's blast-radius discipline) or affects every
   `windows_low_il_broker: true` profile universally.
+
+## 8. CORRECTION (orchestrator, 2026-09-08) — §4's "host-level defect" conclusion is withdrawn
+
+§4 concluded this is "a genuine, reproducible, **host-level** defect." That conclusion is
+**withdrawn**. The diagnosis ruled out AppXSvc, AppLocker, and `SECURITY_CAPABILITIES`
+construction, but never inspected the **environment** — which is the one thing
+`ERROR_ENVVAR_NOT_FOUND` actually names. The evidence points at fork code, not the host.
+
+### 8.1 Independent reproduction (orchestrator, not the plan executor)
+
+```
+nono.exe run --profile nono-ts-default -- whoami.exe
+  -> broker: AppContainer profile registered app_container_name=nono.session.da78147dea83473b8e28b8140442bf0c
+  -> broker: token/AppContainer setup complete app_container=true
+  -> ERROR nono_shell_broker: broker: fatal error error=Sandbox initialization failed:
+     CreateProcessW (AppContainer) failed (GetLastError=203)
+  -> exit 2
+```
+Confirms §4's determinism claim with a third, independent child binary (`whoami.exe`).
+
+### 8.2 The environment path §4 did not follow — CONFIRMED by source
+
+1. `crates/nono-shell-broker/src/main.rs:1462` passes `lpEnvironment = std::ptr::null()`
+   (commented "inherit broker env"), so the AppContainer child inherits **the broker's own
+   environment**.
+2. `crates/nono-cli/src/exec_strategy_windows/launch.rs:2326` — the broker's environment is
+   `broker_env_pairs = env_pairs.clone()`, a clone of the **confined child's SANITIZED**
+   environment, not the machine environment.
+3. `launch.rs:737-776` — `build_child_env`'s skip-list drops the inherited `LOCALAPPDATA`,
+   `USERPROFILE`, `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `SystemRoot` and ~30 others.
+4. `launch.rs:928-945` — `append_windows_runtime_env` then re-adds them **redirected into the
+   sandbox**: `LOCALAPPDATA -> <runtime_root>\local`, `USERPROFILE -> <runtime_root>\home`,
+   `APPDATA -> <runtime_root>\roaming`.
+
+AppContainer child creation must resolve the package profile under
+`%LOCALAPPDATA%\Packages\<container name>`. The broker hands `CreateProcessW` an environment
+in which `LOCALAPPDATA` points at a sandbox-local directory.
+
+### 8.3 This is a second instance of an ALREADY-DOCUMENTED class
+
+`launch.rs:6790-6800` (written during Phase 118 code review, CR-06) states the class outright:
+
+> "**The CLASS, not just the instance** — `nono-shell-broker.exe` is a SUPERVISOR, but both broker
+> arms hand it a clone of the CONFINED CHILD's sanitized environment. Any supervisor duty the
+> broker performs using a PATH variable read from that environment therefore silently retargets
+> into the sandbox. `PROGRAMDATA` is the instance that bit us."
+
+CR-06 fixed the **receipt-sink** instance. The **child-spawn** instance was never enumerated —
+the same failure to enumerate a class from one instance that this project has now hit repeatedly.
+
+### 8.4 Live anomaly: the profile is "registered" but no directory exists anywhere
+
+The broker logs `AppContainer profile registered` at `02:45:27` today. Yet:
+
+| Location | Newest `nono.session.*` |
+|---|---|
+| Real `%LOCALAPPDATA%\Packages` | **2026-06-17** |
+| Redirected `.nono-runtime\local\Packages` | **2026-06-16** |
+
+**Nothing was created in either location today.** Note the redirected path *does* contain
+profiles from 2026-06-16 — so this code path was live and successfully creating profiles then.
+A registration that reports success while producing no package directory in either the real or
+the redirected location is a strong candidate for the proximate cause of the `CreateProcessW`
+failure that immediately follows it.
+
+### 8.5 What is CONFIRMED vs what is NOT
+
+**Confirmed:** the reproduction; the four source facts in §8.2; the documented class in §8.3;
+the missing-directory anomaly in §8.4.
+
+**NOT confirmed:** that the `LOCALAPPDATA` redirect is *the* cause of `203` — that was not
+isolated by unsetting the redirect and re-running. Why profile registration stopped producing
+directories after 2026-06-17 is also unknown, and it implies a **regression window**, not a
+static host property.
+
+**Attempted and inconclusive:** the `--profile claude-code` cross-check (Phase 118 CR-05 was
+live-verified on that arm on 2026-09-06) could not be run — it fails earlier, on
+`execution directory outside supported allowlist`, never reaching the broker. Re-run it from a
+granted working directory to obtain the profile-vs-profile discriminator.
+
+### 8.6 Consequence for ADR-119 (Plan 119-05)
+
+ADR-119's PPL ruling must **not** cite §4's "host-level defect" framing. The correct carried
+statement is: *the measurement is blocked by a suspected fork-side defect in the broker's
+inherited-environment path, with the failing API and error code identified and a documented
+precedent class; blast radius is unestablished and there is an implied regression window.*
+Under D-12 that blast-radius question must be answered before any ruling depends on it.
