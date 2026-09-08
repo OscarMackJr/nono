@@ -773,9 +773,14 @@ impl WindowsSupervisorRuntime {
         // foreground console — so a FOREGROUND no-PTY supervised run
         // (`WindowsTokenArm::BrokerLaunchNoPty`, e.g. `nono run -- claude
         // --version`) silently swallowed the child's output despite exit 0.
-        // The PTY relay (`start_interactive_terminal_io`) already echoes to
-        // `std::io::stdout()`; this brings the no-PTY foreground relay to
-        // parity. The echo MUST be suppressed on the genuinely-detached
+        // This echo was originally added to bring the no-PTY foreground relay
+        // to parity with the PTY relay's own `stdout` echo. NOTE (Plan 119-03):
+        // that PTY relay no longer exists — `start_interactive_terminal_io`'s
+        // I/O threads were removed once they were shown to be racing an
+        // unattached pseudoconsole and starving the confined grandchild. The
+        // echo below is now the ONLY foreground-console echo in this file, and
+        // it is load-bearing rather than a parity measure. The echo MUST be
+        // suppressed on the genuinely-detached
         // re-exec (`NONO_DETACHED_LAUNCH=1`): there the outer `nono run
         // --detached` invocation has already returned to the user's prompt and
         // there is no foreground console to write to — output reaches the user
@@ -842,8 +847,10 @@ impl WindowsSupervisorRuntime {
 
                 // Foreground console echo (FOREGROUND no-PTY supervised path
                 // only). Best-effort like the log write — a closed/redirected
-                // stdout must never kill the bridge thread. Mirrors the PTY
-                // relay's `stdout.write_all + flush` (start_interactive_terminal_io).
+                // stdout must never kill the bridge thread. This was once
+                // described as mirroring the PTY relay's `stdout.write_all +
+                // flush`; that relay was removed in Plan 119-03, so this is now
+                // the only such echo rather than a mirror of one.
                 if let Some(stdout) = console_stdout.as_mut() {
                     let _ = stdout.write_all(&buf[..n]);
                     let _ = stdout.flush();
