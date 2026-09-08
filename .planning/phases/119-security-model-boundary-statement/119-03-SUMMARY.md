@@ -53,7 +53,7 @@ patterns-established:
     integration test that proves both the child's output round-trips AND the
     process does not hang"
 
-requirements-completed: [BOUND-01]
+requirements-completed: []  # BOUND-01 deliberately NOT flipped — see "Decisions Made"
 
 duration: ~2h
 completed: 2026-09-08
@@ -131,6 +131,14 @@ lets the grandchild receive input normally, live-verified and regression-tested.
   D-12's explicit mandate to avoid the framing error that hid the macOS `setpgid` defect for
   months. The mechanism (a deterministic thread race) gives no reason to expect host-specificity,
   but that is reasoning from code, not a second-host measurement.
+- **`requirements.mark-complete BOUND-01` deliberately NOT run.** The plan's own frontmatter lists
+  `requirements: [BOUND-01]`, but `119-CONTEXT.md` explicitly frames the carried `nono shell`
+  defect as "NOT a BOUND requirement", and this plan's branch decision was FIX (not RECORD) — so it
+  produces no boundary-page content for BOUND-01's actual deliverable (the payload-blindness
+  statement on `docs/cli/internals/security-boundary.mdx`, which is Plan 119-06's job). Flipping
+  BOUND-01 to Complete here would misrepresent it as done before the boundary page exists — the
+  same split-requirement caution already established for CORE-02/PROF-03 in this project's history.
+  `REQUIREMENTS.md`'s BOUND-01 row stays `Pending`, to be closed by Plan 119-06.
 
 ## Deviations from Plan
 
