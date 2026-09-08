@@ -421,7 +421,7 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
 
 **Plans**: 6 plans in 3 waves
 - [x] 119-01-PLAN.md — D-15 class-based discovery test + perturbation proof for BOUND-01's per-path payload claim (crates/nono-proxy/tests/payload_surface_scan.rs) — COMPLETE 2026-09-07 (`f83a8ccc`, `43e07af2`)
-- [ ] 119-02-PLAN.md — D-08 live PPL/supervisor-posture probe under BrokerLaunchNoPty (crates/nono-cli/examples/ppl_supervisor_probe.rs) + recorded transcript — **IN FLIGHT: Task 1 of 2 committed (`debd03c1`, probe binary); Task 2 (live run under `BrokerLaunchNoPty` + `119-D08-PPL-PROBE-RESULT.md`) NOT RUN**
+- [x] 119-02-PLAN.md — D-08 live PPL/supervisor-posture probe under BrokerLaunchNoPty (crates/nono-cli/examples/ppl_supervisor_probe.rs) + recorded transcript — COMPLETE 2026-09-08 (`debd03c1` probe binary, `54b487a1` live-run result) — **measurement NOT obtained: `BrokerLaunchNoPty`'s confined child cannot spawn on this host (`nono-shell-broker` `CreateProcessW(AppContainer)` fails `GetLastError=203`, reproduced probe-independently); recorded honestly per D-11 in `119-D08-PPL-PROBE-RESULT.md` for Plan 119-05/ADR-119 to carry forward**
 - [ ] 119-03-PLAN.md — D-10/D-11/D-12: root-cause the carried nono shell render defect, establish blast radius, execute the fix-or-record branch
 - [ ] 119-04-PLAN.md — D-04: one durable product pointer (run banner) to the boundary page + subprocess-capture test
 - [ ] 119-05-PLAN.md — D-05/D-06/D-07/D-08: proj/ADR-119-windows-technique-decision-log.md, six rulings with reversal triggers
@@ -475,5 +475,5 @@ Audit: [`milestones/v3.6-MILESTONE-AUDIT.md`](milestones/v3.6-MILESTONE-AUDIT.md
 | 116. Tool-Sandbox Divergence Audit + Disposition ADR | v3.7 | 6/6 | Complete (verdict: formalize fork-native) | 2026-08-09 |
 | 117. Fail-Direction Contract + Startup Self-Attestation | v3.7 | 34/34 | Complete (SC3 via operator override; 1 human item open) | 2026-08-15 |
 | 118. Per-Session Enforcement Receipts | v3.7 | 10/10 | Complete with 2 items OPEN — Task 3's human-verify gate FAILED and narrowed D-08 to write-integrity only (receipts are NOT read-confidential); code review found 6 Criticals, all fixed + re-verified; verifier 4/4 SC, status `human_needed`. CR-05 closed on all 3 producers 2026-09-06 (a583566e, live-verified on the AppContainer arm). OPEN: RCPT-02 requirement text says "HMAC-chained" but a KEYLESS SHA-256 chain shipped (D-25) — needs amendment or an accepted-divergence record | 2026-09-06 |
-| 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 1/6 | In progress — planned 2026-09-07 (6 plans / 3 waves); Wave 1 underway: 119-01 complete, 119-02 Task 1 of 2 committed, 119-03/04 not started | - |
+| 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 2/6 | In progress — planned 2026-09-07 (6 plans / 3 waves); Wave 1 underway: 119-01 complete, 119-02 complete (measurement not obtained — host broker defect, recorded per D-11), 119-03/04 not started | - |
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
