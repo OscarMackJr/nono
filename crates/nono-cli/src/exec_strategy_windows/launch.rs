@@ -940,6 +940,31 @@ fn append_windows_runtime_env(env_pairs: &mut Vec<(String, String)>, config: &Ex
     ));
 
     let Some(runtime_root) = choose_windows_runtime_root(config) else {
+        // No writable runtime root — this launch grants the child NO writable
+        // storage (read-only or no-grant confinement, the STRICTEST posture).
+        //
+        // Everything below this point is a redirect INTO that runtime root, so
+        // it is all correctly skipped. But one of those redirects,
+        // `LOCALAPPDATA`, is load-bearing for a reason that has nothing to do
+        // with storage: without a `LOCALAPPDATA` entry in the environment block
+        // the child will receive, the broker's AppContainer `CreateProcessW`
+        // fails `ERROR_ENVVAR_NOT_FOUND` (203) and NO CHILD IS EVER CREATED.
+        // `build_child_env`'s skip-list already dropped the inherited copy, and
+        // the broker spawns with `lpEnvironment = NULL`, so its environment IS
+        // the confined child's — the name has to be defined here or nowhere.
+        //
+        // Debug session `broker-appcontainer-spawn-203`; operator ruling
+        // 2026-09-08 selected the synthetic-sentinel option. Export the NAME
+        // and nothing else: no real user path is restored or un-redirected
+        // (anything added here reaches the sandbox), the value is deliberately
+        // never passed to the `create_dir_all` loop below, and the child has
+        // zero writable capability in this branch by construction, so the
+        // enforcement layer denies the path regardless of what it names. See
+        // `windows_no_storage_localappdata_sentinel` for why the value must be
+        // unpredictable.
+        if let Some(sentinel) = windows_no_storage_localappdata_sentinel(&system_root) {
+            env_pairs.push(("LOCALAPPDATA".to_string(), sentinel));
+        }
         return;
     };
 
@@ -1111,6 +1136,100 @@ fn append_windows_runtime_env(env_pairs: &mut Vec<(String, String)>, config: &Ex
     for (key, path) in runtime_dirs {
         env_pairs.push((key.to_string(), path.to_string_lossy().into_owned()));
     }
+}
+
+/// Directory name of the synthetic `LOCALAPPDATA` sentinel root.
+///
+/// Deliberately self-describing: an operator who sees this substring in a
+/// sandboxed tool's error message can tell at a glance that the sandbox was
+/// launched with NO writable storage, rather than having to decode a random
+/// path.
+pub(super) const NO_WRITABLE_STORAGE_SENTINEL_DIR: &str = "nono-sandbox-no-writable-storage";
+
+/// Builds the per-launch synthetic `LOCALAPPDATA` value used when the launch
+/// resolves NO writable runtime root (`choose_windows_runtime_root` → `None`).
+///
+/// # Why this exists at all
+///
+/// Debug session `broker-appcontainer-spawn-203`. `CreateProcessW` with
+/// `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (the AppContainer/lowbox
+/// spawn the broker performs on the `BrokerLaunchNoPty` arm) fails
+/// `ERROR_ENVVAR_NOT_FOUND` (Win32 203) unless a `LOCALAPPDATA` entry is
+/// PRESENT in the environment block **the child will receive**. Measured
+/// facts from that session:
+///
+/// * E10 — Windows reads the variable from the CHILD's block, not from the
+///   creating process's own environment. Giving the broker a valid
+///   `LOCALAPPDATA` while withholding it from an explicit child block still
+///   fails 203. There is therefore no way to keep the name out of the
+///   sandbox's environment; the only question is what it points AT.
+/// * E11 — the value is INERT at spawn time. A path that does not exist, an
+///   existing empty directory, and even the bare non-path string
+///   `not-a-path` all spawn successfully, and none of them causes Windows to
+///   create, resolve or validate anything. `%LOCALAPPDATA%\Packages\<name>`
+///   is materialised LATER by the running child, not by `CreateProcessW`.
+///
+/// So the fix only has to define the NAME. It does not have to hand the
+/// confined child any real, reachable or writable storage — and in this
+/// branch the child has no writable capability at all, so it must not.
+///
+/// # Unpredictability is a SECURITY property here, not a style preference
+///
+/// This is the single named residual of the sentinel design. The supervisor
+/// (and any sibling on the box) runs at Medium IL, unrestricted. If the
+/// sentinel were a predictable, shared, stable path, a Medium-IL process
+/// could simply CREATE it. That would silently convert a sentinel that
+/// "grants nothing" into a real directory that the confined child's
+/// `%LOCALAPPDATA%` names — undoing the security property with no code change
+/// and no visible failure. Two independent defences, both load-bearing:
+///
+/// 1. **Per-launch entropy.** The nonce is 128 bits from `getrandom`. Two
+///    launches never share a sentinel, so it cannot be pre-created, and it
+///    cannot be guessed.
+/// 2. **A root that a Medium-IL sibling cannot write into.** The sentinel is
+///    rooted under `%SystemRoot%`, which is not writable by a non-elevated
+///    Medium-IL process. Even a leaked nonce cannot be squatted without
+///    already holding administrator rights.
+///
+/// Additionally the caller MUST NOT pass this path to the `create_dir_all`
+/// loop that materialises the granted-runtime-root tree. Nothing here is ever
+/// created on disk.
+///
+/// # Fail-closed
+///
+/// If the RNG fails there is no unpredictable nonce to be had, so this returns
+/// `None` and the caller exports NOTHING. That reinstates the 203 — which is
+/// now a fully interpretable diagnostic (see
+/// `nono::WINDOWS_APPCONTAINER_ENV_INCOMPLETE`) — rather than degrading to a
+/// predictable, squattable path. Failing to launch is the secure outcome;
+/// launching with a guessable sentinel is not.
+fn windows_no_storage_localappdata_sentinel(system_root: &Path) -> Option<String> {
+    let mut nonce_bytes = [0u8; 16];
+    if let Err(e) = getrandom::fill(&mut nonce_bytes) {
+        tracing::error!(
+            "refusing to build a LOCALAPPDATA sentinel without RNG entropy: {e}. \
+             The AppContainer spawn will fail ERROR_ENVVAR_NOT_FOUND (203); a \
+             predictable sentinel would be squattable by a Medium-IL sibling and \
+             is not an acceptable fallback."
+        );
+        return None;
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut nonce = String::with_capacity(nonce_bytes.len() * 2);
+    for byte in nonce_bytes {
+        nonce.push(char::from(HEX[usize::from(byte >> 4)]));
+        nonce.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+
+    Some(
+        system_root
+            .join(NO_WRITABLE_STORAGE_SENTINEL_DIR)
+            .join(nonce)
+            .join("local")
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn choose_windows_runtime_root(config: &ExecConfig<'_>) -> Option<std::path::PathBuf> {
@@ -6895,7 +7014,6 @@ mod env_filter_tests {
             }
         }
     }
-
     /// Regression guard for E12 of debug session `broker-appcontainer-spawn-203`
     /// — a PRE-EXISTING defect that is NOT the cause of that bug (it was equally
     /// present in the runs that succeeded and the runs that failed).

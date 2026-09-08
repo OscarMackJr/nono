@@ -20,6 +20,30 @@ use thiserror::Error;
 pub const CGROUP_V2_HINT: &str =
     "cgroup v2 required; boot with systemd.unified_cgroup_hierarchy=1 or cgroup_no_v1=all";
 
+/// LOCKED marker phrase embedded in the [`NonoError::SandboxInit`] message a
+/// Windows AppContainer (lowbox) spawn produces when it fails
+/// `ERROR_ENVVAR_NOT_FOUND` (Win32 203).
+///
+/// # Why a marker rather than a new error variant
+///
+/// The failure is raised in `nono-shell-broker` — a separate binary — and
+/// surfaces as a `SandboxInit` string. Guarding on a marker substring is the
+/// idiom this module already uses for message-discriminated mappings (see the
+/// `"budget exceeded"` arms below), and it keeps
+/// [`crate::diagnostic::NonoRemediation`] — which is NOT `#[non_exhaustive]`
+/// and is mirrored in the C FFI — free of a shape change.
+///
+/// # Contract
+///
+/// `nono-shell-broker` embeds this exact phrase in its 203 message, and
+/// [`NonoError::diagnostic_code`] / [`NonoError::remediation`] key off it.
+/// Renaming or reflowing it on either side silently returns the operator to an
+/// uninterpretable bare Win32 code — the exact regression debug session
+/// `broker-appcontainer-spawn-203` exists to prevent. Both sides reference
+/// this const; neither should re-spell the literal.
+pub const WINDOWS_APPCONTAINER_ENV_INCOMPLETE: &str =
+    "the environment block the AppContainer child would receive has no LOCALAPPDATA entry";
+
 /// Errors that can occur in the nono library
 #[derive(Error, Debug)]
 pub enum NonoError {
@@ -411,6 +435,16 @@ impl NonoError {
             | Self::UnsupportedKernelFeature { .. } => {
                 NonoDiagnosticCode::UnsupportedPlatformFeature
             }
+            // Debug session `broker-appcontainer-spawn-203`. Must precede the
+            // general `SandboxInit` arm below. This is NOT a denied path — no
+            // path was ever evaluated, and no child was ever created; the
+            // lowbox spawn was refused by Win32 for a malformed child
+            // environment. Reporting it as `SandboxDeniedPath` would send the
+            // operator hunting for a missing capability grant that does not
+            // exist.
+            Self::SandboxInit(msg) if msg.contains(WINDOWS_APPCONTAINER_ENV_INCOMPLETE) => {
+                NonoDiagnosticCode::ConfigurationError
+            }
             Self::SandboxInit(_) | Self::BlockedCommand { .. } => {
                 NonoDiagnosticCode::SandboxDeniedPath
             }
@@ -491,6 +525,18 @@ impl NonoError {
                 if msg.contains("--no-rollback") || msg.contains("disable rollback") =>
             {
                 Some(NonoRemediation::DisableRollback)
+            }
+            // Debug session `broker-appcontainer-spawn-203`. The empirically
+            // measured escape from this failure is a user-intent WRITABLE
+            // directory grant: with `--read <cwd>` (nothing writable) the
+            // lowbox spawn failed 203 every time; with `--allow-cwd` /
+            // `--write <dir>` it succeeded every time. `AllowCwd` renders as
+            // `--allow-cwd`, which is that workaround. A supervisor built at
+            // or after the fix supplies a synthetic sentinel and never reaches
+            // this arm; it is the escape hatch for a mismatched or older
+            // supervisor/broker pair, and for the fail-closed RNG path.
+            Self::SandboxInit(msg) if msg.contains(WINDOWS_APPCONTAINER_ENV_INCOMPLETE) => {
+                Some(NonoRemediation::AllowCwd)
             }
             Self::NetworkFilterUnsupported { .. } => Some(NonoRemediation::GrantNetwork),
             Self::ProfileNotFound(_)
@@ -793,6 +839,47 @@ mod diagnostic_tests {
             Some(NonoRemediation::AdjustRollbackBudget { .. })
         ));
         Ok(())
+    }
+
+    /// Debug session `broker-appcontainer-spawn-203`: an AppContainer lowbox
+    /// spawn refused with `ERROR_ENVVAR_NOT_FOUND` used to reach the operator
+    /// as a bare, uninterpretable `GetLastError=203`, and mapped to the
+    /// actively-misleading `SandboxDeniedPath` (no path is ever evaluated on
+    /// that failure — no child is created at all).
+    ///
+    /// This pins BOTH halves of the marker contract: the broker must embed
+    /// [`super::WINDOWS_APPCONTAINER_ENV_INCOMPLETE`] verbatim, and both
+    /// mapping functions must key off it. Reflowing the phrase on either side
+    /// fails here.
+    #[test]
+    fn appcontainer_env_incomplete_maps_to_structured_code_and_remediation() {
+        // Shaped exactly as `nono-shell-broker` emits it.
+        let err = NonoError::SandboxInit(format!(
+            "CreateProcessW (AppContainer) failed (GetLastError=203, \
+             ERROR_ENVVAR_NOT_FOUND): {marker}. Workaround: re-run with a writable \
+             directory grant (e.g. --allow-cwd).",
+            marker = super::WINDOWS_APPCONTAINER_ENV_INCOMPLETE,
+        ));
+
+        assert_eq!(
+            err.diagnostic_code(),
+            NonoDiagnosticCode::ConfigurationError,
+            "203 is a malformed child environment, NOT a denied path"
+        );
+        assert_eq!(
+            err.remediation(),
+            Some(NonoRemediation::AllowCwd),
+            "the measured escape is a user-intent WRITABLE grant; AllowCwd renders \
+             as --allow-cwd"
+        );
+
+        // And an unrelated SandboxInit must be untouched by the new guard arm.
+        let other = NonoError::SandboxInit("CreateProcessAsUserW failed (GetLastError=87)".into());
+        assert_eq!(
+            other.diagnostic_code(),
+            NonoDiagnosticCode::SandboxDeniedPath
+        );
+        assert_eq!(other.remediation(), None);
     }
 
     /// D-22: the abort path surfaces a typed `NonoError` naming the failed

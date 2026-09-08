@@ -80,7 +80,7 @@ pub use diagnostic::{
     NonoDiagnosticSeverity, NonoRemediation, SandboxViolation, SessionDiagnosticReport,
     SessionObservationInput, StderrObservationKind,
 };
-pub use error::{NonoError, Result, CGROUP_V2_HINT};
+pub use error::{NonoError, Result, CGROUP_V2_HINT, WINDOWS_APPCONTAINER_ENV_INCOMPLETE};
 pub use keystore::{
     is_apple_password_uri, is_env_uri, is_file_uri, is_keyring_uri, is_op_uri, load_secret_by_ref,
     load_secret_file, load_secrets, redact_apple_password_uri, redact_file_uri, redact_keyring_uri,

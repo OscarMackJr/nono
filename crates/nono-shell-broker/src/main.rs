@@ -39,7 +39,7 @@ mod broker {
     use std::path::PathBuf;
 
     use nono::{NonoError, OwnedHandle, Result as NonoResult};
-    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ENVVAR_NOT_FOUND, HANDLE};
     use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
     use windows_sys::Win32::Security::{TOKEN_ADJUST_DEFAULT, TOKEN_QUERY};
     use windows_sys::Win32::System::Console::AllocConsole;
@@ -1511,6 +1511,27 @@ mod broker {
                 // SAFETY: GetLastError takes no arguments; always safe to call.
                 GetLastError()
             };
+            // Debug session `broker-appcontainer-spawn-203`: an AppContainer
+            // spawn that fails ERROR_ENVVAR_NOT_FOUND has exactly one known
+            // cause, and it used to present as an uninterpretable bare Win32
+            // number. Name the cause in the message, and embed the LOCKED
+            // marker phrase the core library keys `diagnostic_code()` /
+            // `remediation()` off (`nono::WINDOWS_APPCONTAINER_ENV_INCOMPLETE`)
+            // so the mapping survives message edits on this side.
+            if is_app_container && err == ERROR_ENVVAR_NOT_FOUND {
+                return Err(NonoError::SandboxInit(format!(
+                    "CreateProcessW (AppContainer) failed (GetLastError={err}, \
+                     ERROR_ENVVAR_NOT_FOUND): {marker}. Windows requires that name to be \
+                     PRESENT in the block the lowbox child will receive — it reads it from \
+                     the CHILD's environment, not the creating process's, and the broker \
+                     spawns with lpEnvironment=NULL so the broker's environment IS the \
+                     child's. No child was created; this is not a denied path. The \
+                     supervisor normally supplies a synthetic per-launch value here even \
+                     when the launch grants no writable storage. Workaround: re-run with a \
+                     writable directory grant (e.g. --allow-cwd).",
+                    marker = nono::WINDOWS_APPCONTAINER_ENV_INCOMPLETE,
+                )));
+            }
             return Err(NonoError::SandboxInit(format!(
                 "{} failed (GetLastError={err})",
                 if is_app_container {
