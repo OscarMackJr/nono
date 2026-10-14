@@ -1218,6 +1218,27 @@ async fn handle_spiffe_assertion_credential(
     Ok(())
 }
 
+/// Strip URL userinfo (and any query/fragment) from a configured URL so it can
+/// be logged. STUB (red phase): returns the input unchanged.
+pub(crate) fn strip_userinfo(url: &str) -> String {
+    url.to_string()
+}
+
+/// Display adapter that renders a request target without secret material.
+/// STUB (red phase): renders the target verbatim.
+pub(crate) struct RedactedTarget<'a> {
+    pub(crate) upstream: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) phantom: &'a str,
+}
+
+impl std::fmt::Display for RedactedTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = self.phantom;
+        write!(f, "{}{}", self.upstream, self.path)
+    }
+}
+
 /// Parse an HTTP request line into (method, path, version).
 fn parse_request_line(line: &str) -> Result<(String, String, String)> {
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -3339,7 +3360,7 @@ mod capture_egress_tests {
     /// Content-Length-bounded body), replies with a minimal 200 OK JSON
     /// response, and returns the raw bytes it received (for the test to
     /// assert against) via the returned `JoinHandle`.
-    async fn spawn_hermetic_tls_upstream() -> (
+    pub(super) async fn spawn_hermetic_tls_upstream() -> (
         u16,
         rustls::pki_types::CertificateDer<'static>,
         tokio::task::JoinHandle<Vec<u8>>,
@@ -4888,5 +4909,454 @@ mod tests {
                 "{name} parses URLs but is not on the WR-01 allowlist; gate it or review"
             );
         }
+    }
+}
+
+// ============================================================================
+// WR-02 / IN-03 — log and error redaction tests
+// ============================================================================
+
+/// Minimal in-process `tracing` capture used by the `wr02_` tests across the
+/// crate. Records every event (message and fields) at TRACE, so a test can
+/// assert that no secret appears in any event at any level.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod wr02_capture {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+
+    /// Shared list of formatted events.
+    pub(crate) type Events = Arc<Mutex<Vec<String>>>;
+
+    struct FieldWriter<'a>(&'a mut String);
+
+    impl Visit for FieldWriter<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, " {}={:?}", field.name(), value);
+        }
+    }
+
+    struct Recorder {
+        events: Events,
+        next_id: AtomicU64,
+    }
+
+    impl tracing::Subscriber for Recorder {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(self.next_id.fetch_add(1, Ordering::SeqCst))
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = format!("{} {}", event.metadata().level(), event.metadata().target());
+            event.record(&mut FieldWriter(&mut line));
+            self.events.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Install a thread-local recorder. Use only on a current-thread runtime
+    /// (the `#[tokio::test]` default) so every event stays on this thread.
+    pub(crate) fn install() -> (Events, tracing::subscriber::DefaultGuard) {
+        let events: Events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Recorder {
+            events: Arc::clone(&events),
+            next_id: AtomicU64::new(1),
+        });
+        (events, guard)
+    }
+
+    /// Snapshot of the captured events.
+    pub(crate) fn snapshot(events: &Events) -> Vec<String> {
+        events.lock().unwrap().clone()
+    }
+
+    /// Assert the capture is non-empty and no event contains any needle.
+    pub(crate) fn assert_clean(events: &Events, needles: &[&str]) {
+        let captured = snapshot(events);
+        assert!(!captured.is_empty(), "log capture was empty (vacuous)");
+        for needle in needles {
+            assert!(!needle.is_empty());
+            for line in &captured {
+                assert!(
+                    !line.to_lowercase().contains(&needle.to_lowercase()),
+                    "secret {needle:?} leaked into a tracing event: {line}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod wr02_tests {
+    use super::*;
+    use crate::config::{EndpointRule, RouteConfig};
+    use crate::reverse::wr02_capture as cap;
+
+    const PHANTOM: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const REAL: &str = "R3alS3cretCredentialValue";
+
+    fn pct_all(s: &str, upper: bool) -> String {
+        s.bytes()
+            .map(|b| {
+                if upper {
+                    format!("%{b:02X}")
+                } else {
+                    format!("%{b:02x}")
+                }
+            })
+            .collect()
+    }
+
+    fn target(upstream: &str, path: &str, phantom: &str) -> String {
+        RedactedTarget {
+            upstream,
+            path,
+            phantom,
+        }
+        .to_string()
+    }
+
+    // ---- RedactedTarget rule ------------------------------------------------
+
+    #[test]
+    fn wr02_redacted_target_masks_secrets() {
+        // raw phantom segment
+        let out = target("", &format!("/bot{PHANTOM}/getMe"), PHANTOM);
+        assert_eq!(out, "/[phantom]/getMe");
+        // percent-encoded phantom, upper and lower hex digits
+        for upper in [true, false] {
+            let out = target("", &format!("/v1/{}/x", pct_all(PHANTOM, upper)), PHANTOM);
+            assert_eq!(out, "/v1/[phantom]/x", "encoded (upper={upper})");
+        }
+        // case-insensitive on the decoded form
+        let out = target("", &format!("/BOT{}/x", PHANTOM.to_uppercase()), PHANTOM);
+        assert_eq!(out, "/[phantom]/x");
+        // query values never shown
+        let out = target(
+            "",
+            &format!("/v1/models?api_key={PHANTOM}&q=secret"),
+            PHANTOM,
+        );
+        assert_eq!(out, "/v1/models?[redacted]");
+        assert!(!out.contains("secret"));
+        // nothing secret: unchanged
+        assert_eq!(
+            target("", "/v1/chat/completions", PHANTOM),
+            "/v1/chat/completions"
+        );
+        // empty path
+        assert_eq!(target("", "", PHANTOM), "");
+        // upstream userinfo stripped
+        let out = target(
+            "https://user:PASSWORD@api.example.com:8443",
+            "/v1/x",
+            PHANTOM,
+        );
+        assert_eq!(out, "https://api.example.com:8443/v1/x");
+        assert!(!out.contains("PASSWORD") && !out.contains("user"));
+        assert_eq!(
+            strip_userinfo("https://u:p@host/base?k=SECRET#frag"),
+            "https://host/base?[redacted]"
+        );
+    }
+
+    #[test]
+    fn wr02_redacted_target_edge_cases() {
+        // Empty session token: phantom redaction skipped, query still redacted,
+        // nothing inserted between characters.
+        let out = target("", "/v1/abc/x?k=SECRET", "");
+        assert_eq!(out, "/v1/abc/x?[redacted]");
+        // Embedded phantom: whole segment replaced.
+        let out = target("", &format!("/prefix{PHANTOM}suffix/x"), PHANTOM);
+        assert_eq!(out, "/[phantom]/x");
+        // Invalid UTF-8 and malformed % sequences never panic (lossy decode).
+        for raw in ["/%", "/%G1", "/%FF%FE", "/a%2", "/%ZZ%", "/%C3%28"] {
+            let out = target("", raw, PHANTOM);
+            assert!(out.starts_with('/'), "{raw}: {out}");
+        }
+        // Malformed encoding next to a phantom still redacts the phantom.
+        let out = target("", &format!("/%FF/{PHANTOM}"), PHANTOM);
+        assert!(!out.contains(PHANTOM), "{out}");
+    }
+
+    // ---- harness ------------------------------------------------------------
+
+    struct Run {
+        result: Result<()>,
+        response: String,
+        upstream_received: String,
+        audit: Vec<nono::undo::NetworkAuditEvent>,
+    }
+
+    fn cred(mode: InjectMode) -> crate::credential::LoadedCredential {
+        crate::credential::LoadedCredential {
+            inject_mode: mode.clone(),
+            raw_credential: Zeroizing::new(REAL.to_string()),
+            header_name: "Authorization".to_string(),
+            header_value: Zeroizing::new(format!("Bearer {REAL}")),
+            path_pattern: matches!(mode, InjectMode::UrlPath).then(|| "/bot{}/".to_string()),
+            path_replacement: None,
+            query_param_name: matches!(mode, InjectMode::QueryParam).then(|| "api_key".to_string()),
+        }
+    }
+
+    async fn drive(
+        mode: InjectMode,
+        request_path: &str,
+        require_auth: bool,
+        endpoint_rules: Vec<EndpointRule>,
+    ) -> Run {
+        let (origin_port, cert_der, origin_handle) =
+            capture_egress_tests::spawn_hermetic_tls_upstream().await;
+
+        let routes = vec![RouteConfig {
+            spiffe: None,
+            prefix: "svc".to_string(),
+            upstream: format!("https://127.0.0.1:{origin_port}"),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules,
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+            capture: None,
+            endpoint_policy: None,
+        }];
+        let route_store = RouteStore::load(&routes).await.unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test("svc".to_string(), cred(mode));
+        let session_token = Zeroizing::new(PHANTOM.to_string());
+        let filter = ProxyFilter::allow_all();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(cert_der).unwrap();
+        let tls_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let tls_connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_config));
+        let upstream_pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let capture_store = crate::capture::CapturePhantomStore::new();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            filter: &filter,
+            tls_connector: &tls_connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &upstream_pool,
+            audit_log: Some(&audit_log),
+            capture_store: &capture_store,
+            require_auth,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connect_result, accept_result) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut server_stream = accept_result.unwrap().0;
+        let mut client_conn = connect_result.unwrap();
+
+        let first_line = format!("GET {request_path} HTTP/1.1");
+        let remaining_header = b"Host: localhost\r\n\r\n";
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            handle_reverse_proxy(&first_line, &mut server_stream, remaining_header, &ctx, &[]),
+        )
+        .await
+        .expect("handler timed out");
+        if let Err(e) = &result {
+            // Mirrors the server's connection-handler sink.
+            debug!("Connection handler error: {}", e);
+        }
+        drop(server_stream);
+        let mut buf = Vec::new();
+        client_conn.read_to_end(&mut buf).await.unwrap();
+        let upstream_received =
+            match tokio::time::timeout(Duration::from_millis(500), origin_handle).await {
+                Ok(joined) => String::from_utf8_lossy(&joined.unwrap()).to_string(),
+                Err(_) => String::new(),
+            };
+        Run {
+            result,
+            response: String::from_utf8_lossy(&buf).to_string(),
+            upstream_received,
+            audit: audit::drain_audit_events(&audit_log),
+        }
+    }
+
+    fn assert_run_clean(run: &Run, events: &cap::Events, needles: &[&str]) {
+        cap::assert_clean(events, needles);
+        let audit_dump = format!("{:?}", run.audit);
+        for n in needles {
+            assert!(
+                !audit_dump.contains(n),
+                "{n:?} leaked into audit: {audit_dump}"
+            );
+            assert!(!run.response.contains(n), "{n:?} leaked to client");
+            if let Err(e) = &run.result {
+                assert!(!e.to_string().contains(n), "{n:?} leaked in error: {e}");
+            }
+        }
+    }
+
+    // ---- forwarding / audit sinks -------------------------------------------
+
+    #[tokio::test]
+    async fn wr02_log_capture_url_path() {
+        let (events, _guard) = cap::install();
+        let run = drive(
+            InjectMode::UrlPath,
+            &format!("/svc/bot{PHANTOM}/getMe"),
+            true,
+            vec![],
+        )
+        .await;
+        run.result.as_ref().expect("request must succeed");
+        assert!(
+            run.upstream_received.contains(REAL),
+            "sanity: the real credential must have been injected: {}",
+            run.upstream_received
+        );
+        assert!(cap::snapshot(&events)
+            .iter()
+            .any(|l| l.contains("Forwarding to upstream")));
+        assert_run_clean(&run, &events, &[REAL, PHANTOM]);
+        assert!(
+            run.audit.iter().any(|e| e.path.is_some()),
+            "expected an audited request path: {:?}",
+            run.audit
+        );
+    }
+
+    #[tokio::test]
+    async fn wr02_log_capture_query_param() {
+        let (events, _guard) = cap::install();
+        let run = drive(
+            InjectMode::QueryParam,
+            &format!("/svc/v1/models?api_key={PHANTOM}&x=1"),
+            true,
+            vec![],
+        )
+        .await;
+        run.result.as_ref().expect("request must succeed");
+        assert!(run.upstream_received.contains(REAL), "sanity: injected");
+        assert!(cap::snapshot(&events)
+            .iter()
+            .any(|l| l.contains("Forwarding to upstream")));
+        assert_run_clean(&run, &events, &[REAL, PHANTOM]);
+    }
+
+    #[tokio::test]
+    async fn wr02_pattern_mismatch_error_lacks_phantom() {
+        // Auth skipped so the transform (not the validator) reports the
+        // mismatch, as in the standalone no-auth flow.
+        let (events, _guard) = cap::install();
+        let run = drive(
+            InjectMode::UrlPath,
+            &format!("/svc/other/{PHANTOM}?k={PHANTOM}"),
+            false,
+            vec![],
+        )
+        .await;
+        let err = run.result.as_ref().expect_err("pattern must not match");
+        assert!(err.to_string().contains("pattern"), "{err}");
+        assert_run_clean(&run, &events, &[PHANTOM, REAL]);
+    }
+
+    #[tokio::test]
+    async fn wr02_unknown_service_error_lacks_query() {
+        let (events, _guard) = cap::install();
+        let run = drive(
+            InjectMode::UrlPath,
+            &format!("/nosuch?api_key={PHANTOM}"),
+            true,
+            vec![],
+        )
+        .await;
+        assert!(run.result.is_err());
+        assert_run_clean(&run, &events, &[PHANTOM, "api_key"]);
+    }
+
+    #[tokio::test]
+    async fn wr02_audit_reason_lacks_phantom() {
+        for request_path in [
+            format!("/svc/bot{PHANTOM}/getMe"),
+            format!("/svc/bot{}/getMe", pct_all(PHANTOM, true)),
+            format!("/svc/v1/x?api_key={PHANTOM}"),
+        ] {
+            let (events, _guard) = cap::install();
+            let run = drive(
+                InjectMode::UrlPath,
+                &request_path,
+                true,
+                vec![EndpointRule {
+                    method: "GET".to_string(),
+                    path: "/v1/allowed/**".to_string(),
+                }],
+            )
+            .await;
+            assert!(run.response.starts_with("HTTP/1.1 403"), "{}", run.response);
+            let reasons: Vec<&str> = run
+                .audit
+                .iter()
+                .filter_map(|e| e.reason.as_deref())
+                .collect();
+            assert!(!reasons.is_empty(), "denial must be audited");
+            for r in reasons {
+                assert!(!r.contains(PHANTOM), "phantom in audit reason: {r}");
+                assert!(
+                    !r.to_lowercase()
+                        .contains(&pct_all(PHANTOM, true).to_lowercase()),
+                    "encoded phantom in audit reason: {r}"
+                );
+            }
+            assert_run_clean(&run, &events, &[PHANTOM]);
+        }
+    }
+
+    // ---- parse errors ---------------------------------------------------------
+
+    #[test]
+    fn wr02_parse_error_lacks_url() {
+        for bad in [
+            "https://user:SECRET@host:notaport/p?key=SECRET",
+            "ftp://user:SECRET@host/p?key=SECRET",
+            "file:///p?key=SECRET",
+        ] {
+            let err = parse_upstream_url(bad).expect_err(bad);
+            assert!(!err.to_string().contains("SECRET"), "{bad}: {err}");
+        }
+        let err = parse_request_line("SECRET-METHOD").expect_err("short line");
+        assert!(!err.to_string().contains("SECRET"), "{err}");
+        // url::ParseError Display is a fixed phrase and never echoes input.
+        for bad in ["https://u:SECRET@h:99999999/p", "http://[SECRET/"] {
+            let e = url::Url::parse(bad).expect_err(bad);
+            assert!(!e.to_string().contains("SECRET"), "{e}");
+        }
+        // The transform errors never echo the request path.
+        let cred = Zeroizing::new(REAL.to_string());
+        let e = transform_url_path("/SECRET/x?k=SECRET", "/bot{}/", "/bot{}/", &cred)
+            .expect_err("no match");
+        assert!(!e.to_string().contains("SECRET"), "{e}");
     }
 }

@@ -913,4 +913,101 @@ mod tests {
         let err = validate_token_url_scheme(&url, token_url).unwrap_err();
         assert!(matches!(err, ProxyError::OAuth2Exchange(_)));
     }
+
+    // ── WR-02: token endpoint errors / bodies never reach errors or logs ──
+
+    fn wr02_connector() -> TlsConnector {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        TlsConnector::from(Arc::new(tls_config))
+    }
+
+    fn wr02_cache(token_url: &str) -> TokenCache {
+        TokenCache {
+            token: Arc::new(RwLock::new(CachedToken {
+                access_token: Zeroizing::new("stale".to_string()),
+                // Already expired so get_or_refresh attempts an exchange.
+                expires_at: Instant::now() - Duration::from_secs(10),
+            })),
+            config: OAuth2ExchangeConfig {
+                token_url: token_url.to_string(),
+                client_id: Zeroizing::new("cid".to_string()),
+                client_secret: Zeroizing::new("csec".to_string()),
+                scope: String::new(),
+            },
+            tls_connector: wr02_connector(),
+        }
+    }
+
+    #[tokio::test]
+    async fn wr02_oauth2_token_url_error_lacks_secret() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        for token_url in [
+            "https://user:SECRET@host:badport/?k=SECRET",
+            "http://user:SECRET@auth.example.com/oauth/token?k=SECRET",
+            "ftp://user:SECRET@auth.example.com/oauth/token?k=SECRET",
+        ] {
+            let cache = wr02_cache(token_url);
+            let err = exchange_token(&cache.config, &cache.tls_connector)
+                .await
+                .expect_err(token_url);
+            let msg = err.to_string();
+            assert!(!msg.contains("SECRET"), "{token_url}: {msg}");
+            if token_url.starts_with("http:") {
+                assert!(msg.contains("https://"), "hint must survive: {msg}");
+            }
+            // The refresh path logs the error at warn!; same URL, same rule.
+            let _ = cache.get_or_refresh().await;
+        }
+        crate::reverse::wr02_capture::assert_clean(&events, &["SECRET"]);
+    }
+
+    #[tokio::test]
+    async fn wr02_oauth2_error_body_not_logged() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let body = r#"{"error":"invalid_client","detail":"SECRET-BODY"}"#;
+                let _ = conn.write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let cache = wr02_cache(&format!("http://127.0.0.1:{port}/token"));
+        let err = exchange_token(&cache.config, &cache.tls_connector)
+            .await
+            .expect_err("400 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "status must be reported: {msg}");
+        assert!(!msg.contains("SECRET-BODY"), "body leaked: {msg}");
+        // The refresh path logs the same error at warn!.
+        let _ = cache.get_or_refresh().await;
+        server.join().unwrap();
+        let captured = crate::reverse::wr02_capture::snapshot(&events);
+        assert!(
+            captured.iter().any(|l| l.contains("refresh failed")),
+            "warn! sink not exercised: {captured:?}"
+        );
+        crate::reverse::wr02_capture::assert_clean(&events, &["SECRET-BODY"]);
+    }
 }

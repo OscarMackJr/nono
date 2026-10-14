@@ -3755,4 +3755,111 @@ mod tests {
             response_str
         );
     }
+
+    // ---- WR-02: forward-HTTP error sinks (T-ovs-09) ---------------------------
+
+    /// Client-supplied URLs commonly carry API keys in userinfo or the query.
+    /// None of that may reach an error Display or a tracing event (the
+    /// `Connection handler error` sink prints the error verbatim).
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn wr02_forward_http_error_lacks_url_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+
+        // Direct: every error constructor in the two forward-HTTP parsers.
+        for line in [
+            "SECRET",
+            "GET http://user:SECRET@host:99999/p?k=SECRET HTTP/1.1",
+            "GET http://?k=SECRET HTTP/1.1",
+            "GET http://[SECRET/ HTTP/1.1",
+        ] {
+            let e1 = parse_non_connect_target(line).err();
+            let e2 = rewrite_absolute_to_origin_form(line).err();
+            assert!(e1.is_some() && e2.is_some(), "{line}: both must fail");
+            for e in [e1.unwrap(), e2.unwrap()] {
+                assert!(
+                    !e.to_string().contains("SECRET"),
+                    "{line}: error leaked: {e}"
+                );
+            }
+        }
+
+        // Live: the server's own sink, over a real connection.
+        let handle = start(ProxyConfig::default()).await.unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", *handle.token))
+        };
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET http://user:SECRET@host:99999/p?k=SECRET HTTP/1.1\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink).await;
+        assert!(!String::from_utf8_lossy(&sink).contains("SECRET"));
+
+        // The handler task logs after the stream closes; wait for that event so
+        // the assertion below is not vacuous.
+        let mut saw_sink = false;
+        for _ in 0..100 {
+            if crate::reverse::wr02_capture::snapshot(&events)
+                .iter()
+                .any(|l| l.contains("Connection handler error"))
+            {
+                saw_sink = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_sink, "server error sink was never exercised");
+        handle.shutdown();
+        crate::reverse::wr02_capture::assert_clean(&events, &["SECRET"]);
+    }
+
+    /// Route upstreams may be configured with userinfo; neither the startup
+    /// banner rows nor the route-load logs may print it (T-ovs-07).
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn wr02_route_upstream_userinfo_not_logged() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        let config = ProxyConfig {
+            routes: vec![crate::config::RouteConfig {
+                spiffe: None,
+                prefix: "svc".to_string(),
+                upstream: "https://user:SECRET@api.example.com".to_string(),
+                credential_key: None,
+                inject_mode: crate::config::InjectMode::Header,
+                inject_header: "Authorization".to_string(),
+                credential_format: None,
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                env_var: None,
+                endpoint_rules: vec![],
+                tls_ca: None,
+                oauth2: None,
+                aws_auth: None,
+                capture: None,
+                endpoint_policy: None,
+            }],
+            ..Default::default()
+        };
+        let handle = start(config.clone()).await.unwrap();
+        let rows = handle.route_diagnostics(&config);
+        assert!(!rows.is_empty(), "expected a summary row");
+        for (prefix, summary) in &rows {
+            assert!(
+                !summary.contains("SECRET") && !prefix.contains("SECRET"),
+                "banner row leaked userinfo: {summary}"
+            );
+        }
+        handle.shutdown();
+        crate::reverse::wr02_capture::assert_clean(&events, &["SECRET"]);
+    }
 }
