@@ -4522,6 +4522,7 @@ mod tests {
                 "/svc/v1/public/%2e%2e/secrets/token",
                 "/svc/v1/public/%252e%252e/secrets/token",
                 "/svc/v1/public/..%5csecrets/token",
+                "/svc/v1/secrets#/../public/token",
             ] {
                 ghsa_8r33_assert_blocked(gate, "/v1/public/**", "", p).await;
             }

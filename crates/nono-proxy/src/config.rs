@@ -1468,6 +1468,13 @@ fn normalize_path(path: &str) -> String {
 /// matcher and the origin resolve them identically. The query string is
 /// exempt.
 fn path_is_ambiguous(path: &str) -> bool {
+    // A request target never legitimately carries a fragment. The forwarder's
+    // `url::Url::parse` truncates the path at `#`, so the origin would see a
+    // different path than the one matched here. Checked before the query split
+    // so a `#` anywhere in the target is rejected.
+    if path.contains('#') {
+        return true;
+    }
     let path = path.split('?').next().unwrap_or(path);
     let lower = path.to_ascii_lowercase();
     if lower.contains("%2e") || lower.contains("%2f") {
@@ -1477,7 +1484,7 @@ fn path_is_ambiguous(path: &str) -> bool {
     let decoded = String::from_utf8_lossy(&binary);
     if decoded
         .chars()
-        .any(|c| c == ';' || c == '\\' || c == '%' || c.is_control())
+        .any(|c| c == ';' || c == '\\' || c == '%' || c == '#' || c.is_control())
     {
         return true;
     }
@@ -2641,6 +2648,7 @@ mod tests {
             "/a/b/../../../c",
             "/x/%2e%2e/../v1",
             "/x/..%2f..",
+            "/v1/../..",
         ] {
             assert!(path_is_ambiguous(p), "{p} must be ambiguous");
         }
@@ -2660,6 +2668,33 @@ mod tests {
             "endpoint_policy.ambiguous_path"
         );
         assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/y")));
+    }
+
+    #[test]
+    fn ghsa_8r33_fragment_delimiter_is_ambiguous() {
+        // The forwarder runs the path through `url::Url::parse`, which treats
+        // `#` as a fragment and drops everything after it, while the matcher
+        // would resolve dot-segments across it.
+        for p in [
+            "/v1/secrets#/../public/x",
+            "/v1/public/x#/../../../secrets",
+            "/v1/public#",
+            "/v1/public?q=1#frag",
+            "/v1/secrets%23/../public/x",
+        ] {
+            assert!(path_is_ambiguous(p), "{p} must be ambiguous");
+        }
+        let rules = CompiledEndpointRules::compile(&[ghsa_rule("GET", "/v1/public/**")]).unwrap();
+        assert!(!rules.is_allowed("GET", "/v1/secrets#/../public/x"));
+        let pol = ghsa_explicit(
+            EndpointPolicyDecision::Deny,
+            &["/v1/secrets/**"],
+            &["/v1/public/**"],
+        );
+        assert_eq!(
+            ghsa_deny_label(pol.evaluate("GET", "/v1/secrets#/../public/x")),
+            "endpoint_policy.ambiguous_path"
+        );
     }
 
     #[test]
