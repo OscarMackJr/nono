@@ -4347,15 +4347,22 @@ mod tests {
         /// Explicit `endpoint_policy`: default deny, deny `/v1/secrets/**`,
         /// allow `allow_glob`.
         Policy,
+        /// No endpoint constraint at all.
+        None,
     }
 
     /// Drive one request through `handle_reverse_proxy` against a local
     /// listener upstream. Returns `(client_response, listener_accepted)`.
+    ///
+    /// `expect_origin` selects the wait: a request expected to be forwarded
+    /// waits up to 5 s for the accept signal; a request expected to be blocked
+    /// observes a bounded 500 ms window after the client response was read.
     async fn ghsa_8r33_drive(
         gate: GhsaGate,
         allow_glob: &str,
         upstream_base_path: &str,
         request_path: &str,
+        expect_origin: bool,
     ) -> (String, bool) {
         use crate::config::{
             EndpointPolicyConfig, EndpointPolicyDecision, EndpointPolicyDefault,
@@ -4369,17 +4376,16 @@ mod tests {
         let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let origin_port = origin.local_addr().unwrap().port();
-        let accepted = Arc::new(AtomicBool::new(false));
+        let (accept_tx, accept_rx) = std::sync::mpsc::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
         let acceptor = {
-            let accepted = Arc::clone(&accepted);
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     match origin.accept() {
                         Ok((conn, _)) => {
-                            accepted.store(true, Ordering::SeqCst);
+                            let _ = accept_tx.send(());
                             drop(conn);
                             return;
                         }
@@ -4400,6 +4406,7 @@ mod tests {
             timeout_secs: None,
         };
         let (endpoint_rules, endpoint_policy) = match gate {
+            GhsaGate::None => (Vec::new(), None),
             GhsaGate::Legacy => (
                 vec![EndpointRule {
                     method: "GET".to_string(),
@@ -4488,9 +4495,14 @@ mod tests {
         drop(server_stream);
         let response = read_to_string(&mut client_conn).await;
 
-        // Settle: give a (wrongly) forwarded request time to reach the origin.
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let was_accepted = accepted.load(Ordering::SeqCst);
+        // Signal-based observation (no fixed settle sleep): the acceptor sends
+        // on the channel the moment the origin sees a connection.
+        let window = if expect_origin {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+        let was_accepted = accept_rx.recv_timeout(window).is_ok();
         stop.store(true, Ordering::SeqCst);
         acceptor.join().unwrap();
         (response, was_accepted)
@@ -4502,7 +4514,8 @@ mod tests {
         base: &str,
         request_path: &str,
     ) {
-        let (response, accepted) = ghsa_8r33_drive(gate, allow_glob, base, request_path).await;
+        let (response, accepted) =
+            ghsa_8r33_drive(gate, allow_glob, base, request_path, false).await;
         assert!(
             response.starts_with("HTTP/1.1 403"),
             "{request_path} (base '{base}'): expected 403, got {response:?}"
@@ -4523,6 +4536,7 @@ mod tests {
                 "/svc/v1/public/%252e%252e/secrets/token",
                 "/svc/v1/public/..%5csecrets/token",
                 "/svc/v1/secrets#/../public/token",
+                "/svc/v1/secrets//../public/x",
             ] {
                 ghsa_8r33_assert_blocked(gate, "/v1/public/**", "", p).await;
             }
@@ -4542,12 +4556,246 @@ mod tests {
     async fn ghsa_8r33_gate_clean_path_reaches_origin() {
         for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
             let (response, accepted) =
-                ghsa_8r33_drive(gate, "/v1/public/**", "", "/svc/v1/public/info").await;
+                ghsa_8r33_drive(gate, "/v1/public/**", "", "/svc/v1/public/info", true).await;
             assert!(
                 !response.starts_with("HTTP/1.1 403"),
                 "clean path must not be gate-denied; got {response:?}"
             );
             assert!(accepted, "clean allowed path must reach the origin");
+        }
+    }
+
+    // ============================================================================
+    // WR-01 — forwarded-path equality gate
+    // ============================================================================
+
+    #[tokio::test]
+    async fn wr01_e2e_interior_empty_dotdot_blocked() {
+        for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
+            ghsa_8r33_assert_blocked(gate, "/v1/public/**", "", "/svc/v1/secrets//../public/x")
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wr01_e2e_fragment_blocked() {
+        for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
+            ghsa_8r33_assert_blocked(gate, "/v1/public/**", "", "/svc/v1/secrets#/../public/x")
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wr01_e2e_benign_encoded_path_and_query_reach_origin() {
+        for base in ["", "/api"] {
+            let (response, accepted) = ghsa_8r33_drive(
+                GhsaGate::None,
+                "",
+                base,
+                "/svc/v1/a%20b/%69?x=1&y=/../",
+                true,
+            )
+            .await;
+            assert!(
+                !response.starts_with("HTTP/1.1 403"),
+                "benign path must not be gate-denied (base '{base}'); got {response:?}"
+            );
+            assert!(accepted, "benign path must reach origin (base '{base}')");
+        }
+    }
+
+    /// Independent oracle: percent-decode each segment, drop empty segments,
+    /// resolve in-root `.`/`..` with a plain stack. `None` if `..` escapes.
+    fn wr01_segments(path: &str) -> Option<Vec<String>> {
+        let p = path.split('?').next().unwrap_or(path);
+        let mut stack: Vec<String> = Vec::new();
+        for raw in p.split('/') {
+            let seg =
+                String::from_utf8_lossy(&urlencoding::decode_binary(raw.as_bytes())).into_owned();
+            match seg.as_str() {
+                "" | "." => {}
+                ".." => {
+                    stack.pop()?;
+                }
+                _ => stack.push(seg),
+            }
+        }
+        Some(stack)
+    }
+
+    /// Wire segments: same decoding, empty segments dropped, NO dot-segment
+    /// resolution, so any surviving `.`/`..` is visible.
+    fn wr01_wire_segments(path: &str) -> Vec<String> {
+        let p = path.split('?').next().unwrap_or(path);
+        p.split('/')
+            .map(|raw| {
+                String::from_utf8_lossy(&urlencoding::decode_binary(raw.as_bytes())).into_owned()
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn wr01_corpus() -> Vec<String> {
+        let atoms = ["", ".", "..", "a", "b%20c", "c d", "%69", "x#y"];
+        let mut combos: Vec<Vec<&str>> = Vec::new();
+        let mut frontier: Vec<Vec<&str>> = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for f in &frontier {
+                for a in atoms {
+                    let mut v = f.clone();
+                    v.push(a);
+                    next.push(v);
+                }
+            }
+            combos.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let mut out = Vec::new();
+        for c in combos {
+            let base = format!("/{}", c.join("/"));
+            out.push(format!("{base}?q"));
+            out.push(base);
+        }
+        out
+    }
+
+    #[test]
+    fn wr01_differential_gate_vs_matcher_and_url_crate() {
+        use crate::config::{forward_path_matches_policy, path_is_ambiguous};
+        let mut checked_true = 0usize;
+        for base in ["", "/api"] {
+            let route_upstream = format!("http://127.0.0.1:9{base}");
+            for path in wr01_corpus() {
+                let url = format!("{}{}", route_upstream.trim_end_matches('/'), path);
+                let Ok((_, _, wire)) = parse_upstream_url(&url) else {
+                    continue;
+                };
+                let gate = forward_path_matches_policy(&route_upstream, &path, &wire);
+                // (a) never false-deny a non-ambiguous path.
+                if !path_is_ambiguous(&path) {
+                    assert!(
+                        gate,
+                        "gate false-denied non-ambiguous {path:?} (base {base:?}, wire {wire:?})"
+                    );
+                }
+                // (b) independent oracle for every gate-TRUE case.
+                if gate {
+                    checked_true += 1;
+                    let no_q = wire.split('?').next().unwrap_or(&wire);
+                    let rest = no_q.strip_prefix(base).unwrap_or(no_q);
+                    let wire_segs = wr01_wire_segments(rest);
+                    assert!(
+                        !wire_segs.iter().any(|s| s == "." || s == ".."),
+                        "dot segment on the wire for {path:?}: {wire:?}"
+                    );
+                    if let Some(req_segs) = wr01_segments(&path) {
+                        assert_eq!(
+                            wire_segs, req_segs,
+                            "origin would receive different segments for {path:?} (wire {wire:?})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked_true > 100, "corpus too small: {checked_true}");
+    }
+
+    #[test]
+    fn wr01_differential_hard_coded_exploits_rejected() {
+        use crate::config::forward_path_matches_policy;
+        for (req, wire) in [
+            ("/v1/secrets#/../public/x", "/v1/secrets"),
+            ("/v1/secrets//../public/x", "/v1/secrets/public/x"),
+            ("/v1/public\\..\\secrets/x", "/v1/secrets/x"),
+        ] {
+            assert!(
+                !forward_path_matches_policy("http://127.0.0.1:9", req, wire),
+                "{req} vs {wire} must be rejected"
+            );
+        }
+        // And via the real url crate, not a hand-written wire path.
+        for req in [
+            "/v1/secrets#/../public/x",
+            "/v1/secrets//../public/x",
+            "/v1/public\\..\\secrets/x",
+        ] {
+            let url = format!("http://127.0.0.1:9{req}");
+            let (_, _, wire) = parse_upstream_url(&url).unwrap();
+            assert!(
+                !forward_path_matches_policy("http://127.0.0.1:9", req, &wire),
+                "{req} (wire {wire}) must be rejected"
+            );
+        }
+    }
+
+    /// Production text of a source file: before the first `#[cfg(test)]`,
+    /// comment-only lines removed.
+    fn wr01_production_text(file: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let prod = text.split("#[cfg(test)]").next().unwrap_or("");
+        prod.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wr01_structural_all_upstream_parses_are_gated() {
+        let prod = wr01_production_text("reverse.rs");
+        let direct = prod
+            .lines()
+            .filter(|l| l.contains("parse_upstream_url(") && !l.contains("fn parse_upstream_url"))
+            .count();
+        assert_eq!(
+            direct, 1,
+            "parse_upstream_url must be called only by resolve_upstream_target"
+        );
+        assert_eq!(
+            prod.matches("Url::parse").count(),
+            1,
+            "reverse.rs must contain exactly one Url::parse (inside parse_upstream_url)"
+        );
+
+        // Each call site is followed by a check_host before the next site.
+        let needle = "resolve_upstream_target(";
+        let mut sites = 0usize;
+        let mut rest = prod.as_str();
+        while let Some(i) = rest.find(needle) {
+            let line_start = rest[..i].rfind('\n').map_or(0, |n| n + 1);
+            let is_def = rest[line_start..i].contains("fn ");
+            let after = &rest[i + needle.len()..];
+            if !is_def {
+                sites += 1;
+                let next_check = after.find("check_host");
+                let next_site = after.find(needle).unwrap_or(usize::MAX);
+                assert!(
+                    next_check.is_some_and(|c| c < next_site),
+                    "call site {sites} must be followed by check_host before the next site"
+                );
+            }
+            rest = after;
+        }
+        assert!(sites >= 3, "expected >= 3 gated call sites, got {sites}");
+    }
+
+    #[test]
+    fn wr01_structural_url_parse_allowlist() {
+        let allow = ["oauth2.rs", "route.rs", "server.rs", "reverse.rs"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || allow.contains(&name.as_str()) {
+                continue;
+            }
+            let prod = wr01_production_text(&name);
+            assert!(
+                !prod.contains("Url::parse"),
+                "{name} parses URLs but is not on the WR-01 allowlist; gate it or review"
+            );
         }
     }
 }

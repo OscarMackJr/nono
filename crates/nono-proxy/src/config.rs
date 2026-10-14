@@ -1430,7 +1430,7 @@ fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
 /// NOT safe on unvetted paths: a `..` that would pop above the root is clamped
 /// here. Every match site MUST call [`path_is_ambiguous`] first, which denies
 /// such paths instead of clamping them.
-fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     // Strip query string
     let path = path.split('?').next().unwrap_or(path);
 
@@ -1467,7 +1467,7 @@ fn normalize_path(path: &str) -> String {
 /// Plain literal `.` / `..` that stay inside the root are not ambiguous: the
 /// matcher and the origin resolve them identically. The query string is
 /// exempt.
-fn path_is_ambiguous(path: &str) -> bool {
+pub(crate) fn path_is_ambiguous(path: &str) -> bool {
     // A request target never legitimately carries a fragment. The forwarder's
     // `url::Url::parse` truncates the path at `#`, so the origin would see a
     // different path than the one matched here. Checked before the query split
@@ -1489,6 +1489,16 @@ fn path_is_ambiguous(path: &str) -> bool {
         return true;
     }
     resolve_dot_segments(&decoded).1
+}
+
+/// Forwarded-path equality gate (WR-01). STUB.
+#[must_use]
+pub(crate) fn forward_path_matches_policy(
+    _route_upstream: &str,
+    _request_path: &str,
+    _wire_path: &str,
+) -> bool {
+    true
 }
 
 fn default_inject_header() -> String {
@@ -2820,5 +2830,118 @@ mod tests {
         assert!(ghsa_is_deny(&pol.evaluate("GET", "/v1/foo/bar")));
         let pol = ghsa_explicit(EndpointPolicyDecision::Deny, &[], &["/v1/**"]);
         assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/foo/bar")));
+    }
+
+    // ------------------------------------------------------------------
+    // WR-01: forwarded-path equality gate + `//`-with-`..` ambiguity rule
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn wr01_ambiguous_interior_empty_with_dotdot() {
+        for p in [
+            "/v1/secrets//../public/x",
+            "/v1/public//../../admin",
+            "/a//../b",
+            "/a/b//..",
+        ] {
+            assert!(path_is_ambiguous(p), "{p} must be ambiguous");
+        }
+    }
+
+    #[test]
+    fn wr01_ambiguous_allows_benign_empty_segments() {
+        for p in ["/a//b", "/v1/public/x/", "/a/../b", "/a//b?x=/../", "/"] {
+            assert!(!path_is_ambiguous(p), "{p} must not be ambiguous");
+        }
+    }
+
+    #[test]
+    fn wr01_normalize_path_does_not_truncate_at_fragment() {
+        // The gate relies on seeing the pre-parse `#`.
+        assert_eq!(normalize_path("/a#/../b"), "/b");
+    }
+
+    #[test]
+    fn wr01_gate_accepts_equivalent_encodings() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("http://h", "/v1/a%20b", "/v1/a%20b"),
+            ("http://h", "/v1/a b", "/v1/a%20b"),
+            ("http://h", "/v1/%69", "/v1/i"),
+            ("http://h", "/v1/a\"b{c", "/v1/a%22b%7Bc"),
+            ("http://h", "/v1/x?a=1&b=/../", "/v1/x?a=1&b=/../"),
+            ("http://h", "/v1/x/", "/v1/x/"),
+            ("http://h", "/", "/"),
+            ("http://h/api", "/", "/api"),
+            ("http://h/api", "/", "/api/"),
+            ("http://h/api", "/v1/x", "/api/v1/x"),
+            ("http://h/api/", "/v1/x", "/api/v1/x"),
+            ("http://h", "/a//b", "/a//b"),
+            ("http://h", "/a/./b", "/a/b"),
+            ("http://h", "/v1/%FF", "/v1/%FF"),
+            ("http://h", "", "/"),
+            ("http://h/api", "", "/api"),
+        ];
+        for (base, req, wire) in cases {
+            assert!(
+                forward_path_matches_policy(base, req, wire),
+                "expected match: base={base} req={req:?} wire={wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wr01_gate_rejects_divergent_wire_paths() {
+        let cases: &[(&str, &str, &str)] = &[
+            // wire truncated at `#`
+            ("http://h", "/v1/secrets#/../public/x", "/v1/secrets"),
+            // matcher pops a real segment, url crate pops the empty one
+            (
+                "http://h",
+                "/v1/secrets//../public/x",
+                "/v1/secrets/public/x",
+            ),
+            // tab / backslash rewritten by the url crate
+            ("http://h", "/v1/a\tb", "/v1/ab"),
+            ("http://h", "/v1/public\\..\\secrets", "/v1/secrets"),
+            // wrong segment
+            ("http://h", "/v1/public/x", "/v1/secrets/x"),
+            // wire not under base on a component boundary
+            ("http://h/api", "/y", "/apix/y"),
+            ("http://h/api", "/y", "/y"),
+            // unparseable route upstream fails closed
+            ("not a url", "/y", "/y"),
+        ];
+        for (base, req, wire) in cases {
+            assert!(
+                !forward_path_matches_policy(base, req, wire),
+                "expected mismatch: base={base} req={req:?} wire={wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wr01_gate_url_path_inject_mode_credentials() {
+        // Expected side is the post-transform string (credential spliced in).
+        assert!(forward_path_matches_policy(
+            "http://h",
+            "/bot123;x/send",
+            "/bot123;x/send"
+        ));
+        assert!(forward_path_matches_policy(
+            "http://h",
+            "/bot%41/send",
+            "/bot%41/send"
+        ));
+        assert!(forward_path_matches_policy(
+            "http://h",
+            "/bot1?2/x",
+            "/bot1?2/x"
+        ));
+        // Documented fail-closed limitation: a credential containing `#`.
+        assert!(!forward_path_matches_policy(
+            "http://h",
+            "/bot1#2/x",
+            "/bot1"
+        ));
     }
 }
