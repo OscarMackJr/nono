@@ -545,6 +545,13 @@ contract (Q5), proxy runs on Windows (Q6).
 
 Merge remains impossible by operator premise; these are influence/alignment options.
 
+**Update 2026-10-14 (operator-approved):** Options 1 and 2 were PERFORMED as a single upstream issue,
+[nolabs-ai/nono#2125](https://github.com/nolabs-ai/nono/issues/2125) ("NEP-0005 feedback: field notes from a Windows fork
+running AppContainer + WFP"). Operator choices: new issue (backlinks #2032/#2000); the Low-IL PTY arm's WFP waiver
+WAS disclosed; references limited to the three docs already public at origin `29557a93` (ADR-119 and
+`security-boundary.mdx` NOT linked, their 43 commits are unpushed). Deliberately NOT disclosed: GHSA-8r33 fork exposure
+(unfixed) and the unmeasured surrogate-spawn status (framed as a matrix being adopted). Option 3 still applies.
+
 ## 4.6 Effect on standing decisions
 
 - ADR-65 (no minifilter, per-file read policy not claimed): reinforced. NEP-0005 explicitly disclaims per-path
