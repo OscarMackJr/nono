@@ -1243,4 +1243,17 @@ mod tests {
     fn test_path_matches_empty_rules_allows_all() {
         assert!(path_matches_endpoint_rules("/any/path", &[]));
     }
+
+    // Regression test for nolabs-ai/nono#1828: a single `*` segment must not
+    // cross `/` the way `**` does.
+    #[test]
+    fn ghsa_8r33_single_wildcard_rejects_multi_segment() {
+        let rules = vec![crate::sandbox_state::EndpointRuleState {
+            method: "*".to_string(),
+            path: "/repos/*".to_string(),
+        }];
+        assert!(path_matches_endpoint_rules("/repos/one", &rules));
+        assert!(!path_matches_endpoint_rules("/repos/one/two", &rules));
+        assert!(!path_matches_endpoint_rules("/repos/a/b/c/d", &rules));
+    }
 }

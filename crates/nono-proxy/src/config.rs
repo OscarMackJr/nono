@@ -1145,6 +1145,7 @@ struct CompiledPolicyRule {
 }
 
 /// Result of evaluating a compiled endpoint policy.
+#[derive(Debug)]
 pub enum EndpointPolicyOutcome<'a> {
     Allow {
         rule_label: String,
@@ -1391,6 +1392,11 @@ fn normalize_path(path: &str) -> String {
     } else {
         format!("/{}", segments.join("/"))
     }
+}
+
+// TASK-1 STUB: replaced by the real implementation in Task 2.
+fn path_is_ambiguous(_path: &str) -> bool {
+    false
 }
 
 fn default_inject_header() -> String {
@@ -2475,5 +2481,224 @@ mod tests {
             "expected Approve for DELETE /anything with default: approve; \
              reverse.rs must fail closed on this outcome"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // GHSA-8r33-hr9m-69wh / #1828 regressions
+    // ------------------------------------------------------------------
+
+    fn ghsa_rule(method: &str, path: &str) -> EndpointRule {
+        EndpointRule {
+            method: method.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    fn ghsa_pol(path: &str) -> EndpointPolicyRule {
+        EndpointPolicyRule {
+            method: "*".to_string(),
+            path: path.to_string(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+        }
+    }
+
+    fn ghsa_explicit(
+        default: EndpointPolicyDecision,
+        deny: &[&str],
+        allow: &[&str],
+    ) -> CompiledEndpointPolicy {
+        let cfg = EndpointPolicyConfig {
+            default: EndpointPolicyDefault {
+                decision: default,
+                backend: None,
+                timeout_secs: None,
+            },
+            deny: deny.iter().map(|p| ghsa_pol(p)).collect(),
+            approve: Vec::new(),
+            allow: allow.iter().map(|p| ghsa_pol(p)).collect(),
+        };
+        CompiledEndpointPolicy::compile(Some(&cfg), &[]).unwrap()
+    }
+
+    fn ghsa_is_deny(o: &EndpointPolicyOutcome<'_>) -> bool {
+        matches!(o, EndpointPolicyOutcome::Deny { .. })
+    }
+
+    fn ghsa_deny_label(o: EndpointPolicyOutcome<'_>) -> String {
+        match o {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => rule_label,
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ghsa_8r33_normalize_path_collapses_dot_segments() {
+        assert_eq!(normalize_path("/a/../b"), "/b");
+        assert_eq!(normalize_path("/a/./b"), "/a/b");
+        assert_eq!(normalize_path("/a/b/.."), "/a");
+    }
+
+    #[test]
+    fn ghsa_8r33_normalize_path_clamps_traversal_above_root() {
+        assert_eq!(normalize_path("/a/../../b"), "/b");
+        assert_eq!(normalize_path("/../../.."), "/");
+        assert_eq!(normalize_path(".."), "/");
+    }
+
+    #[test]
+    fn ghsa_8r33_path_is_ambiguous_flags_above_root_escape() {
+        for p in [
+            "/x/../../v1/y",
+            "/../v1/y",
+            "/..",
+            "/a/b/../../../c",
+            "/x/%2e%2e/../v1",
+            "/x/..%2f..",
+        ] {
+            assert!(path_is_ambiguous(p), "{p} must be ambiguous");
+        }
+        for p in ["/a/../b", "/v1/public/../secrets", "/a/b/../.."] {
+            assert!(!path_is_ambiguous(p), "{p} must NOT be ambiguous");
+        }
+    }
+
+    #[test]
+    fn ghsa_8r33_above_root_escape_denied_at_both_sites() {
+        let rules = CompiledEndpointRules::compile(&[ghsa_rule("GET", "/v1/**")]).unwrap();
+        assert!(!rules.is_allowed("GET", "/x/../../v1/y"));
+        assert!(rules.is_allowed("GET", "/v1/y"));
+        let pol = ghsa_explicit(EndpointPolicyDecision::Deny, &[], &["/v1/**"]);
+        assert_eq!(
+            ghsa_deny_label(pol.evaluate("GET", "/x/../../v1/y")),
+            "endpoint_policy.ambiguous_path"
+        );
+        assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/y")));
+    }
+
+    #[test]
+    fn ghsa_8r33_dot_segments_stage1_is_allowed() {
+        let rules = CompiledEndpointRules::compile(&[ghsa_rule("GET", "/v1/public/**")]).unwrap();
+        assert!(!rules.is_allowed("GET", "/v1/public/../secrets"));
+        assert!(rules.is_allowed("GET", "/v1/public/info"));
+    }
+
+    #[test]
+    fn ghsa_8r33_dot_segments_stage1_evaluate() {
+        let pol = ghsa_explicit(
+            EndpointPolicyDecision::Deny,
+            &["/v1/secrets/**"],
+            &["/v1/public/**"],
+        );
+        assert!(ghsa_is_deny(
+            &pol.evaluate("GET", "/v1/public/../secrets/token")
+        ));
+        assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/public/info")));
+        let pol = ghsa_explicit(EndpointPolicyDecision::Allow, &["/v1/secrets/**"], &[]);
+        assert!(ghsa_is_deny(
+            &pol.evaluate("GET", "/v1/public/../secrets/token")
+        ));
+        assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/public/info")));
+    }
+
+    #[test]
+    fn ghsa_8r33_path_is_ambiguous_flags_upstream_divergent_paths() {
+        for p in [
+            "/v1/public/..;jsessionid=1/secrets",
+            "/v1/public/..;x/secrets",
+            "/v1/public/%2e%2e/secrets",
+            "/v1/public/%2E%2E/secrets",
+            "/v1/public/%2f/secrets",
+            "/v1/public/%252e%252e/secrets",
+            "/v1/public/%253b/secrets",
+            "/v1/public/..\\secrets",
+            "/v1/public/..%5csecrets",
+            "/v1/public/a%00b",
+        ] {
+            assert!(path_is_ambiguous(p), "{p} must be ambiguous");
+        }
+    }
+
+    #[test]
+    fn ghsa_8r33_path_is_ambiguous_allows_normal_paths() {
+        for p in [
+            "/repos/myrepo/%69ssues",
+            "/a/x%20y/b",
+            "/a/../b",
+            "/v1/tasks?filter=a;b&x=%2e",
+            "/v1/tasks",
+            "/",
+        ] {
+            assert!(!path_is_ambiguous(p), "{p} must NOT be ambiguous");
+        }
+    }
+
+    #[test]
+    fn ghsa_8r33_endpoint_policy_denies_path_parameter_traversal() {
+        let pol = ghsa_explicit(
+            EndpointPolicyDecision::Deny,
+            &["/v1/secrets/**"],
+            &["/v1/public/**"],
+        );
+        for p in [
+            "/v1/public/..;x/secrets/token",
+            "/v1/public/%2e%2e/secrets/token",
+            "/v1/public/%252e%252e/secrets/token",
+            "/v1/public/..%5csecrets/token",
+        ] {
+            assert_eq!(
+                ghsa_deny_label(pol.evaluate("GET", p)),
+                "endpoint_policy.ambiguous_path",
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn ghsa_8r33_endpoint_policy_without_l7_rules_ignores_ambiguity() {
+        let pol = CompiledEndpointPolicy::compile(None, &[]).unwrap();
+        assert!(pol.allows_all_without_l7());
+        assert!(matches!(
+            pol.evaluate("GET", "/a/..;x/%2e%2e/b"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn ghsa_8r33_endpoint_rules_reject_ambiguous_paths() {
+        let rules = CompiledEndpointRules::compile(&[ghsa_rule("GET", "/v1/**")]).unwrap();
+        for p in [
+            "/v1/public/..;x/secrets",
+            "/v1/%2e%2e/secrets",
+            "/v1/a%2fb",
+            "/v1/%252e",
+            "/v1/a\\b",
+            "/v1/a%00b",
+        ] {
+            assert!(!rules.is_allowed("GET", p), "{p} must be denied");
+        }
+        assert!(rules.is_allowed("GET", "/v1/%69ssues"));
+        let empty = CompiledEndpointRules::compile(&[]).unwrap();
+        assert!(empty.is_allowed("GET", "/a/..;x/%2e%2e/b"));
+    }
+
+    #[test]
+    fn ghsa_8r33_single_wildcard_rejects_multi_segment() {
+        let single = ghsa_rule("GET", "/v1/*");
+        assert!(check(&single, "GET", "/v1/foo"));
+        assert!(!check(&single, "GET", "/v1/foo/bar"));
+        let double = ghsa_rule("GET", "/v1/**");
+        assert!(check(&double, "GET", "/v1/foo/bar"));
+
+        let rules = CompiledEndpointRules::compile(&[single]).unwrap();
+        assert!(rules.is_allowed("GET", "/v1/foo"));
+        assert!(!rules.is_allowed("GET", "/v1/foo/bar"));
+
+        let pol = ghsa_explicit(EndpointPolicyDecision::Deny, &[], &["/v1/*"]);
+        assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/foo")));
+        assert!(ghsa_is_deny(&pol.evaluate("GET", "/v1/foo/bar")));
+        let pol = ghsa_explicit(EndpointPolicyDecision::Deny, &[], &["/v1/**"]);
+        assert!(!ghsa_is_deny(&pol.evaluate("GET", "/v1/foo/bar")));
     }
 }

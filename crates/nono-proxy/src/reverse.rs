@@ -4329,4 +4329,224 @@ mod tests {
             event.denial_category
         );
     }
+
+    // ============================================================================
+    // GHSA-8r33-hr9m-69wh — end-to-end gate: ambiguous / dot-segment paths are
+    // denied (403) and NEVER reach the upstream origin.
+    // ============================================================================
+    //
+    // The upstream is a real local `127.0.0.1` listener (not `example.invalid`)
+    // so a 403 is distinguishable from a connect failure: a background thread
+    // records whether the proxy ever opened a connection to the origin.
+
+    /// Which L7 gate the route is configured with.
+    #[derive(Clone, Copy)]
+    enum GhsaGate {
+        /// Legacy `endpoint_rules`: GET `allow_glob`.
+        Legacy,
+        /// Explicit `endpoint_policy`: default deny, deny `/v1/secrets/**`,
+        /// allow `allow_glob`.
+        Policy,
+    }
+
+    /// Drive one request through `handle_reverse_proxy` against a local
+    /// listener upstream. Returns `(client_response, listener_accepted)`.
+    async fn ghsa_8r33_drive(
+        gate: GhsaGate,
+        allow_glob: &str,
+        upstream_base_path: &str,
+        request_path: &str,
+    ) -> (String, bool) {
+        use crate::config::{
+            EndpointPolicyConfig, EndpointPolicyDecision, EndpointPolicyDefault,
+            EndpointPolicyRule, EndpointRule, RouteConfig,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        // Local "origin": records whether it was ever contacted.
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let acceptor = {
+            let accepted = Arc::clone(&accepted);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    match origin.accept() {
+                        Ok((conn, _)) => {
+                            accepted.store(true, Ordering::SeqCst);
+                            drop(conn);
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            })
+        };
+
+        let rule = |path: &str| EndpointPolicyRule {
+            method: "GET".to_string(),
+            path: path.to_string(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+        };
+        let (endpoint_rules, endpoint_policy) = match gate {
+            GhsaGate::Legacy => (
+                vec![EndpointRule {
+                    method: "GET".to_string(),
+                    path: allow_glob.to_string(),
+                }],
+                None,
+            ),
+            GhsaGate::Policy => (
+                Vec::new(),
+                Some(EndpointPolicyConfig {
+                    default: EndpointPolicyDefault {
+                        decision: EndpointPolicyDecision::Deny,
+                        backend: None,
+                        timeout_secs: None,
+                    },
+                    deny: vec![rule("/v1/secrets/**")],
+                    approve: Vec::new(),
+                    allow: vec![rule(allow_glob)],
+                }),
+            ),
+        };
+        let routes = vec![RouteConfig {
+            spiffe: None,
+            prefix: "svc".to_string(),
+            upstream: format!("http://127.0.0.1:{origin_port}{upstream_base_path}"),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules,
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+            capture: None,
+            endpoint_policy,
+        }];
+
+        let route_store = RouteStore::load(&routes).await.unwrap();
+        let credential_store = CredentialStore::empty();
+        let session_token = Zeroizing::new("test-session-token".to_string());
+        let filter = ProxyFilter::allow_all();
+        let root_store = crate::route::build_base_root_store();
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        let tls_config_arc = Arc::new(tls_config);
+        let tls_connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_config_arc));
+        let upstream_pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config_arc), false);
+        let audit_log = audit::new_audit_log();
+        let capture_store = crate::capture::CapturePhantomStore::new();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            filter: &filter,
+            tls_connector: &tls_connector,
+            default_tls_config: &tls_config_arc,
+            upstream_pool: &upstream_pool,
+            audit_log: Some(&audit_log),
+            capture_store: &capture_store,
+            require_auth: false,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connect_result, accept_result) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut server_stream = accept_result.unwrap().0;
+        let mut client_conn = connect_result.unwrap();
+
+        let first_line = format!("GET {request_path} HTTP/1.1");
+        let remaining_header = b"Host: localhost\r\n\r\n";
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            handle_reverse_proxy(&first_line, &mut server_stream, remaining_header, &ctx, &[]),
+        )
+        .await;
+        drop(server_stream);
+        let response = read_to_string(&mut client_conn).await;
+
+        // Settle: give a (wrongly) forwarded request time to reach the origin.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let was_accepted = accepted.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        acceptor.join().unwrap();
+        (response, was_accepted)
+    }
+
+    async fn ghsa_8r33_assert_blocked(
+        gate: GhsaGate,
+        allow_glob: &str,
+        base: &str,
+        request_path: &str,
+    ) {
+        let (response, accepted) = ghsa_8r33_drive(gate, allow_glob, base, request_path).await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "{request_path} (base '{base}'): expected 403, got {response:?}"
+        );
+        assert!(
+            !accepted,
+            "{request_path} (base '{base}'): request reached the upstream origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn ghsa_8r33_gate_denies_exploit_paths_and_never_forwards() {
+        for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
+            for p in [
+                "/svc/v1/public/../secrets/token",
+                "/svc/v1/public/..;x/secrets/token",
+                "/svc/v1/public/%2e%2e/secrets/token",
+                "/svc/v1/public/%252e%252e/secrets/token",
+                "/svc/v1/public/..%5csecrets/token",
+            ] {
+                ghsa_8r33_assert_blocked(gate, "/v1/public/**", "", p).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ghsa_8r33_gate_denies_above_root_escape_incl_base_path_upstream() {
+        for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
+            for base in ["", "/api"] {
+                ghsa_8r33_assert_blocked(gate, "/v1/**", base, "/svc/x/../../v1/y").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ghsa_8r33_gate_clean_path_reaches_origin() {
+        for gate in [GhsaGate::Legacy, GhsaGate::Policy] {
+            let (response, accepted) =
+                ghsa_8r33_drive(gate, "/v1/public/**", "", "/svc/v1/public/info").await;
+            assert!(
+                !response.starts_with("HTTP/1.1 403"),
+                "clean path must not be gate-denied; got {response:?}"
+            );
+            assert!(accepted, "clean allowed path must reach the origin");
+        }
+    }
 }
