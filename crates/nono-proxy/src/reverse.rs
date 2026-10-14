@@ -350,7 +350,14 @@ pub async fn handle_reverse_proxy(
     );
     debug!("Forwarding to upstream: {} {}", method, upstream_url);
 
-    let (upstream_host, upstream_port, upstream_path_full) = parse_upstream_url(&upstream_url)?;
+    // WR-01: the path put on the wire must equal what the endpoint policy
+    // evaluated. Runs before the host check and any credential use.
+    let Some((upstream_host, upstream_port, upstream_path_full)) =
+        resolve_upstream_target(&route.upstream, &transformed_path, &upstream_url)?
+    else {
+        deny_forward_path_mismatch(stream, ctx, &service, &method, &upstream_path).await?;
+        return Ok(());
+    };
 
     // DNS resolve + host check via the filter
     let check = ctx.filter.check_host(&upstream_host, upstream_port).await?;
@@ -631,7 +638,13 @@ async fn handle_spiffe_route(
         method, upstream_url
     );
 
-    let (upstream_host, upstream_port, upstream_path_full) = parse_upstream_url(&upstream_url)?;
+    // WR-01 gate (see handle_reverse_proxy): before check_host and any mint.
+    let Some((upstream_host, upstream_port, upstream_path_full)) =
+        resolve_upstream_target(&route.upstream, upstream_path, &upstream_url)?
+    else {
+        deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
+        return Ok(());
+    };
 
     // DNS resolve + host check via the filter — identical to the static_cred
     // path, and — D-17/DRAIN-06 — deliberately ordered BEFORE the credential
@@ -951,7 +964,14 @@ async fn handle_spiffe_assertion_credential(
         method, upstream_url
     );
 
-    let (upstream_host, upstream_port, upstream_path_full) = parse_upstream_url(&upstream_url)?;
+    // WR-01 gate (see handle_reverse_proxy): before check_host and any token
+    // exchange.
+    let Some((upstream_host, upstream_port, upstream_path_full)) =
+        resolve_upstream_target(&spiffe_assertion.upstream, upstream_path, &upstream_url)?
+    else {
+        deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
+        return Ok(());
+    };
 
     // DNS resolve + host check via the filter — D-17/DRAIN-06, second SPIFFE
     // dispatch path. Deliberately ordered BEFORE the token exchange below, for
@@ -1345,6 +1365,57 @@ pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Parse the upstream URL and verify the forwarded path (WR-01).
+///
+/// The ONLY production caller of [`parse_upstream_url`]. Returns `Ok(None)`
+/// when the path that would go on the wire does not normalize (via the
+/// matcher's normalizer) to `request_path`, the string the endpoint policy
+/// evaluated; the caller must then fail closed with a 403 and never contact
+/// the origin.
+fn resolve_upstream_target(
+    route_upstream: &str,
+    request_path: &str,
+    upstream_url: &str,
+) -> Result<Option<(String, u16, String)>> {
+    let (host, port, wire_path) = parse_upstream_url(upstream_url)?;
+    if !crate::config::forward_path_matches_policy(route_upstream, request_path, &wire_path) {
+        return Ok(None);
+    }
+    Ok(Some((host, port, wire_path)))
+}
+
+/// Deny a request whose forwarded path differs from the evaluated path.
+///
+/// The reason carries only the pre-transform matched path: in `url_path`
+/// inject mode the transformed/wire path embeds the real credential, so it is
+/// never logged.
+async fn deny_forward_path_mismatch(
+    stream: &mut TcpStream,
+    ctx: &ReverseProxyCtx<'_>,
+    service: &str,
+    method: &str,
+    matched_path: &str,
+) -> Result<()> {
+    let reason = format!(
+        "endpoint_policy.forward_path_mismatch: {} {} on service '{}'",
+        method, matched_path, service
+    );
+    warn!("{}", reason);
+    audit::log_denied(
+        ctx.audit_log,
+        audit::ProxyMode::Reverse,
+        nono::undo::NetworkAuditDenialCategory::EndpointPolicy,
+        &audit::EventContext {
+            route_id: Some(service),
+            ..Default::default()
+        },
+        service,
+        0,
+        &reason,
+    );
+    send_error(stream, 403, "Forbidden").await
 }
 
 /// Parse an upstream URL into (host, port, path).

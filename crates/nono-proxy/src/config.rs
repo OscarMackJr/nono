@@ -1488,17 +1488,61 @@ pub(crate) fn path_is_ambiguous(path: &str) -> bool {
     {
         return true;
     }
+    // An interior empty segment (`//`) combined with any `..` is ambiguous:
+    // the matcher drops empty segments, so `..` pops a real segment, while
+    // the forwarder's URL parser keeps them, so `..` pops the empty one and
+    // the origin sees a different resource than the one matched. `//` alone
+    // stays allowed: the matcher collapses it, so an origin that treats
+    // `a//b` (or a trailing `/`) as a distinct resource may serve something
+    // other than what the allow rule named, but it cannot leave the matched
+    // prefix because `..` together with an interior empty segment is rejected.
+    let segs: Vec<&str> = decoded.split('/').collect();
+    let last = segs.len().saturating_sub(1);
+    let has_dotdot = segs.contains(&"..");
+    let has_interior_empty = segs
+        .iter()
+        .enumerate()
+        .any(|(i, s)| s.is_empty() && i != 0 && i != last);
+    if has_dotdot && has_interior_empty {
+        return true;
+    }
     resolve_dot_segments(&decoded).1
 }
 
-/// Forwarded-path equality gate (WR-01). STUB.
+/// Forwarded-path equality gate (WR-01): does the path that goes on the wire
+/// to the origin, minus the route base path, normalize (via the MATCHER's
+/// [`normalize_path`]) to exactly what the endpoint policy evaluated?
+///
+/// `request_path` is the exact string the policy evaluated (post-transform in
+/// `url_path` inject mode). `wire_path` is the path (plus optional query)
+/// produced by the URL parser for the upstream request.
+///
+/// The reference is deliberately the matcher's normalizer and not a
+/// url-crate-style canonical form: a self-canonical comparison keeps empty
+/// segments on both sides and would call `/a//../b` equal to itself while the
+/// matcher judged `/b`. Any mismatch (for example a `#` truncation or a
+/// backslash rewrite by the URL parser) returns `false` and the caller must
+/// fail closed. A parse failure of `route_upstream` also returns `false`.
 #[must_use]
 pub(crate) fn forward_path_matches_policy(
-    _route_upstream: &str,
-    _request_path: &str,
-    _wire_path: &str,
+    route_upstream: &str,
+    request_path: &str,
+    wire_path: &str,
 ) -> bool {
-    true
+    let Ok(parsed) = url::Url::parse(route_upstream) else {
+        return false;
+    };
+    let base = parsed.path().trim_end_matches('/');
+    let wire_np = wire_path.split('?').next().unwrap_or(wire_path);
+    let Some(remainder) = wire_np.strip_prefix(base) else {
+        return false;
+    };
+    // Component boundary: `/apix/y` is not under `/api`.
+    if !(remainder.is_empty() || remainder.starts_with('/')) {
+        return false;
+    }
+    let remainder = if remainder.is_empty() { "/" } else { remainder };
+    normalize_path(remainder) == normalize_path(request_path)
 }
 
 fn default_inject_header() -> String {
