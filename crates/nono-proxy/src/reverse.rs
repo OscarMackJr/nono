@@ -21,6 +21,7 @@ use crate::config::InjectMode;
 use crate::credential::{CredentialStore, LoadedCredential, SpiffeAssertionRoute};
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
+use crate::redact::{path_target, strip_userinfo, RedactedTarget};
 use crate::route::{LoadedRoute, RouteStore};
 use crate::token;
 use serde_json::Value;
@@ -1246,92 +1247,6 @@ async fn handle_spiffe_assertion_credential(
     );
 
     Ok(())
-}
-
-/// Strip URL userinfo and any query or fragment from a configured URL so the
-/// result is safe to log.
-///
-/// The authority ends at the first `/`, `?`, `#` or `\` (the URL standard's
-/// rule), so `https://user:pw@host/x?k=v` becomes `https://host/x?[redacted]`.
-pub(crate) fn strip_userinfo(url: &str) -> String {
-    let (scheme_part, rest) = match url.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), url),
-    };
-    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (path_part, marker) = split_query(tail);
-    format!("{scheme_part}{host}{path_part}{marker}")
-}
-
-/// Split `target` at the first `?` or `#`. The second element is the redaction
-/// marker to print in place of the query or fragment (empty when absent).
-fn split_query(target: &str) -> (&str, &'static str) {
-    match target.find(['?', '#']) {
-        Some(i) if target[i..].starts_with('?') => (&target[..i], "?[redacted]"),
-        Some(i) => (&target[..i], "#[redacted]"),
-        None => (target, ""),
-    }
-}
-
-/// Display adapter that renders a request target without secret material.
-///
-/// Rule: the (optional) `upstream` is shown with userinfo, query and fragment
-/// removed; in `path`, any segment whose raw or percent-decoded form contains
-/// the session token (`phantom`, case-insensitive) becomes `[phantom]`, and any
-/// query becomes `?[redacted]`. An empty `phantom` disables phantom matching
-/// only. Percent-decoding is lossy and never fails.
-///
-/// Transformed paths and final upstream URLs (which carry the real credential)
-/// must never be passed here or to any other log or error sink.
-pub(crate) struct RedactedTarget<'a> {
-    pub(crate) upstream: &'a str,
-    pub(crate) path: &'a str,
-    pub(crate) phantom: &'a str,
-}
-
-/// Path-only [`RedactedTarget`] (no upstream).
-fn path_target<'a>(path: &'a str, phantom: &'a str) -> RedactedTarget<'a> {
-    RedactedTarget {
-        upstream: "",
-        path,
-        phantom,
-    }
-}
-
-impl RedactedTarget<'_> {
-    fn segment_has_phantom(&self, segment: &str) -> bool {
-        if self.phantom.is_empty() {
-            return false;
-        }
-        let needle = self.phantom.to_lowercase();
-        if segment.to_lowercase().contains(&needle) {
-            return true;
-        }
-        let decoded = urlencoding::decode_binary(segment.as_bytes());
-        String::from_utf8_lossy(&decoded)
-            .to_lowercase()
-            .contains(&needle)
-    }
-}
-
-impl std::fmt::Display for RedactedTarget<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&strip_userinfo(self.upstream))?;
-        let (path_part, marker) = split_query(self.path);
-        for (i, segment) in path_part.split('/').enumerate() {
-            if i > 0 {
-                f.write_str("/")?;
-            }
-            if self.segment_has_phantom(segment) {
-                f.write_str("[phantom]")?;
-            } else {
-                f.write_str(segment)?;
-            }
-        }
-        f.write_str(marker)
-    }
 }
 
 /// Parse an HTTP request line into (method, path, version).

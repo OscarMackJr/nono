@@ -91,7 +91,6 @@ impl std::fmt::Debug for LoadedCredential {
 /// is explicitly NOT built here: it traces to unabsorbed `b1ecbc02` and is
 /// out of this plan's scope. See OD-1 in `113-03-PLAN.md` for the full
 /// disposition.
-#[derive(Debug)]
 pub struct SpiffeAssertionRoute {
     /// Cached, auto-refreshing OAuth2 access token, backed by a JWT-SVID
     /// assertion fetched from the SPIRE Workload API.
@@ -101,6 +100,32 @@ pub struct SpiffeAssertionRoute {
     /// HTTP header name the exchanged access token is injected under,
     /// mirroring [`RouteConfig::inject_header`].
     pub inject_header: String,
+}
+
+impl std::fmt::Debug for SpiffeAssertionRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SpiffeAssertionRoute {
+            cache,
+            upstream,
+            inject_header,
+        } = self;
+        fmt_spiffe_route_debug(f, cache, upstream, inject_header)
+    }
+}
+
+/// Body of [`SpiffeAssertionRoute`]'s `Debug`, factored out so it is
+/// unit-testable without a live SPIRE source.
+pub(crate) fn fmt_spiffe_route_debug(
+    f: &mut std::fmt::Formatter<'_>,
+    cache: &dyn std::fmt::Debug,
+    upstream: &str,
+    inject_header: &str,
+) -> std::fmt::Result {
+    f.debug_struct("SpiffeAssertionRoute")
+        .field("cache", &cache)
+        .field("upstream", &upstream)
+        .field("inject_header", &inject_header)
+        .finish()
 }
 
 /// Credential store for all configured routes.

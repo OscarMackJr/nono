@@ -130,7 +130,7 @@ impl ProxyHandle {
             };
             let summary = format!(
                 "→ {} | {}",
-                reverse::strip_userinfo(&route.upstream),
+                crate::redact::strip_userinfo(&route.upstream),
                 cred_status
             );
             rows.push((prefix, summary));
@@ -1278,7 +1278,7 @@ async fn handle_forward_http(
             host: &host,
             port,
             method: &method,
-            path: &reverse::RedactedTarget {
+            path: &crate::redact::RedactedTarget {
                 upstream: "",
                 path: &inbound_path,
                 phantom: state.session_token.as_str(),

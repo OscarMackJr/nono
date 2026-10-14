@@ -219,7 +219,7 @@ async fn exchange_token(
     let parsed = url::Url::parse(&config.token_url)
         .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
 
-    let is_https = validate_token_url_scheme(&parsed, &config.token_url)?;
+    let is_https = validate_token_url_scheme(&parsed)?;
 
     let host = parsed
         .host_str()
@@ -301,7 +301,7 @@ async fn exchange_token(
 /// credential on the network. Any other scheme is rejected.
 ///
 /// Returns `Ok(true)` for `https`, `Ok(false)` for loopback `http`.
-fn validate_token_url_scheme(parsed: &url::Url, _token_url: &str) -> Result<bool> {
+fn validate_token_url_scheme(parsed: &url::Url) -> Result<bool> {
     match parsed.scheme() {
         "https" => Ok(true),
         "http" => {
@@ -488,10 +488,19 @@ pub struct SpiffeAssertionTokenCache {
 /// output stable, mirroring [`TokenCache`]'s redaction idiom.
 impl std::fmt::Debug for SpiffeAssertionTokenCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpiffeAssertionTokenCache")
-            .field("token_url", &self.token_url)
-            .finish()
+        fmt_spiffe_cache_debug(f, &self.token_url)
     }
+}
+
+/// Body of [`SpiffeAssertionTokenCache`]'s `Debug`, factored out so it is
+/// unit-testable without a live SPIRE source.
+pub(crate) fn fmt_spiffe_cache_debug(
+    f: &mut std::fmt::Formatter<'_>,
+    token_url: &str,
+) -> std::fmt::Result {
+    f.debug_struct("SpiffeAssertionTokenCache")
+        .field("token_url", &token_url)
+        .finish()
 }
 
 impl SpiffeAssertionTokenCache {
@@ -630,7 +639,7 @@ async fn exchange_jwt_assertion(
         .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
 
     // Reuses the same HTTPS-or-loopback validation as exchange_token (T-113-09).
-    let is_https = validate_token_url_scheme(&parsed, token_url)?;
+    let is_https = validate_token_url_scheme(&parsed)?;
 
     let host = parsed
         .host_str()
@@ -864,8 +873,7 @@ mod tests {
     #[test]
     fn test_validate_token_url_scheme_accepts_https() {
         let url = url::Url::parse("https://auth.example.com/oauth/token").unwrap();
-        let is_https = validate_token_url_scheme(&url, "https://auth.example.com/oauth/token")
-            .expect("https should be accepted");
+        let is_https = validate_token_url_scheme(&url).expect("https should be accepted");
         assert!(is_https);
     }
 
@@ -879,7 +887,7 @@ mod tests {
         // not something this plan's absorb introduces or is scoped to fix.
         for token_url in ["http://localhost:8080/token", "http://127.0.0.1:8080/token"] {
             let url = url::Url::parse(token_url).unwrap();
-            let is_https = validate_token_url_scheme(&url, token_url).unwrap_or_else(|e| {
+            let is_https = validate_token_url_scheme(&url).unwrap_or_else(|e| {
                 panic!("loopback http should be accepted for {token_url}: {e}")
             });
             assert!(!is_https);
@@ -890,7 +898,7 @@ mod tests {
     fn test_validate_token_url_scheme_rejects_non_loopback_http() {
         let token_url = "http://auth.example.com/oauth/token";
         let url = url::Url::parse(token_url).unwrap();
-        let err = validate_token_url_scheme(&url, token_url).unwrap_err();
+        let err = validate_token_url_scheme(&url).unwrap_err();
         match err {
             ProxyError::OAuth2Exchange(msg) => {
                 assert!(
@@ -906,7 +914,7 @@ mod tests {
     fn test_validate_token_url_scheme_rejects_other_scheme() {
         let token_url = "ftp://auth.example.com/oauth/token";
         let url = url::Url::parse(token_url).unwrap();
-        let err = validate_token_url_scheme(&url, token_url).unwrap_err();
+        let err = validate_token_url_scheme(&url).unwrap_err();
         assert!(matches!(err, ProxyError::OAuth2Exchange(_)));
     }
 

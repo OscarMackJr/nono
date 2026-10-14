@@ -174,7 +174,7 @@ impl RouteStore {
             debug!(
                 "Loading route '{}' -> {}",
                 normalized_prefix,
-                crate::reverse::strip_userinfo(&route.upstream)
+                crate::redact::strip_userinfo(&route.upstream)
             );
 
             // ENFORCEMENT BOUNDARY (Phase 115 code review CR-01 / WR-03).
@@ -224,7 +224,7 @@ impl RouteStore {
                 ProxyError::Config(format!(
                     "route '{}': invalid upstream '{}': {}",
                     normalized_prefix,
-                    crate::reverse::strip_userinfo(&route.upstream),
+                    crate::redact::strip_userinfo(&route.upstream),
                     err
                 ))
             })?;
