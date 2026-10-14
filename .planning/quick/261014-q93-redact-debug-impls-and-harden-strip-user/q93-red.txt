@@ -1,0 +1,98 @@
+   Compiling nono-sandbox-proxy v0.70.0 (C:\Users\OMack\Nono\crates\nono-proxy)
+warning: struct `RedactedUrl` is never constructed
+  --> crates\nono-proxy\src\redact.rs:91:19
+   |
+91 | pub(crate) struct RedactedUrl<'a>(pub &'a str);
+   |                   ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `nono-sandbox-proxy` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.62s
+     Running unittests src\lib.rs (target\debug\deps\nono_proxy-0ac6143ca949644b.exe)
+
+running 10 tests
+test redact::wr0ab_tests::wr0ab_debug_oauth2_exchange_config ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_external_proxy_config ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_oauth2_config ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_route_config ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_spiffe_route_and_cache ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_route_config_malformed_upstream ... FAILED
+test redact::wr0ab_tests::wr0ab_proxy_address_table ... FAILED
+test redact::wr0ab_tests::wr0ab_strip_userinfo_table ... FAILED
+test redact::wr0ab_tests::wr0ab_debug_loaded_route ... FAILED
+test redact::wr0ab_tests::wr0ab_external_connect_error ... FAILED
+
+failures:
+
+---- redact::wr0ab_tests::wr0ab_debug_oauth2_exchange_config stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_oauth2_exchange_config' (422300) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: OAuth2ExchangeConfig { token_url: "https://u:SECRET@host.example/p?k=SECRET", client_id: "[REDACTED]", client_secret: "[REDACTED]", scope: "" }
+
+---- redact::wr0ab_tests::wr0ab_debug_external_proxy_config stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_external_proxy_config' (235688) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: ExternalProxyConfig { address: "user:SECRET@squid.corp:3128", auth: None, bypass_hosts: ["*.internal"] }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- redact::wr0ab_tests::wr0ab_debug_oauth2_config stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_oauth2_config' (417528) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: OAuth2Config { token_url: "https://u:SECRET@host.example/p?k=SECRET", client_id: "[REDACTED]", client_secret: "[REDACTED]", scope: "", client_assertion: None, extra_params: "[REDACTED]" }
+
+---- redact::wr0ab_tests::wr0ab_debug_route_config stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_route_config' (414592) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: RouteConfig { prefix: "svc", upstream: "https://u:SECRET@host.example/p?k=SECRET", credential_key: None, inject_mode: Header, inject_header: "Authorization", credential_format: None, path_pattern: None, path_replacement: None, query_param_name: None, env_var: None, endpoint_rules: [], tls_ca: None, oauth2: None, aws_auth: None, spiffe: None, capture: None, endpoint_policy: None }
+
+---- redact::wr0ab_tests::wr0ab_debug_spiffe_route_and_cache stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_spiffe_route_and_cache' (428516) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: SpiffeAssertionTokenCache { token_url: "https://u:SECRET@host.example/p?k=SECRET" }
+
+---- redact::wr0ab_tests::wr0ab_debug_route_config_malformed_upstream stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_route_config_malformed_upstream' (428500) panicked at crates\nono-proxy\src\redact.rs:226:9:
+leaked: RouteConfig { prefix: "svc", upstream: "host.example/p?next=https://u:SECRET@h", credential_key: None, inject_mode: Header, inject_header: "Authorization", credential_format: None, path_pattern: None, path_replacement: None, query_param_name: None, env_var: None, endpoint_rules: [], tls_ca: None, oauth2: None, aws_auth: None, spiffe: None, capture: None, endpoint_policy: None }
+
+---- redact::wr0ab_tests::wr0ab_proxy_address_table stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_proxy_address_table' (428208) panicked at crates\nono-proxy\src\redact.rs:211:13:
+assertion `left == right` failed: input: user:SECRET@corp:3128
+  left: "user:SECRET@corp:3128"
+ right: "corp:3128"
+
+---- redact::wr0ab_tests::wr0ab_strip_userinfo_table stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_strip_userinfo_table' (418208) panicked at crates\nono-proxy\src\redact.rs:186:13:
+assertion `left == right` failed: input: api.example.com/x?next=https://u:SECRET@h
+  left: "api.example.com/x?next=https://h"
+ right: "[invalid upstream]"
+
+---- redact::wr0ab_tests::wr0ab_debug_loaded_route stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_debug_loaded_route' (290424) panicked at crates\nono-proxy\src\redact.rs:127:9:
+leaked: LoadedRoute { upstream: "https://u:SECRET@host.example/p?k=SECRET", upstream_host_port: Some("host.example:443"), endpoint_rules: CompiledEndpointRules { count: 0 }, endpoint_policy: CompiledEndpointPolicy { default: EndpointPolicyDefault { decision: Allow, backend: None, timeout_secs: None }, deny_count: 0, approve_count: 0, allow_count: 0, explicit: false }, has_custom_tls_ca: false, tls_config_key: None, declares_spiffe: false, declares_capture: false }
+
+---- redact::wr0ab_tests::wr0ab_external_connect_error stdout ----
+
+thread 'redact::wr0ab_tests::wr0ab_external_connect_error' (417592) panicked at crates\nono-proxy\src\redact.rs:318:9:
+leaked: External proxy error: cannot connect to external proxy user:SECRET@127.0.0.1:1: A non-recoverable error occurred during a database lookup. (os error 11003)
+
+
+failures:
+    redact::wr0ab_tests::wr0ab_debug_external_proxy_config
+    redact::wr0ab_tests::wr0ab_debug_loaded_route
+    redact::wr0ab_tests::wr0ab_debug_oauth2_config
+    redact::wr0ab_tests::wr0ab_debug_oauth2_exchange_config
+    redact::wr0ab_tests::wr0ab_debug_route_config
+    redact::wr0ab_tests::wr0ab_debug_route_config_malformed_upstream
+    redact::wr0ab_tests::wr0ab_debug_spiffe_route_and_cache
+    redact::wr0ab_tests::wr0ab_external_connect_error
+    redact::wr0ab_tests::wr0ab_proxy_address_table
+    redact::wr0ab_tests::wr0ab_strip_userinfo_table
+
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 349 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `-p nono-sandbox-proxy --lib`
