@@ -1,0 +1,118 @@
+   Compiling nono-sandbox-proxy v0.70.0 (C:\Users\OMack\Nono\crates\nono-proxy)
+warning: function `strip_userinfo` is never used
+    --> crates\nono-proxy\src\reverse.rs:1223:15
+     |
+1223 | pub(crate) fn strip_userinfo(url: &str) -> String {
+     |               ^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `RedactedTarget` is never constructed
+    --> crates\nono-proxy\src\reverse.rs:1229:19
+     |
+1229 | pub(crate) struct RedactedTarget<'a> {
+     |                   ^^^^^^^^^^^^^^
+
+warning: `nono-sandbox-proxy` (lib) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.64s
+     Running unittests src\lib.rs (C:\Users\OMack\Nono\target\debug\deps\nono_proxy-0ac6143ca949644b.exe)
+
+running 12 tests
+test reverse::wr02_tests::wr02_redacted_target_edge_cases ... FAILED
+test reverse::wr02_tests::wr02_parse_error_lacks_url ... FAILED
+test oauth2::tests::wr02_oauth2_token_url_error_lacks_secret ... FAILED
+test reverse::wr02_tests::wr02_redacted_target_masks_secrets ... FAILED
+test server::tests::wr02_forward_http_error_lacks_url_secret ... FAILED
+test oauth2::tests::wr02_oauth2_error_body_not_logged ... FAILED
+test reverse::wr02_tests::wr02_log_capture_query_param ... FAILED
+test reverse::wr02_tests::wr02_log_capture_url_path ... FAILED
+test server::tests::wr02_route_upstream_userinfo_not_logged ... FAILED
+test reverse::wr02_tests::wr02_unknown_service_error_lacks_query ... FAILED
+test reverse::wr02_tests::wr02_pattern_mismatch_error_lacks_phantom ... FAILED
+test reverse::wr02_tests::wr02_audit_reason_lacks_phantom ... FAILED
+
+failures:
+
+---- reverse::wr02_tests::wr02_redacted_target_edge_cases stdout ----
+
+thread 'reverse::wr02_tests::wr02_redacted_target_edge_cases' (423196) panicked at crates\nono-proxy\src\reverse.rs:5072:9:
+assertion `left == right` failed
+  left: "/v1/abc/x?k=SECRET"
+ right: "/v1/abc/x?[redacted]"
+
+---- reverse::wr02_tests::wr02_parse_error_lacks_url stdout ----
+
+thread 'reverse::wr02_tests::wr02_parse_error_lacks_url' (421684) panicked at crates\nono-proxy\src\reverse.rs:5344:13:
+https://user:SECRET@host:notaport/p?key=SECRET: HTTP parse error: invalid upstream URL 'https://user:SECRET@host:notaport/p?key=SECRET': invalid port number
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- oauth2::tests::wr02_oauth2_token_url_error_lacks_secret stdout ----
+
+thread 'oauth2::tests::wr02_oauth2_token_url_error_lacks_secret' (424724) panicked at crates\nono-proxy\src\oauth2.rs:962:13:
+https://user:SECRET@host:badport/?k=SECRET: OAuth2 token exchange error: invalid token_url 'https://user:SECRET@host:badport/?k=SECRET': invalid port number
+
+---- reverse::wr02_tests::wr02_redacted_target_masks_secrets stdout ----
+
+thread 'reverse::wr02_tests::wr02_redacted_target_masks_secrets' (427516) panicked at crates\nono-proxy\src\reverse.rs:5033:9:
+assertion `left == right` failed
+  left: "/bota1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90/getMe"
+ right: "/[phantom]/getMe"
+
+---- server::tests::wr02_forward_http_error_lacks_url_secret stdout ----
+
+thread 'server::tests::wr02_forward_http_error_lacks_url_secret' (425388) panicked at crates\nono-proxy\src\server.rs:3783:17:
+SECRET: error leaked: HTTP parse error: malformed request line: SECRET
+
+---- oauth2::tests::wr02_oauth2_error_body_not_logged stdout ----
+
+thread 'oauth2::tests::wr02_oauth2_error_body_not_logged' (418160) panicked at crates\nono-proxy\src\oauth2.rs:1002:9:
+body leaked: OAuth2 token exchange error: token endpoint returned HTTP 400: {"error":"invalid_client","detail":"SECRET-BODY"}
+
+---- reverse::wr02_tests::wr02_log_capture_query_param stdout ----
+
+thread 'reverse::wr02_tests::wr02_log_capture_query_param' (423184) panicked at crates\nono-proxy\src\reverse.rs:4987:17:
+secret "R3alS3cretCredentialValue" leaked into a tracing event: DEBUG nono_proxy::reverse message=Forwarding to upstream: GET https://127.0.0.1:59521/v1/models?api_key=R3alS3cretCredentialValue&x=1
+
+---- reverse::wr02_tests::wr02_log_capture_url_path stdout ----
+
+thread 'reverse::wr02_tests::wr02_log_capture_url_path' (425004) panicked at crates\nono-proxy\src\reverse.rs:4987:17:
+secret "R3alS3cretCredentialValue" leaked into a tracing event: DEBUG nono_proxy::reverse message=Forwarding to upstream: GET https://127.0.0.1:59515/botR3alS3cretCredentialValue/getMe
+
+---- server::tests::wr02_route_upstream_userinfo_not_logged stdout ----
+
+thread 'server::tests::wr02_route_upstream_userinfo_not_logged' (427876) panicked at crates\nono-proxy\src\server.rs:3857:13:
+banner row leaked userinfo: → https://user:SECRET@api.example.com | cred: none
+
+---- reverse::wr02_tests::wr02_unknown_service_error_lacks_query stdout ----
+
+thread 'reverse::wr02_tests::wr02_unknown_service_error_lacks_query' (373752) panicked at crates\nono-proxy\src\reverse.rs:4987:17:
+secret "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" leaked into a tracing event: DEBUG nono_proxy::reverse message=Reverse proxy: GET /nosuch?api_key=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+
+---- reverse::wr02_tests::wr02_pattern_mismatch_error_lacks_phantom stdout ----
+
+thread 'reverse::wr02_tests::wr02_pattern_mismatch_error_lacks_phantom' (408348) panicked at crates\nono-proxy\src\reverse.rs:4987:17:
+secret "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" leaked into a tracing event: DEBUG nono_proxy::reverse message=Reverse proxy: GET /svc/other/a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90?k=a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+
+---- reverse::wr02_tests::wr02_audit_reason_lacks_phantom stdout ----
+
+thread 'reverse::wr02_tests::wr02_audit_reason_lacks_phantom' (213724) panicked at crates\nono-proxy\src\reverse.rs:5323:17:
+phantom in audit reason: endpoint denied: GET /bota1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90/getMe on service 'svc'
+
+
+failures:
+    oauth2::tests::wr02_oauth2_error_body_not_logged
+    oauth2::tests::wr02_oauth2_token_url_error_lacks_secret
+    reverse::wr02_tests::wr02_audit_reason_lacks_phantom
+    reverse::wr02_tests::wr02_log_capture_query_param
+    reverse::wr02_tests::wr02_log_capture_url_path
+    reverse::wr02_tests::wr02_parse_error_lacks_url
+    reverse::wr02_tests::wr02_pattern_mismatch_error_lacks_phantom
+    reverse::wr02_tests::wr02_redacted_target_edge_cases
+    reverse::wr02_tests::wr02_redacted_target_masks_secrets
+    reverse::wr02_tests::wr02_unknown_service_error_lacks_query
+    server::tests::wr02_forward_http_error_lacks_url_secret
+    server::tests::wr02_route_upstream_userinfo_not_logged
+
+test result: FAILED. 0 passed; 12 failed; 0 ignored; 0 measured; 337 filtered out; finished in 0.55s
+
+error: test failed, to rerun pass `-p nono-sandbox-proxy --lib`
