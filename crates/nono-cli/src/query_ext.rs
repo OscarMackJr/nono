@@ -402,6 +402,8 @@ fn normalize_path(path: &str) -> String {
 /// Display approximation of proxy enforcement — diverges from
 /// `CompiledEndpointRules::is_allowed` in edge cases (ad-hoc `Glob` vs
 /// `GlobMatcher` compilation); diagnostic only, not access control.
+/// Uses `literal_separator(true)` so a single `*` stops at `/` exactly like the
+/// proxy matchers (nolabs-ai/nono#1828).
 ///
 /// Returns `true` when the rules list is empty (no scoping → all paths allowed).
 fn path_matches_endpoint_rules(
@@ -413,7 +415,10 @@ fn path_matches_endpoint_rules(
     }
     let normalized = normalize_path(path);
     rules.iter().any(|r| {
-        let Ok(glob) = globset::Glob::new(&r.path) else {
+        let Ok(glob) = globset::GlobBuilder::new(&r.path)
+            .literal_separator(true)
+            .build()
+        else {
             return false;
         };
         let matcher = glob.compile_matcher();
