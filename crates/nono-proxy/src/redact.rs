@@ -136,11 +136,11 @@ pub(crate) fn redact_proxy_address(addr: &str) -> String {
         Some((s, r)) if is_valid_scheme(s) => (format!("{s}://"), r),
         _ => (String::new(), addr),
     };
-    // Userinfo can only precede the first `/`; an `@` in the query, fragment
-    // or path is not userinfo. If an `@` appears after the first `/` we cannot
-    // tell a password containing `/` from a path containing `@`, so refuse.
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
-    let (authority, tail) = match rest.find(['/', '\\']) {
+    // A proxy address is `[userinfo@]host[:port]`. Userinfo can only precede
+    // the first `/`, `?`, `#` or `\`. An `@` after that delimiter is either a
+    // password containing the delimiter or a path/query containing `@`; the
+    // two cannot be told apart, so refuse rather than print either side.
+    let (authority, tail) = match rest.find(['/', '?', '#', '\\']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
@@ -253,8 +253,11 @@ mod wr0ab_tests {
             ("@", "[invalid upstream]"),
             ("", ""),
             // `@` after the first `/` or in the query is not userinfo.
-            ("corp:3128/p?x=a@SECRET", "corp:3128"),
-            ("corp:3128/p#a@SECRET", "corp:3128"),
+            ("corp:3128/p?x=a@SECRET", "[invalid upstream]"),
+            ("corp:3128/p#a@SECRET", "[invalid upstream]"),
+            ("u:pa?SECRET@corp:3128", "[invalid upstream]"),
+            ("u:pa#SECRET@corp:3128", "[invalid upstream]"),
+            ("u:SECRET@corp:3128?x=1", "corp:3128"),
             ("corp:3128/a@SECRET", "[invalid upstream]"),
             ("http://u:SECRET@corp:3128/", "http://corp:3128"),
         ];
