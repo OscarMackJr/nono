@@ -216,17 +216,14 @@ async fn exchange_token(
     config: &OAuth2ExchangeConfig,
     tls_connector: &TlsConnector,
 ) -> Result<(Zeroizing<String>, Duration)> {
-    let parsed = url::Url::parse(&config.token_url).map_err(|e| {
-        ProxyError::OAuth2Exchange(format!("invalid token_url '{}': {}", config.token_url, e))
-    })?;
+    let parsed = url::Url::parse(&config.token_url)
+        .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
 
     let is_https = validate_token_url_scheme(&parsed, &config.token_url)?;
 
     let host = parsed
         .host_str()
-        .ok_or_else(|| {
-            ProxyError::OAuth2Exchange(format!("missing host in token_url '{}'", config.token_url))
-        })?
+        .ok_or_else(|| ProxyError::OAuth2Exchange("missing host in token_url".to_string()))?
         .to_string();
 
     let default_port: u16 = if is_https { 443 } else { 80 };
@@ -284,10 +281,11 @@ async fn exchange_token(
     let status_line = response_str.lines().next().unwrap_or("");
     let status_code = parse_status_code(status_line);
     if !(200..300).contains(&status_code) {
-        let body_preview: String = response_str[body_start..].chars().take(200).collect();
+        // The body is deliberately not echoed: error bodies from a token
+        // endpoint can carry tokens, assertions or client identifiers.
         return Err(ProxyError::OAuth2Exchange(format!(
-            "token endpoint returned HTTP {}: {}",
-            status_code, body_preview
+            "token endpoint returned HTTP {}",
+            status_code
         )));
     }
 
@@ -303,7 +301,7 @@ async fn exchange_token(
 /// credential on the network. Any other scheme is rejected.
 ///
 /// Returns `Ok(true)` for `https`, `Ok(false)` for loopback `http`.
-fn validate_token_url_scheme(parsed: &url::Url, token_url: &str) -> Result<bool> {
+fn validate_token_url_scheme(parsed: &url::Url, _token_url: &str) -> Result<bool> {
     match parsed.scheme() {
         "https" => Ok(true),
         "http" => {
@@ -315,10 +313,10 @@ fn validate_token_url_scheme(parsed: &url::Url, token_url: &str) -> Result<bool>
             if is_loopback {
                 Ok(false)
             } else {
-                Err(ProxyError::OAuth2Exchange(format!(
-                    "token_url '{}' must use https:// (http:// is only permitted for loopback addresses)",
-                    token_url
-                )))
+                Err(ProxyError::OAuth2Exchange(
+                    "token_url must use https:// (http:// is only permitted for loopback addresses)"
+                        .to_string(),
+                ))
             }
         }
         other => Err(ProxyError::OAuth2Exchange(format!(
@@ -628,18 +626,15 @@ async fn exchange_jwt_assertion(
         ));
     }
 
-    let parsed = url::Url::parse(token_url).map_err(|e| {
-        ProxyError::OAuth2Exchange(format!("invalid token_url '{}': {}", token_url, e))
-    })?;
+    let parsed = url::Url::parse(token_url)
+        .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
 
     // Reuses the same HTTPS-or-loopback validation as exchange_token (T-113-09).
     let is_https = validate_token_url_scheme(&parsed, token_url)?;
 
     let host = parsed
         .host_str()
-        .ok_or_else(|| {
-            ProxyError::OAuth2Exchange(format!("missing host in token_url '{}'", token_url))
-        })?
+        .ok_or_else(|| ProxyError::OAuth2Exchange("missing host in token_url".to_string()))?
         .to_string();
 
     let default_port: u16 = if is_https { 443 } else { 80 };
@@ -690,10 +685,11 @@ async fn exchange_jwt_assertion(
     let status_line = response_str.lines().next().unwrap_or("");
     let status_code = parse_status_code(status_line);
     if !(200..300).contains(&status_code) {
-        let body_preview: String = response_str[body_start..].chars().take(200).collect();
+        // The body is deliberately not echoed: error bodies from a token
+        // endpoint can carry tokens, assertions or client identifiers.
         return Err(ProxyError::OAuth2Exchange(format!(
-            "token endpoint returned HTTP {}: {}",
-            status_code, body_preview
+            "token endpoint returned HTTP {}",
+            status_code
         )));
     }
 

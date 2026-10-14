@@ -128,7 +128,11 @@ impl ProxyHandle {
             } else {
                 "cred: none"
             };
-            let summary = format!("→ {} | {}", route.upstream, cred_status);
+            let summary = format!(
+                "→ {} | {}",
+                reverse::strip_userinfo(&route.upstream),
+                cred_status
+            );
             rows.push((prefix, summary));
         }
         rows
@@ -830,12 +834,14 @@ fn parse_non_connect_target(line: &str) -> Result<(String, u16)> {
     let _method = parts.next();
     let url = parts
         .next()
-        .ok_or_else(|| ProxyError::HttpParse(format!("malformed request line: {}", line)))?;
+        .ok_or_else(|| ProxyError::HttpParse("malformed request line".to_string()))?;
+    // Client URLs routinely carry userinfo or API keys in the query, so the
+    // URL itself is never echoed into the error.
     let parsed = Url::parse(url)
-        .map_err(|e| ProxyError::HttpParse(format!("invalid URL in request: {}: {}", url, e)))?;
+        .map_err(|e| ProxyError::HttpParse(format!("invalid URL in request: {}", e)))?;
     let host = parsed
         .host_str()
-        .ok_or_else(|| ProxyError::HttpParse(format!("no host in URL: {}", url)))?
+        .ok_or_else(|| ProxyError::HttpParse("no host in URL".to_string()))?
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     Ok((host, port))
@@ -900,15 +906,15 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
     let mut parts = line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| ProxyError::HttpParse(format!("malformed request line: {}", line)))?;
+        .ok_or_else(|| ProxyError::HttpParse("malformed request line".to_string()))?;
     let target = parts
         .next()
-        .ok_or_else(|| ProxyError::HttpParse(format!("malformed request line: {}", line)))?;
+        .ok_or_else(|| ProxyError::HttpParse("malformed request line".to_string()))?;
     // Preserve the version if present; default to HTTP/1.1 otherwise.
     let version = parts.next().unwrap_or("HTTP/1.1");
 
     let parsed = Url::parse(target)
-        .map_err(|e| ProxyError::HttpParse(format!("invalid URL in request: {}: {}", target, e)))?;
+        .map_err(|e| ProxyError::HttpParse(format!("invalid URL in request: {}", e)))?;
 
     let mut origin = parsed.path().to_string();
     if origin.is_empty() {
@@ -1272,7 +1278,12 @@ async fn handle_forward_http(
             host: &host,
             port,
             method: &method,
-            path: &inbound_path,
+            path: &reverse::RedactedTarget {
+                upstream: "",
+                path: &inbound_path,
+                phantom: state.session_token.as_str(),
+            }
+            .to_string(),
             status: status_code,
         },
     );

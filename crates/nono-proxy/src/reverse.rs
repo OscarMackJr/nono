@@ -100,7 +100,8 @@ pub async fn handle_reverse_proxy(
 ) -> Result<()> {
     // Parse method, path, and HTTP version
     let (method, path, version) = parse_request_line(first_line)?;
-    debug!("Reverse proxy: {} {}", method, path);
+    let phantom = ctx.session_token.as_str();
+    debug!("Reverse proxy: {} {}", method, path_target(&path, phantom));
 
     // Extract service prefix from path (e.g., "/openai/v1/chat" -> ("openai", "/v1/chat"))
     let (service, upstream_path) = parse_service_prefix(&path)?;
@@ -110,7 +111,7 @@ pub async fn handle_reverse_proxy(
         .route_store
         .get(&service)
         .ok_or_else(|| ProxyError::UnknownService {
-            prefix: service.clone(),
+            prefix: path_target(&service, phantom).to_string(),
         })?;
 
     // L7 endpoint filtering: check method+path against rules before any
@@ -119,7 +120,9 @@ pub async fn handle_reverse_proxy(
     if !route.endpoint_rules.is_allowed(&method, &upstream_path) {
         let reason = format!(
             "endpoint denied: {} {} on service '{}'",
-            method, upstream_path, service
+            method,
+            path_target(&upstream_path, phantom),
+            service
         );
         warn!("{}", reason);
         audit::log_denied(
@@ -159,7 +162,10 @@ pub async fn handle_reverse_proxy(
         EndpointPolicyOutcome::Deny { reason, rule_label } => {
             let deny_reason = format!(
                 "endpoint_policy denied: {} {} on service '{}' (rule: {})",
-                method, upstream_path, service, rule_label,
+                method,
+                path_target(&upstream_path, phantom),
+                service,
+                rule_label,
             );
             if let Some(r) = reason {
                 warn!("{} — reason: {}", deny_reason, r);
@@ -187,7 +193,10 @@ pub async fn handle_reverse_proxy(
             let deny_reason = format!(
                 "endpoint_policy requires approval but no approval backend is configured \
                  — failing closed: {} {} on service '{}' (rule: {})",
-                method, upstream_path, service, rule_label,
+                method,
+                path_target(&upstream_path, phantom),
+                service,
+                rule_label,
             );
             warn!("{}", deny_reason);
             audit::log_denied(
@@ -348,7 +357,14 @@ pub async fn handle_reverse_proxy(
         route.upstream.trim_end_matches('/'),
         transformed_path
     );
-    debug!("Forwarding to upstream: {} {}", method, upstream_url);
+    // Never log `upstream_url`: in url_path/query_param modes it embeds the
+    // real credential.
+    debug!(
+        "Forwarding to upstream: {} service '{}' via {}",
+        method,
+        service,
+        strip_userinfo(&route.upstream)
+    );
 
     // WR-01: the path put on the wire must equal what the endpoint policy
     // evaluated. Runs before the host check and any credential use.
@@ -534,7 +550,7 @@ pub async fn handle_reverse_proxy(
         ctx.audit_log,
         &service,
         &method,
-        &upstream_path,
+        &path_target(&upstream_path, phantom).to_string(),
         status_code,
     );
     Ok(())
@@ -634,8 +650,10 @@ async fn handle_spiffe_route(
     // header-injected.
     let upstream_url = format!("{}{}", route.upstream.trim_end_matches('/'), upstream_path);
     debug!(
-        "Forwarding to upstream (SPIFFE): {} {}",
-        method, upstream_url
+        "Forwarding to upstream (SPIFFE): {} service '{}' via {}",
+        method,
+        service,
+        strip_userinfo(&route.upstream)
     );
 
     // WR-01 gate (see handle_reverse_proxy): before check_host and any mint.
@@ -882,7 +900,12 @@ async fn handle_spiffe_route(
             host: &upstream_host,
             port: upstream_port,
             method: &method,
-            path: upstream_path,
+            path: &RedactedTarget {
+                upstream: "",
+                path: upstream_path,
+                phantom: ctx.session_token.as_str(),
+            }
+            .to_string(),
             status: status_code,
         },
     );
@@ -960,8 +983,10 @@ async fn handle_spiffe_assertion_credential(
         upstream_path
     );
     debug!(
-        "Forwarding to upstream (SPIFFE OAuth2 assertion): {} {}",
-        method, upstream_url
+        "Forwarding to upstream (SPIFFE OAuth2 assertion): {} service '{}' via {}",
+        method,
+        service,
+        strip_userinfo(&spiffe_assertion.upstream)
     );
 
     // WR-01 gate (see handle_reverse_proxy): before check_host and any token
@@ -1210,7 +1235,12 @@ async fn handle_spiffe_assertion_credential(
             host: &upstream_host,
             port: upstream_port,
             method: &method,
-            path: upstream_path,
+            path: &RedactedTarget {
+                upstream: "",
+                path: upstream_path,
+                phantom: ctx.session_token.as_str(),
+            }
+            .to_string(),
             status: status_code,
         },
     );
@@ -1218,24 +1248,89 @@ async fn handle_spiffe_assertion_credential(
     Ok(())
 }
 
-/// Strip URL userinfo (and any query/fragment) from a configured URL so it can
-/// be logged. STUB (red phase): returns the input unchanged.
+/// Strip URL userinfo and any query or fragment from a configured URL so the
+/// result is safe to log.
+///
+/// The authority ends at the first `/`, `?`, `#` or `\` (the URL standard's
+/// rule), so `https://user:pw@host/x?k=v` becomes `https://host/x?[redacted]`.
 pub(crate) fn strip_userinfo(url: &str) -> String {
-    url.to_string()
+    let (scheme_part, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (path_part, marker) = split_query(tail);
+    format!("{scheme_part}{host}{path_part}{marker}")
+}
+
+/// Split `target` at the first `?` or `#`. The second element is the redaction
+/// marker to print in place of the query or fragment (empty when absent).
+fn split_query(target: &str) -> (&str, &'static str) {
+    match target.find(['?', '#']) {
+        Some(i) if target[i..].starts_with('?') => (&target[..i], "?[redacted]"),
+        Some(i) => (&target[..i], "#[redacted]"),
+        None => (target, ""),
+    }
 }
 
 /// Display adapter that renders a request target without secret material.
-/// STUB (red phase): renders the target verbatim.
+///
+/// Rule: the (optional) `upstream` is shown with userinfo, query and fragment
+/// removed; in `path`, any segment whose raw or percent-decoded form contains
+/// the session token (`phantom`, case-insensitive) becomes `[phantom]`, and any
+/// query becomes `?[redacted]`. An empty `phantom` disables phantom matching
+/// only. Percent-decoding is lossy and never fails.
+///
+/// Transformed paths and final upstream URLs (which carry the real credential)
+/// must never be passed here or to any other log or error sink.
 pub(crate) struct RedactedTarget<'a> {
     pub(crate) upstream: &'a str,
     pub(crate) path: &'a str,
     pub(crate) phantom: &'a str,
 }
 
+/// Path-only [`RedactedTarget`] (no upstream).
+fn path_target<'a>(path: &'a str, phantom: &'a str) -> RedactedTarget<'a> {
+    RedactedTarget {
+        upstream: "",
+        path,
+        phantom,
+    }
+}
+
+impl RedactedTarget<'_> {
+    fn segment_has_phantom(&self, segment: &str) -> bool {
+        if self.phantom.is_empty() {
+            return false;
+        }
+        let needle = self.phantom.to_lowercase();
+        if segment.to_lowercase().contains(&needle) {
+            return true;
+        }
+        let decoded = urlencoding::decode_binary(segment.as_bytes());
+        String::from_utf8_lossy(&decoded)
+            .to_lowercase()
+            .contains(&needle)
+    }
+}
+
 impl std::fmt::Display for RedactedTarget<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = self.phantom;
-        write!(f, "{}{}", self.upstream, self.path)
+        f.write_str(&strip_userinfo(self.upstream))?;
+        let (path_part, marker) = split_query(self.path);
+        for (i, segment) in path_part.split('/').enumerate() {
+            if i > 0 {
+                f.write_str("/")?;
+            }
+            if self.segment_has_phantom(segment) {
+                f.write_str("[phantom]")?;
+            } else {
+                f.write_str(segment)?;
+            }
+        }
+        f.write_str(marker)
     }
 }
 
@@ -1243,10 +1338,8 @@ impl std::fmt::Display for RedactedTarget<'_> {
 fn parse_request_line(line: &str) -> Result<(String, String, String)> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 {
-        return Err(ProxyError::HttpParse(format!(
-            "malformed request line: {}",
-            line
-        )));
+        // The line carries the request target, which can embed secrets.
+        return Err(ProxyError::HttpParse("malformed request line".to_string()));
     }
     Ok((
         parts[0].to_string(),
@@ -1421,7 +1514,13 @@ async fn deny_forward_path_mismatch(
 ) -> Result<()> {
     let reason = format!(
         "endpoint_policy.forward_path_mismatch: {} {} on service '{}'",
-        method, matched_path, service
+        method,
+        RedactedTarget {
+            upstream: "",
+            path: matched_path,
+            phantom: ctx.session_token.as_str(),
+        },
+        service
     );
     warn!("{}", reason);
     audit::log_denied(
@@ -1442,19 +1541,19 @@ async fn deny_forward_path_mismatch(
 /// Parse an upstream URL into (host, port, path).
 fn parse_upstream_url(url_str: &str) -> Result<(String, u16, String)> {
     let parsed = url::Url::parse(url_str)
-        .map_err(|e| ProxyError::HttpParse(format!("invalid upstream URL '{}': {}", url_str, e)))?;
+        .map_err(|e| ProxyError::HttpParse(format!("invalid upstream URL: {}", e)))?;
 
     let scheme = parsed.scheme();
     if scheme != "https" && scheme != "http" {
         return Err(ProxyError::HttpParse(format!(
-            "unsupported URL scheme: {}",
-            url_str
+            "unsupported URL scheme '{}'",
+            scheme
         )));
     }
 
     let host = parsed
         .host_str()
-        .ok_or_else(|| ProxyError::HttpParse(format!("missing host in URL: {}", url_str)))?
+        .ok_or_else(|| ProxyError::HttpParse("missing host in URL".to_string()))?
         .to_string();
 
     let default_port = if scheme == "https" { 443 } else { 80 };
@@ -3761,8 +3860,8 @@ fn transform_url_path(
                 Some(offset) => offset,
                 None => {
                     return Err(ProxyError::HttpParse(format!(
-                        "path '{}' does not match pattern '{}'",
-                        path, pattern
+                        "request path does not match pattern '{}'",
+                        pattern
                     )));
                 }
             }
@@ -3781,8 +3880,8 @@ fn transform_url_path(
     }
 
     Err(ProxyError::HttpParse(format!(
-        "path '{}' does not match pattern '{}'",
-        path, pattern
+        "request path does not match pattern '{}'",
+        pattern
     )))
 }
 
