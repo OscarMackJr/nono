@@ -1180,10 +1180,14 @@ impl CompiledEndpointRules {
 
     /// Check if the given method+path is allowed.
     /// Returns `true` if no rules were compiled (allow-all, backward compatible).
+    /// Ambiguous paths (see [`path_is_ambiguous`]) never match when rules exist.
     #[must_use]
     pub fn is_allowed(&self, method: &str, path: &str) -> bool {
         if self.rules.is_empty() {
             return true;
+        }
+        if path_is_ambiguous(path) {
+            return false;
         }
         let normalized = normalize_path(path);
         self.rules.iter().any(|r| {
@@ -1269,8 +1273,21 @@ impl CompiledEndpointPolicy {
     }
 
     /// Evaluate method+path using deny, approve, allow, default precedence.
+    ///
+    /// Ambiguous paths (see [`path_is_ambiguous`]) are denied whenever the
+    /// policy requires L7 visibility.
     #[must_use]
     pub fn evaluate<'a>(&'a self, method: &str, path: &str) -> EndpointPolicyOutcome<'a> {
+        if !self.allows_all_without_l7() && path_is_ambiguous(path) {
+            return EndpointPolicyOutcome::Deny {
+                reason: Some(
+                    "request path contains segments an upstream may resolve differently than \
+                     the endpoint policy matcher (path parameters, encoded separators, or \
+                     double-encoding); refusing to forward",
+                ),
+                rule_label: "endpoint_policy.ambiguous_path".to_string(),
+            };
+        }
         let normalized = normalize_path(path);
         if let Some(rule) = first_policy_match(&self.deny, method, &normalized) {
             return EndpointPolicyOutcome::Deny {
@@ -1359,6 +1376,9 @@ fn endpoint_allowed(rules: &[EndpointRule], method: &str, path: &str) -> bool {
     if rules.is_empty() {
         return true;
     }
+    if path_is_ambiguous(path) {
+        return false;
+    }
     let normalized = normalize_path(path);
     rules.iter().any(|r| {
         (r.method == "*" || r.method.eq_ignore_ascii_case(method))
@@ -1369,11 +1389,41 @@ fn endpoint_allowed(rules: &[EndpointRule], method: &str, path: &str) -> bool {
     })
 }
 
+/// Resolve `.` / `..` segments of an already percent-decoded, query-stripped
+/// path.
+///
+/// Returns the resolved segments and whether any `..` tried to pop above the
+/// root (`escaped_root`). Single source of truth for dot-segment handling:
+/// `normalize_path` uses the segments, `path_is_ambiguous` uses the flag.
+fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
+    let mut stack: Vec<String> = Vec::new();
+    let mut escaped_root = false;
+    for seg in decoded_no_query.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    escaped_root = true;
+                }
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+    (stack, escaped_root)
+}
+
 /// Normalize a URL path for matching: percent-decode, strip query string,
-/// collapse double slashes, strip trailing slash (but preserve root "/").
+/// collapse double slashes and `.` / `..` dot-segments, strip trailing slash
+/// (but preserve root "/").
 ///
 /// Percent-decoding prevents bypass via encoded characters (e.g.,
-/// `/api/%70rojects` evading a rule for `/api/projects/*`).
+/// `/api/%70rojects` evading a rule for `/api/projects/*`). Dot-segment
+/// collapsing prevents `/v1/public/../secrets` from matching a `/v1/public/**`
+/// allow rule (GHSA-8r33-hr9m-69wh, stage 1).
+///
+/// NOT safe on unvetted paths: a `..` that would pop above the root is clamped
+/// here. Every match site MUST call [`path_is_ambiguous`] first, which denies
+/// such paths instead of clamping them.
 fn normalize_path(path: &str) -> String {
     // Strip query string
     let path = path.split('?').next().unwrap_or(path);
@@ -1384,9 +1434,7 @@ fn normalize_path(path: &str) -> String {
     let binary = urlencoding::decode_binary(path.as_bytes());
     let decoded = String::from_utf8_lossy(&binary);
 
-    // Collapse double slashes by splitting on '/' and filtering empties,
-    // then rejoin. This also strips trailing slash.
-    let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
+    let (segments, _escaped_root) = resolve_dot_segments(&decoded);
     if segments.is_empty() {
         "/".to_string()
     } else {
@@ -1394,9 +1442,40 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-// TASK-1 STUB: replaced by the real implementation in Task 2.
-fn path_is_ambiguous(_path: &str) -> bool {
-    false
+/// Return `true` when the request path may be interpreted differently by the
+/// upstream origin than by the endpoint matcher, so it must be denied rather
+/// than matched (GHSA-8r33-hr9m-69wh, stage 2).
+///
+/// The proxy matches on a normalized path but the origin receives the request
+/// path as sent by the client. Anything an origin may resolve differently than
+/// [`normalize_path`] lets a restricted agent reach a denied resource with the
+/// injected credential, so rejection (not normalization) is the control:
+///
+/// - raw `%2e` / `%2f` (encoded dot / separator, case-insensitive)
+/// - after one decode: `;` (servlet path parameters such as `..;x`), `\`,
+///   a residual `%` (double encoding) or control characters
+/// - a `..` that pops above the root. DELIBERATE DIVERGENCE from upstream
+///   (which clamps): route upstreams can carry a base path, so an origin would
+///   resolve `/api/x/../../v1/y` to `/v1/y` outside the route base.
+///
+/// Plain literal `.` / `..` that stay inside the root are not ambiguous: the
+/// matcher and the origin resolve them identically. The query string is
+/// exempt.
+fn path_is_ambiguous(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") {
+        return true;
+    }
+    let binary = urlencoding::decode_binary(path.as_bytes());
+    let decoded = String::from_utf8_lossy(&binary);
+    if decoded
+        .chars()
+        .any(|c| c == ';' || c == '\\' || c == '%' || c.is_control())
+    {
+        return true;
+    }
+    resolve_dot_segments(&decoded).1
 }
 
 fn default_inject_header() -> String {
