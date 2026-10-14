@@ -4675,6 +4675,26 @@ mod tests {
         }
     }
 
+    /// A route with no endpoint constraint never runs the ambiguity check, so
+    /// here the forwarded-path gate is the only control: a `#` (which the URL
+    /// parser would truncate at) must be refused, not forwarded truncated.
+    #[tokio::test]
+    async fn wr01_e2e_gate_alone_blocks_on_unconstrained_route() {
+        for p in [
+            "/svc/v1/secrets#/../public/x",
+            "/svc/v1/secrets//../public/x",
+        ] {
+            let (response, accepted) = ghsa_8r33_drive(GhsaGate::None, "", "", p, false).await;
+            // For `//..` the matcher resolves to `/v1/public/x` while the wire
+            // path is `/v1/secrets/public/x`, so the gate refuses it too.
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{p}: expected 403, got {response:?}"
+            );
+            assert!(!accepted, "{p}: reached the origin");
+        }
+    }
+
     /// Independent oracle: percent-decode each segment, drop empty segments,
     /// resolve in-root `.`/`..` with a plain stack. `None` if `..` escapes.
     fn wr01_segments(path: &str) -> Option<Vec<String>> {
