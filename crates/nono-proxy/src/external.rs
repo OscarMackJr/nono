@@ -149,7 +149,8 @@ pub async fn handle_external_proxy(
         .map_err(|e| {
             ProxyError::ExternalProxy(format!(
                 "cannot connect to external proxy {}: {}",
-                external_config.address, e
+                crate::redact::redact_proxy_address(&external_config.address),
+                e
             ))
         })?;
 

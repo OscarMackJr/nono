@@ -524,7 +524,7 @@ fn normalise_no_proxy_host(host: &str) -> String {
 }
 
 /// Configuration for a reverse proxy credential route.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     /// Path prefix for routing (e.g., "openai").
     /// Must NOT include leading or trailing slashes — it is a bare service name, not a URL path.
@@ -643,6 +643,51 @@ pub struct RouteConfig {
     /// rules allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_policy: Option<EndpointPolicyConfig>,
+}
+
+/// Manual `Debug`: `upstream` may embed userinfo or query secrets, so it is
+/// redacted. Exhaustive destructuring makes a new field a compile error here.
+impl std::fmt::Debug for RouteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let RouteConfig {
+            prefix,
+            upstream,
+            credential_key,
+            inject_mode,
+            inject_header,
+            credential_format,
+            path_pattern,
+            path_replacement,
+            query_param_name,
+            env_var,
+            endpoint_rules,
+            tls_ca,
+            oauth2,
+            aws_auth,
+            spiffe,
+            capture,
+            endpoint_policy,
+        } = self;
+        f.debug_struct("RouteConfig")
+            .field("prefix", prefix)
+            .field("upstream", &crate::redact::RedactedUrl(upstream))
+            .field("credential_key", credential_key)
+            .field("inject_mode", inject_mode)
+            .field("inject_header", inject_header)
+            .field("credential_format", credential_format)
+            .field("path_pattern", path_pattern)
+            .field("path_replacement", path_replacement)
+            .field("query_param_name", query_param_name)
+            .field("env_var", env_var)
+            .field("endpoint_rules", endpoint_rules)
+            .field("tls_ca", tls_ca)
+            .field("oauth2", oauth2)
+            .field("aws_auth", aws_auth)
+            .field("spiffe", spiffe)
+            .field("capture", capture)
+            .field("endpoint_policy", endpoint_policy)
+            .finish()
+    }
 }
 
 /// SPIFFE/SPIRE Workload API auth for a credential route.
@@ -1567,7 +1612,7 @@ pub fn resolved_credential_format(inject_header: &str, credential_format: Option
 }
 
 /// Configuration for an external (enterprise) proxy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ExternalProxyConfig {
     /// Proxy address (e.g., "squid.corp.internal:3128")
     pub address: String,
@@ -1580,6 +1625,23 @@ pub struct ExternalProxyConfig {
     /// Empty = all traffic goes through the external proxy.
     #[serde(default)]
     pub bypass_hosts: Vec<String>,
+}
+
+/// Manual `Debug`: the proxy address may embed userinfo, so it is redacted.
+/// Exhaustive destructuring makes a new field a compile error here.
+impl std::fmt::Debug for ExternalProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ExternalProxyConfig {
+            address,
+            auth,
+            bypass_hosts,
+        } = self;
+        f.debug_struct("ExternalProxyConfig")
+            .field("address", &crate::redact::redact_proxy_address(address))
+            .field("auth", auth)
+            .field("bypass_hosts", bypass_hosts)
+            .finish()
+    }
 }
 
 /// Authentication for an external proxy.
@@ -1669,7 +1731,7 @@ pub enum ClientAssertionConfig {
 impl std::fmt::Debug for OAuth2Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuth2Config")
-            .field("token_url", &self.token_url)
+            .field("token_url", &crate::redact::RedactedUrl(&self.token_url))
             .field("client_id", &"[REDACTED]")
             .field("client_secret", &"[REDACTED]")
             .field("scope", &self.scope)

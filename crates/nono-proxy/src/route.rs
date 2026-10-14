@@ -129,7 +129,7 @@ impl LoadedRoute {
 impl std::fmt::Debug for LoadedRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoadedRoute")
-            .field("upstream", &self.upstream)
+            .field("upstream", &crate::redact::RedactedUrl(&self.upstream))
             .field("upstream_host_port", &self.upstream_host_port)
             .field("endpoint_rules", &self.endpoint_rules)
             .field("endpoint_policy", &self.endpoint_policy)

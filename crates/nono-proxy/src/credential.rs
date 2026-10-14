@@ -123,7 +123,7 @@ pub(crate) fn fmt_spiffe_route_debug(
 ) -> std::fmt::Result {
     f.debug_struct("SpiffeAssertionRoute")
         .field("cache", &cache)
-        .field("upstream", &upstream)
+        .field("upstream", &crate::redact::RedactedUrl(upstream))
         .field("inject_header", &inject_header)
         .finish()
 }

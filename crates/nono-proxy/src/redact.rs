@@ -6,15 +6,36 @@
 /// The authority ends at the first `/`, `?`, `#` or `\` (the URL standard's
 /// rule), so `https://user:pw@host/x?k=v` becomes `https://host/x?[redacted]`.
 pub(crate) fn strip_userinfo(url: &str) -> String {
-    let (scheme_part, rest) = match url.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), url),
+    if url.is_empty() {
+        return String::new();
+    }
+    // Fail closed: only a well-formed `scheme://` prefix gives a trustworthy
+    // authority. Anything else (scheme-less, malformed scheme, empty
+    // authority) prints nothing from the input.
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return INVALID_UPSTREAM.to_string();
     };
+    if !is_valid_scheme(scheme) {
+        return INVALID_UPSTREAM.to_string();
+    }
     let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_end);
+    if authority.is_empty() {
+        return INVALID_UPSTREAM.to_string();
+    }
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let (path_part, marker) = split_query(tail);
-    format!("{scheme_part}{host}{path_part}{marker}")
+    format!("{scheme}://{host}{path_part}{marker}")
+}
+
+/// Placeholder printed instead of an upstream that cannot be safely redacted.
+const INVALID_UPSTREAM: &str = "[invalid upstream]";
+
+/// `^[A-Za-z][A-Za-z0-9+.-]*$`
+fn is_valid_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
 /// Split `target` at the first `?` or `#`. The second element is the redaction
@@ -103,8 +124,27 @@ impl std::fmt::Display for RedactedUrl<'_> {
 }
 
 /// Redact a proxy `host:port` address (scheme optional).
+///
+/// Output is an optional well-formed `scheme://` plus the `host[:port]` after
+/// the LAST `@`, cut at the first `/ ? # \`. Nothing after host:port is ever
+/// printed. An empty host yields `[invalid upstream]`; empty input stays empty.
 pub(crate) fn redact_proxy_address(addr: &str) -> String {
-    addr.to_string()
+    if addr.is_empty() {
+        return String::new();
+    }
+    let (scheme, rest) = match addr.split_once("://") {
+        Some((s, r)) if is_valid_scheme(s) => (format!("{s}://"), r),
+        _ => (String::new(), addr),
+    };
+    let after_at = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let end = after_at
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_at.len());
+    let host = &after_at[..end];
+    if host.is_empty() {
+        return INVALID_UPSTREAM.to_string();
+    }
+    format!("{scheme}{host}")
 }
 
 #[cfg(test)]

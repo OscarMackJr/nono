@@ -57,7 +57,7 @@ pub struct OAuth2ExchangeConfig {
 impl std::fmt::Debug for OAuth2ExchangeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuth2ExchangeConfig")
-            .field("token_url", &self.token_url)
+            .field("token_url", &crate::redact::RedactedUrl(&self.token_url))
             .field("client_id", &"[REDACTED]")
             .field("client_secret", &"[REDACTED]")
             .field("scope", &self.scope)
@@ -499,7 +499,7 @@ pub(crate) fn fmt_spiffe_cache_debug(
     token_url: &str,
 ) -> std::fmt::Result {
     f.debug_struct("SpiffeAssertionTokenCache")
-        .field("token_url", &token_url)
+        .field("token_url", &crate::redact::RedactedUrl(token_url))
         .finish()
 }
 
