@@ -136,11 +136,18 @@ pub(crate) fn redact_proxy_address(addr: &str) -> String {
         Some((s, r)) if is_valid_scheme(s) => (format!("{s}://"), r),
         _ => (String::new(), addr),
     };
-    let after_at = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
-    let end = after_at
-        .find(['/', '?', '#', '\\'])
-        .unwrap_or(after_at.len());
-    let host = &after_at[..end];
+    // Userinfo can only precede the first `/`; an `@` in the query, fragment
+    // or path is not userinfo. If an `@` appears after the first `/` we cannot
+    // tell a password containing `/` from a path containing `@`, so refuse.
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, tail) = match rest.find(['/', '\\']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if tail.contains('@') {
+        return INVALID_UPSTREAM.to_string();
+    }
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if host.is_empty() {
         return INVALID_UPSTREAM.to_string();
     }
@@ -236,15 +243,20 @@ mod wr0ab_tests {
             ("http://u:SECRET@corp:3128", "http://corp:3128"),
             ("socks5h://u:SECRET@p:1080", "socks5h://p:1080"),
             ("u:p@SECRET@corp:3128", "corp:3128"),
-            ("u:pa/SECRET@corp:3128", "corp:3128"),
+            ("u:pa/SECRET@corp:3128", "[invalid upstream]"),
             ("[::1]:3128", "[::1]:3128"),
             ("u:SECRET@[::1]:3128", "[::1]:3128"),
             ("corp:3128/path?x=SECRET", "corp:3128"),
             ("@corp:3128", "corp:3128"),
-            ("http:///u:SECRET@h", "http://h"),
-            ("///u:SECRET@h", "h"),
+            ("http:///u:SECRET@h", "[invalid upstream]"),
+            ("///u:SECRET@h", "[invalid upstream]"),
             ("@", "[invalid upstream]"),
             ("", ""),
+            // `@` after the first `/` or in the query is not userinfo.
+            ("corp:3128/p?x=a@SECRET", "corp:3128"),
+            ("corp:3128/p#a@SECRET", "corp:3128"),
+            ("corp:3128/a@SECRET", "[invalid upstream]"),
+            ("http://u:SECRET@corp:3128/", "http://corp:3128"),
         ];
         for (input, want) in rows {
             let got = redact_proxy_address(input);
