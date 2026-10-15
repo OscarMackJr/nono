@@ -229,6 +229,10 @@ impl RouteStore {
                 ))
             })?;
 
+            reject_non_loopback_http_literal(&route.upstream).map_err(|err| {
+                ProxyError::Config(format!("route '{}': {}", normalized_prefix, err))
+            })?;
+
             // D-04/D-03: the ONLY place a live Workload API connect happens for the
             // plain-injection flow (the oauth2.client_assertion flow's connect lives
             // in credential.rs::CredentialStore::load, Plan 113-03 — deliberately a
@@ -434,6 +438,31 @@ pub(crate) fn extract_host_port(url: &str) -> std::result::Result<String, String
     };
     let port = parsed.port().unwrap_or(default_port);
     Ok(format!("{}:{}", host.to_lowercase(), port))
+}
+
+/// Load-time (advisory) check for plaintext upstreams: an `http://` upstream
+/// whose host is a literal non-loopback IP address (including unspecified
+/// `0.0.0.0` / `::`) can never be dialled, so refuse it at startup instead of
+/// at the first request. Hostnames (including `localhost`) are judged only at
+/// connect time against the resolved address set; that gate is authoritative.
+/// The error names the host only.
+fn reject_non_loopback_http_literal(url: &str) -> std::result::Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|err| format!("URL parse error: {err}"))?;
+    if parsed.scheme() != "http" {
+        return Ok(());
+    }
+    let (host, loopback) = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => (ip.to_string(), ip.is_loopback()),
+        Some(url::Host::Ipv6(ip)) => (format!("[{ip}]"), ip.is_loopback()),
+        _ => return Ok(()),
+    };
+    if loopback {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing insecure http upstream for non-local host '{host}'; \
+         http is only allowed for loopback addresses"
+    ))
 }
 
 /// Check whether `pattern` (a pre-normalised `host:port` string) matches
@@ -1740,5 +1769,64 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             .await
             .expect("a valid route must still load");
         assert!(store.get("svc").is_some());
+    }
+
+    /// s2p: a literal non-loopback IP on an `http://` upstream is a load error
+    /// (startup feedback). The connect-time gate stays authoritative.
+    #[tokio::test]
+    async fn s2p_route_load_rejects_http_non_loopback_literal_ip() {
+        for upstream in [
+            "http://192.0.2.1",
+            "http://192.0.2.1:8080/api",
+            "http://[2001:db8::1]",
+            "http://0.0.0.0:3000",
+            "http://[::]:3000",
+            // url normalises this to [::ffff:7f00:1]: not loopback, fail closed.
+            "http://[::ffff:127.0.0.1]:8080",
+            // zone ids: a url parse error today; pinned so a future url-crate
+            // change cannot silently accept them.
+            "http://[fe80::1%25eth0]:8080",
+        ] {
+            let routes = vec![RouteConfig {
+                upstream: upstream.to_string(),
+                ..boundary_test_route()
+            }];
+            let err = match RouteStore::load(&routes).await {
+                Ok(_) => panic!("{upstream} must be rejected at load"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("route 'svc'"), "{upstream}: {err}");
+        }
+        // The literal-IP refusal is the specific insecure-http one.
+        let routes = vec![RouteConfig {
+            upstream: "http://192.0.2.1/p?k=SECRET".to_string(),
+            ..boundary_test_route()
+        }];
+        let err = match RouteStore::load(&routes).await {
+            Ok(_) => panic!("must be rejected"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("refusing insecure http upstream"), "{err}");
+        assert!(!err.contains("SECRET"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn s2p_route_load_accepts_http_loopback_and_hostname() {
+        for upstream in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "http://api.example.com",
+            "https://192.0.2.1",
+        ] {
+            let routes = vec![RouteConfig {
+                upstream: upstream.to_string(),
+                ..boundary_test_route()
+            }];
+            let store = RouteStore::load(&routes)
+                .await
+                .unwrap_or_else(|e| panic!("{upstream} must load: {e}"));
+            assert!(store.get("svc").is_some());
+        }
     }
 }

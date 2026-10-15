@@ -369,7 +369,7 @@ pub async fn handle_reverse_proxy(
 
     // WR-01: the path put on the wire must equal what the endpoint policy
     // evaluated. Runs before the host check and any credential use.
-    let Some((upstream_host, upstream_port, upstream_path_full)) =
+    let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
         resolve_upstream_target(&route.upstream, &transformed_path, &upstream_url)?
     else {
         deny_forward_path_mismatch(stream, ctx, &service, &method, &upstream_path).await?;
@@ -451,7 +451,8 @@ pub async fn handle_reverse_proxy(
     // Use the per-route TLS connector (with custom CA) if configured,
     // otherwise fall back to the shared default connector.
     let connector = route.tls_connector.as_ref().unwrap_or(ctx.tls_connector);
-    let upstream_result = connect_upstream_tls(
+    let upstream_result = connect_upstream(
+        upstream_scheme,
         &upstream_host,
         upstream_port,
         &check.resolved_addrs,
@@ -484,7 +485,10 @@ pub async fn handle_reverse_proxy(
     // when the buffer is dropped.
     let mut request = Zeroizing::new(format!(
         "{} {} {}\r\nHost: {}\r\n",
-        method, upstream_path_full, version, upstream_host
+        method,
+        upstream_path_full,
+        version,
+        format_host_header(upstream_scheme, &upstream_host, upstream_port)
     ));
 
     // Inject credential based on mode (only if credential is configured)
@@ -658,7 +662,7 @@ async fn handle_spiffe_route(
     );
 
     // WR-01 gate (see handle_reverse_proxy): before check_host and any mint.
-    let Some((upstream_host, upstream_port, upstream_path_full)) =
+    let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
         resolve_upstream_target(&route.upstream, upstream_path, &upstream_url)?
     else {
         deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
@@ -769,7 +773,8 @@ async fn handle_spiffe_route(
     // Connect to upstream over TLS — reuses the per-route TLS connector
     // (custom CA) if configured, otherwise the shared default connector.
     let connector = route.tls_connector.as_ref().unwrap_or(ctx.tls_connector);
-    let upstream_result = connect_upstream_tls(
+    let upstream_result = connect_upstream(
+        upstream_scheme,
         &upstream_host,
         upstream_port,
         &check.resolved_addrs,
@@ -802,7 +807,10 @@ async fn handle_spiffe_route(
     // memory when the buffer is dropped.
     let mut request = Zeroizing::new(format!(
         "{} {} {}\r\nHost: {}\r\n",
-        method, upstream_path_full, version, upstream_host
+        method,
+        upstream_path_full,
+        version,
+        format_host_header(upstream_scheme, &upstream_host, upstream_port)
     ));
 
     // Inject the freshly-fetched bearer token using the resolved credential
@@ -992,7 +1000,7 @@ async fn handle_spiffe_assertion_credential(
 
     // WR-01 gate (see handle_reverse_proxy): before check_host and any token
     // exchange.
-    let Some((upstream_host, upstream_port, upstream_path_full)) =
+    let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
         resolve_upstream_target(&spiffe_assertion.upstream, upstream_path, &upstream_url)?
     else {
         deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
@@ -1087,7 +1095,8 @@ async fn handle_spiffe_assertion_credential(
 
     // SpiffeAssertionRoute carries no per-route TLS connector (no `tls_ca`
     // support for this flow yet) — always the shared default connector.
-    let upstream_result = connect_upstream_tls(
+    let upstream_result = connect_upstream(
+        upstream_scheme,
         &upstream_host,
         upstream_port,
         &check.resolved_addrs,
@@ -1135,7 +1144,10 @@ async fn handle_spiffe_assertion_credential(
 
     let mut request = Zeroizing::new(format!(
         "{} {} {}\r\nHost: {}\r\n",
-        method, upstream_path_full, version, upstream_host
+        method,
+        upstream_path_full,
+        version,
+        format_host_header(upstream_scheme, &upstream_host, upstream_port)
     ));
 
     request.push_str(&format!(
@@ -1396,6 +1408,182 @@ pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// Scheme of a route upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamScheme {
+    /// TLS-wrapped upstream (verified against the connector's roots).
+    Https,
+    /// Plaintext upstream; only ever dialled for loopback addresses.
+    Http,
+}
+
+impl UpstreamScheme {
+    fn default_port(self) -> u16 {
+        match self {
+            UpstreamScheme::Https => 443,
+            UpstreamScheme::Http => 80,
+        }
+    }
+}
+
+/// Whether every address in a non-empty dial set is loopback.
+///
+/// Strict `IpAddr::is_loopback` on every entry: unspecified (`0.0.0.0`,
+/// `::`), link-local, private, and mixed sets all fail. IPv4-mapped IPv6
+/// (`::ffff:127.0.0.1`) is deliberately NOT canonicalised and therefore
+/// fails: `Ipv6Addr::is_loopback` is false for it (fail closed).
+fn is_local_only_target(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+}
+
+/// Gate for plaintext upstreams. `https` is never gated here.
+///
+/// `addrs` MUST be the exact set that will be dialled, so validation and
+/// connection cannot diverge (no re-resolution, no DNS-rebind window). The
+/// refusal reason names the host only: no path, query, or credential.
+fn validate_http_upstream_target(
+    scheme: UpstreamScheme,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<()> {
+    if scheme == UpstreamScheme::Https || is_local_only_target(addrs) {
+        return Ok(());
+    }
+    Err(ProxyError::UpstreamConnect {
+        host: host.to_string(),
+        reason: format!(
+            "refusing insecure http upstream for non-local host '{}'; \
+             http is only allowed for loopback addresses",
+            host
+        ),
+    })
+}
+
+/// The address set a plaintext connect will dial.
+///
+/// The filter's single resolution when present; otherwise a literal-IP host
+/// (brackets stripped, since `Url::host_str` yields `[::1]`) with the route
+/// port. A hostname with no resolution yields `None` and is never
+/// re-resolved.
+fn http_dial_set(host: &str, port: u16, resolved: &[SocketAddr]) -> Option<Vec<SocketAddr>> {
+    if !resolved.is_empty() {
+        return Some(resolved.to_vec());
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| vec![SocketAddr::new(ip, port)])
+}
+
+/// `Host` header value for an upstream request (RFC 9110 section 7.2).
+///
+/// Omits the scheme-default port, keeps any other port, and brackets IPv6
+/// literals exactly once.
+fn format_host_header(scheme: UpstreamScheme, host: &str, port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == scheme.default_port() {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// An established upstream connection: TLS for `https`, raw TCP for
+/// loopback-only `http`.
+enum UpstreamStream {
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl tokio::io::AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+            UpstreamStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            UpstreamStream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+            UpstreamStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+            UpstreamStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+            UpstreamStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Connect to a route upstream according to its scheme.
+///
+/// `https`: TLS via [`connect_upstream_tls`] (unchanged). `http`: plaintext
+/// TCP, and ONLY when every address in the dialled set is loopback. The set
+/// that is validated is the same slice that is dialled, and validation runs
+/// before any socket is opened, so a refusal precedes every byte and every
+/// credential write. The TLS connector is never touched on the plaintext
+/// branch.
+async fn connect_upstream(
+    scheme: UpstreamScheme,
+    host: &str,
+    port: u16,
+    resolved_addrs: &[SocketAddr],
+    connector: &TlsConnector,
+) -> Result<UpstreamStream> {
+    match scheme {
+        UpstreamScheme::Https => {
+            let tls = connect_upstream_tls(host, port, resolved_addrs, connector).await?;
+            Ok(UpstreamStream::Tls(Box::new(tls)))
+        }
+        UpstreamScheme::Http => {
+            let Some(dial_set) = http_dial_set(host, port, resolved_addrs) else {
+                // Unresolved hostname: refused, never re-resolved.
+                validate_http_upstream_target(scheme, host, &[])?;
+                return Err(ProxyError::UpstreamConnect {
+                    host: host.to_string(),
+                    reason: "no addresses to connect to".to_string(),
+                });
+            };
+            validate_http_upstream_target(scheme, host, &dial_set)?;
+            let tcp = connect_to_resolved(&dial_set, host).await?;
+            Ok(UpstreamStream::Plain(tcp))
+        }
+    }
+}
+
 /// Parse the upstream URL and verify the forwarded path (WR-01).
 ///
 /// The ONLY production caller of [`parse_upstream_url`]. Returns `Ok(None)`
@@ -1407,12 +1595,12 @@ fn resolve_upstream_target(
     route_upstream: &str,
     request_path: &str,
     upstream_url: &str,
-) -> Result<Option<(String, u16, String)>> {
-    let (host, port, wire_path) = parse_upstream_url(upstream_url)?;
+) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
+    let (scheme, host, port, wire_path) = parse_upstream_url(upstream_url)?;
     if !crate::config::forward_path_matches_policy(route_upstream, request_path, &wire_path) {
         return Ok(None);
     }
-    Ok(Some((host, port, wire_path)))
+    Ok(Some((scheme, host, port, wire_path)))
 }
 
 /// Deny a request whose forwarded path differs from the evaluated path.
@@ -1453,26 +1641,28 @@ async fn deny_forward_path_mismatch(
     send_error(stream, 403, "Forbidden").await
 }
 
-/// Parse an upstream URL into (host, port, path).
-fn parse_upstream_url(url_str: &str) -> Result<(String, u16, String)> {
+/// Parse an upstream URL into (scheme, host, port, path).
+fn parse_upstream_url(url_str: &str) -> Result<(UpstreamScheme, String, u16, String)> {
     let parsed = url::Url::parse(url_str)
         .map_err(|e| ProxyError::HttpParse(format!("invalid upstream URL: {}", e)))?;
 
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(ProxyError::HttpParse(format!(
-            "unsupported URL scheme '{}'",
-            scheme
-        )));
-    }
+    let scheme = match parsed.scheme() {
+        "https" => UpstreamScheme::Https,
+        "http" => UpstreamScheme::Http,
+        other => {
+            return Err(ProxyError::HttpParse(format!(
+                "unsupported URL scheme '{}'",
+                other
+            )));
+        }
+    };
 
     let host = parsed
         .host_str()
         .ok_or_else(|| ProxyError::HttpParse("missing host in URL".to_string()))?
         .to_string();
 
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let port = parsed.port().unwrap_or(default_port);
+    let port = parsed.port().unwrap_or(scheme.default_port());
 
     let path = parsed.path().to_string();
     let path = if path.is_empty() {
@@ -1488,7 +1678,7 @@ fn parse_upstream_url(url_str: &str) -> Result<(String, u16, String)> {
         path
     };
 
-    Ok((host, port, path_with_query))
+    Ok((scheme, host, port, path_with_query))
 }
 
 /// Connect to an upstream host over TLS using pre-resolved addresses.
@@ -3976,7 +4166,7 @@ mod tests {
 
     #[test]
     fn test_parse_upstream_url_https() {
-        let (host, port, path) =
+        let (_scheme, host, port, path) =
             parse_upstream_url("https://api.openai.com/v1/chat/completions").unwrap();
         assert_eq!(host, "api.openai.com");
         assert_eq!(port, 443);
@@ -3985,7 +4175,7 @@ mod tests {
 
     #[test]
     fn test_parse_upstream_url_http_with_port() {
-        let (host, port, path) = parse_upstream_url("http://localhost:8080/api").unwrap();
+        let (_scheme, host, port, path) = parse_upstream_url("http://localhost:8080/api").unwrap();
         assert_eq!(host, "localhost");
         assert_eq!(port, 8080);
         assert_eq!(path, "/api");
@@ -3993,7 +4183,7 @@ mod tests {
 
     #[test]
     fn test_parse_upstream_url_no_path() {
-        let (host, port, path) = parse_upstream_url("https://api.anthropic.com").unwrap();
+        let (_scheme, host, port, path) = parse_upstream_url("https://api.anthropic.com").unwrap();
         assert_eq!(host, "api.anthropic.com");
         assert_eq!(port, 443);
         assert_eq!(path, "/");
@@ -4794,7 +4984,7 @@ mod tests {
             let route_upstream = format!("http://127.0.0.1:9{base}");
             for path in wr01_corpus() {
                 let url = format!("{}{}", route_upstream.trim_end_matches('/'), path);
-                let Ok((_, _, wire)) = parse_upstream_url(&url) else {
+                let Ok((_, _, _, wire)) = parse_upstream_url(&url) else {
                     continue;
                 };
                 let gate = forward_path_matches_policy(&route_upstream, &path, &wire);
@@ -4847,7 +5037,7 @@ mod tests {
             "/v1/public\\..\\secrets/x",
         ] {
             let url = format!("http://127.0.0.1:9{req}");
-            let (_, _, wire) = parse_upstream_url(&url).unwrap();
+            let (_, _, _, wire) = parse_upstream_url(&url).unwrap();
             assert!(
                 !forward_path_matches_policy("http://127.0.0.1:9", req, &wire),
                 "{req} (wire {wire}) must be rejected"
@@ -5372,5 +5562,423 @@ mod wr02_tests {
         let e = transform_url_path("/SECRET/x?k=SECRET", "/bot{}/", "/bot{}/", &cred)
             .expect_err("no match");
         assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+}
+
+// ============================================================================
+// s2p: scheme-aware upstream connect (loopback-only plaintext http)
+// ============================================================================
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod s2p_tests {
+    use super::*;
+    use nono::undo::NetworkAuditDenialCategory;
+    use tokio::net::TcpListener;
+
+    const REAL: &str = "S2pR3alSecretCredentialValue";
+    /// Hang guard: every e2e bounds its accept/read/handler waits so a broken
+    /// implementation FAILS instead of hanging `cargo test`.
+    const GUARD: Duration = Duration::from_secs(10);
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// A connector with an EMPTY root store: it can never complete a TLS
+    /// handshake, and the unit tests below never dial anything.
+    fn empty_connector() -> TlsConnector {
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        TlsConnector::from(Arc::new(cfg))
+    }
+
+    // ---- units --------------------------------------------------------------
+
+    #[test]
+    fn s2p_parse_upstream_url_returns_scheme() {
+        let (s, h, p, _) = parse_upstream_url("http://127.0.0.1:9000/x").unwrap();
+        assert_eq!(
+            (s, h.as_str(), p),
+            (UpstreamScheme::Http, "127.0.0.1", 9000)
+        );
+        let (s, _, p, _) = parse_upstream_url("http://127.0.0.1/x").unwrap();
+        assert_eq!((s, p), (UpstreamScheme::Http, 80));
+        let (s, _, p, _) = parse_upstream_url("https://example.com/x").unwrap();
+        assert_eq!((s, p), (UpstreamScheme::Https, 443));
+    }
+
+    #[test]
+    fn s2p_http_rejects_non_local_hostname() {
+        assert!(
+            validate_http_upstream_target(UpstreamScheme::Http, "api.example.com", &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn s2p_http_accepts_loopback() {
+        for (host, addr) in [
+            ("127.0.0.1", "127.0.0.1:80"),
+            ("127.0.0.2", "127.0.0.2:80"),
+            ("::1", "[::1]:80"),
+            ("[::1]", "[::1]:80"),
+        ] {
+            validate_http_upstream_target(UpstreamScheme::Http, host, &[sa(addr)])
+                .unwrap_or_else(|e| panic!("{host} must be accepted: {e}"));
+        }
+        validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "localhost",
+            &[sa("127.0.0.1:80"), sa("[::1]:80")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn s2p_http_rejects_unspecified() {
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "0.0.0.0",
+            &[sa("0.0.0.0:80")]
+        )
+        .is_err());
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "localhost",
+            &[sa("0.0.0.0:80")]
+        )
+        .is_err());
+        assert!(
+            validate_http_upstream_target(UpstreamScheme::Http, "localhost", &[sa("[::]:80")])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn s2p_http_rejects_poisoned_mixed_resolution() {
+        // TEST-NET-1 only: never a real public address.
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "localhost",
+            &[sa("127.0.0.1:80"), sa("192.0.2.1:80")]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn s2p_http_rejects_link_local() {
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "169.254.169.254",
+            &[sa("169.254.169.254:80")]
+        )
+        .is_err());
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "fe80::1",
+            &[sa("[fe80::1]:80")]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn s2p_http_rejects_v4_mapped_loopback() {
+        // Documented fail-closed: Ipv6Addr::is_loopback is false for
+        // ::ffff:127.0.0.1 and no canonicalisation is applied.
+        assert!(validate_http_upstream_target(
+            UpstreamScheme::Http,
+            "::ffff:127.0.0.1",
+            &[sa("[::ffff:127.0.0.1]:80")]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn s2p_https_never_gated() {
+        validate_http_upstream_target(UpstreamScheme::Https, "api.example.com", &[]).unwrap();
+        validate_http_upstream_target(UpstreamScheme::Https, "x", &[sa("192.0.2.1:443")]).unwrap();
+    }
+
+    #[test]
+    fn s2p_host_header() {
+        use UpstreamScheme::{Http, Https};
+        assert_eq!(format_host_header(Http, "example.com", 80), "example.com");
+        assert_eq!(
+            format_host_header(Http, "example.com", 8080),
+            "example.com:8080"
+        );
+        assert_eq!(format_host_header(Https, "example.com", 443), "example.com");
+        assert_eq!(
+            format_host_header(Https, "example.com", 8443),
+            "example.com:8443"
+        );
+        assert_eq!(format_host_header(Http, "::1", 8080), "[::1]:8080");
+        assert_eq!(format_host_header(Http, "::1", 80), "[::1]");
+        // Pre-bracketed (Url::host_str form) is not double-bracketed.
+        assert_eq!(format_host_header(Http, "[::1]", 8080), "[::1]:8080");
+        assert_eq!(format_host_header(Http, "[::1]", 80), "[::1]");
+    }
+
+    // ---- connect units (no dialling) ----------------------------------------
+
+    async fn connect_err(
+        scheme: UpstreamScheme,
+        host: &str,
+        port: u16,
+        addrs: &[SocketAddr],
+    ) -> (ProxyError, Duration) {
+        let connector = empty_connector();
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_upstream(scheme, host, port, addrs, &connector),
+        )
+        .await
+        .expect("connect_upstream must refuse promptly, not dial");
+        let elapsed = start.elapsed();
+        match res {
+            Ok(_) => panic!("connect_upstream must refuse"),
+            Err(e) => (e, elapsed),
+        }
+    }
+
+    #[tokio::test]
+    async fn s2p_connect_http_refuses_non_loopback_resolved_set() {
+        let (err, elapsed) =
+            connect_err(UpstreamScheme::Http, "192.0.2.1", 80, &[sa("192.0.2.1:80")]).await;
+        assert!(matches!(err, ProxyError::UpstreamConnect { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("refusing insecure http upstream"),
+            "{err}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "refusal took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn s2p_connect_http_refuses_hostname_without_resolution() {
+        let (err, elapsed) = connect_err(UpstreamScheme::Http, "api.example.com", 80, &[]).await;
+        assert!(
+            err.to_string().contains("refusing insecure http upstream"),
+            "{err}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "refusal took {elapsed:?}");
+    }
+
+    #[test]
+    fn s2p_connect_http_bracketed_ipv6_literal_is_loopback_dialable() {
+        let set = http_dial_set("[::1]", 8080, &[]).expect("literal ::1 is dialable");
+        assert_eq!(set, vec![sa("[::1]:8080")]);
+        validate_http_upstream_target(UpstreamScheme::Http, "[::1]", &set).unwrap();
+        // A resolved set always wins over the literal fallback.
+        let set = http_dial_set("localhost", 80, &[sa("127.0.0.1:80")]).unwrap();
+        assert_eq!(set, vec![sa("127.0.0.1:80")]);
+        // Unresolved hostname: never re-resolved.
+        assert!(http_dial_set("api.example.com", 80, &[]).is_none());
+    }
+
+    // ---- e2e ----------------------------------------------------------------
+
+    struct S2pRun {
+        result: Result<()>,
+        response: String,
+        audit: Vec<nono::undo::NetworkAuditEvent>,
+        elapsed: Duration,
+    }
+
+    fn s2p_route_store(upstream: &str) -> RouteStore {
+        let loaded = LoadedRoute {
+            upstream: upstream.to_string(),
+            upstream_host_port: None,
+            endpoint_rules: crate::config::CompiledEndpointRules::compile(&[]).unwrap(),
+            endpoint_policy: crate::config::CompiledEndpointPolicy::compile(None, &[]).unwrap(),
+            tls_connector: None,
+            tls_client_config: None,
+            tls_config_key: None,
+            managed_auth: None,
+            declares_spiffe: false,
+            declares_capture: false,
+            capture: None,
+        };
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("svc".to_string(), loaded);
+        RouteStore::from_loaded_routes(routes)
+    }
+
+    async fn s2p_drive(upstream: &str) -> S2pRun {
+        let route_store = s2p_route_store(upstream);
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "svc".to_string(),
+            crate::credential::LoadedCredential {
+                inject_mode: InjectMode::Header,
+                raw_credential: Zeroizing::new(REAL.to_string()),
+                header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new(format!("Bearer {REAL}")),
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+            },
+        );
+        let session_token = Zeroizing::new("s2p-session-token".to_string());
+        let filter = ProxyFilter::allow_all();
+        let cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let tls_connector = TlsConnector::from(Arc::clone(&cfg));
+        let upstream_pool = crate::pool::UpstreamPool::new(Arc::clone(&cfg), false);
+        let audit_log = audit::new_audit_log();
+        let capture_store = crate::capture::CapturePhantomStore::new();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            filter: &filter,
+            tls_connector: &tls_connector,
+            default_tls_config: &cfg,
+            upstream_pool: &upstream_pool,
+            audit_log: Some(&audit_log),
+            capture_store: &capture_store,
+            require_auth: false,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connect_result, accept_result) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut server_stream = accept_result.unwrap().0;
+        let mut client_conn = connect_result.unwrap();
+
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            GUARD,
+            handle_reverse_proxy(
+                "GET /svc/v1/x HTTP/1.1",
+                &mut server_stream,
+                b"Host: localhost\r\n\r\n",
+                &ctx,
+                &[],
+            ),
+        )
+        .await
+        .expect("s2p: handler timed out (hang guard)");
+        drop(server_stream);
+        let mut buf = Vec::new();
+        tokio::time::timeout(GUARD, client_conn.read_to_end(&mut buf))
+            .await
+            .expect("s2p: client read timed out (hang guard)")
+            .unwrap();
+        S2pRun {
+            result,
+            response: String::from_utf8_lossy(&buf).to_string(),
+            audit: audit::drain_audit_events(&audit_log),
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// Plaintext origin: accept one connection, read the request head, reply
+    /// 200. Every wait is bounded; returns whatever bytes were received.
+    fn spawn_plain_origin(listener: TcpListener) -> tokio::task::JoinHandle<String> {
+        tokio::spawn(async move {
+            let Ok(Ok((mut conn, _))) = tokio::time::timeout(GUARD, listener.accept()).await else {
+                return String::new();
+            };
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match tokio::time::timeout_at(deadline, conn.read(&mut chunk)).await {
+                    Ok(Ok(n)) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = conn.flush().await;
+            String::from_utf8_lossy(&got).to_string()
+        })
+    }
+
+    async fn assert_plain_origin_served(listener: TcpListener, upstream_host: &str) {
+        let port = listener.local_addr().unwrap().port();
+        let origin = spawn_plain_origin(listener);
+        let run = s2p_drive(&format!("http://{upstream_host}:{port}")).await;
+        let received = tokio::time::timeout(GUARD, origin)
+            .await
+            .expect("s2p: origin join timed out")
+            .unwrap();
+        assert!(
+            received.starts_with("GET /v1/x HTTP/1.1\r\n"),
+            "origin saw: {received:?} (client got {:?})",
+            run.response
+        );
+        assert!(
+            received.contains(&format!("Host: {upstream_host}:{port}\r\n")),
+            "origin saw: {received:?}"
+        );
+        assert!(
+            received.contains(&format!("Authorization: Bearer {REAL}\r\n")),
+            "injected credential missing: {received:?}"
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert!(
+            run.response.starts_with("HTTP/1.1 200"),
+            "{:?}",
+            run.response
+        );
+    }
+
+    #[tokio::test]
+    async fn s2p_e2e_http_loopback_route_reaches_plaintext_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert_plain_origin_served(listener, "127.0.0.1").await;
+    }
+
+    #[tokio::test]
+    async fn s2p_e2e_http_ipv6_loopback_route() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("s2p_e2e_http_ipv6_loopback_route: skipped, cannot bind [::1]");
+            return;
+        };
+        assert_plain_origin_served(listener, "[::1]").await;
+    }
+
+    #[tokio::test]
+    async fn s2p_e2e_http_non_loopback_literal_refused_before_connect() {
+        // 192.0.2.1 is TEST-NET-1: allowed by the host filter, never routable.
+        let run = s2p_drive("http://192.0.2.1").await;
+        assert!(
+            run.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            run.response
+        );
+        assert!(
+            run.elapsed < Duration::from_secs(2),
+            "refusal must precede any dial (took {:?}); a connect timeout would be 30s",
+            run.elapsed
+        );
+        let event = run
+            .audit
+            .iter()
+            .find(|e| e.denial_category == Some(NetworkAuditDenialCategory::UpstreamConnectFailed))
+            .unwrap_or_else(|| panic!("no UpstreamConnectFailed event: {:?}", run.audit));
+        let reason = event.reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("refusing insecure http upstream"),
+            "reason: {reason}"
+        );
+        let dump = format!("{:?}|{}|{:?}", run.audit, run.response, run.result);
+        assert!(!dump.contains(REAL), "credential leaked: {dump}");
     }
 }
