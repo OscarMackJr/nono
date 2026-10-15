@@ -1072,6 +1072,14 @@ impl RouteConfig {
             &effective_format,
         )?;
 
+        if matches!(self.inject_mode, InjectMode::UrlPath) {
+            validate_url_path_templates(
+                route_label,
+                self.path_pattern.as_deref(),
+                self.path_replacement.as_deref(),
+            )?;
+        }
+
         if let Some(spiffe) = &self.spiffe {
             spiffe.validate(route_label)?;
         }
@@ -1081,6 +1089,60 @@ impl RouteConfig {
 
         Ok(())
     }
+}
+
+/// Number of empty path segments in `path` (query stripped), ignoring the
+/// leading one produced by the root `/`.
+pub(crate) fn url_path_empty_segments(path: &str) -> usize {
+    let p = path.split('?').next().unwrap_or(path);
+    p.split('/')
+        .enumerate()
+        .filter(|(i, s)| *i > 0 && s.is_empty())
+        .count()
+}
+
+/// Does `path` contain a `.` or `..` segment (query stripped)?
+pub(crate) fn url_path_has_dot_segment(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    p.split('/').any(|s| s == "." || s == "..")
+}
+
+/// Static `url_path` template validation (WR-03, D-11).
+///
+/// The pattern and the (effective) replacement must each contain exactly one
+/// `{}`, and with `{}` replaced by a harmless segment must not be ambiguous
+/// under [`path_is_ambiguous`] (the single atom source), contain a `.` / `..`
+/// segment, or an interior empty segment. A trailing `/` is allowed.
+/// The error names the route and the class only.
+fn validate_url_path_templates(
+    route_label: &str,
+    pattern: Option<&str>,
+    replacement: Option<&str>,
+) -> crate::error::Result<()> {
+    let effective_replacement = replacement.or(pattern);
+    for (field, value) in [
+        ("path_pattern", pattern),
+        ("path_replacement", effective_replacement),
+    ] {
+        let Some(value) = value else { continue };
+        if value.split("{}").count() != 2 {
+            return Err(route_config_error(format!(
+                "route '{route_label}': {field} must contain exactly one {{}}"
+            )));
+        }
+        let probe = value.replace("{}", "x");
+        let trailing_ok = usize::from(probe.split('?').next().unwrap_or(&probe).ends_with('/'));
+        if path_is_ambiguous(&probe)
+            || url_path_has_dot_segment(&probe)
+            || url_path_empty_segments(&probe) > trailing_ok
+        {
+            return Err(route_config_error(format!(
+                "route '{route_label}': {field} contains path-shaping content \
+                 (traversal, encoded separator, or empty segment); refusing to start"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An HTTP method+path access rule for reverse proxy endpoint filtering.
@@ -3053,5 +3115,83 @@ mod tests {
             "/bot1#2/x",
             "/bot1"
         ));
+    }
+
+    // ========================================================================
+    // WR-03 (D-11): static url_path pattern/replacement validation
+    // ========================================================================
+
+    fn wr03_url_path_route(pattern: Option<&str>, replacement: Option<&str>) -> RouteConfig {
+        let json = serde_json::json!({
+            "prefix": "tg",
+            "upstream": "https://api.telegram.org",
+            "credential_key": "env://WR03_UNUSED",
+            "inject_mode": "url_path",
+            "path_pattern": pattern,
+            "path_replacement": replacement,
+        });
+        serde_json::from_value(json).expect("route json parses")
+    }
+
+    #[test]
+    fn wr03_url_path_benign_templates_load() {
+        for (pat, repl) in [
+            (Some("/bot{}/"), Some("/bot{}/getMe")),
+            (Some("/bot{}/"), None),
+            (Some("/bot{}/"), Some("/bot{}/")),
+            (Some("/{}"), Some("/v1/{}")),
+        ] {
+            let r = wr03_url_path_route(pat, repl);
+            assert!(r.validate().is_ok(), "{pat:?}/{repl:?} must load");
+        }
+    }
+
+    #[test]
+    fn wr03_url_path_rejects_path_shaping_replacement() {
+        let rows = [
+            "/bot{}/../admin",
+            "/bot{}/%2e%2e/x",
+            "/bot{}//x",
+            "/bot{}/a%2fb",
+            "/bot{}\\x",
+            "/bot{};x",
+            "/bot{}/a#b",
+            "/bot{}/./x",
+            "/bot{}/{}",
+            "/bot/getMe",
+        ];
+        for repl in rows {
+            let r = wr03_url_path_route(Some("/bot{}/"), Some(repl));
+            let err = r
+                .validate()
+                .expect_err(&format!("replacement {repl:?} must be rejected"));
+            let text = err.to_string();
+            assert!(text.contains("route 'tg'"), "names the route: {text}");
+        }
+        // Shaping classes carry the class word.
+        let err = wr03_url_path_route(Some("/bot{}/"), Some("/bot{}/../admin"))
+            .validate()
+            .expect_err("traversal rejected");
+        assert!(err.to_string().contains("path-shaping"));
+    }
+
+    #[test]
+    fn wr03_url_path_rejects_path_shaping_pattern() {
+        for pat in ["/bot{}/../x", "/bot{}//x", "/bot{}/%2e", "/bot{}/a;b"] {
+            let r = wr03_url_path_route(Some(pat), None);
+            assert!(r.validate().is_err(), "pattern {pat:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn wr03_non_url_path_modes_ignore_template_check() {
+        let json = serde_json::json!({
+            "prefix": "tg",
+            "upstream": "https://api.telegram.org",
+            "inject_mode": "header",
+            "path_replacement": "/bot{}/../admin",
+        });
+        let r: RouteConfig = serde_json::from_value(json).expect("parses");
+        assert!(r.validate().is_ok());
     }
 }
