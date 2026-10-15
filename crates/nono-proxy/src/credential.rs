@@ -9,7 +9,10 @@
 //! is handled by [`crate::route::RouteStore`], which loads independently of
 //! credentials. This module handles only credential-specific concerns.
 
-use crate::config::{ClientAssertionConfig, InjectMode, RouteConfig};
+use crate::config::{
+    path_is_ambiguous, url_path_empty_segments, url_path_has_dot_segment, ClientAssertionConfig,
+    InjectMode, RouteConfig,
+};
 use crate::diagnostic::ProxyDiagnostic;
 use crate::error::{ProxyError, Result};
 use base64::Engine;
@@ -286,6 +289,17 @@ impl CredentialStore {
                     route.credential_format.as_deref(),
                 );
 
+                if matches!(route.inject_mode, InjectMode::UrlPath) {
+                    validate_substituted_url_path(
+                        &normalized_prefix,
+                        route
+                            .path_replacement
+                            .as_deref()
+                            .or(route.path_pattern.as_deref()),
+                        &secret,
+                    )?;
+                }
+
                 let header_value = match route.inject_mode {
                     InjectMode::Header => Zeroizing::new(effective_format.replace("{}", &secret)),
                     InjectMode::BasicAuth => {
@@ -530,6 +544,41 @@ const KEYRING_SERVICE: &str = nono::keystore::DEFAULT_SERVICE;
 /// construction `server.rs`'s shared connector and `route.rs`'s per-route
 /// custom-CA connector both use — rather than inventing a second root-store
 /// idiom in this file.
+/// Load-time check that splicing `secret` into a `url_path` replacement cannot
+/// shape the upstream path (WR-03, D-22).
+///
+/// The forward gate's expected side is the post-transform path, so the
+/// credential splice is not covered by it; this probe is the control. The
+/// substituted path must pass [`path_is_ambiguous`] (same atom source as the
+/// matcher), introduce no `.` / `..` segment and no additional empty segment
+/// relative to the placeholder form, and the secret must not carry a `?`.
+/// A `/` inside the secret is NOT rejected outright (base64 tokens contain
+/// it); only an introduced empty, `.` or `..` segment is. The error names the
+/// route and the class only, never the secret.
+fn validate_substituted_url_path(
+    route_label: &str,
+    replacement: Option<&str>,
+    secret: &str,
+) -> Result<()> {
+    let Some(replacement) = replacement else {
+        return Ok(());
+    };
+    let baseline = Zeroizing::new(replacement.replace("{}", "x"));
+    let probe = Zeroizing::new(replacement.replace("{}", secret));
+    let shaped = secret.contains('?')
+        || path_is_ambiguous(&probe)
+        || url_path_has_dot_segment(&probe)
+        || url_path_empty_segments(&probe) > url_path_empty_segments(&baseline);
+    if shaped {
+        return Err(ProxyError::Credential(format!(
+            "route '{route_label}': credential would introduce path-shaping content \
+             (traversal, encoded separator, or empty segment) into the url_path \
+             replacement; refusing to load"
+        )));
+    }
+    Ok(())
+}
+
 fn build_default_tls_connector() -> Result<TlsConnector> {
     let root_store = crate::route::build_base_root_store();
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -987,5 +1036,84 @@ mod tests {
         assert!(!store.declared_spiffe_prefixes().contains("plain"));
         assert!(!store.loaded_prefixes().contains("plain"));
         assert!(store.is_empty());
+    }
+
+    // ── WR-03 (D-22): substituted url_path validation ──────────────────────
+
+    fn wr03_route(env: &str, replacement: &str) -> RouteConfig {
+        RouteConfig {
+            spiffe: None,
+            prefix: "tg".to_string(),
+            upstream: "https://api.telegram.org".to_string(),
+            credential_key: Some(format!("env://{env}")),
+            inject_mode: InjectMode::UrlPath,
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: Some("/bot{}/".to_string()),
+            path_replacement: Some(replacement.to_string()),
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules: vec![],
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+            capture: None,
+            endpoint_policy: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn wr03_benign_and_base64_credentials_load() {
+        for (i, cred) in ["abc123", "abc/def+ghi=="].iter().enumerate() {
+            let env: &'static str = ["NONO_WR03_OK_0", "NONO_WR03_OK_1"][i];
+            let _g = TestEnvGuard::set(env, cred);
+            let routes = vec![wr03_route(env, "/bot{}/getMe")];
+            let store = CredentialStore::load(&routes)
+                .await
+                .unwrap_or_else(|e| panic!("{cred} must load: {e}"));
+            assert!(store.get("tg").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn wr03_path_shaping_credentials_fail_closed() {
+        let rows: [(&'static str, &str); 11] = [
+            ("NONO_WR03_BAD_0", ".."),
+            ("NONO_WR03_BAD_1", "a/../b"),
+            ("NONO_WR03_BAD_2", "a//b"),
+            ("NONO_WR03_BAD_3", "%2e%2e"),
+            ("NONO_WR03_BAD_4", "a%2fb"),
+            ("NONO_WR03_BAD_5", "a;b"),
+            ("NONO_WR03_BAD_6", "a#b"),
+            ("NONO_WR03_BAD_7", "a\\b"),
+            ("NONO_WR03_BAD_8", "/abc"),
+            ("NONO_WR03_BAD_9", "abc/"),
+            ("NONO_WR03_BAD_10", "a?b"),
+        ];
+        for (env, cred) in rows {
+            let _g = TestEnvGuard::set(env, cred);
+            // `{}` is a whole segment here so `..` forms a real dot segment.
+            let routes = vec![wr03_route(env, "/{}/getMe")];
+            let res = CredentialStore::load(&routes).await;
+            assert!(res.is_err(), "credential {cred:?} must be rejected");
+        }
+        // `..` glued to a literal prefix (`/bot..`) is not a dot segment.
+        let _g = TestEnvGuard::set("NONO_WR03_GLUED", "..");
+        let routes = vec![wr03_route("NONO_WR03_GLUED", "/bot{}/getMe")];
+        assert!(CredentialStore::load(&routes).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn wr03_load_error_never_contains_credential() {
+        let sentinel = "SECRET-CRED/../x";
+        let _g = TestEnvGuard::set("NONO_WR03_SENTINEL", sentinel);
+        let routes = vec![wr03_route("NONO_WR03_SENTINEL", "/bot{}/getMe")];
+        let err = CredentialStore::load(&routes)
+            .await
+            .expect_err("must be rejected");
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains("SECRET-CRED") && !debug.contains("SECRET-CRED"));
+        assert!(display.contains("route 'tg'") && display.contains("path-shaping"));
     }
 }

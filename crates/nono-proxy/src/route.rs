@@ -1829,4 +1829,35 @@ AAAAAAAICAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
             assert!(store.get("svc").is_some());
         }
     }
+
+    /// D-08: literal verdict table for the load-time loopback-only http
+    /// classifier. Verdicts are reasoned from `reject_non_loopback_http_literal`:
+    /// only an `http` scheme with a literal non-loopback IP host is refused;
+    /// hostnames are judged at connect time against the resolved set.
+    #[test]
+    fn s2p_reject_non_loopback_http_literal_verdict_table() {
+        let rows: &[(&str, bool)] = &[
+            // literal loopback IPs: allowed
+            ("http://127.0.0.1", true),
+            ("http://127.0.0.1:8080", true),
+            ("http://[::1]", true),
+            // hostnames (even localhost) are not literals: deferred to connect-time gate
+            ("http://localhost", true),
+            ("http://example.com", true),
+            // literal non-loopback / unspecified IPs: refused
+            ("http://192.0.2.1", false),
+            ("http://0.0.0.0", false),
+            ("http://[::]", false),
+            // https is out of scope for this check
+            ("https://example.com", true),
+            ("https://192.0.2.1", true),
+        ];
+        for (url, ok) in rows {
+            let got = reject_non_loopback_http_literal(url);
+            assert_eq!(got.is_ok(), *ok, "{url}: {got:?}");
+            if let Err(msg) = got {
+                assert!(msg.contains("non-local host"), "{url}: {msg}");
+            }
+        }
+    }
 }
