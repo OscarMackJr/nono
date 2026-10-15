@@ -40,7 +40,7 @@ Absorb `nolabs-ai/nono` `v0.69.0..v0.80.0` security-first, without regressing th
 
 Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files). 123 and 124 have no hard dependencies (124 can run parallel to 122/123). 125 and 126 depend on 123. 127 is last and owns the version decision.
 
-- [ ] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 0/? plans
+- [ ] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 0/10 plans (planned 2026-10-15)
 - [ ] **Phase 122: Network Filter + Credential-Route Hardening** — 0/? plans
 - [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/? plans
 - [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
@@ -504,7 +504,22 @@ integration; commit counts are explicitly not the sizing basis):
   2. The 261014 endpoint-policy fixes are exercised by one regression suite across BOTH `CompiledEndpointRules::is_allowed` and `CompiledEndpointPolicy::evaluate`, and the quick-task review follow-ups (mrh WR-03/04/05, ovs WR-C/WR-D, s2p I-3/I-4) are closed or dispositioned.
   3. The 12-commit Uncovered-Window table exists with a disposition per commit (#1538 DEFER (operator), #1525 SKIP on Windows).
   4. Gates green: `cargo fmt --check`, workspace clippy `-D warnings -D clippy::unwrap_used`, tests run ≥1 per selector.
-**Plans**: TBD
+**Plans**: 10 plans in 5 waves
+Wave 1
+- [ ] 121-01-PLAN.md — UPSEC-01 pack trust: coverage, same-file binding, pre-pass, `verify_pack_trust` (cross-target clippy)
+- [ ] 121-02-PLAN.md — UPSEC-02 literal-verdict corpus on both evaluators (`config/endpoint_regression.rs`)
+- [ ] 121-05-PLAN.md — UPSEC-02 WR-D oauth2 post-fetch seam + no-leak tests
+- [ ] 121-08-PLAN.md — UPSEC-03 12-commit disposition table
+Wave 2 *(blocked on Wave 1 completion)*
+- [ ] 121-03-PLAN.md — UPSEC-02 reverse.rs follow-ups: oracle removal, WR-C, WR-05, I-3, I-4
+- [ ] 121-06-PLAN.md — UPSEC-02 WR-03 load-time validation (D-22)
+- [ ] 121-07-PLAN.md — UPSEC-01 D-20 groups.json trust + query_ext mirror test (cross-target clippy)
+Wave 3 *(blocked on Wave 2 completion)*
+- [ ] 121-04-PLAN.md — UPSEC-02 D-21 SPIFFE handler seams + WR-D auth-path no-leak tests
+Wave 4 *(blocked on Wave 3 completion; runs alone)*
+- [ ] 121-09-PLAN.md — D-09 proxy perturbation proof
+Wave 5 *(blocked on Wave 4 completion; runs alone)*
+- [ ] 121-10-PLAN.md — pack-trust perturbation proof, D-19 status check, phase gates
 
 ### Phase 122: Network Filter + Credential-Route Hardening
 **Goal**: Egress decisions are made on normalized names before any DNS, port-qualified denies work, proxy flag combinations that silently weaken the fence are rejected, and dependencies are current.

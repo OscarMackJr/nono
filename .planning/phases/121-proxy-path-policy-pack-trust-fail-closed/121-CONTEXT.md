@@ -89,7 +89,11 @@ GHSA-8r33 and #1828 code fixes are already shipped. They are not re-implemented 
 ### Post-research decisions (operator, 2026-10-15)
 - **D-20:** **groups.json is folded into UPSEC-01.** `load_package_groups` (`policy.rs`) must not merge a pack's `groups.json` unless that exact file has passed the same trust check as other artifacts: SHA256 against the lockfile and a Sigstore signer check, both bound to the same on-disk file (D-01(c)). If any check fails, loading fails closed with `PackageVerification` and the reinstall hint. Its test MUST fail on the pre-change fork.
 - **D-21:** **Build a test seam for gate sites 2 and 3.** `handle_spiffe_route` and `handle_spiffe_assertion_credential` each get a test seam, so that reverting the forward-path gate (`resolve_upstream_target`) at that site turns a *behavior* test red. A structural "the call is present" check alone is not enough evidence for D-09 at any of the 3 sites. The seam MUST NOT add a production code path that bypasses SPIFFE auth.
-- **D-22:** **WR-03 rule = check the substituted path.** At load time, substitute the credential into `path_replacement` and reject the route if the result is ambiguous under the D-07 atom list, or if the substitution adds a new path segment. A credential containing `/` is NOT rejected outright, so base64 tokens still work. The error names the route and the atom class only, never the credential value.
+- **D-22:** **WR-03 rule = check the substituted path.** At load time, substitute the credential into `path_replacement` and reject the route if:
+  - the substituted path is ambiguous under the D-07 atom list (`path_is_ambiguous`), or
+  - the credential introduces a segment that is empty, `.` or `..` (for example, a credential that starts or ends with `/`).
+
+  A credential containing `/` is otherwise allowed, so base64 tokens such as `abc/def+ghi==` still load. The error names the route and the atom class only, never the credential value. *(Reworded 2026-10-15 at operator direction to match plan 121-06. The earlier wording, "reject if the substitution adds a new path segment", contradicted allowing `/`.)*
 - **D-23:** **The `package.json` bundle entry is required (fail closed).** The coverage invariant (D-01(b)) treats `package.json` like every other artifact. Older installs without that entry fail with the `nono pull <ref> --force` hint.
 
 ### Claude's Discretion
