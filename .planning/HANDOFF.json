@@ -1,58 +1,162 @@
 {
   "version": "1.0",
-  "timestamp": "2026-09-07T17:30:00.000Z",
-  "phase": "119",
-  "phase_name": "security-model-boundary-statement",
-  "phase_dir": ".planning/phases/119-security-model-boundary-statement",
-  "plan": 0,
-  "task": 0,
-  "total_tasks": 0,
-  "status": "phase_not_started",
-  "milestone": "v3.7",
+  "timestamp": "2026-10-15T00:45:41.014Z",
+  "phase": null,
+  "phase_name": null,
+  "phase_dir": null,
+  "plan": null,
+  "task": null,
+  "total_tasks": null,
+  "status": "paused",
+  "context": "quick-tasks (proxy security hardening) + UPST13 review; no phase in flight",
+  "milestone": "v3.7 open (Phase 120 not started); v3.5 parallel milestone still open",
   "branch": "milestone/v2.13-carryforward-closeout",
-  "head_commit": "50c4c67d",
-  "pushed": true,
-  "in_sync_with_origin": true,
-  "plans_complete": "Phases 115-118 SHIPPED; 119 unplanned (no CONTEXT.md); 120 gated on ADR-116 ratification",
-
-  "session_summary": "CI triage + drain. Dispatched 3 CI runs (34136554776, 34139960572, 34142202429). CI went from 10 green/12 red to 16 green/6 red. 11 distinct fixes across 12 triage items, each verified on real runners. 8 quick tasks recorded, all with STATE.md rows. Nothing uncommitted.",
-
+  "head_commit": "2f870ab4",
+  "pushed": false,
   "completed_tasks": [
-    { "id": "260906-tfy", "name": "14th toolchain-pin site + stale CR-01 signature scan", "commits": "fd145089, 65da860b", "ci_verdict": "Cross-compile x86_64-apple-darwin GREEN x2" },
-    { "id": "260906-w4l", "name": "POC DER cert derived from tracked PEM (was gitignored)", "commits": "710cffdf", "ci_verdict": "Windows Build + Packaging GREEN" },
-    { "id": "260906-q7n", "name": "SECURITY: receipt-sink redirection fail-open closed via SHGetKnownFolderPath", "commits": "4a1aee20, 3793655a", "ci_verdict": "bin nono 1753/0 on Windows" },
-    { "id": "260907-arx", "name": "Linux keyring -> linux-native; libdbus out of the graph", "commits": "d33e1f44", "ci_verdict": "all 4 cross-compile checks GREEN x2" },
-    { "id": "260907-bwq", "name": "R-B3 workspace ownership + 4 macOS integration suites", "commits": "38c03b86, dce4e45f", "ci_verdict": "Profiles + Audit Trail PASS" },
-    { "id": "260907-lfi", "name": "Layer Fault Injection: protected_paths x3 + hook CLR timeout", "commits": "19c8ccc8, 48be5c99", "ci_verdict": "bin nono 1753/0" },
-    { "id": "260907-ech", "name": "macOS PTY setsid/setpgid defect + ECHILD test isolation + class guard", "commits": "6ccb3fdb", "ci_verdict": "nono shell exit 126 -> 0; ECHILD trio + guard GREEN" },
-    { "id": "260907-civ", "name": "CI validation follow-ups (harness ownership, $LASTEXITCODE, trust re-sign, 32-site R-B3)", "commits": "c16794a2, d751eb8e, 22c1cd6b, e75f6f5d", "ci_verdict": "Windows Smoke + Build GREEN x2; R-B3 count 0; trust chain PASS" }
+    {
+      "id": "261014-jtz",
+      "name": "UPST13 feature review v0.69..v0.80 + v3.8 roadmap proposal + NEP-0005 analysis",
+      "status": "done",
+      "commit": "fe64529d"
+    },
+    {
+      "id": "nep0005-feedback",
+      "name": "NEP-0005 field notes posted upstream (operator-approved)",
+      "status": "done",
+      "ref": "https://github.com/nolabs-ai/nono/issues/2125"
+    },
+    {
+      "id": "261014-lgu",
+      "name": "GHSA-8r33 + #1828 + above-root deny + CR-01 '#' fragment bypass",
+      "status": "done",
+      "commit": "091c2652,e62eaecd,f38bbb81,75f64beb"
+    },
+    {
+      "id": "261014-mrh",
+      "name": "forward-path equality gate + live '//..' bypass fix",
+      "status": "done",
+      "commit": "198a81d8,2b6e2049,3c23efc0"
+    },
+    {
+      "id": "261014-ovs",
+      "name": "WR-02 credential redaction from logs/errors/audit (13 leak groups)",
+      "status": "done",
+      "commit": "29826860,1624b169"
+    },
+    {
+      "id": "261014-q93",
+      "name": "WR-A/WR-B Debug redaction + fail-closed URL/proxy-address redactors",
+      "status": "done",
+      "commit": "8dfa82f6,44f399a4,afe0c9e4,0a6875a0"
+    },
+    {
+      "id": "261014-s2p",
+      "name": "loopback-only plaintext http upstreams + scheme gate before SPIFFE mint",
+      "status": "done",
+      "commit": "6119ca29,64a468d9"
+    }
   ],
-
-  "remaining_tasks": [],
-  "blockers": [],
-
-  "ci_state": {
+  "remaining_tasks": [
+    {
+      "name": "Parked item in .private/ (see local handoff)",
+      "status": "not_started"
+    },
+    {
+      "name": "UPST13 Section 7 operator decisions (v3.8 phases 121-127, NEP-0001 approach, idna dep, sigstore-sign 0.14, release-tag timing, 12-commit Uncovered-Window owner, #1538)",
+      "status": "not_started"
+    },
+    {
+      "name": "Test-strength follow-ups: mrh WR-03/04/05, ovs WR-C/WR-D, s2p I-3/I-4",
+      "status": "not_started"
+    },
+    {
+      "name": "Phase 120 (Tool-Sandbox Verdict Execution) \u2014 v3.7",
+      "status": "not_started"
+    }
+  ],
+  "blockers": [
+    {
+      "description": "PUSH HOLD: some .planning/ artifacts from 2026-10-14 reference unpublished security findings; see local-only .planning/.continue-here.md and .private/ before pushing",
+      "type": "human_action",
+      "workaround": "resolve per the local handoff before any push"
+    }
+  ],
+  "human_actions_pending": [
+    {
+      "action": "Resolve the parked item described in local-only .planning/.continue-here.md before pushing",
+      "context": "push hold",
+      "blocking": true
+    },
+    {
+      "action": "UPST13 Section 7 decisions",
+      "context": ".planning/quick/261014-jtz-*/261014-jtz-UPST13-FEATURE-REVIEW.md",
+      "blocking": false
+    },
+    {
+      "action": "Check nolabs-ai/nono#2125 for maintainer replies",
+      "context": "NEP-0005 feedback",
+      "blocking": false
+    }
+  ],
+  "decisions": [
+    {
+      "decision": "Above-root '..' in endpoint paths is DENIED (stricter than upstream)",
+      "rationale": "route upstreams carry base paths; url crate collapses dot-segments"
+    },
+    {
+      "decision": "http:// upstreams: loopback-only plaintext (ported upstream design)",
+      "rationale": "operator choice; never send credentials in cleartext off-host"
+    },
+    {
+      "decision": "Host header includes non-default port for both schemes",
+      "rationale": "RFC 9110; upstream does both; no fork test relied on port-less form"
+    },
+    {
+      "decision": "DCO names on 29826860 and 1624b169 (oscarmackjr-twg) KEPT AS IS",
+      "rationale": "operator decision; same email; no history rewrite"
+    },
+    {
+      "decision": "strip_userinfo residual accepted: route-upstream password with unencoded / ? # \\ can print",
+      "rationale": "strict rule would break npm-style '@scope' upstream paths; such a URL never loads"
+    }
+  ],
+  "ci_state_as_of_2026_09_07": {
     "latest_run": 34142202429,
     "tally": "16 green / 6 red (was 10/12)",
     "reds_all_pre_existing_or_newly_reachable": true,
     "reds": [
-      { "job": "Test (ubuntu-latest) + Test (macos-latest)", "cause": "socket_access_run", "detail": "ubuntu: af_unix_mediation_pathname_allows_connect_to_listed_socket, EPROTOTYPE (python SOCK_DGRAM client vs SOCK_STREAM listener). macOS: filesystem_deny_blocks_unix_socket_connect_on_macos -- SECURITY FAIL-OPEN, a denied socket path CONNECTS. Both were MASKED before (0 occurrences in prior logs) because cargo test --workspace is fail-fast ACROSS targets." },
-      { "job": "Windows Layer Fault Injection", "cause": "nono-agentd DACL x3", "detail": "daemon_dacl_guard_{applies_and_reverts_write_grant,apply_succeeds_when_immediate_ancestor_is_non_owned,reap_revokes_traverse_paths}. 4th instance of the elevated-ownership class. bin nono itself is 1753 passed / 0 failed." },
-      { "job": "Windows Integration", "cause": "windows_run_redirects_profile_state_vars_into_writable_allowlist", "detail": "R-B3 is now count 0 -- the test clears the gate and fails its own profile-state assertion at env_vars.rs:1258. Newly reachable, needs fresh diagnosis." },
-      { "job": "Windows Regression", "cause": "Phase 118 parent-of-protected", "detail": "windows_run_ignores_unverified_localappdata_override_when_runtime_root_is_verified. One of the 3 unadjudicated failures in 118's deferred-items.md. NOT a bug to fix -- a test asserting behaviour the policy deliberately refuses. Needs operator adjudication." },
-      { "job": "Integration Tests", "cause": "Shell output-capture residual", "detail": "19 of 20 suites GREEN. The setsid crash is GONE (exit 126 -> 0); only 'ALLOWED_OK' missing from captured output remains." }
+      {
+        "job": "Test (ubuntu-latest) + Test (macos-latest)",
+        "cause": "socket_access_run",
+        "detail": "ubuntu: af_unix_mediation_pathname_allows_connect_to_listed_socket, EPROTOTYPE (python SOCK_DGRAM client vs SOCK_STREAM listener). macOS: filesystem_deny_blocks_unix_socket_connect_on_macos -- SECURITY FAIL-OPEN, a denied socket path CONNECTS. Both were MASKED before (0 occurrences in prior logs) because cargo test --workspace is fail-fast ACROSS targets."
+      },
+      {
+        "job": "Windows Layer Fault Injection",
+        "cause": "nono-agentd DACL x3",
+        "detail": "daemon_dacl_guard_{applies_and_reverts_write_grant,apply_succeeds_when_immediate_ancestor_is_non_owned,reap_revokes_traverse_paths}. 4th instance of the elevated-ownership class. bin nono itself is 1753 passed / 0 failed."
+      },
+      {
+        "job": "Windows Integration",
+        "cause": "windows_run_redirects_profile_state_vars_into_writable_allowlist",
+        "detail": "R-B3 is now count 0 -- the test clears the gate and fails its own profile-state assertion at env_vars.rs:1258. Newly reachable, needs fresh diagnosis."
+      },
+      {
+        "job": "Windows Regression",
+        "cause": "Phase 118 parent-of-protected",
+        "detail": "windows_run_ignores_unverified_localappdata_override_when_runtime_root_is_verified. One of the 3 unadjudicated failures in 118's deferred-items.md. NOT a bug to fix -- a test asserting behaviour the policy deliberately refuses. Needs operator adjudication."
+      },
+      {
+        "job": "Integration Tests",
+        "cause": "Shell output-capture residual",
+        "detail": "19 of 20 suites GREEN. The setsid crash is GONE (exit 126 -> 0); only 'ALLOWED_OK' missing from captured output remains."
+      }
     ]
   },
-
-  "human_actions_pending": [
-    { "action": "Disposition .planning/NONO_AGENT_RUNTIME_CHARTER_v0.1.md", "context": "Still UNTRACKED and undispositioned. Its §1 leans on a post-Phase-64 minifilter that ADR-65 rules out (re-affirmed at v3.7 open).", "blocking": false },
-    { "action": "v3.5: authorize the irreversible v0.66.1 tag push", "context": "The only remaining gate. Phase 105's 5 plans unblock the moment it lands.", "blocking": false },
-    { "action": "Decide on hardening the pre-resolved-roots contract in protected_paths.rs", "context": "Flagged in 260907-lfi, deliberately NOT changed. It is a caller obligation with NO type-level enforcement, and violating it makes a SECURITY guard fail open silently. Normalizing inside the loop would close it, against an upstream perf note.", "blocking": false },
-    { "action": "Adjudicate Windows Regression's parent-of-protected test", "context": "Test-vs-policy disagreement, not a defect.", "blocking": false },
-    { "action": "Smaller carried items", "context": "9 unaddressed 118-REVIEW findings (5 Warning + 4 Info); MSRV 1.95 `as_chunks` still unverified (CI builds at pinned 1.98.1 so it cannot answer this); 7 unpinned `toolchain: stable` inputs in four one-off phase workflows; upstream absorb of tests/integration/test_pack_resolution.sh (exists upstream at f1243c75, deliberately not imported); ci.yml still apt-installs libdbus-1-dev/pkg-config now that nothing needs them -- re-check with dev-deps included before trimming.", "blocking": false }
+  "ci_state_note": "Retained verbatim from the 2026-09-07 handoff (the only record of the 6 red CI jobs and their diagnoses). NOT re-checked this session; nothing was pushed, so no new CI runs.",
+  "uncommitted_files": [
+    ".planning/NONO_AGENT_RUNTIME_CHARTER_v0.1.md (untracked, pre-existing, still undispositioned)"
   ],
-
-  "next_action": "RECOMMENDED ORDER. (1) macOS security fail-open: filesystem_deny_blocks_unix_socket_connect_on_macos -- a filesystem deny is NOT blocking an AF_UNIX connect. Reproduced on two independent runs, invisible for months behind a stale test. It is a security defect in a security product and is the highest-value open item; start it FRESH, not squeezed into a long session. (2) Phase 119 (BOUND-01/02/03) -- the actual milestone path; no CONTEXT.md exists, so `/gsd:discuss-phase 119` first. Its ROADMAP entry carries a caveat that a functional defect must not lapse in a docs-only phase. (3) The remaining CI reds as a BATCH, not a trickle -- they are well characterised now.",
-
-  "context_notes": "DURABLE LESSONS FROM THIS SESSION, in priority order. (1) THE ERROR MESSAGE DOES NOT DEFINE THE CLASS. I got R-B3 wrong THREE times (one test -> the checkout -> test-created fixtures) and the Trust CLI assertion TWICE, every time fixing what the log NAMED rather than what it IMPLIED. By contrast the fixes that held on the first attempt -- $LASTEXITCODE, ECHILD isolation, the class guard -- were all preceded by MECHANICAL ENUMERATION before any edit. Enumerate the class first; a CI log names one instance. (2) FAIL-FAST WAS HIDING A LOT. `cargo test --workspace` is fail-fast ACROSS targets, so nearly every 'new' red this session was pre-existing code that had NEVER executed in CI (nono-agentd, socket_access_run, the harness exit-code bug). Each fix unmasked the next layer. Verify 'masked' by grepping prior logs for ZERO occurrences -- do not assert it. (3) A truncating pipe can FAKE a verification: an early 'green' re-run was captured through `tail -35`, discarding the class guard's own result, and nearly passed unexamined. Capture FULL output when checking for PRESENCE rather than a final tally. (4) Windows takes a new object's owner from the CREATING TOKEN'S DEFAULT OWNER, not from the parent directory -- which is why owning %TEMP% could never fix test-created fixtures under elevation. (5) $LASTEXITCODE is native-only and `$null -ne 0` is True in PowerShell: the same confusion as 260815-f2x, inverted from fail-OPEN to fail-CLOSED. (6) Two ratified decisions can contradict each other indefinitely because each is only read in its own file (Cross.toml provisioned the very libdbus ci.yml asserted must be absent). (7) A reviewed rationale can rest on an unstated premise only one environment falsifies -- the receipt-sink guard's 'a redirect will be user-owned' was false under elevation. HOST GOTCHAS: this session is NON-ELEVATED, so icacls /setowner is a no-op and elevated-ownership fixes CANNOT be proven locally -- only CI can. `windows_run_*` live tests are ~20s each and a full env_vars sweep stalls; always filter. cross test needs ~8-20 min per cycle. SDK state writers remain BANNED (D-24) -- STATE.md was hand-edited all session and verified scoped (1 insertion, parallel_milestone block intact) before every commit."
+  "next_action": "Read local-only .planning/.continue-here.md first (push hold). Then UPST13 Section 7 decisions.",
+  "context_notes": "All 5 proxy quick tasks are verified + code-reviewed (0 Critical each), committed locally, NOT pushed. Prior-handoff facts superseded: head is 2f870ab4 (not 50c4c67d); Phase 119 is complete."
 }
