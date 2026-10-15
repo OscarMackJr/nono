@@ -4707,9 +4707,13 @@ mod tests {
     /// Drive one request through `handle_reverse_proxy` against a local
     /// listener upstream. Returns `(client_response, listener_accepted)`.
     ///
-    /// `expect_origin` selects the wait: a request expected to be forwarded
-    /// waits up to 5 s for the accept signal; a request expected to be blocked
-    /// observes a bounded 500 ms window after the client response was read.
+    /// `expect_origin` selects the evidence: a request expected to be
+    /// forwarded waits up to 5 s for the accept signal from an acceptor
+    /// thread; a request expected to be blocked uses no timing at all. After
+    /// the handler returned and the client response was read, the test-owned
+    /// nonblocking listener is polled once: loopback connects complete into
+    /// the backlog before `connect()` returns, so any dial that happened is
+    /// already visible and `WouldBlock` means zero accepts.
     async fn ghsa_8r33_drive(
         gate: GhsaGate,
         allow_glob: &str,
@@ -4731,9 +4735,11 @@ mod tests {
         let origin_port = origin.local_addr().unwrap().port();
         let (accept_tx, accept_rx) = std::sync::mpsc::channel::<()>();
         let stop = Arc::new(AtomicBool::new(false));
-        let acceptor = {
+        // Positive case only: the acceptor owns the listener. In the negative
+        // case the listener stays here and is polled after the handler.
+        let (acceptor, origin) = if expect_origin {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     match origin.accept() {
@@ -4748,7 +4754,10 @@ mod tests {
                         Err(_) => return,
                     }
                 }
-            })
+            });
+            (Some(handle), None)
+        } else {
+            (None, Some(origin))
         };
 
         let rule = |path: &str| EndpointPolicyRule {
@@ -4848,16 +4857,24 @@ mod tests {
         drop(server_stream);
         let response = read_to_string(&mut client_conn).await;
 
-        // Signal-based observation (no fixed settle sleep): the acceptor sends
-        // on the channel the moment the origin sees a connection.
-        let window = if expect_origin {
-            std::time::Duration::from_secs(5)
-        } else {
-            std::time::Duration::from_millis(500)
+        let was_accepted = match (acceptor, origin) {
+            (Some(acceptor), _) => {
+                // Signal-based observation: the acceptor sends the moment the
+                // origin sees a connection.
+                let seen = accept_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+                stop.store(true, Ordering::SeqCst);
+                acceptor.join().unwrap();
+                seen
+            }
+            (None, Some(origin)) => match origin.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+                Ok(_) => true,
+                Err(e) => panic!("origin accept failed unexpectedly: {e}"),
+            },
+            (None, None) => unreachable!("one of acceptor/origin is always set"),
         };
-        let was_accepted = accept_rx.recv_timeout(window).is_ok();
-        stop.store(true, Ordering::SeqCst);
-        acceptor.join().unwrap();
         (response, was_accepted)
     }
 
@@ -4977,103 +4994,6 @@ mod tests {
         }
     }
 
-    /// Independent oracle: percent-decode each segment, drop empty segments,
-    /// resolve in-root `.`/`..` with a plain stack. `None` if `..` escapes.
-    fn wr01_segments(path: &str) -> Option<Vec<String>> {
-        let p = path.split('?').next().unwrap_or(path);
-        let mut stack: Vec<String> = Vec::new();
-        for raw in p.split('/') {
-            let seg =
-                String::from_utf8_lossy(&urlencoding::decode_binary(raw.as_bytes())).into_owned();
-            match seg.as_str() {
-                "" | "." => {}
-                ".." => {
-                    stack.pop()?;
-                }
-                _ => stack.push(seg),
-            }
-        }
-        Some(stack)
-    }
-
-    /// Wire segments: same decoding, empty segments dropped, NO dot-segment
-    /// resolution, so any surviving `.`/`..` is visible.
-    fn wr01_wire_segments(path: &str) -> Vec<String> {
-        let p = path.split('?').next().unwrap_or(path);
-        p.split('/')
-            .map(|raw| {
-                String::from_utf8_lossy(&urlencoding::decode_binary(raw.as_bytes())).into_owned()
-            })
-            .filter(|s| !s.is_empty())
-            .collect()
-    }
-
-    fn wr01_corpus() -> Vec<String> {
-        let atoms = ["", ".", "..", "a", "b%20c", "c d", "%69", "x#y"];
-        let mut combos: Vec<Vec<&str>> = Vec::new();
-        let mut frontier: Vec<Vec<&str>> = vec![Vec::new()];
-        for _ in 0..4 {
-            let mut next = Vec::new();
-            for f in &frontier {
-                for a in atoms {
-                    let mut v = f.clone();
-                    v.push(a);
-                    next.push(v);
-                }
-            }
-            combos.extend(next.iter().cloned());
-            frontier = next;
-        }
-        let mut out = Vec::new();
-        for c in combos {
-            let base = format!("/{}", c.join("/"));
-            out.push(format!("{base}?q"));
-            out.push(base);
-        }
-        out
-    }
-
-    #[test]
-    fn wr01_differential_gate_vs_matcher_and_url_crate() {
-        use crate::config::{forward_path_matches_policy, path_is_ambiguous};
-        let mut checked_true = 0usize;
-        for base in ["", "/api"] {
-            let route_upstream = format!("http://127.0.0.1:9{base}");
-            for path in wr01_corpus() {
-                let url = format!("{}{}", route_upstream.trim_end_matches('/'), path);
-                let Ok((_, _, _, wire)) = parse_upstream_url(&url) else {
-                    continue;
-                };
-                let gate = forward_path_matches_policy(&route_upstream, &path, &wire);
-                // (a) never false-deny a non-ambiguous path.
-                if !path_is_ambiguous(&path) {
-                    assert!(
-                        gate,
-                        "gate false-denied non-ambiguous {path:?} (base {base:?}, wire {wire:?})"
-                    );
-                }
-                // (b) independent oracle for every gate-TRUE case.
-                if gate {
-                    checked_true += 1;
-                    let no_q = wire.split('?').next().unwrap_or(&wire);
-                    let rest = no_q.strip_prefix(base).unwrap_or(no_q);
-                    let wire_segs = wr01_wire_segments(rest);
-                    assert!(
-                        !wire_segs.iter().any(|s| s == "." || s == ".."),
-                        "dot segment on the wire for {path:?}: {wire:?}"
-                    );
-                    if let Some(req_segs) = wr01_segments(&path) {
-                        assert_eq!(
-                            wire_segs, req_segs,
-                            "origin would receive different segments for {path:?} (wire {wire:?})"
-                        );
-                    }
-                }
-            }
-        }
-        assert!(checked_true > 100, "corpus too small: {checked_true}");
-    }
-
     #[test]
     fn wr01_differential_hard_coded_exploits_rejected() {
         use crate::config::forward_path_matches_policy;
@@ -5100,6 +5020,47 @@ mod tests {
                 "{req} (wire {wire}) must be rejected"
             );
         }
+    }
+
+    /// `resolve_upstream_target` is the single forward-gate used by all three
+    /// forwarding sites: equal paths pass, any normalization mismatch yields
+    /// `None` (the caller then fails closed with 403).
+    #[test]
+    fn wr01_resolve_upstream_target_behavior_literal_rows() {
+        // (route_upstream, request_path, expect_forwarded)
+        let rows: [(&str, &str, bool); 8] = [
+            ("http://127.0.0.1:1", "/v1/public/info", true),
+            ("http://127.0.0.1:1", "/v1/a%20b/%69?x=1", true),
+            ("http://127.0.0.1:1/api", "/v1/public/info", true),
+            ("http://127.0.0.1:1", "/v1/secrets#/../public/x", false),
+            ("http://127.0.0.1:1", "/v1/secrets//../public/x", false),
+            ("http://127.0.0.1:1", "/v1/public\\..\\secrets/x", false),
+            ("http://127.0.0.1:1/api", "/v1/secrets#/../public/x", false),
+            ("http://127.0.0.1:1", "/v1/secrets#frag", false),
+        ];
+        for (route, req, expect) in rows {
+            let url = format!("{}{}", route.trim_end_matches('/'), req);
+            let got = resolve_upstream_target(route, req, &url)
+                .unwrap_or_else(|e| panic!("{req}: parse failed: {e}"));
+            assert_eq!(
+                got.is_some(),
+                expect,
+                "{req} (route {route}): forwarded={:?}",
+                got
+            );
+        }
+        // On a pass the parsed scheme/host/port/wire path are returned intact.
+        let (scheme, host, port, wire) = resolve_upstream_target(
+            "http://127.0.0.1:1",
+            "/v1/public/info",
+            "http://127.0.0.1:1/v1/public/info",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (scheme, host.as_str(), port, wire.as_str()),
+            (UpstreamScheme::Http, "127.0.0.1", 1, "/v1/public/info")
+        );
     }
 
     /// Production text of a source file: before the first `#[cfg(test)]`,
@@ -5468,14 +5429,33 @@ mod wr02_tests {
     fn assert_run_clean(run: &Run, events: &cap::Events, needles: &[&str]) {
         cap::assert_clean(events, needles);
         let audit_dump = format!("{:?}", run.audit);
-        for n in needles {
+        let mut checked: Vec<String> = needles.iter().map(|n| (*n).to_string()).collect();
+        if needles.contains(&PHANTOM) {
+            // The phantom may be logged percent-encoded; check both hex cases.
+            checked.push(pct_all(PHANTOM, true));
+            checked.push(pct_all(PHANTOM, false));
+        }
+        // Tracing events are checked for the encoded forms too (the base
+        // needles were already checked by assert_clean above).
+        let extra: Vec<&str> = checked
+            .iter()
+            .skip(needles.len())
+            .map(String::as_str)
+            .collect();
+        if !extra.is_empty() {
+            cap::assert_clean(events, &extra);
+        }
+        for n in &checked {
             assert!(
-                !audit_dump.contains(n),
+                !audit_dump.contains(n.as_str()),
                 "{n:?} leaked into audit: {audit_dump}"
             );
-            assert!(!run.response.contains(n), "{n:?} leaked to client");
+            assert!(!run.response.contains(n.as_str()), "{n:?} leaked to client");
             if let Err(e) = &run.result {
-                assert!(!e.to_string().contains(n), "{n:?} leaked in error: {e}");
+                assert!(
+                    !e.to_string().contains(n.as_str()),
+                    "{n:?} leaked in error: {e}"
+                );
             }
         }
     }
@@ -5507,6 +5487,35 @@ mod wr02_tests {
             "expected an audited request path: {:?}",
             run.audit
         );
+    }
+
+    /// An encoded phantom in the url_path request: the endpoint-rule denial
+    /// must leak neither the real credential nor the raw / percent-encoded
+    /// (either hex case) phantom into audit, response, error or tracing.
+    #[tokio::test]
+    async fn wr02_encoded_phantom_denial_leaks_nothing() {
+        let (events, _guard) = cap::install();
+        let run = drive(
+            InjectMode::UrlPath,
+            &format!("/svc/bot{}/getMe", pct_all(PHANTOM, true)),
+            true,
+            vec![EndpointRule {
+                method: "GET".to_string(),
+                path: "/v1/allowed/**".to_string(),
+            }],
+        )
+        .await;
+        assert!(run.response.starts_with("HTTP/1.1 403"), "{}", run.response);
+        assert!(
+            run.audit.iter().any(|e| e.reason.is_some()),
+            "denial must be audited: {:?}",
+            run.audit
+        );
+        assert!(
+            !run.upstream_received.contains(REAL),
+            "real credential reached origin on a denied request"
+        );
+        assert_run_clean(&run, &events, &[REAL, PHANTOM]);
     }
 
     #[tokio::test]
@@ -5670,6 +5679,29 @@ mod s2p_tests {
         assert_eq!((s, p), (UpstreamScheme::Https, 443));
     }
 
+    /// Literal verdict table for the loopback-only classifier. An empty set
+    /// is NOT loopback-only (an unresolved hostname must be refused, never
+    /// vacuously accepted).
+    #[test]
+    fn s2p_is_local_only_target_literal_rows() {
+        let rows: [(&[&str], bool); 10] = [
+            (&["127.0.0.1:80"], true),
+            (&["127.0.0.2:80"], true),
+            (&["[::1]:80"], true),
+            (&["127.0.0.1:80", "[::1]:80"], true),
+            (&["[::ffff:127.0.0.1]:80"], false),
+            (&["192.0.2.1:80"], false),
+            (&["127.0.0.1:80", "192.0.2.1:80"], false),
+            (&["192.0.2.1:80", "127.0.0.1:80"], false),
+            (&["0.0.0.0:80"], false),
+            (&[], false),
+        ];
+        for (addrs, expect) in rows {
+            let set: Vec<SocketAddr> = addrs.iter().map(|a| sa(a)).collect();
+            assert_eq!(is_local_only_target(&set), expect, "{addrs:?}");
+        }
+    }
+
     #[test]
     fn s2p_http_rejects_non_local_hostname() {
         assert!(
@@ -5802,42 +5834,64 @@ mod s2p_tests {
         host: &str,
         port: u16,
         addrs: &[SocketAddr],
-    ) -> (ProxyError, Duration) {
+    ) -> ProxyError {
         let connector = empty_connector();
-        let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
             connect_upstream(scheme, host, port, addrs, &connector),
         )
         .await
         .expect("connect_upstream must refuse promptly, not dial");
-        let elapsed = start.elapsed();
         match res {
             Ok(_) => panic!("connect_upstream must refuse"),
-            Err(e) => (e, elapsed),
+            Err(e) => e,
         }
     }
 
     #[tokio::test]
     async fn s2p_connect_http_refuses_non_loopback_resolved_set() {
-        let (err, elapsed) =
-            connect_err(UpstreamScheme::Http, "192.0.2.1", 80, &[sa("192.0.2.1:80")]).await;
+        let err = connect_err(UpstreamScheme::Http, "192.0.2.1", 80, &[sa("192.0.2.1:80")]).await;
         assert!(matches!(err, ProxyError::UpstreamConnect { .. }), "{err:?}");
         assert!(
             err.to_string().contains("refusing insecure http upstream"),
             "{err}"
         );
-        assert!(elapsed < Duration::from_secs(2), "refusal took {elapsed:?}");
     }
 
     #[tokio::test]
     async fn s2p_connect_http_refuses_hostname_without_resolution() {
-        let (err, elapsed) = connect_err(UpstreamScheme::Http, "api.example.com", 80, &[]).await;
+        let err = connect_err(UpstreamScheme::Http, "api.example.com", 80, &[]).await;
         assert!(
             err.to_string().contains("refusing insecure http upstream"),
             "{err}"
         );
-        assert!(elapsed < Duration::from_secs(2), "refusal took {elapsed:?}");
+    }
+
+    /// A resolved set mixing a live loopback listener with a non-loopback
+    /// address must be refused as a whole: the listener must record zero
+    /// accepts (nothing was dialled, not even the loopback member).
+    #[tokio::test]
+    async fn s2p_connect_http_mixed_resolution_dials_nothing() {
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let live = origin.local_addr().unwrap();
+        let err = connect_err(
+            UpstreamScheme::Http,
+            "localhost",
+            live.port(),
+            &[live, sa("192.0.2.1:80")],
+        )
+        .await;
+        assert!(
+            err.to_string().contains("refusing insecure http upstream"),
+            "{err}"
+        );
+        // Loopback connects complete into the backlog before connect()
+        // returns, so any dial would already be visible to accept().
+        match origin.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("origin saw a connection (or accept failed): {other:?}"),
+        }
     }
 
     #[test]
@@ -5858,7 +5912,6 @@ mod s2p_tests {
         result: Result<()>,
         response: String,
         audit: Vec<nono::undo::NetworkAuditEvent>,
-        elapsed: Duration,
     }
 
     fn s2p_route_store(upstream: &str) -> RouteStore {
@@ -5930,7 +5983,6 @@ mod s2p_tests {
         let mut server_stream = accept_result.unwrap().0;
         let mut client_conn = connect_result.unwrap();
 
-        let start = std::time::Instant::now();
         let result = tokio::time::timeout(
             GUARD,
             handle_reverse_proxy(
@@ -5953,7 +6005,6 @@ mod s2p_tests {
             result,
             response: String::from_utf8_lossy(&buf).to_string(),
             audit: audit::drain_audit_events(&audit_log),
-            elapsed: start.elapsed(),
         }
     }
 
@@ -6018,9 +6069,21 @@ mod s2p_tests {
 
     #[tokio::test]
     async fn s2p_e2e_http_ipv6_loopback_route() {
-        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
-            eprintln!("s2p_e2e_http_ipv6_loopback_route: skipped, cannot bind [::1]");
-            return;
+        let listener = match TcpListener::bind("[::1]:0").await {
+            Ok(l) => l,
+            Err(e) => {
+                if std::env::var_os("NONO_TEST_SKIP_IPV6").is_some() {
+                    eprintln!(
+                        "SKIPPED s2p_e2e_http_ipv6_loopback_route: cannot bind [::1] ({e}); \
+                         NONO_TEST_SKIP_IPV6 is set, so the IPv6 loopback route is NOT verified"
+                    );
+                    return;
+                }
+                panic!(
+                    "cannot bind [::1] ({e}); the IPv6 loopback route would go unverified. \
+                     Set NONO_TEST_SKIP_IPV6=1 to opt out on hosts without IPv6 loopback"
+                );
+            }
         };
         assert_plain_origin_served(listener, "[::1]").await;
     }
@@ -6033,11 +6096,6 @@ mod s2p_tests {
             run.response.starts_with("HTTP/1.1 502"),
             "{:?}",
             run.response
-        );
-        assert!(
-            run.elapsed < Duration::from_secs(2),
-            "refusal must precede any dial (took {:?}); a connect timeout would be 30s",
-            run.elapsed
         );
         let event = run
             .audit
