@@ -1773,6 +1773,10 @@ pub struct AwsAuthConfig {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod endpoint_regression;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
