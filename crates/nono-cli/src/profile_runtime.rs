@@ -1195,6 +1195,272 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------------------------
+    // Pack trust: coverage invariant, same-file binding, no silent skips.
+    // Every bundle entry uses `"bundle": {}` so no case reaches Sigstore.
+    // -------------------------------------------------------------------------
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    }
+
+    /// Lockfile writer for several artifacts (name, bytes), with a signer pin.
+    fn write_lockfile_with_artifacts(pack_ref: &str, artifacts_in: &[(&str, &[u8])]) {
+        let mut artifacts = std::collections::BTreeMap::new();
+        for (name, bytes) in artifacts_in {
+            artifacts.insert(
+                (*name).to_string(),
+                crate::package::LockedArtifact {
+                    sha256: sha256_hex(bytes),
+                    artifact_type: crate::package::ArtifactType::Profile,
+                    installed_path: None,
+                },
+            );
+        }
+        let mut packages = std::collections::BTreeMap::new();
+        packages.insert(
+            pack_ref.to_string(),
+            crate::package::LockedPackage {
+                version: "1.0.0".to_string(),
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+                pinned: false,
+                provenance: Some(crate::package::PackageProvenance {
+                    signer_identity:
+                        "https://github.com/acme/repo/.github/workflows/release.yml@refs/tags/v1.0.0"
+                            .to_string(),
+                    repository: "acme/repo".to_string(),
+                    workflow: ".github/workflows/release.yml".to_string(),
+                    git_ref: "refs/tags/v1.0.0".to_string(),
+                    rekor_log_index: 1,
+                    signed_at: "2026-01-01T00:00:00Z".to_string(),
+                }),
+                artifacts,
+            },
+        );
+        let lockfile = crate::package::Lockfile {
+            lockfile_version: crate::package::LOCKFILE_VERSION,
+            registry: "https://registry.example.test".to_string(),
+            packages,
+        };
+        crate::package::write_lockfile(&lockfile).expect("failed to write lockfile");
+    }
+
+    /// One trust bundle entry with a placeholder bundle body.
+    fn bundle_entry(artifact: &str, installed_path: &str, digest: &str) -> serde_json::Value {
+        serde_json::json!({
+            "artifact": artifact,
+            "installed_path": installed_path,
+            "digest": digest,
+            "bundle": {},
+        })
+    }
+
+    /// Entry whose installed_path equals the artifact key and whose digest is correct.
+    fn good_entry(artifact: &str, bytes: &[u8]) -> serde_json::Value {
+        bundle_entry(artifact, artifact, &sha256_hex(bytes))
+    }
+
+    /// Build a pack: `files` are written to disk, `locked` go in the lockfile,
+    /// `entries` become `.nono-trust.bundle`. Runs the public entry point.
+    fn run_pack_trust(
+        files: &[(&str, &[u8])],
+        locked: &[(&str, &[u8])],
+        entries: Vec<serde_json::Value>,
+    ) -> crate::Result<()> {
+        with_config_env(|config_dir| {
+            let install_dir = create_pack_dir(config_dir, "acme", "widget");
+            for (name, bytes) in files {
+                let p = install_dir.join(name);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).expect("failed to create parent dir");
+                }
+                std::fs::write(&p, bytes).expect("failed to write artifact");
+            }
+            write_lockfile_with_artifacts("acme/widget", locked);
+            std::fs::write(
+                install_dir.join(".nono-trust.bundle"),
+                serde_json::to_string(&entries).expect("failed to serialize bundle"),
+            )
+            .expect("failed to write trust bundle");
+            super::verify_profile_packs(&["acme/widget".to_string()], &Profile::default())
+        })
+    }
+
+    const PKG: &[u8] = br#"{"meta":{"name":"widget"}}"#;
+    const HOOK: &[u8] = b"#!/bin/sh\necho before\n";
+
+    #[test]
+    fn verify_stored_bundles_rejects_entry_with_unresolvable_installed_path() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("hooks/before.sh", HOOK)],
+            &[("package.json", PKG), ("hooks/before.sh", HOOK)],
+            vec![
+                good_entry("package.json", PKG),
+                bundle_entry(
+                    "hooks/before.sh",
+                    "hooks/does-not-exist.sh",
+                    &sha256_hex(HOOK),
+                ),
+            ],
+        )
+        .expect_err("entry with unresolvable installed_path must fail");
+        let text = err.to_string();
+        assert!(text.contains("points at a missing path"), "got: {text}");
+        assert!(text.contains("--force"), "got: {text}");
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_empty_bundle_for_locked_artifacts() {
+        let err = run_pack_trust(
+            &[("hooks/before.sh", HOOK)],
+            &[("hooks/before.sh", HOOK)],
+            vec![],
+        )
+        .expect_err("empty bundle must fail");
+        assert!(
+            err.to_string()
+                .contains("no trust bundle entry for 'hooks/before.sh'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_locked_artifact_without_bundle_entry() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a"), ("b.json", b"b")],
+            &[("package.json", PKG), ("a.json", b"a"), ("b.json", b"b")],
+            vec![good_entry("package.json", PKG), good_entry("a.json", b"a")],
+        )
+        .expect_err("uncovered locked artifact must fail");
+        assert!(
+            err.to_string()
+                .contains("no trust bundle entry for 'b.json'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_duplicate_bundle_entries() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", PKG), ("a.json", b"a")],
+            vec![
+                good_entry("package.json", PKG),
+                good_entry("a.json", b"a"),
+                good_entry("a.json", b"a"),
+            ],
+        )
+        .expect_err("duplicate entries must fail");
+        assert!(err.to_string().contains("duplicate"), "got: {err}");
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_entry_not_in_lockfile() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("hooks/extra.sh", HOOK)],
+            &[("package.json", PKG)],
+            vec![
+                good_entry("package.json", PKG),
+                good_entry("hooks/extra.sh", HOOK),
+            ],
+        )
+        .expect_err("entry outside the lockfile must fail");
+        let text = err.to_string();
+        assert!(text.contains("not in the lockfile"), "got: {text}");
+        assert!(text.contains("nono pull"), "got: {text}");
+        assert!(text.contains("--force"), "got: {text}");
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_installed_path_that_differs_from_artifact() {
+        let err = run_pack_trust(
+            &[
+                ("package.json", PKG),
+                ("profiles/a.json", b"aaa"),
+                ("profiles/b.json", b"bbb"),
+            ],
+            &[("package.json", PKG), ("profiles/a.json", b"aaa")],
+            vec![
+                good_entry("package.json", PKG),
+                bundle_entry("profiles/a.json", "profiles/b.json", &sha256_hex(b"bbb")),
+            ],
+        )
+        .expect_err("installed_path differing from the artifact key must fail");
+        assert!(
+            err.to_string().contains("does not match artifact"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_stored_bundles_rejects_entry_digest_that_differs_from_file_bytes() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", PKG), ("a.json", b"a")],
+            vec![
+                good_entry("package.json", PKG),
+                bundle_entry("a.json", "a.json", &sha256_hex(b"other bytes")),
+            ],
+        )
+        .expect_err("entry digest differing from file bytes must fail");
+        assert!(err.to_string().contains("digest"), "got: {err}");
+    }
+
+    #[test]
+    fn verify_stored_bundles_requires_package_json_entry() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", PKG), ("a.json", b"a")],
+            vec![good_entry("a.json", b"a")],
+        )
+        .expect_err("bundle without a package.json entry must fail");
+        let text = err.to_string();
+        assert!(text.contains("package.json"), "got: {text}");
+        assert!(text.contains("--force"), "got: {text}");
+    }
+
+    /// Ordering guard: validation of installed_path precedes the existence check.
+    #[test]
+    fn verify_stored_bundles_rejects_unsafe_installed_path_before_existence_check() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", PKG), ("a.json", b"a")],
+            vec![
+                bundle_entry("a.json", "../escape", &sha256_hex(b"a")),
+                good_entry("package.json", PKG),
+            ],
+        )
+        .expect_err("unsafe installed_path must fail");
+        assert!(
+            err.to_string().contains("unsafe installed_path"),
+            "got: {err}"
+        );
+    }
+
+    /// The bad entry is listed last; earlier entries must not mask it.
+    #[test]
+    fn verify_stored_bundles_rejects_bad_entry_listed_last() {
+        let err = run_pack_trust(
+            &[
+                ("package.json", PKG),
+                ("a.json", b"a"),
+                ("hooks/extra.sh", HOOK),
+            ],
+            &[("package.json", PKG), ("a.json", b"a")],
+            vec![
+                good_entry("package.json", PKG),
+                good_entry("a.json", b"a"),
+                good_entry("hooks/extra.sh", HOOK),
+            ],
+        )
+        .expect_err("bad entry listed last must still fail before any bundle parse");
+        assert!(err.to_string().contains("not in the lockfile"), "got: {err}");
+    }
+
     /// PROF-03 (110-04): a reversed `open_port_range` entry (`start > end`)
     /// is rejected by `validate_port_ranges` with an error naming
     /// "open_port_range" and "start must be <= end".
