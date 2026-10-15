@@ -708,6 +708,29 @@ async fn handle_spiffe_route(
         return Ok(());
     }
 
+    if let Err(e) = http_scheme_gate(
+        upstream_scheme,
+        &upstream_host,
+        upstream_port,
+        &check.resolved_addrs,
+    ) {
+        warn!("Upstream connection refused: {}", e);
+        send_error(stream, 502, "Bad Gateway").await?;
+        audit::log_denied(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+            &audit::EventContext {
+                route_id: Some(service),
+                ..Default::default()
+            },
+            service,
+            0,
+            &e.to_string(),
+        );
+        return Ok(());
+    }
+
     let material = match managed_auth.acquire().await {
         Ok(m) => m,
         Err(e) => {
@@ -1033,6 +1056,29 @@ async fn handle_spiffe_assertion_credential(
             service,
             0,
             &reason,
+        );
+        return Ok(());
+    }
+
+    if let Err(e) = http_scheme_gate(
+        upstream_scheme,
+        &upstream_host,
+        upstream_port,
+        &check.resolved_addrs,
+    ) {
+        warn!("Upstream connection refused: {}", e);
+        send_error(stream, 502, "Bad Gateway").await?;
+        audit::log_denied(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+            &audit::EventContext {
+                route_id: Some(service),
+                ..Default::default()
+            },
+            service,
+            0,
+            &e.to_string(),
         );
         return Ok(());
     }
@@ -1478,6 +1524,22 @@ fn http_dial_set(host: &str, port: u16, resolved: &[SocketAddr]) -> Option<Vec<S
         .map(|ip| vec![SocketAddr::new(ip, port)])
 }
 
+/// Refuse a non-loopback `http://` upstream from the filter's resolution,
+/// without dialling.
+///
+/// Runs before any credential is minted on paths that mint per request, so a
+/// route that connect would refuse never triggers a SPIRE fetch or token
+/// exchange. `connect_upstream` repeats the same check on the same slice.
+fn http_scheme_gate(
+    scheme: UpstreamScheme,
+    host: &str,
+    port: u16,
+    resolved_addrs: &[SocketAddr],
+) -> Result<()> {
+    let dial_set = http_dial_set(host, port, resolved_addrs).unwrap_or_default();
+    validate_http_upstream_target(scheme, host, &dial_set)
+}
+
 /// `Host` header value for an upstream request (RFC 9110 section 7.2).
 ///
 /// Omits the scheme-default port, keeps any other port, and brackets IPv6
@@ -1569,14 +1631,9 @@ async fn connect_upstream(
             Ok(UpstreamStream::Tls(Box::new(tls)))
         }
         UpstreamScheme::Http => {
-            let Some(dial_set) = http_dial_set(host, port, resolved_addrs) else {
-                // Unresolved hostname: refused, never re-resolved.
-                validate_http_upstream_target(scheme, host, &[])?;
-                return Err(ProxyError::UpstreamConnect {
-                    host: host.to_string(),
-                    reason: "no addresses to connect to".to_string(),
-                });
-            };
+            // An unresolved hostname yields an empty set, which validation
+            // refuses; it is never re-resolved.
+            let dial_set = http_dial_set(host, port, resolved_addrs).unwrap_or_default();
             validate_http_upstream_target(scheme, host, &dial_set)?;
             let tcp = connect_to_resolved(&dial_set, host).await?;
             Ok(UpstreamStream::Plain(tcp))
@@ -5702,6 +5759,20 @@ mod s2p_tests {
     fn s2p_https_never_gated() {
         validate_http_upstream_target(UpstreamScheme::Https, "api.example.com", &[]).unwrap();
         validate_http_upstream_target(UpstreamScheme::Https, "x", &[sa("192.0.2.1:443")]).unwrap();
+    }
+
+    #[test]
+    fn s2p_scheme_gate_before_mint() {
+        use UpstreamScheme::{Http, Https};
+        let err = http_scheme_gate(Http, "api.example.com", 80, &[sa("192.0.2.1:80")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing insecure http upstream"), "{err}");
+        // Unresolved hostname: refused, never dialled or re-resolved.
+        assert!(http_scheme_gate(Http, "api.example.com", 80, &[]).is_err());
+        http_scheme_gate(Http, "localhost", 8080, &[sa("127.0.0.1:8080")]).unwrap();
+        http_scheme_gate(Http, "[::1]", 8080, &[]).unwrap();
+        http_scheme_gate(Https, "api.example.com", 443, &[]).unwrap();
     }
 
     #[test]

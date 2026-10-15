@@ -275,6 +275,22 @@ fn d17_spiffe_dispatch_host_check_precedes_mint_structurally() {
              {mint_pos}) — the whole deny path, not just the check call, must resolve before any \
              mint is attempted."
         );
+
+        // An `http://` upstream that can never be dialled (non-loopback) must
+        // be refused before any credential is minted for it, not at connect.
+        let scheme_gate_pos = body.find("http_scheme_gate(").unwrap_or_else(|| {
+            panic!(
+                "`{name}` reaches a credential mint (`{mint_marker}`) but never calls \
+                 `http_scheme_gate(`: a non-loopback http upstream would mint a credential \
+                 that connect then refuses. Gate the scheme after check_host, before the mint."
+            )
+        });
+        assert!(
+            check_host_pos < scheme_gate_pos && scheme_gate_pos < mint_pos,
+            "`{name}`: http_scheme_gate (byte {scheme_gate_pos}) must sit after \
+             ctx.filter.check_host (byte {check_host_pos}) and before the credential mint \
+             `{mint_marker}` (byte {mint_pos})."
+        );
     }
 
     for known in KNOWN_MINTING_DISPATCH_FNS {
