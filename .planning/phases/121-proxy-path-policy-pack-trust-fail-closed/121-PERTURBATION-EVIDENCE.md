@@ -64,3 +64,111 @@ None closed by new tests. The only rows without a behavior-level red are the ope
 - `cargo test -p nono-sandbox-proxy --lib`: `running 415 tests`, `test result: ok. 415 passed; 0 failed`.
 - `cargo test -p nono-sandbox-proxy --lib -- config::endpoint_regression`: `running 15 tests`, `ok. 15 passed`.
 - No revert commits in `git log`.
+
+---
+
+# Pack-trust perturbation evidence (plan 121-10)
+
+Scope: `crates/nono-cli` (package `nono-sandbox-cli`), pack-trust controls for UPSEC-01 and D-20 (`profile_runtime.rs`, `policy.rs`).
+
+## Protocol
+
+- Preflight: `git status --porcelain crates/` printed nothing before every row.
+- Selector (every row): `cargo test -p nono-sandbox-cli --bin nono -- profile_runtime::tests::verify_ policy::tests::load_package_groups_`. Every run printed `running 17 tests` (19 after the two tests added below), so no 0-test false green.
+- One scratch edit in one file per row, located by symbol. The files are LF; `git diff --stat` was captured after each edit and showed the edit applied. Red names captured, then `git checkout -- <that file>`, then `git status --porcelain crates/` re-checked: 0 lines after every row ("restored"). No perturbation was committed.
+- Test names are written without the `profile_runtime::tests::` / `policy::tests::` prefix.
+
+## Suite gaps found and closed (blocker rule)
+
+Rows P5 and P8 first turned NOTHING red (17 passed). Both were genuine test gaps, closed by two small tests in the existing `profile_runtime` test module, committed alone (`5d46f43e`) before the rows were redone:
+
+- P5: `verify_stored_bundles_requires_package_json_entry` locks `package.json`, so the lockfile-coverage check fired first and masked the explicit manifest check. New test `verify_stored_bundles_requires_package_json_entry_when_unlocked` leaves the manifest out of the lockfile.
+- P8: the in-pass installed-file vs lockfile digest comparison is unreachable through the public entry (the artifact hash pass runs first). New test `verify_stored_bundles_rejects_file_that_differs_from_lockfile_digest` calls the function directly.
+
+## Rows
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| P1 | `verify_stored_bundles`: missing-path error replaced by `continue` | 1 red: verify_stored_bundles_rejects_entry_with_unresolvable_installed_path | restored |
+| P2 | duplicate-name rejection disabled | 7 red: verify_stored_bundles_rejects_duplicate_bundle_entries, ..._entry_digest_that_differs_from_file_bytes, ..._entry_with_unresolvable_installed_path, ..._installed_path_that_differs_from_artifact, ..._locked_artifact_without_bundle_entry, ..._unsafe_installed_path_before_existence_check, verify_stored_bundles_requires_package_json_entry | restored |
+| P3 | not-in-lockfile rejection disabled | 2 red: verify_stored_bundles_rejects_bad_entry_listed_last, verify_stored_bundles_rejects_entry_not_in_lockfile | restored |
+| P4 | lock-key-without-bundle-entry rejection disabled | 2 red: verify_stored_bundles_rejects_empty_bundle_for_locked_artifacts, verify_stored_bundles_rejects_locked_artifact_without_bundle_entry | restored |
+| P5 | required `package.json` entry check disabled (redone after the new test) | 1 red: verify_stored_bundles_requires_package_json_entry_when_unlocked (first attempt: nothing red, see gaps) | restored |
+| P6 | installed_path vs artifact component-equality check disabled | 1 red: verify_stored_bundles_rejects_installed_path_that_differs_from_artifact | restored |
+| P7 | entry digest vs installed-file bytes check disabled | 1 red: verify_stored_bundles_rejects_entry_digest_that_differs_from_file_bytes | restored |
+| P8 | installed-file vs lockfile sha256 check disabled (redone after the new test) | 1 red: verify_stored_bundles_rejects_file_that_differs_from_lockfile_digest (first attempt: nothing red, see gaps) | restored |
+| P9 | `load_package_groups`: `verify_pack_trust` call skipped | 1 red: load_package_groups_rejects_groups_json_without_trust_bundle | restored |
+| P10 | `load_package_groups`: groups.json-must-be-a-lockfile-key check removed (absent key treated as unconstrained) | 1 red: load_package_groups_rejects_groups_json_not_in_lockfile | restored |
+| P11 | `load_package_groups`: re-hash of the parsed bytes disabled | NOTHING red (17 passed). RESIDUAL, accepted: the re-hash is shadowed by `verify_pack_trust`'s own artifact hash check, which runs just before it; only a file swap between the two reads could reach it, and no deterministic test can race that. The re-hash is defense in depth | restored |
+| P12 | `load_package_groups`: lockfile read error returns `Ok(())` | 1 red: load_package_groups_rejects_corrupt_lockfile | restored |
+| P13 | ordering guard: existence check moved ahead of `validate_bundle_relative_path` | 2 red: verify_stored_bundles_rejects_entry_with_unresolvable_installed_path, verify_stored_bundles_rejects_unsafe_installed_path_before_existence_check | restored |
+| P14 | order independence: bundle parse folded into the first per-entry pass (an earlier entry fails in parse before a later bad entry is checked) | 9 red, including the targeted verify_stored_bundles_rejects_bad_entry_listed_last | restored |
+
+Note on the first P14 attempt: placing the parse in the second pre-pass turned four other tests red but not the targeted one, because the name-set pass runs before it. The row above is the correct placement (first pass), which turns the targeted test red.
+
+## D-19: advisory status (read-only)
+
+- A read-only `gh api` GET on the advisory recorded in the local-only `.private/upstream-disclosure-fragment/` directory returned HTTP 200 on the repository security-advisory endpoint; state word: `triage`. The public advisories endpoint returned HTTP 404 (not published). Checked 2026-10-15. A private report has been filed upstream; no response yet.
+- The push hold persists until the upstream response arrives. This phase never pushed (`git reflog` contains no push entry) and did not edit any existing hold line (D-18). No advisory id, response body or repro detail is recorded here (D-17).
+
+## Manual UAT
+
+Manual UAT item (carry-forward, same as plans 01 and 07): Positive path not automated: no signed-pack fixture exists. Manual UAT: run `nono pull <signed ref> --force`, then run a profile that uses the pack; expect a clean load. Also, if the pack ships groups.json, expect its groups to appear after the same load.
+
+## Residuals and operator-review items
+
+Accepted residuals:
+1. Four handler-level SPIFFE tests (plan 04) are not written: no `SpiffeJwtSource` test seam. Operator decision 2026-10-15. Covered structurally only (rows 12b, 13b above).
+2. SPIFFE-handler scheme-gate call is pinned by no test; only `http_scheme_gate` itself is unit-tested (rows 17a, 17b: neutralising the call at both handlers turned nothing red, not even the structural order tests). To be routed through code review.
+3. P11: the post-verification re-hash in `load_package_groups` is shadowed by `verify_pack_trust`; accepted as defense in depth.
+4. Positive path (a validly signed pack, including its groups.json, still verifies and merges, with real Sigstore crypto) has no fixture: manual UAT above.
+5. Known flaky test: `wr02_audit_reason_lacks_phantom` (about 2 in 35 runs capture nothing under CPU load).
+
+Operator-review items:
+- Plan 06 executor interpretations of D-22: `/` is allowed inside a credential value; a `?` rejection was added; the `/bot{}/getMe` glued-`..` case loads; a `url_path` route without `path_pattern` is not rejected at load.
+- Plan 08: the disposition for #983 (cdeeb5b9) is PROPOSED SKIP, awaiting operator confirmation.
+
+## Phase-wide gates
+
+| Gate | Command | Result |
+|---|---|---|
+| fmt | `cargo fmt --all -- --check` | exit 0 (re-run on the final tree: exit 0) |
+| workspace clippy | `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` | exit 0 (re-run on the final tree after the last commit: exit 0) |
+| linux-gnu cross clippy | `cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used` (Docker Server Version 29.7.2) | exit 0 |
+| apple-darwin clippy | `cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used` (SDKROOT unset) | exit 0 |
+| pack-trust selector | `cargo test -p nono-sandbox-cli --bin nono -- profile_runtime::tests::verify_ policy::tests::load_package_groups_` | `running 19 tests`, `ok. 19 passed` |
+| proxy lib | `cargo test -p nono-sandbox-proxy --lib` | `running 415 tests`, `ok. 415 passed` |
+| full workspace | `cargo test --workspace --no-fail-fast` | exit 101 (see below) |
+
+The two cross-target runs preceded the final two commits, which touch test-only code (`#[cfg(test)]`); clippy without `--all-targets` does not compile test code, and the final-tree host `--all-targets` clippy covers it.
+
+### Full workspace test run vs the documented Windows baseline
+
+3567 passed, 13 failed, plus 2 test binaries hung and were killed by hand (the known stalling CLI sweep).
+
+- Baseline members (documented, environment-specific): `nono` bin failures `config::tests::nono_home_dir_falls_through_when_unset`, `nono_home_dir_rejects_non_absolute_override`, `nono_home_dir_returns_override_when_set`, `test_validated_home_falls_back_to_userprofile`, `test_validated_home_ignores_non_absolute_home_when_userprofile_exists`, `user_state_dir_uses_localappdata_on_windows`, `audit_session::tests::discover_sessions_does_not_warn_when_legacy_audit_root_is_empty`, `profile_cmd::tests::test_init_allowed_when_pack_has_same_short_name` (8 of the 9; the three `protected_paths` baseline names did not fail this run).
+- Environmental, not in the written baseline, none in files this phase touches: `exec_strategy::labels_guard::tests::non_owned_path_with_a_foreign_label_is_exempt_not_a_coverage_gap` (test setup runs `icacls /setowner` and needs elevation); `audit_attestation` x2 (`audit_verify_reports_signed_attestation_with_pinned_public_key`, `rollback_signed_session_verifies_from_audit_dir_bundle`; the test runs the Unix path `/bin/pwd`, which does not exist on Windows); `env_vars::windows_run_ignores_unverified_localappdata_override_when_runtime_root_is_verified` (live Windows run under a bash shell; the `env_vars` binary also hung and was killed); `prune_alias_deprecation` (hung on `prune_alias_emits_stderr_deprecation_note_on_invocation` and was killed). A base-commit comparison was not run for these.
+- REGRESSION found and fixed: `payload_surface_scan` (2 failures in `nono-sandbox-proxy`). Two tests added by plan 04 searched a string literal containing a closing brace; the scan counts braces textually, ended at depth -2 and panicked. The file was balanced (depth 0) at the phase base. Fixed by writing the brace as an escape (`\x7d`; same string value, test behavior unchanged), commit `44475b7f`; the 4 scan tests now pass and `--lib` still shows 415 passed. This was also a miss of plan 09, whose runs used `--lib` only.
+
+## Decision map
+
+| Requirement / decision | Plan | Evidence |
+|---|---|---|
+| UPSEC-01 (pack-trust fail-closed) | 01, 07, 10 | Pack-trust rows P1-P14 above |
+| UPSEC-02 (endpoint-policy regression suite) | 02, 03, 04, 05, 06, 09 | Rows 1-23 of the proxy section |
+| UPSEC-03 (12-commit table) | 08 | `121-UPST13-DISPOSITION.md`; #983 proposed skip pending operator |
+| D-01 skip-class, D-02 not-in-lockfile reject, D-03 error shape, D-04 test name | 01 | P1-P8, P13, P14 |
+| D-05 shared corpus, D-06 location, D-07 delete oracle, D-08 coverage of shipped fixes | 02, 03 | Rows 1-10 (corpus_* reds) |
+| D-09 perturbation per fix and control | 09, 10 | all rows; P11 and rows 17a/17b are recorded residuals |
+| D-10 sequential, clean-tree preflight, restore proof | 09, 10 | Protocol sections |
+| D-11 WR-03, D-22 substituted-path rule | 06 | Rows 20, 21; D-22 interpretations listed above |
+| D-12 direct evidence instead of timing | 03 | Rows 15, 23 |
+| D-13 I-3 fail instead of skip | 03 | test-hygiene decision; no production control to perturb, no row |
+| D-14 WR-C | 03 | Rows 18a, 18b |
+| D-15 WR-D | 04, 05 | Rows 18a-19b, 22a, 22b |
+| D-16 dispositions | 08 | disposition table |
+| D-17 fork-behavior-only wording, D-18 no hold-line edits | all | this file; grep gates in the plan |
+| D-19 advisory status | 10 | D-19 section above |
+| D-20 groups.json trust | 07, 10 | P9-P12 (P11 residual) |
+| D-21 forward-path gate seam for sites 2 and 3 | 04, 09 | Rows 11-13b; handler-level tests an accepted residual |
+| D-23 package.json required entry | 01, 10 | P5 (with the added test) |
