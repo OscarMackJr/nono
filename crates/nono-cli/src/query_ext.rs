@@ -1261,4 +1261,14 @@ mod tests {
         assert!(!path_matches_endpoint_rules("/repos/one/two", &rules));
         assert!(!path_matches_endpoint_rules("/repos/a/b/c/d", &rules));
     }
+
+    #[test]
+    fn diagnostic_matcher_star_stops_at_slash() {
+        let rules = vec![crate::sandbox_state::EndpointRuleState {
+            method: "*".to_string(),
+            path: "/v1/*".to_string(),
+        }];
+        assert!(path_matches_endpoint_rules("/v1/a", &rules));
+        assert!(!path_matches_endpoint_rules("/v1/a/b", &rules));
+    }
 }

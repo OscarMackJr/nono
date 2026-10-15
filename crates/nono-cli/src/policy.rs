@@ -7,6 +7,7 @@ use crate::package;
 use crate::profile;
 use nono::{AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, Result};
 use serde::Deserialize;
+use sha2::Digest as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
@@ -1460,17 +1461,18 @@ pub fn load_embedded_policy() -> Result<Policy> {
 /// Merge package-provided policy groups into the embedded policy.
 ///
 /// Each installed package may ship a `groups.json` alongside its other
-/// artifacts. Those groups are loaded only when the package's lockfile entry
-/// references them, and they are required to use a unique name (no collisions
-/// with embedded groups).
+/// artifacts. Those groups are security policy, so a pack's `groups.json` is
+/// merged only when it is a lockfile artifact of that pack, the pack passes
+/// the same end-to-end trust verification as every other pack artifact
+/// (lockfile SHA-256 plus Sigstore bundle and signer pin), and the bytes that
+/// are parsed hash to the lockfile value (one read, same file). Merged groups
+/// are required to use a unique name (no collisions with embedded groups).
+///
+/// A missing lockfile means no packs are installed and is not an error; an
+/// unreadable or corrupt lockfile fails closed.
 pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
-    // Tolerate missing config dir / lockfile — no packages installed means
-    // no groups to load. This is the common case in tests and fresh installs.
-    let lockfile = match package::read_lockfile() {
-        Ok(lf) => lf,
-        Err(_) => return Ok(()),
-    };
-    for package_key in lockfile.packages.keys() {
+    let lockfile = package::read_lockfile()?;
+    for (package_key, locked) in &lockfile.packages {
         let (namespace, name) = package_key.split_once('/').ok_or_else(|| {
             NonoError::PackageInstall(format!("invalid lockfile package key '{package_key}'"))
         })?;
@@ -1479,12 +1481,41 @@ pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
             continue;
         }
 
-        let content = std::fs::read_to_string(&groups_path).map_err(|e| NonoError::ConfigRead {
+        let expected_sha256 = locked
+            .artifacts
+            .get("groups.json")
+            .map(|artifact| artifact.sha256.as_str())
+            .ok_or_else(|| NonoError::PackageVerification {
+                package: package_key.clone(),
+                reason: format!(
+                    "pack '{package_key}' ships groups.json that is not a lockfile artifact - \
+                     reinstall with: nono pull {package_key} --force"
+                ),
+            })?;
+
+        let install_dir = package::package_install_dir(namespace, name)?;
+        crate::profile_runtime::verify_pack_trust(package_key, &install_dir, locked)?;
+
+        // Single read: the bytes hashed here are the bytes parsed below.
+        let bytes = std::fs::read(&groups_path).map_err(|e| NonoError::ConfigRead {
             path: groups_path.clone(),
             source: e,
         })?;
+        let actual_sha256 = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if actual_sha256 != expected_sha256 {
+            return Err(NonoError::PackageVerification {
+                package: package_key.clone(),
+                reason: format!(
+                    "groups.json of pack '{package_key}' does not match the lockfile hash - \
+                     reinstall with: nono pull {package_key} --force"
+                ),
+            });
+        }
 
-        let groups: HashMap<String, Group> = serde_json::from_str(&content).map_err(|e| {
+        let groups: HashMap<String, Group> = serde_json::from_slice(&bytes).map_err(|e| {
             NonoError::ConfigParse(format!("failed to parse {}: {e}", groups_path.display()))
         })?;
 
