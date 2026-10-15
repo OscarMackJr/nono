@@ -653,7 +653,6 @@ async fn handle_spiffe_route(
     // No path transformation for SPIFFE bearer-token injection (unlike the
     // url_path/query_param static-credential modes) — the token is always
     // header-injected.
-    let upstream_url = format!("{}{}", route.upstream.trim_end_matches('/'), upstream_path);
     debug!(
         "Forwarding to upstream (SPIFFE): {} service '{}' via {}",
         method,
@@ -663,9 +662,16 @@ async fn handle_spiffe_route(
 
     // WR-01 gate (see handle_reverse_proxy): before check_host and any mint.
     let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
-        resolve_upstream_target(&route.upstream, upstream_path, &upstream_url)?
+        spiffe_route_forward_gate(
+            stream,
+            ctx,
+            service,
+            &method,
+            &route.upstream,
+            upstream_path,
+        )
+        .await?
     else {
-        deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
         return Ok(());
     };
 
@@ -932,12 +938,7 @@ async fn handle_spiffe_route(
             host: &upstream_host,
             port: upstream_port,
             method: &method,
-            path: &RedactedTarget {
-                upstream: "",
-                path: upstream_path,
-                phantom: ctx.session_token.as_str(),
-            }
-            .to_string(),
+            path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
             status: status_code,
         },
     );
@@ -1009,11 +1010,6 @@ async fn handle_spiffe_assertion_credential(
 
     // No path transformation — the exchanged access token is always
     // header-injected (Bearer), mirroring the OAuth2 injection mode.
-    let upstream_url = format!(
-        "{}{}",
-        spiffe_assertion.upstream.trim_end_matches('/'),
-        upstream_path
-    );
     debug!(
         "Forwarding to upstream (SPIFFE OAuth2 assertion): {} service '{}' via {}",
         method,
@@ -1024,9 +1020,16 @@ async fn handle_spiffe_assertion_credential(
     // WR-01 gate (see handle_reverse_proxy): before check_host and any token
     // exchange.
     let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
-        resolve_upstream_target(&spiffe_assertion.upstream, upstream_path, &upstream_url)?
+        spiffe_assertion_forward_gate(
+            stream,
+            ctx,
+            service,
+            &method,
+            &spiffe_assertion.upstream,
+            upstream_path,
+        )
+        .await?
     else {
-        deny_forward_path_mismatch(stream, ctx, service, &method, upstream_path).await?;
         return Ok(());
     };
 
@@ -1294,12 +1297,7 @@ async fn handle_spiffe_assertion_credential(
             host: &upstream_host,
             port: upstream_port,
             method: &method,
-            path: &RedactedTarget {
-                upstream: "",
-                path: upstream_path,
-                phantom: ctx.session_token.as_str(),
-            }
-            .to_string(),
+            path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
             status: status_code,
         },
     );
@@ -1658,6 +1656,69 @@ fn resolve_upstream_target(
         return Ok(None);
     }
     Ok(Some((scheme, host, port, wire_path)))
+}
+
+/// Forward-path gate for the direct SPIFFE JWT-SVID route (D-21).
+///
+/// Builds the upstream URL from the route and the request path, runs
+/// [`resolve_upstream_target`], and on a mismatch between the wire path and the
+/// path the endpoint matcher evaluated writes the 403 plus the `EndpointPolicy`
+/// audit denial and returns `Ok(None)`. Private to this module and called only
+/// by `handle_spiffe_route` after its session-token auth step and before
+/// `check_host` and any credential mint; it is not an auth bypass. Kept
+/// separate from the assertion-route helper so each SPIFFE site has its own
+/// gate that can be exercised on its own.
+async fn spiffe_route_forward_gate(
+    stream: &mut TcpStream,
+    ctx: &ReverseProxyCtx<'_>,
+    service: &str,
+    method: &str,
+    route_upstream: &str,
+    upstream_path: &str,
+) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
+    let upstream_url = format!("{}{}", route_upstream.trim_end_matches('/'), upstream_path);
+    match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
+        Some(target) => Ok(Some(target)),
+        None => {
+            deny_forward_path_mismatch(stream, ctx, service, method, upstream_path).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Forward-path gate for the RFC 7523 SPIFFE assertion route (D-21).
+///
+/// Same contract as [`spiffe_route_forward_gate`], deliberately a distinct
+/// function so removing the gate at one SPIFFE site cannot be masked by the
+/// other. Called only by `handle_spiffe_assertion_credential`, after its
+/// session-token auth step and before `check_host` and the token exchange.
+async fn spiffe_assertion_forward_gate(
+    stream: &mut TcpStream,
+    ctx: &ReverseProxyCtx<'_>,
+    service: &str,
+    method: &str,
+    route_upstream: &str,
+    upstream_path: &str,
+) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
+    let upstream_url = format!("{}{}", route_upstream.trim_end_matches('/'), upstream_path);
+    match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
+        Some(target) => Ok(Some(target)),
+        None => {
+            deny_forward_path_mismatch(stream, ctx, service, method, upstream_path).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Audit path string for a successful SPIFFE request: the upstream path with
+/// the session token and query values redacted (D-15).
+fn spiffe_audit_path(upstream_path: &str, session_token: &str) -> String {
+    RedactedTarget {
+        upstream: "",
+        path: upstream_path,
+        phantom: session_token,
+    }
+    .to_string()
 }
 
 /// Deny a request whose forwarded path differs from the evaluated path.
@@ -5104,16 +5165,44 @@ mod tests {
             let after = &rest[i + needle.len()..];
             if !is_def {
                 sites += 1;
-                let next_check = after.find("check_host");
-                let next_site = after.find(needle).unwrap_or(usize::MAX);
-                assert!(
-                    next_check.is_some_and(|c| c < next_site),
-                    "call site {sites} must be followed by check_host before the next site"
-                );
+                // The two SPIFFE gate helpers hold their own call; their
+                // handlers are checked for helper-then-check_host below.
+                let abs = prod.len() - rest.len() + i;
+                let enclosing_fn = prod[..abs].rfind("\nasync fn ").map(|n| &prod[n + 1..abs]);
+                let in_helper = enclosing_fn.is_some_and(|f| {
+                    f.starts_with("async fn spiffe_route_forward_gate(")
+                        || f.starts_with("async fn spiffe_assertion_forward_gate(")
+                });
+                if !in_helper {
+                    let next_check = after.find("check_host");
+                    let next_site = after.find(needle).unwrap_or(usize::MAX);
+                    assert!(
+                        next_check.is_some_and(|c| c < next_site),
+                        "call site {sites} must be followed by check_host before the next site"
+                    );
+                }
             }
             rest = after;
         }
         assert!(sites >= 3, "expected >= 3 gated call sites, got {sites}");
+
+        // Each SPIFFE helper body holds both the gate and the denial.
+        for helper in [
+            "async fn spiffe_route_forward_gate(",
+            "async fn spiffe_assertion_forward_gate(",
+        ] {
+            let start = prod
+                .find(helper)
+                .unwrap_or_else(|| panic!("missing {helper}"));
+            let body = &prod[start..];
+            let end = body.find("\n}").unwrap_or(body.len());
+            let body = &body[..end];
+            assert!(
+                body.contains("resolve_upstream_target(")
+                    && body.contains("deny_forward_path_mismatch("),
+                "{helper} must contain the gate and the denial"
+            );
+        }
     }
 
     #[test]
@@ -5330,11 +5419,33 @@ mod wr02_tests {
         }
     }
 
+    /// Request header block used by every test that does not supply its own.
+    const DEFAULT_HEADER: &[u8] = b"Host: localhost\r\n\r\n";
+
     async fn drive(
         mode: InjectMode,
         request_path: &str,
         require_auth: bool,
         endpoint_rules: Vec<EndpointRule>,
+    ) -> Run {
+        drive_with_header(
+            Some(mode),
+            request_path,
+            require_auth,
+            endpoint_rules,
+            DEFAULT_HEADER,
+        )
+        .await
+    }
+
+    /// Like `drive`, with a caller-chosen request header block and an optional
+    /// credential (`None` = a no-credential, L7-filter-only route).
+    async fn drive_with_header(
+        mode: Option<InjectMode>,
+        request_path: &str,
+        require_auth: bool,
+        endpoint_rules: Vec<EndpointRule>,
+        remaining_header: &[u8],
     ) -> Run {
         let (origin_port, cert_der, origin_handle) =
             capture_egress_tests::spawn_hermetic_tls_upstream().await;
@@ -5360,7 +5471,9 @@ mod wr02_tests {
         }];
         let route_store = RouteStore::load(&routes).await.unwrap();
         let mut credential_store = CredentialStore::empty();
-        credential_store.insert_for_test("svc".to_string(), cred(mode));
+        if let Some(mode) = mode {
+            credential_store.insert_for_test("svc".to_string(), cred(mode));
+        }
         let session_token = Zeroizing::new(PHANTOM.to_string());
         let filter = ProxyFilter::allow_all();
         let mut root_store = rustls::RootCertStore::empty();
@@ -5399,7 +5512,6 @@ mod wr02_tests {
         let mut client_conn = connect_result.unwrap();
 
         let first_line = format!("GET {request_path} HTTP/1.1");
-        let remaining_header = b"Host: localhost\r\n\r\n";
         let result = tokio::time::timeout(
             Duration::from_secs(8),
             handle_reverse_proxy(&first_line, &mut server_stream, remaining_header, &ctx, &[]),
@@ -5604,6 +5716,98 @@ mod wr02_tests {
         }
     }
 
+    // ---- WR-D: auth-failure sinks and the shared SPIFFE audit path --------------
+
+    /// A wrong client token, distinct from every other needle.
+    const WRONG: &str = "Wr0ngClientTokenValue";
+
+    fn assert_auth_failure(run: &Run, status: &str) {
+        assert!(
+            run.response.starts_with(&format!("HTTP/1.1 {status}")),
+            "expected {status}, got: {}",
+            run.response
+        );
+        assert!(
+            run.audit.iter().any(|e| matches!(
+                e.denial_category,
+                Some(nono::undo::NetworkAuditDenialCategory::AuthenticationFailed)
+            ) && e.reason.is_some()),
+            "authentication failure must be audited with a reason: {:?}",
+            run.audit
+        );
+        assert!(
+            run.upstream_received.is_empty(),
+            "upstream must not be contacted on an auth failure"
+        );
+    }
+
+    #[test]
+    fn wr02_spiffe_audit_path_masks_secrets() {
+        let out = spiffe_audit_path(&format!("/v1/{PHANTOM}/x?token={REAL}"), PHANTOM);
+        assert_eq!(out, "/v1/[phantom]/x?[redacted]");
+        for upper in [true, false] {
+            let out = spiffe_audit_path(&format!("/v1/{}/x", pct_all(PHANTOM, upper)), PHANTOM);
+            assert_eq!(out, "/v1/[phantom]/x", "encoded (upper={upper})");
+        }
+        assert_eq!(spiffe_audit_path("/v1/ok", PHANTOM), "/v1/ok");
+    }
+
+    #[tokio::test]
+    async fn wr02_header_mode_auth_failure_leaks_nothing() {
+        for header in [
+            format!("Host: localhost\r\nAuthorization: Bearer {WRONG}\r\n\r\n"),
+            "Host: localhost\r\n\r\n".to_string(),
+        ] {
+            let (events, _guard) = cap::install();
+            let run = drive_with_header(
+                Some(InjectMode::Header),
+                "/svc/v1/models",
+                true,
+                vec![],
+                header.as_bytes(),
+            )
+            .await;
+            assert_auth_failure(&run, "401");
+            assert_run_clean(&run, &events, &[REAL, PHANTOM, WRONG]);
+        }
+    }
+
+    #[tokio::test]
+    async fn wr02_basic_auth_mode_auth_failure_leaks_nothing() {
+        use base64::Engine as _;
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("user:{WRONG}"));
+        for header in [
+            format!("Host: localhost\r\nAuthorization: Basic {basic}\r\n\r\n"),
+            "Host: localhost\r\n\r\n".to_string(),
+        ] {
+            let (events, _guard) = cap::install();
+            let run = drive_with_header(
+                Some(InjectMode::BasicAuth),
+                "/svc/v1/models",
+                true,
+                vec![],
+                header.as_bytes(),
+            )
+            .await;
+            assert_auth_failure(&run, "401");
+            assert_run_clean(&run, &events, &[REAL, PHANTOM, WRONG, &basic]);
+        }
+    }
+
+    #[tokio::test]
+    async fn wr02_require_auth_failure_leaks_nothing() {
+        for header in [
+            format!("Host: localhost\r\nProxy-Authorization: Bearer {WRONG}\r\n\r\n"),
+            "Host: localhost\r\n\r\n".to_string(),
+        ] {
+            let (events, _guard) = cap::install();
+            let run =
+                drive_with_header(None, "/svc/v1/models", true, vec![], header.as_bytes()).await;
+            assert_auth_failure(&run, "407");
+            assert_run_clean(&run, &events, &[REAL, PHANTOM, WRONG]);
+        }
+    }
+
     // ---- parse errors ---------------------------------------------------------
 
     #[test]
@@ -5628,6 +5832,230 @@ mod wr02_tests {
         let e = transform_url_path("/SECRET/x?k=SECRET", "/bot{}/", "/bot{}/", &cred)
             .expect_err("no match");
         assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+}
+
+// ============================================================================
+// D-21 — per-site SPIFFE forward-path gate behavior tests
+// ============================================================================
+
+/// The two SPIFFE forwarding sites each delegate their forward-path gate to a
+/// private helper. These tests drive each helper with a real socket pair,
+/// context, and audit log. They cannot drive `handle_spiffe_route` /
+/// `handle_spiffe_assertion_credential` themselves: those require a
+/// `SpiffeJwtSource` (a live SPIRE Workload API connection) with no test-only
+/// constructor, and adding one would change a production type.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod spiffe_gate_tests {
+    use super::*;
+    use crate::reverse::wr02_capture as cap;
+
+    const SESSION: &str = "5e55105e55105e55105e55105e55105e55105e55105e55105e55105e55105e55";
+
+    #[derive(Clone, Copy)]
+    enum Site {
+        Route,
+        Assertion,
+    }
+
+    struct GateRun {
+        outcome: Option<(UpstreamScheme, String, u16, String)>,
+        response: String,
+        audit: Vec<nono::undo::NetworkAuditEvent>,
+    }
+
+    async fn run_gate(site: Site, route_upstream: &str, request_path: &str) -> GateRun {
+        let route_store = RouteStore::empty();
+        let credential_store = CredentialStore::empty();
+        let session_token = Zeroizing::new(SESSION.to_string());
+        let filter = ProxyFilter::allow_all();
+        let tls_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let tls_connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_config));
+        let upstream_pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let capture_store = crate::capture::CapturePhantomStore::new();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            filter: &filter,
+            tls_connector: &tls_connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &upstream_pool,
+            audit_log: Some(&audit_log),
+            capture_store: &capture_store,
+            require_auth: true,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connect_result, accept_result) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut server_stream = accept_result.unwrap().0;
+        let mut client_conn = connect_result.unwrap();
+
+        let outcome = match site {
+            Site::Route => {
+                spiffe_route_forward_gate(
+                    &mut server_stream,
+                    &ctx,
+                    "svc",
+                    "GET",
+                    route_upstream,
+                    request_path,
+                )
+                .await
+            }
+            Site::Assertion => {
+                spiffe_assertion_forward_gate(
+                    &mut server_stream,
+                    &ctx,
+                    "svc",
+                    "GET",
+                    route_upstream,
+                    request_path,
+                )
+                .await
+            }
+        }
+        .unwrap();
+        drop(server_stream);
+        let mut buf = Vec::new();
+        client_conn.read_to_end(&mut buf).await.unwrap();
+        GateRun {
+            outcome,
+            response: String::from_utf8_lossy(&buf).to_string(),
+            audit: audit::drain_audit_events(&audit_log),
+        }
+    }
+
+    const ROUTE: &str = "http://127.0.0.1:1";
+
+    /// Request paths whose wire form diverges from what the matcher evaluated.
+    fn diverging_paths() -> Vec<String> {
+        vec![
+            "/v1/secrets#/../public/x".to_string(),
+            "/v1/secrets//../public/x".to_string(),
+            "/v1/public\\..\\secrets/x".to_string(),
+            format!("/v1/{SESSION}#/../public/x"),
+        ]
+    }
+
+    async fn assert_denies_diverging(site: Site) {
+        for path in diverging_paths() {
+            let (events, _guard) = cap::install();
+            let run = run_gate(site, ROUTE, &path).await;
+            assert!(run.outcome.is_none(), "{path}: gate must not pass");
+            assert!(
+                run.response.starts_with("HTTP/1.1 403"),
+                "{path}: expected 403, got {}",
+                run.response
+            );
+            let denial = run
+                .audit
+                .iter()
+                .find(|e| {
+                    matches!(
+                        e.denial_category,
+                        Some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy)
+                    )
+                })
+                .unwrap_or_else(|| panic!("{path}: no EndpointPolicy denial: {:?}", run.audit));
+            let reason = denial.reason.as_deref().unwrap_or("");
+            assert!(
+                reason.starts_with("endpoint_policy.forward_path_mismatch"),
+                "{path}: reason {reason}"
+            );
+            let dump = format!("{:?} {}", run.audit, run.response);
+            assert!(!dump.contains(SESSION), "{path}: session token leaked");
+            cap::assert_clean(&events, &[SESSION]);
+        }
+    }
+
+    async fn assert_passes_matching(site: Site) {
+        for (upstream, path) in [
+            (ROUTE, "/v1/public/info"),
+            ("http://127.0.0.1:1/api", "/v1/public/info?x=1"),
+        ] {
+            let run = run_gate(site, upstream, path).await;
+            let (scheme, host, port, wire) = run
+                .outcome
+                .unwrap_or_else(|| panic!("{path}: gate must pass"));
+            assert_eq!(
+                (scheme, host.as_str(), port),
+                (UpstreamScheme::Http, "127.0.0.1", 1)
+            );
+            assert!(wire.ends_with(path), "wire {wire} vs {path}");
+            assert!(run.response.is_empty(), "nothing written on a pass");
+            assert!(run.audit.is_empty(), "no audit event on a pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn spiffe_route_forward_gate_denies_diverging_wire_path() {
+        assert_denies_diverging(Site::Route).await;
+    }
+
+    #[tokio::test]
+    async fn spiffe_assertion_forward_gate_denies_diverging_wire_path() {
+        assert_denies_diverging(Site::Assertion).await;
+    }
+
+    #[tokio::test]
+    async fn spiffe_route_forward_gate_passes_matching_path() {
+        assert_passes_matching(Site::Route).await;
+    }
+
+    #[tokio::test]
+    async fn spiffe_assertion_forward_gate_passes_matching_path() {
+        assert_passes_matching(Site::Assertion).await;
+    }
+
+    /// Each handler must call its own helper, after its auth step and before
+    /// `check_host` and the credential mint. This is a source-level pin for the
+    /// call itself, since the handlers cannot be driven without a SPIRE source.
+    #[test]
+    fn spiffe_handlers_call_their_gate_before_check_host_and_mint() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("reverse.rs");
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let prod = text.split("#[cfg(test)]").next().unwrap();
+        for (handler, helper, mint) in [
+            (
+                "async fn handle_spiffe_route(",
+                "spiffe_route_forward_gate(",
+                "managed_auth.acquire()",
+            ),
+            (
+                "async fn handle_spiffe_assertion_credential(",
+                "spiffe_assertion_forward_gate(",
+                "cache.get_or_refresh()",
+            ),
+        ] {
+            let start = prod.find(handler).unwrap();
+            let body = &prod[start..];
+            let end = body[1..].find("\n}\n").unwrap();
+            let body = &body[..end];
+            let auth = body.find("validate_proxy_auth(").unwrap();
+            let gate = body
+                .find(helper)
+                .unwrap_or_else(|| panic!("{handler}: no {helper}"));
+            let check = body.find("check_host(").unwrap();
+            let mint_at = body.find(mint).unwrap();
+            assert!(
+                auth < gate && gate < check && check < mint_at,
+                "{handler}: order must be auth < gate < check_host < mint"
+            );
+        }
     }
 }
 
