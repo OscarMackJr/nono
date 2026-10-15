@@ -3554,4 +3554,181 @@ mod tests {
             "missing api.github.com"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Pack-provided groups.json must be attested before it is merged.
+    // These call load_package_groups directly on a fresh Policy (not the
+    // OnceLock-cached load_embedded_policy).
+    // ------------------------------------------------------------------
+
+    const PACK_GROUPS_JSON: &str =
+        r#"{"acme_widget_group":{"description":"pack group","allow":{"read":["/tmp"]}}}"#;
+
+    fn sha256_hex_of(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    }
+
+    /// Run `f` with the user config dir pointed at a fresh tempdir. Holds the
+    /// process-wide env lock and restores the environment on return.
+    fn with_pack_config_env<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = crate::test_env::lock_env();
+        let tmp = tempfile::TempDir::new().expect("failed to create tempdir");
+        let config_dir = tmp
+            .path()
+            .canonicalize()
+            .expect("failed to canonicalize tempdir");
+        let config_str = config_dir
+            .to_str()
+            .expect("tempdir path is not valid UTF-8");
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("XDG_CONFIG_HOME", config_str),
+            ("APPDATA", config_str),
+        ]);
+        f()
+    }
+
+    /// Write a lockfile listing `acme/widget` with the given artifact hashes.
+    fn write_pack_lockfile(artifacts_in: &[(&str, String)]) {
+        let mut artifacts = std::collections::BTreeMap::new();
+        for (name, sha256) in artifacts_in {
+            artifacts.insert(
+                (*name).to_string(),
+                package::LockedArtifact {
+                    sha256: sha256.clone(),
+                    artifact_type: package::ArtifactType::Groups,
+                    installed_path: None,
+                },
+            );
+        }
+        let mut packages = std::collections::BTreeMap::new();
+        packages.insert(
+            "acme/widget".to_string(),
+            package::LockedPackage {
+                version: "1.0.0".to_string(),
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+                pinned: false,
+                provenance: Some(package::PackageProvenance {
+                    signer_identity:
+                        "https://github.com/acme/repo/.github/workflows/release.yml@refs/tags/v1.0.0"
+                            .to_string(),
+                    repository: "acme/repo".to_string(),
+                    workflow: ".github/workflows/release.yml".to_string(),
+                    git_ref: "refs/tags/v1.0.0".to_string(),
+                    rekor_log_index: 1,
+                    signed_at: "2026-01-01T00:00:00Z".to_string(),
+                }),
+                artifacts,
+            },
+        );
+        let lockfile = package::Lockfile {
+            lockfile_version: package::LOCKFILE_VERSION,
+            registry: "https://registry.example.test".to_string(),
+            packages,
+        };
+        package::write_lockfile(&lockfile).expect("failed to write lockfile");
+    }
+
+    fn write_pack_groups_json() {
+        let dir = package::package_install_dir("acme", "widget").expect("install dir");
+        std::fs::create_dir_all(&dir).expect("create pack dir");
+        std::fs::write(dir.join("groups.json"), PACK_GROUPS_JSON).expect("write groups.json");
+    }
+
+    fn fresh_policy() -> Policy {
+        load_policy(sample_policy_json()).expect("parse failed")
+    }
+
+    fn assert_group_not_merged(policy: &Policy, before: usize) {
+        assert_eq!(
+            policy.groups.len(),
+            before,
+            "policy.groups must be unchanged"
+        );
+        assert!(!policy.groups.contains_key("acme_widget_group"));
+    }
+
+    #[test]
+    fn load_package_groups_rejects_groups_json_without_trust_bundle() {
+        with_pack_config_env(|| {
+            write_pack_groups_json();
+            write_pack_lockfile(&[("groups.json", sha256_hex_of(PACK_GROUPS_JSON.as_bytes()))]);
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            let result = load_package_groups(&mut policy);
+            assert_group_not_merged(&policy, before);
+            let err = result.expect_err("groups.json without a trust bundle must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(".nono-trust.bundle") || msg.contains("nono pull"),
+                "unexpected error: {msg}"
+            );
+            assert!(msg.contains("--force"), "unexpected error: {msg}");
+        });
+    }
+
+    #[test]
+    fn load_package_groups_rejects_groups_json_not_in_lockfile() {
+        with_pack_config_env(|| {
+            write_pack_groups_json();
+            write_pack_lockfile(&[("profile.json", sha256_hex_of(b"{}"))]);
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            let result = load_package_groups(&mut policy);
+            assert_group_not_merged(&policy, before);
+            let err = result.expect_err("groups.json absent from the lockfile must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("groups.json"), "unexpected error: {msg}");
+            assert!(msg.contains("--force"), "unexpected error: {msg}");
+        });
+    }
+
+    #[test]
+    fn load_package_groups_rejects_groups_json_with_tampered_bytes() {
+        with_pack_config_env(|| {
+            write_pack_groups_json();
+            write_pack_lockfile(&[("groups.json", sha256_hex_of(b"different bytes"))]);
+            let dir = package::package_install_dir("acme", "widget").expect("install dir");
+            std::fs::write(dir.join(".nono-trust.bundle"), "[]").expect("write bundle");
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            let result = load_package_groups(&mut policy);
+            assert_group_not_merged(&policy, before);
+            assert!(result.is_err(), "tampered groups.json must be rejected");
+        });
+    }
+
+    #[test]
+    fn load_package_groups_rejects_corrupt_lockfile() {
+        with_pack_config_env(|| {
+            let path = package::lockfile_path().expect("lockfile path");
+            std::fs::create_dir_all(path.parent().expect("lockfile parent"))
+                .expect("create store dir");
+            std::fs::write(&path, "{ this is not json").expect("write corrupt lockfile");
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            let result = load_package_groups(&mut policy);
+            assert_group_not_merged(&policy, before);
+            assert!(
+                result.is_err(),
+                "a corrupt lockfile must fail closed, not be swallowed"
+            );
+        });
+    }
+
+    #[test]
+    fn load_package_groups_accepts_missing_lockfile() {
+        with_pack_config_env(|| {
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            load_package_groups(&mut policy).expect("no lockfile means no packs and is Ok");
+            assert_group_not_merged(&policy, before);
+        });
+    }
 }
