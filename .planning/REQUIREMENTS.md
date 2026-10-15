@@ -25,7 +25,7 @@
 
 ### Trusted-Signed Release Go-Live (REL)
 
-- [ ] **REL-01**: The first publicly-trusted-signed release is cut at **`0.66.1`** (Gate 2) — a tag push runs the `Release` workflow to green with all top-level `.exe` (`nono.exe`, `nono-shell-broker.exe`, `nono-wfp-service.exe`) and both MSIs Trusted-Signed and passing the hardened fail-closed verify; the published `OscarMackJr/nono` GitHub Release artifacts show **Verified publisher** — `Get-AuthenticodeSignature.Status -eq 'Valid'` plus a non-test signer (rejecting `CN=nono Test Signing`/`PublicTrustTest`), with the issuer captured informationally only, never gated on an issuer-substring match (per `101-SIGN03-SMOKE-VERDICT.md` Finding B, which disproved the prior issuer-naming heuristic: a genuine `PublicTrust` signature can chain through `Microsoft Enterprise ID Verified Policy AOC CA NN`).
+- [ ] **REL-01**: *(Version RETARGETED 2026-10-15 by operator decision: `0.66.1` is retired and never pushed because it predates the GHSA-8r33 / `#` / `//..` proxy fixes. The release this requirement describes is now **`0.81.0`**, cut by v3.8 Phase 127 (RCUT-03). Every `0.66.1` below and in PUB-02 / CHOST-03 reads as `0.81.0`.)* The first publicly-trusted-signed release is cut at **`0.66.1`** (Gate 2) — a tag push runs the `Release` workflow to green with all top-level `.exe` (`nono.exe`, `nono-shell-broker.exe`, `nono-wfp-service.exe`) and both MSIs Trusted-Signed and passing the hardened fail-closed verify; the published `OscarMackJr/nono` GitHub Release artifacts show **Verified publisher** — `Get-AuthenticodeSignature.Status -eq 'Valid'` plus a non-test signer (rejecting `CN=nono Test Signing`/`PublicTrustTest`), with the issuer captured informationally only, never gated on an issuer-substring match (per `101-SIGN03-SMOKE-VERDICT.md` Finding B, which disproved the prior issuer-naming heuristic: a genuine `PublicTrust` signature can chain through `Microsoft Enterprise ID Verified Policy AOC CA NN`).
 
 ### Fork-Owned Multi-Registry Publish (PUB — FUT-01)
 
@@ -75,7 +75,7 @@ Phase numbering continues from Phase 100 → Phase 101+.
 | SIGN-01 | Phase 101 | Complete |
 | SIGN-02 | Phase 101 | Complete |
 | SIGN-03 | Phase 101 | Complete (GREEN 2026-08-16, smoke run `31947685981`: `Status: Valid`, issuer `CN=Microsoft ID Verified CS EOC CA 04`; supersedes the FAILED 2026-07-03 verdict, whose diagnosis is retained above) |
-| REL-01 | Phase 104 | In Progress (Plans 01-02/3 done: D-04 flush fix + NoCheck-mode classification landed; publish-crates neutralized (Pitfall 104-A closed) + regression guard + local root pre-check added + REL-01/SC3 wording corrected; SC1-SC3 pending operator-in-loop Plan 03) |
+| REL-01 | Phase 104 | In Progress — **RETARGETED 2026-10-15 to `0.81.0`** (v0.66.1 retired; cut sequenced after v3.8 Phase 127, RCUT-03). Signing re-verified GREEN 2026-10-15, smoke run `38673174329`. Prior status: (Plans 01-02/3 done: D-04 flush fix + NoCheck-mode classification landed; publish-crates neutralized (Pitfall 104-A closed) + regression guard + local root pre-check added + REL-01/SC3 wording corrected; SC1-SC3 pending operator-in-loop Plan 03) |
 | PUB-01 | Phase 102 | Complete (5/5 plans done, phase gate PASSED 2026-07-03) |
 | PUB-02 | Phase 105 | Pending |
 | CHOST-01 | Phase 103 | Complete |
@@ -155,7 +155,7 @@ Phase numbering continues from Phase 100 → Phase 101+.
 
 Tracked, not in this milestone.
 
-- **FUT-08**: **UPST13** — the next upstream-sync cadence past `nolabs-ai/nono` v0.69.0. Offered as a fourth v3.7 workstream and deliberately declined to keep an already-three-workstream milestone bounded. Leading candidate for the milestone after v3.7.
+- **FUT-08**: **UPST13** — the next upstream-sync cadence past `nolabs-ai/nono` v0.69.0. Offered as a fourth v3.7 workstream and deliberately declined to keep an already-three-workstream milestone bounded. Leading candidate for the milestone after v3.7. **PROMOTED 2026-10-15 → v3.8 (Phases 121-127), see the v3.8 section below.**
 - **FUT-09**: `platform/windows.rs` tool-sandbox driver build-out — **conditional**: only exists as
   future work if TSBX-02 returns *adopt* and TSBX-03 cannot fully land inside v3.7. Sized from the
   verdict, never pre-committed. **Does not fire for this Pole-B outcome** — ADR-116 ratified
@@ -204,3 +204,126 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 | BOUND-02 | Phase 119 | Complete |
 | BOUND-03 | Phase 119 | Complete |
 | TSBX-03 | Phase 120 | Pending — verdict ratified 2026-09-08 (ADR-116, Pole B); execution not yet planned |
+
+---
+
+# Requirements: nono v3.8 — UPST13: Upstream Sync v0.69.0 → v0.80.0
+
+**Defined:** 2026-10-15 (operator approval of quick `261014-jtz`'s Section 3 proposal + Section 7 resolutions)
+**Core Value:** Keep the fork current with `nolabs-ai/nono` through v0.80.0 by closing upstream's security fixes on the shared code first, then absorbing or adapting the hardening that applies to Windows, without regressing the Windows security model, ADR-86, ADR-116 Pole B, or ADR-65.
+
+**Scope source:** `.planning/quick/261014-jtz-upstream-v0-80-feature-review-and-window/261014-jtz-UPST13-FEATURE-REVIEW.md` (Section 1 ledger, Section 2 advisory exposure, Section 3 roadmap, Section 5 NEP-0001, Section 6 not-incorporating, Section 7 resolutions).
+
+> **Architecture invariants:**
+> - **Fork-authored absorbs, not cherry-picks**, wherever a hunk touches a fork-edited file; every ABSORB/ADAPT row is verified at symbol level (grep for every type/fn/field the hunk references), not file presence.
+> - **Every security fix carries a perturbation proof**: a test that fails on the pre-change fork. Executor self-check is not security evidence; every code-touching phase runs `/gsd:code-review`.
+> - **Tool-sandbox PRs are not absorbed** (ADR-116 Pole B). TLS-intercept PRs are not absorbed (no `tls_intercept` in the fork). #1538 (platform enrollment / remote audit delivery) is **DEFER (operator)**.
+> - **New dependencies:** `idna` APPROVED (already locked at 1.1.0 via `url`). The sigstore stack moves **0.8 → 0.14** under its own plan. If a dependency or bump cannot be resolved, STOP and verify the package name — never substitute.
+> - **Release:** v3.8 ends with the leapfrog to **`0.81.0`** (RCUT-03), which v3.5's go-live machinery (Phases 104-107) then ships. `0.66.1` is retired.
+> - **Three milestones are open** (v3.5 101-107, v3.7 115-120, v3.8 121-127). This file and `ROADMAP.md` are **appended to, never overwritten**; `phases.clear` must not run; SDK STATE writers stay banned. Test selectors use `nono-sandbox` / `nono-sandbox-cli` and must report ≥1 test run. Cross-target clippy is MUST for any cfg-gated Unix edit. All commits DCO-signed.
+
+## v1 Requirements
+
+### Proxy Path-Policy + Pack-Trust Fail-Closed (UPSEC) — Phase 121
+
+- [ ] **UPSEC-01** *(GHSA-6542, upstream `fb450213`)*: A bundle entry whose `installed_path` cannot be resolved fails `verify_stored_bundles` (fail closed) instead of skipping Sigstore verification. Pinned by a test that fails on the pre-change fork.
+- [ ] **UPSEC-02**: The endpoint-policy fixes already shipped by quick tasks 261014-lgu / -mrh / -s2p (GHSA-8r33 normalization, #1828 `*` stops at `/`, above-root `..` deny, `#` and empty-segment ambiguity, the forward-path equality gate at all 3 forwarding sites, loopback-only plaintext `http://`) are covered by a consolidated regression suite that runs against BOTH `CompiledEndpointRules::is_allowed` and `CompiledEndpointPolicy::evaluate`, and the open test-strength follow-ups (261014-mrh WR-03/04/05, -ovs WR-C/WR-D, -s2p I-3/I-4) are closed or explicitly dispositioned.
+- [ ] **UPSEC-03**: The 12-commit Uncovered-Window disposition table exists as an audit artifact with one disposition per commit (Section 2.B evidence; #1538 = DEFER (operator); #1525 = SKIP on Windows; #1428 / #1392 / #1497 → NETH-05; #1254 → APPR-03).
+
+### Network Filter + Credential-Route Hardening (NETH) — Phase 122
+
+- [ ] **NETH-01** *(#1675)*: Allowlist/denylist decisions are made before any DNS resolution; a disallowed name never reaches `lookup_host` (proven by a recording resolver).
+- [ ] **NETH-02** *(#1676)*: Hostnames are normalized (trailing dot, punycode via `idna`, control characters) before deny/allow matching, so name variants of a denied host or of the cloud-metadata hostnames are denied.
+- [ ] **NETH-03** *(#1709)*: A `host:port` deny entry is enforced and wins under a wildcard allow.
+- [ ] **NETH-04** *(#1860)*: An inverted or zero-end port range is rejected at build time on every platform, and the Windows `FWP_MATCH_RANGE` emitter in `nono-wfp-service` fails secure rather than emitting an ill-formed range.
+- [ ] **NETH-05**: The proxy hardening set is absorbed or adapted with per-PR disposition: #1497, #1392, #1428, #1789, #1913, #1976, #1682/#1766, #1686, and #1606 only if Windows needs it.
+- [ ] **NETH-06**: Dependency refresh: `cargo audit` is clean (RUSTSEC-2026-0221, aws-lc-rs, rustls, h2, quinn-proto addressed).
+- [ ] **NETH-07**: The sigstore stack moves from 0.8 to 0.14 (or the newest version that keeps the attestation format), after an API-diff read of `crates/nono/src/trust/`; attestation sign/verify tests pass, and `../nono-py` (v3.2 signed-override path) is rebuilt with `maturin build` and its tests pass.
+
+### Pack, Profile, Snapshot, and Audit Integrity (INTEG) — Phase 123
+
+- [ ] **INTEG-01** *(#1896)*: `nono pull ../..` (and any traversal form) is rejected and the install directory is proven to sit inside the package store.
+- [ ] **INTEG-02** *(#1862)*: `calculate_dir_size` returns an error (or a counted-unreadable result) rather than a silently low number, and survives link cycles.
+- [ ] **INTEG-03** *(#1493)*: The undo/snapshot walker never leaves the tracked root through a symlink, junction, or other reparse point.
+- [ ] **INTEG-04** *(#2010, #1596)*: The audit record is written before the audited action, and a failed ledger append yields a distinct non-zero finalization exit code.
+- [ ] **INTEG-05** *(#1603)*: Golden vectors fail if any `AuditEventPayload` variant changes shape, including fork-added variants such as `PolicyOverrideApplied`.
+- [ ] **INTEG-06**: The remaining Phase 123 set (#1533, #1536, #1571, #1607, #1931, #1804, #1819, #1508, #1917, #1692, #1702, #1703, #1749, #1801) is absorbed or adapted with per-PR disposition. #1536 handles junctions and reparse points, #1749 records a Windows variable-form decision, and #1917 extends the existing scrub policy rather than duplicating it.
+
+### Unix-Tier Security Parity (UNIXP) — Phase 124
+
+- [ ] **UNIXP-01** *(GHSA-q7m6, `301d2c20` + `d34f7a28` together)*: On macOS, `filesystem.deny` on a directory blocks Unix-socket connects beneath it, proven by an integration test.
+- [ ] **UNIXP-02** *(GHSA-222m, GHSA-7cwr, `1a089f84`)*: `@git:hooks-path` / `@git:files` / `@git:common-dir` values from an agent-writable origin are dropped.
+- [ ] **UNIXP-03**: The Seatbelt/seccomp parity set (#1539, #1590, #1636, #1631, #2042; optional #1637, #1657, #1876) is absorbed with per-PR disposition, and both cross-target clippy gates pass. If `bindings/c` changes, nono-py and nono-ts are rebuilt (`maturin build` / `napi build`).
+
+### Supervisor Approval, Prompts, Diagnostics on Windows (APPR) — Phase 125
+
+- [ ] **APPR-01** *(#1852, #1863, consent prompt)*: Keystrokes queued before a prompt is armed cannot confirm it, with a Windows console-mode analogue of the Termios guards.
+- [ ] **APPR-02** *(#2033)*: Approval ids are unique under concurrency.
+- [ ] **APPR-03** *(#1254, #1527)*: PTY/ConPTY output is handed off around the approval prompt (`pty_proxy_windows.rs`) so neither prompt nor child output is lost.
+- [ ] **APPR-04** *(#1677, #2047, #1992, #1816, #1941, #1541, `why` bundle #1554/#1556/#1638/#1751)*: Denial guidance never proposes over-broad grants (`%USERPROFILE%`, home or drive roots), and denial rendering stays CLI-side per ADR-86 D-02, bridged to `diagnostic_code()` / `remediation()`.
+
+### Path-Semantics Adaptations (WPATH) — Phase 126
+
+- [ ] **WPATH-01** *(#1580)*: Glob patterns in filesystem fields behave correctly under Windows path rules; a glob deny cannot be evaded by case, 8.3 short names, ADS, `\\?\`, drive-relative forms, or junction hops (NEP-0005 path-handling list as the checklist).
+- [ ] **WPATH-02** *(#1776, #1807, #1521, #1564)*: Multi-hop links resolve as reparse chains, non-UTF-8 arguments are carried as `OsString`, and `PWD`/cwd handling is correct on Windows.
+- [ ] **WPATH-03** *(#2019 spike)*: A spike answers yes/no to "does a file grant defeat `filesystem.deny` on Windows?", with a failing test if yes.
+
+### NEP Alignment + Release Cut (RCUT) — Phase 127
+
+- [ ] **RCUT-01** *(NEP-0001)*: An alias inventory (`crates/nono-cli/data/`, `scripts/build-windows-msi.ps1`, HKLM policy templates, docs shipped in the MSI) is recorded. Deprecated surfaces are then removed by a fork-authored change where no Windows back-compat use exists, the alias inventory test is updated to the chosen surface, and `nono learn` is kept.
+- [ ] **RCUT-02** *(NEP-0005 option 3)*: The surrogate-spawn test matrix (schtasks, BITS, COM "Interactive User", `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) is added to the Windows UAT, WFP filter naming and `providerData` are audited to carry no credentials, and `SECURITY.md` boundary wording is checked against Phase 119.
+- [ ] **RCUT-03**: All crates and both binding repos leapfrog to **`0.81.0`**, release preflight is green, and the cut is handed to v3.5 Phase 104 (REL-01 retargeted) for the trusted-signed release.
+
+## v2 / Future Requirements
+
+- **FUT-11**: #1538 platform enrollment + remote audit delivery: DEFER (operator). Revisit only by explicit operator decision, since it is a new outward data-delivery surface touching the v3.2 `audit.rs` carve-out.
+- **FUT-12**: #1879 signed approval webhooks (after APPR-04's #1677), #1687 chunked bodies, #1474 SOCKS env, #1222 open-url save.
+- **FUT-13**: Claude config redirects (#1547, #1820, #1837, #2085): DEFER until the Windows Claude path model is settled.
+
+## Out of Scope
+
+| Feature | Reason |
+|---------|--------|
+| Upstream `tool-sandbox/` PRs and GHSA-wjv5 | ADR-116 Pole B; subsystem absent by decision (Phase 120 owns the formalization) |
+| TLS-intercept PRs (#1585, #1672, #1674, #2068, #1589, #1673, #1617, #1443 except its path slice) | No `tls_intercept` / `forward.rs` in the fork (ADR-113/114 boundary) |
+| Remote sessions (#1656, #2022, #1477) | Fork-native equivalent: `nono-agentd` |
+| Unix-only kernel features and platform data files | Not applicable to Windows (Section 6 list) |
+| `nono learn` removal (#1543) | Fork keeps learn (Windows variant exists) |
+| Nix / AUR / COPR / musl / notarization channels | Not in the fork's distribution set |
+| Minifilter / per-file read policy | ADR-65 stands |
+
+## Traceability
+
+Phase numbering continues from Phase 120 → Phase 121+ (v3.5 owns 101-107, v3.7 owns 115-120; no reset).
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+| UPSEC-01 | Phase 121 | Pending |
+| UPSEC-02 | Phase 121 | Pending (fixes shipped via quick 261014-*; consolidated regression + follow-ups pending) |
+| UPSEC-03 | Phase 121 | Pending |
+| NETH-01 | Phase 122 | Pending |
+| NETH-02 | Phase 122 | Pending |
+| NETH-03 | Phase 122 | Pending |
+| NETH-04 | Phase 122 | Pending |
+| NETH-05 | Phase 122 | Pending |
+| NETH-06 | Phase 122 | Pending |
+| NETH-07 | Phase 122 | Pending |
+| INTEG-01 | Phase 123 | Pending |
+| INTEG-02 | Phase 123 | Pending |
+| INTEG-03 | Phase 123 | Pending |
+| INTEG-04 | Phase 123 | Pending |
+| INTEG-05 | Phase 123 | Pending |
+| INTEG-06 | Phase 123 | Pending |
+| UNIXP-01 | Phase 124 | Pending |
+| UNIXP-02 | Phase 124 | Pending |
+| UNIXP-03 | Phase 124 | Pending |
+| APPR-01 | Phase 125 | Pending |
+| APPR-02 | Phase 125 | Pending |
+| APPR-03 | Phase 125 | Pending |
+| APPR-04 | Phase 125 | Pending |
+| WPATH-01 | Phase 126 | Pending |
+| WPATH-02 | Phase 126 | Pending |
+| WPATH-03 | Phase 126 | Pending |
+| RCUT-01 | Phase 127 | Pending |
+| RCUT-02 | Phase 127 | Pending |
+| RCUT-03 | Phase 127 | Pending |

@@ -4,20 +4,24 @@ milestone_name: Composite Integrity + Tool-Sandbox Disposition
 status: planning
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
-parallel_milestone_status: paused-at-phase-104-on-operator-tag-push
+parallel_milestone_status: paused-at-phase-104; v0.66.1 retired 2026-10-15, release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15
+parallel_milestone_2: v3.8
+parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
+parallel_milestone_2_status: opened 2026-10-15; Phase 121 next
 shipped_milestone: v3.6
 shipped_milestone_name: "UPST12: Upstream Sync v0.66.0 -> v0.69.0"
 shipped_date: 2026-08-08
-updated: 2026-08-09
+updated: 2026-10-15
 ---
 
 # Roadmap: nono
 
 ## Milestones
 
+- 🔄 **v3.8 UPST13 Upstream Sync (v0.69.0→v0.80.0)** — Phases 121-127 (opened 2026-10-15)
 - 🔄 **v3.7 Composite Integrity + Tool-Sandbox Disposition** — Phases 115-120 (active 2026-08-08)
 - ✅ **v3.6 UPST12 Upstream Sync (v0.66.0→v0.69.0)** — Phases 108-114 (shipped 2026-08-08) — [archive](milestones/v3.6-ROADMAP.md)
-- 🔄 **v3.5 Trusted Signing Go-Live + First Distributed Release** — Phases 101-107 (open 2026-07-02, PAUSED at Phase 104 on the operator tag-push decision)
+- 🔄 **v3.5 Trusted Signing Go-Live + First Distributed Release** — Phases 101-107 (open 2026-07-02, PAUSED at Phase 104; **v0.66.1 retired 2026-10-15 → ships v0.81.0 after v3.8 Phase 127**)
 - ✅ **v3.4 UPST11 Upstream Sync to v0.66.0 + Release-Reconcile** — Phases 98-100 (shipped 2026-07-02) — [archive](milestones/v3.4-ROADMAP.md)
 - ✅ **v3.3 UPST10 Upstream Sync (v0.64→v0.65.1) + First Real Release** — Phases 94-97 (shipped 2026-06-26) — [archive](milestones/v3.3-ROADMAP.md)
 - ✅ **v3.2 Signed Policy Overrides (ZT-Infra Attestation)** — Phases 91-93 (shipped 2026-06-23) — [archive](milestones/v3.2-ROADMAP.md)
@@ -28,6 +32,23 @@ updated: 2026-08-09
 > Earlier milestones (v2.5–v2.12) are archived under `.planning/milestones/`.
 
 ## Phases
+
+<details open>
+<summary>🔄 v3.8 UPST13 Upstream Sync v0.69.0→v0.80.0 (Phases 121-127) — OPENED 2026-10-15</summary>
+
+Absorb `nolabs-ai/nono` `v0.69.0..v0.80.0` security-first, without regressing the Windows security model, ADR-86, ADR-116 Pole B, or ADR-65, then leapfrog to **`0.81.0`**, which v3.5's go-live machinery ships. Scope source: quick `261014-jtz` (UPST13 feature review), approved by the operator 2026-10-15 with the Section 7 resolutions recorded there. Runs in parallel with v3.7 (Phase 120) and the paused v3.5. Phase 121 is trimmed because GHSA-8r33 + #1828 already shipped via quick tasks 261014-lgu/-mrh.
+
+Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files). 123 and 124 have no hard dependencies (124 can run parallel to 122/123). 125 and 126 depend on 123. 127 is last and owns the version decision.
+
+- [ ] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 0/? plans
+- [ ] **Phase 122: Network Filter + Credential-Route Hardening** — 0/? plans
+- [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/? plans
+- [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
+- [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
+- [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
+- [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
+
+</details>
 
 <details open>
 <summary>🔄 v3.7 Composite Integrity + Tool-Sandbox Disposition (Phases 115-120) — ACTIVE</summary>
@@ -171,6 +192,8 @@ Drain-then-sync upstream milestone: absorbed `always-further/nono` `v0.62.0..v0.
 - [x] 103-03-PLAN.md — Phase gate: bicep lint + both single-gate SKIP checks + full -All sweep + harness-diff regression, consolidated SC1-SC4 verification
 
 ### Phase 104: Smoke Green + Cut the Trusted-Signed Release
+> **RETARGETED 2026-10-15 (operator):** `v0.66.1` is retired and will never be pushed, because it predates the GHSA-8r33 / `#` / `//..` proxy fixes. This phase now cuts **`v0.81.0`** after v3.8 Phase 127 (RCUT-03). Plan 104-03's tag target must be amended before execution. Signing re-verified GREEN 2026-10-15 (smoke run `38673174329`, `Status: Valid`, issuer `Microsoft ID Verified CS AOC CA 03`).
+
 **Goal**: The first publicly-trusted-signed `0.66.1` release exists on GitHub, with every signed artifact passing the hardened fail-closed verify and showing Verified publisher — the actual go-live moment.
 **Depends on**: Phase 101 (SIGN-03 smoke green is a hard precondition — "do not cut a release until smoke is green")
 **Requirements**: REL-01
@@ -472,6 +495,76 @@ integration; commit counts are explicitly not the sizing basis):
      outcome, a correction ADR-116 flags explicitly (`## Phase 120 Scope (D-14/D-15)`,
      "In-v3.7 vs. FUT-09").
 
+### Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed
+**Goal**: An installed pack cannot skip signer verification; the shipped endpoint-policy fixes are locked in by a consolidated regression suite; and the 12 uncovered upstream commits each have a recorded disposition.
+**Depends on**: nothing
+**Requirements**: UPSEC-01, UPSEC-02, UPSEC-03
+**Success Criteria** (what must be TRUE):
+  1. A bundle entry with an unresolvable `installed_path` fails `verify_stored_bundles`, proven by a test that fails on the pre-change fork.
+  2. The 261014 endpoint-policy fixes are exercised by one regression suite across BOTH `CompiledEndpointRules::is_allowed` and `CompiledEndpointPolicy::evaluate`, and the quick-task review follow-ups (mrh WR-03/04/05, ovs WR-C/WR-D, s2p I-3/I-4) are closed or dispositioned.
+  3. The 12-commit Uncovered-Window table exists with a disposition per commit (#1538 DEFER (operator), #1525 SKIP on Windows).
+  4. Gates green: `cargo fmt --check`, workspace clippy `-D warnings -D clippy::unwrap_used`, tests run ≥1 per selector.
+**Plans**: TBD
+
+### Phase 122: Network Filter + Credential-Route Hardening
+**Goal**: Egress decisions are made on normalized names before any DNS, port-qualified denies work, proxy flag combinations that silently weaken the fence are rejected, and dependencies are current.
+**Depends on**: Phase 121 (same files)
+**Requirements**: NETH-01, NETH-02, NETH-03, NETH-04, NETH-05, NETH-06, NETH-07
+**Success Criteria** (what must be TRUE):
+  1. Trailing-dot and punycode forms of a denied host and of the metadata hostnames are denied; `lookup_host` is not reached for a disallowed name.
+  2. A `host:port` deny wins under a wildcard allow; an inverted port range errors at build time on every platform and never reaches the WFP range emitter.
+  3. `cargo audit` is clean; sigstore is at 0.14 (or the documented newest clean version) with attestation tests and the nono-py rebuild green.
+**Plans**: TBD
+
+### Phase 123: Pack, Profile, Snapshot, and Audit Integrity
+**Goal**: Path-shaped and parse-shaped inputs fail closed, and audit/approval ordering guarantees hold.
+**Depends on**: none hard
+**Requirements**: INTEG-01, INTEG-02, INTEG-03, INTEG-04, INTEG-05, INTEG-06
+**Success Criteria** (what must be TRUE):
+  1. `nono pull ../..` is rejected and the install dir is proven inside the store.
+  2. Dir-size errors are surfaced, not under-counted; the snapshot walk never leaves the tracked root through a link or junction.
+  3. A failed ledger append yields a distinct non-zero exit code; golden vectors fail on any `AuditEventPayload` shape change, including fork-added variants.
+**Plans**: TBD
+
+### Phase 124: Unix-Tier Security Parity
+**Goal**: Linux and macOS tiers close the advisories and Seatbelt/seccomp gaps that Windows does not have.
+**Depends on**: none (parallel to 122/123)
+**Requirements**: UNIXP-01, UNIXP-02, UNIXP-03
+**Success Criteria** (what must be TRUE):
+  1. A macOS integration test connects to a socket under a denied directory and is refused.
+  2. An `@git:hooks-path` value from an agent-writable origin is dropped.
+  3. Both cross-target clippy gates (`cross` linux-gnu, `cargo-zigbuild` apple-darwin) pass.
+**Plans**: TBD
+
+### Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows
+**Goal**: Capability-approval prompts are robust against accidental confirmation and lost output, and denial guidance never steers users to over-broad grants.
+**Depends on**: Phase 123 (audit ordering)
+**Requirements**: APPR-01, APPR-02, APPR-03, APPR-04
+**Success Criteria** (what must be TRUE):
+  1. Keystrokes queued before a prompt is armed cannot confirm it (Windows console-mode guard).
+  2. Approval ids are unique under concurrency.
+  3. Grant suggestions never propose `%USERPROFILE%`, home, or drive roots.
+**Plans**: TBD
+
+### Phase 126: Path-Semantics Adaptations
+**Goal**: Profile path features behave correctly under Windows path rules.
+**Depends on**: Phase 123
+**Requirements**: WPATH-01, WPATH-02, WPATH-03
+**Success Criteria** (what must be TRUE):
+  1. A glob deny cannot be evaded by case, 8.3 short names, ADS, `\\?\`, or junction hops.
+  2. The #2019 spike returns yes/no, with a failing test if yes.
+**Plans**: TBD
+
+### Phase 127: NEP Alignment + Release Cut
+**Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
+**Depends on**: Phases 121-126
+**Requirements**: RCUT-01, RCUT-02, RCUT-03
+**Success Criteria** (what must be TRUE):
+  1. The alias inventory exists, and deprecated surfaces are removed only where no Windows back-compat use exists; `nono learn` is kept.
+  2. The surrogate-spawn matrix is in the Windows UAT; WFP filter names and `providerData` carry no credentials.
+  3. All crates and both binding repos are at `0.81.0`, release preflight is green, and v3.5 Phase 104 is handed the cut.
+**Plans**: TBD
+
 ## Progress
 
 | Phase | Milestone | Plans Complete | Status | Completed |
@@ -512,3 +605,10 @@ integration; commit counts are explicitly not the sizing basis):
 | 118. Per-Session Enforcement Receipts | v3.7 | 10/10 | Complete with 2 items OPEN — Task 3's human-verify gate FAILED and narrowed D-08 to write-integrity only (receipts are NOT read-confidential); code review found 6 Criticals, all fixed + re-verified; verifier 4/4 SC, status `human_needed`. CR-05 closed on all 3 producers 2026-09-06 (a583566e, live-verified on the AppContainer arm). OPEN: RCPT-02 requirement text says "HMAC-chained" but a KEYLESS SHA-256 chain shipped (D-25) — needs amendment or an accepted-divergence record | 2026-09-06 |
 | 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 6/6 | Complete — all 3 waves shipped: Wave 1 (119-01 D-15 payload-surface discovery scan; 119-02 D-08 PPL probe — **MEASUREMENT OBTAINED 2026-09-08** after the GLE=203 blocker was root-caused and fixed (`497fc687`): confined child DENIED `PROCESS_VM_WRITE` and `PROCESS_TERMINATE` on its supervisor (`ERROR_ACCESS_DENIED` both), cannot enumerate the process list, `THREAD_SET_CONTEXT` remains UNMEASURED, see §9 of `119-D08-PPL-PROBE-RESULT.md`; 119-03 nono shell render defect root-caused + FIXED, regression-tested; 119-04 D-04 run-banner pointer + subprocess-capture test, both cross-target clippy gates GREEN); Wave 2 (119-05 `proj/ADR-119-windows-technique-decision-log.md`, six §4 techniques ruled in/out); Wave 3 (119-06 published `docs/cli/internals/security-boundary.mdx`, cross-links, `docs.json` nav entry, phase-gate verification — BOUND-01/BOUND-02 flipped Complete in REQUIREMENTS.md, all 4 ROADMAP success criteria confirmed TRUE, commit `afa254b3`) | 2026-09-08 |
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
+| 121. Proxy Path-Policy + Pack-Trust Fail-Closed | v3.8 | 0/? | Not started | - |
+| 122. Network Filter + Credential-Route Hardening | v3.8 | 0/? | Not started | - |
+| 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 0/? | Not started | - |
+| 124. Unix-Tier Security Parity | v3.8 | 0/? | Not started | - |
+| 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 0/? | Not started | - |
+| 126. Path-Semantics Adaptations | v3.8 | 0/? | Not started | - |
+| 127. NEP Alignment + Release Cut | v3.8 | 0/? | Not started | - |
