@@ -5195,7 +5195,7 @@ mod tests {
                 .find(helper)
                 .unwrap_or_else(|| panic!("missing {helper}"));
             let body = &prod[start..];
-            let end = body.find("\n}").unwrap_or(body.len());
+            let end = body.find("\n\x7d").unwrap_or(body.len());
             let body = &body[..end];
             assert!(
                 body.contains("resolve_upstream_target(")
@@ -6043,7 +6043,7 @@ mod spiffe_gate_tests {
         ] {
             let start = prod.find(handler).unwrap();
             let body = &prod[start..];
-            let end = body[1..].find("\n}\n").unwrap();
+            let end = body[1..].find("\n\x7d\n").unwrap();
             let body = &body[..end];
             let auth = body.find("validate_proxy_auth(").unwrap();
             let gate = body
