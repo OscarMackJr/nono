@@ -1572,6 +1572,59 @@ mod tests {
         assert!(text.contains("--force"), "got: {text}");
     }
 
+    /// The manifest is not a lockfile artifact, so only the explicit manifest
+    /// check (not the lockfile-coverage check) can require its bundle entry.
+    #[test]
+    fn verify_stored_bundles_requires_package_json_entry_when_unlocked() {
+        let err = run_pack_trust(
+            &[("package.json", PKG), ("a.json", b"a")],
+            &[("a.json", b"a")],
+            vec![good_entry("a.json", b"a")],
+        )
+        .expect_err("bundle without a package.json entry must fail even when unlocked");
+        let text = err.to_string();
+        assert!(
+            text.contains("no trust bundle entry for 'package.json'"),
+            "got: {text}"
+        );
+    }
+
+    /// The pre-pass compares the installed file with the lockfile digest itself,
+    /// independent of the caller's earlier artifact hashing.
+    #[test]
+    fn verify_stored_bundles_rejects_file_that_differs_from_lockfile_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.json"), b"a").expect("write artifact");
+        let bundle_path = dir.path().join(".nono-trust.bundle");
+        std::fs::write(
+            &bundle_path,
+            serde_json::to_string(&vec![
+                good_entry("package.json", PKG),
+                good_entry("a.json", b"a"),
+            ])
+            .expect("serialize"),
+        )
+        .expect("write bundle");
+        std::fs::write(dir.path().join("package.json"), PKG).expect("write manifest");
+        let mut locked = std::collections::BTreeMap::new();
+        locked.insert(
+            "a.json".to_string(),
+            crate::package::LockedArtifact {
+                sha256: sha256_hex(b"different"),
+                artifact_type: crate::package::ArtifactType::Profile,
+                installed_path: None,
+            },
+        );
+        let err =
+            super::verify_stored_bundles(dir.path(), &bundle_path, "acme/widget", None, &locked)
+                .expect_err("file differing from the lockfile digest must fail");
+        assert!(
+            err.to_string()
+                .contains("does not match the lockfile digest"),
+            "got: {err}"
+        );
+    }
+
     /// Ordering guard: validation of installed_path precedes the existence check.
     #[test]
     fn verify_stored_bundles_rejects_unsafe_installed_path_before_existence_check() {
