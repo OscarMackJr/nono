@@ -6057,6 +6057,76 @@ mod spiffe_gate_tests {
             );
         }
     }
+
+    /// Each handler must pass the scheme its forward-path helper parsed from the
+    /// configured upstream to `http_scheme_gate`, exactly once, after
+    /// `check_host` (whose resolved addresses it consumes) and before the
+    /// credential mint, and must answer 502 and return on refusal before the
+    /// mint. Source-level pin for the same reason as the test above; without it
+    /// no test sees this call site. Unbalanced braces in the needles are written
+    /// as `\x7b`/`\x7d` to keep the payload surface scan's brace counter sound.
+    #[test]
+    fn spiffe_handlers_scheme_gate_parsed_scheme_before_mint() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("reverse.rs");
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let prod = text.split("#[cfg(test)]").next().unwrap();
+        let gate_call = "if let Err(e) = http_scheme_gate( upstream_scheme, &upstream_host, \
+                         upstream_port, &check.resolved_addrs, ) \x7b";
+        let refusal_return = "return Ok(()); \x7d";
+        for (handler, helper, mint) in [
+            (
+                "async fn handle_spiffe_route(",
+                "spiffe_route_forward_gate(",
+                "managed_auth.acquire()",
+            ),
+            (
+                "async fn handle_spiffe_assertion_credential(",
+                "spiffe_assertion_forward_gate(",
+                "cache.get_or_refresh()",
+            ),
+        ] {
+            let start = prod.find(handler).unwrap();
+            let raw = &prod[start..];
+            let end = raw[1..].find("\n\x7d\n").unwrap();
+            let body = raw[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+
+            let bind_stmt = format!(
+                "let Some((upstream_scheme, upstream_host, upstream_port, \
+                 upstream_path_full)) = {helper}"
+            );
+            let bind = body
+                .find(&bind_stmt)
+                .unwrap_or_else(|| panic!("{handler}: scheme not bound from {helper}"));
+            assert_eq!(
+                body.matches("http_scheme_gate(").count(),
+                1,
+                "{handler}: expected exactly one http_scheme_gate call"
+            );
+            let gate = body.find(gate_call).unwrap_or_else(|| {
+                panic!("{handler}: http_scheme_gate not fed the parsed scheme and resolved addrs")
+            });
+            assert!(
+                !body[bind + bind_stmt.len()..gate].contains("upstream_scheme"),
+                "{handler}: upstream_scheme rebound or shadowed before the scheme gate"
+            );
+            let check = body.find("check_host(").unwrap();
+            let mint_at = body.find(mint).unwrap();
+            assert!(
+                bind < check && check < gate && gate < mint_at,
+                "{handler}: order must be bind < check_host < scheme gate < mint"
+            );
+            let refusal = &body[gate..mint_at];
+            let ret = refusal
+                .find(refusal_return)
+                .unwrap_or_else(|| panic!("{handler}: scheme-gate refusal does not return"));
+            assert!(
+                refusal[..ret].contains("send_error(stream, 502"),
+                "{handler}: scheme-gate refusal must answer 502 before returning"
+            );
+        }
+    }
 }
 
 // ============================================================================
