@@ -1,7 +1,7 @@
 use crate::cli::SandboxArgs;
 use crate::{hooks, package, profile};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct PreparedProfile {
@@ -152,37 +152,6 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
             }
         })?;
 
-        for (artifact_name, locked_artifact) in &locked_pkg.artifacts {
-            let artifact_path = install_dir.join(artifact_name);
-            if !artifact_path.exists() {
-                return Err(nono::NonoError::PackageInstall(format!(
-                    "pack '{}' is missing artifact '{}'. Reinstall with: nono pull {} --force",
-                    pack_ref, artifact_name, pack_ref
-                )));
-            }
-
-            let bytes = std::fs::read(&artifact_path).map_err(|e| {
-                nono::NonoError::PackageInstall(format!(
-                    "failed to read artifact '{}' in pack '{}': {}",
-                    artifact_name, pack_ref, e
-                ))
-            })?;
-            let digest = Sha256::digest(&bytes);
-            let hash = digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            if hash != locked_artifact.sha256 {
-                return Err(nono::NonoError::PackageInstall(format!(
-                    "pack '{}' artifact '{}' has been tampered with.\n\
-                     Expected: {}\n\
-                     Found:    {}\n\
-                     Reinstall with: nono pull {} --force",
-                    pack_ref, artifact_name, locked_artifact.sha256, hash, pack_ref
-                )));
-            }
-        }
-
         // Verify that session hook scripts attributed to this pack are declared
         // artifacts in the lockfile. A hook script that exists on disk but is
         // not in the lockfile artifacts was never attested by Sigstore — reject it.
@@ -216,48 +185,135 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
             }
         }
 
-        // D-20 replay of db073750 (C4): require a .nono-trust.bundle — if the
-        // bundle is missing the pack cannot be re-verified and the install is
-        // considered corrupted. Fail hard so users know to reinstall.
-        let bundle_path = install_dir.join(".nono-trust.bundle");
-        if !bundle_path.exists() {
-            return Err(nono::NonoError::PackageVerification {
-                package: pack_ref.clone(),
-                reason: format!(
-                    "pack '{}' is missing .nono-trust.bundle - reinstall with: nono pull {} --force",
-                    pack_ref, pack_ref
-                ),
-            });
-        }
-
-        let pinned_signer = locked_pkg
-            .provenance
-            .as_ref()
-            .map(|p| p.signer_identity.as_str())
-            .ok_or_else(|| nono::NonoError::PackageVerification {
-                package: pack_ref.clone(),
-                reason: format!(
-                    "pack '{}' has no signer identity in the lockfile - reinstall with: nono pull {} --force",
-                    pack_ref, pack_ref
-                ),
-            })?;
-        verify_stored_bundles(&install_dir, &bundle_path, pack_ref, Some(pinned_signer))?;
+        verify_pack_trust(pack_ref, &install_dir, locked_pkg)?;
     }
 
     Ok(())
 }
+
+/// Verify an installed pack's artifacts end to end: SHA-256 of every locked
+/// artifact against the lockfile, then the stored Sigstore bundles with the
+/// coverage invariant and signer pin.
+///
+/// Shared entry point for every loader that reads files out of a pack install
+/// directory (profile packs and pack policy groups): nothing is loaded from the
+/// pack unless this returns `Ok`.
+#[must_use = "a pack must not be loaded unless trust verification succeeded"]
+pub(crate) fn verify_pack_trust(
+    pack_ref: &str,
+    install_dir: &Path,
+    locked_pkg: &package::LockedPackage,
+) -> crate::Result<()> {
+    verify_locked_artifact_hashes(pack_ref, install_dir, locked_pkg)?;
+    verify_pack_bundle(pack_ref, install_dir, locked_pkg)
+}
+
+/// Check each locked artifact exists in `install_dir` and matches its lockfile SHA-256.
+fn verify_locked_artifact_hashes(
+    pack_ref: &str,
+    install_dir: &Path,
+    locked_pkg: &package::LockedPackage,
+) -> crate::Result<()> {
+    for (artifact_name, locked_artifact) in &locked_pkg.artifacts {
+        let artifact_path = install_dir.join(artifact_name);
+        if !artifact_path.exists() {
+            return Err(nono::NonoError::PackageInstall(format!(
+                "pack '{}' is missing artifact '{}'. Reinstall with: nono pull {} --force",
+                pack_ref, artifact_name, pack_ref
+            )));
+        }
+
+        let bytes = std::fs::read(&artifact_path).map_err(|e| {
+            nono::NonoError::PackageInstall(format!(
+                "failed to read artifact '{}' in pack '{}': {}",
+                artifact_name, pack_ref, e
+            ))
+        })?;
+        let digest = Sha256::digest(&bytes);
+        let hash = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if hash != locked_artifact.sha256 {
+            return Err(nono::NonoError::PackageInstall(format!(
+                "pack '{}' artifact '{}' has been tampered with.\n\
+                 Expected: {}\n\
+                 Found:    {}\n\
+                 Reinstall with: nono pull {} --force",
+                pack_ref, artifact_name, locked_artifact.sha256, hash, pack_ref
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Require a stored trust bundle and a lockfile signer pin, then verify the bundles.
+fn verify_pack_bundle(
+    pack_ref: &str,
+    install_dir: &Path,
+    locked_pkg: &package::LockedPackage,
+) -> crate::Result<()> {
+    // D-20 replay of db073750 (C4): require a .nono-trust.bundle — if the
+    // bundle is missing the pack cannot be re-verified and the install is
+    // considered corrupted. Fail hard so users know to reinstall.
+    let bundle_path = install_dir.join(".nono-trust.bundle");
+    if !bundle_path.exists() {
+        return Err(nono::NonoError::PackageVerification {
+            package: pack_ref.to_string(),
+            reason: format!(
+                "pack '{}' is missing .nono-trust.bundle - reinstall with: nono pull {} --force",
+                pack_ref, pack_ref
+            ),
+        });
+    }
+
+    let pinned_signer = locked_pkg
+        .provenance
+        .as_ref()
+        .map(|p| p.signer_identity.as_str())
+        .ok_or_else(|| nono::NonoError::PackageVerification {
+            package: pack_ref.to_string(),
+            reason: format!(
+                "pack '{}' has no signer identity in the lockfile - reinstall with: nono pull {} --force",
+                pack_ref, pack_ref
+            ),
+        })?;
+    verify_stored_bundles(
+        install_dir,
+        &bundle_path,
+        pack_ref,
+        Some(pinned_signer),
+        &locked_pkg.artifacts,
+    )
+}
+
+/// Bundle entry name for the pack manifest, which the lockfile does not list.
+const PACKAGE_MANIFEST_ARTIFACT: &str = "package.json";
 
 fn canonical_signer(uri: &str) -> &str {
     uri.rsplit_once('@').map_or(uri, |(prefix, _)| prefix)
 }
 
 /// Re-verify each artifact's Sigstore bundle from the stored trust bundle file.
+///
+/// Runs in two phases. The first phase is a non-crypto pre-pass over ALL entries
+/// (name set, coverage, path safety, existence, binding, digests) and completes
+/// before any bundle is parsed or verified, so the outcome never depends on entry
+/// order. The second phase performs the Sigstore verification on the bytes read
+/// in the first phase, so the hashed file and the signer-checked file are one read
+/// of one path.
 fn verify_stored_bundles(
     install_dir: &Path,
     bundle_path: &Path,
     pack_ref: &str,
     pinned_signer: Option<&str>,
+    locked_artifacts: &BTreeMap<String, package::LockedArtifact>,
 ) -> crate::Result<()> {
+    let verification_error = |reason: String| nono::NonoError::PackageVerification {
+        package: pack_ref.to_string(),
+        reason,
+    };
+
     let bundle_content = std::fs::read_to_string(bundle_path).map_err(|e| {
         nono::NonoError::PackageInstall(format!(
             "failed to read trust bundle for pack '{}': {}",
@@ -272,9 +328,56 @@ fn verify_stored_bundles(
         ))
     })?;
 
-    let trusted_root = nono::trust::load_production_trusted_root()?;
-    let policy = nono::trust::VerificationPolicy::default();
+    // Pre-pass 1: the bundle and the lockfile must describe the same artifact set.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for entry in &entries {
+        let artifact_name = entry
+            .get("artifact")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                nono::NonoError::PackageInstall(format!(
+                    "trust bundle entry missing 'artifact' field in pack '{}'",
+                    pack_ref
+                ))
+            })?;
+        if !seen.insert(artifact_name) {
+            return Err(verification_error(format!(
+                "duplicate trust bundle entry for '{}' - reinstall with: nono pull {} --force",
+                artifact_name, pack_ref
+            )));
+        }
+        if artifact_name != PACKAGE_MANIFEST_ARTIFACT
+            && !locked_artifacts.contains_key(artifact_name)
+        {
+            return Err(verification_error(format!(
+                "trust bundle entry for '{}' is not in the lockfile - reinstall with: nono pull {} --force",
+                artifact_name, pack_ref
+            )));
+        }
+    }
+    for locked_name in locked_artifacts.keys() {
+        if !seen.contains(locked_name.as_str()) {
+            return Err(verification_error(format!(
+                "no trust bundle entry for '{}' - reinstall with: nono pull {} --force",
+                locked_name, pack_ref
+            )));
+        }
+    }
+    if !seen.contains(PACKAGE_MANIFEST_ARTIFACT) {
+        return Err(verification_error(format!(
+            "no trust bundle entry for '{}' - reinstall with: nono pull {} --force",
+            PACKAGE_MANIFEST_ARTIFACT, pack_ref
+        )));
+    }
 
+    // Pre-pass 2: per-entry path, binding and digest checks; keep the bytes read.
+    struct Checked<'a> {
+        artifact_name: &'a str,
+        bundle_value: &'a serde_json::Value,
+        expected_digest: &'a str,
+        artifact_bytes: Vec<u8>,
+    }
+    let mut checked: Vec<Checked<'_>> = Vec::with_capacity(entries.len());
     for entry in &entries {
         let artifact_name = entry
             .get("artifact")
@@ -319,7 +422,22 @@ fn verify_stored_bundles(
             validate_bundle_relative_path(installed_path, artifact_name, pack_ref)?;
         let artifact_path = install_dir.join(safe_installed_path);
         if !artifact_path.exists() {
-            continue;
+            return Err(verification_error(format!(
+                "trust bundle entry for '{}' points at a missing path ('{}') - reinstall with: nono pull {} --force",
+                artifact_name, installed_path, pack_ref
+            )));
+        }
+
+        // The file that is hashed and signer-checked is the file at the
+        // artifact's own key: installed_path must be component-equal to it.
+        if !safe_installed_path
+            .components()
+            .eq(Path::new(artifact_name).components())
+        {
+            return Err(verification_error(format!(
+                "trust bundle entry for '{}' has installed_path '{}' which does not match artifact - reinstall with: nono pull {} --force",
+                artifact_name, installed_path, pack_ref
+            )));
         }
 
         let artifact_bytes = std::fs::read(&artifact_path).map_err(|e| {
@@ -328,8 +446,39 @@ fn verify_stored_bundles(
                 artifact_name, pack_ref, e
             ))
         })?;
+        let actual_digest = Sha256::digest(&artifact_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if actual_digest != expected_digest {
+            return Err(verification_error(format!(
+                "trust bundle digest for '{}' does not match the installed file - reinstall with: nono pull {} --force",
+                artifact_name, pack_ref
+            )));
+        }
+        if let Some(locked) = locked_artifacts.get(artifact_name) {
+            if actual_digest != locked.sha256 {
+                return Err(verification_error(format!(
+                    "installed file for '{}' does not match the lockfile digest - reinstall with: nono pull {} --force",
+                    artifact_name, pack_ref
+                )));
+            }
+        }
 
-        let bundle_json = serde_json::to_string(bundle_value).map_err(|e| {
+        checked.push(Checked {
+            artifact_name,
+            bundle_value,
+            expected_digest,
+            artifact_bytes,
+        });
+    }
+
+    let trusted_root = nono::trust::load_production_trusted_root()?;
+    let policy = nono::trust::VerificationPolicy::default();
+
+    for item in &checked {
+        let artifact_name = item.artifact_name;
+        let bundle_json = serde_json::to_string(item.bundle_value).map_err(|e| {
             nono::NonoError::PackageInstall(format!(
                 "failed to serialize bundle for '{}' in pack '{}': {}",
                 artifact_name, pack_ref, e
@@ -350,7 +499,7 @@ fn verify_stored_bundles(
         )?;
         if !subjects
             .iter()
-            .any(|(name, digest)| name == artifact_name && digest == expected_digest)
+            .any(|(name, digest)| name == artifact_name && digest == item.expected_digest)
         {
             return Err(nono::NonoError::PackageInstall(format!(
                 "trust bundle for '{}' in pack '{}' does not contain the expected subject digest",
@@ -358,7 +507,7 @@ fn verify_stored_bundles(
             )));
         }
         nono::trust::verify_bundle(
-            &artifact_bytes,
+            &item.artifact_bytes,
             &bundle,
             &trusted_root,
             &policy,
@@ -1458,7 +1607,10 @@ mod tests {
             ],
         )
         .expect_err("bad entry listed last must still fail before any bundle parse");
-        assert!(err.to_string().contains("not in the lockfile"), "got: {err}");
+        assert!(
+            err.to_string().contains("not in the lockfile"),
+            "got: {err}"
+        );
     }
 
     /// PROF-03 (110-04): a reversed `open_port_range` entry (`start > end`)
