@@ -619,7 +619,21 @@ async fn exchange_jwt_assertion(
     // Workload API. A failure here is a `ProxyError::Credential` — this is
     // the "workload identity is gone" case `get_or_refresh` fails closed on.
     let (assertion, spiffe_id) = jwt_source.fetch_token(audience).await?;
+    exchange_assertion_for_token(assertion, spiffe_id, token_url, extra_params, tls_connector).await
+}
 
+/// Post-fetch half of [`exchange_jwt_assertion`]: POST an already-fetched
+/// JWT-SVID `assertion` to `token_url` and parse the token response.
+///
+/// Split out so the exchange and its error sites can be driven against a
+/// loopback token endpoint without a live SPIRE Workload API.
+async fn exchange_assertion_for_token(
+    assertion: Zeroizing<String>,
+    spiffe_id: String,
+    token_url: &str,
+    extra_params: &[(String, String)],
+    tls_connector: &TlsConnector,
+) -> Result<(Zeroizing<String>, Duration, String)> {
     // ── Build form body (URL-encoded per T-113-08) ───────────────────────
     let mut body = Zeroizing::new(format!(
         "grant_type={}&client_assertion_type={}&assertion={}",
@@ -1013,5 +1027,110 @@ mod tests {
             "warn! sink not exercised: {captured:?}"
         );
         crate::reverse::wr02_capture::assert_clean(&events, &["SECRET-BODY"]);
+    }
+
+    const ASSERTION: &str = "ASSERTION-SENTINEL-VALUE";
+    const TOKEN: &str = "TOKEN-SENTINEL-VALUE";
+
+    /// Serve one canned response; for loopback tests of the jwt-bearer exchange.
+    fn serve_once(response: String) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut conn, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(response.as_bytes());
+        });
+        (port, h)
+    }
+
+    /// The SPIFFE cache logs exchange errors at warn! (see get_or_refresh);
+    /// emit the same event so the capture sink is exercised by the error text.
+    fn log_like_refresh(e: &ProxyError) {
+        warn!(
+            "OAuth2 jwt-bearer token refresh failed, returning stale token: {}",
+            e
+        );
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn wr02_jwt_assertion_invalid_token_url_lacks_secret() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        for token_url in [
+            "http://auth.example.com/token", // non-loopback http
+            "https://host:badport/token",    // unparsable
+        ] {
+            let err = exchange_assertion_for_token(
+                Zeroizing::new(ASSERTION.to_string()),
+                "spiffe://x/y".to_string(),
+                token_url,
+                &[],
+                &wr02_connector(),
+            )
+            .await
+            .expect_err(token_url);
+            let msg = err.to_string();
+            log_like_refresh(&err);
+            assert!(!msg.contains(ASSERTION), "{token_url}: {msg}");
+            assert!(!msg.contains(TOKEN), "{token_url}: {msg}");
+        }
+        crate::reverse::wr02_capture::assert_clean(&events, &[ASSERTION, TOKEN]);
+    }
+
+    #[tokio::test]
+    async fn wr02_jwt_assertion_error_status_body_not_echoed() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        let body = format!(r#"{{"error":"invalid_grant","echo":"{ASSERTION}","t":"{TOKEN}"}}"#);
+        let (port, server) = serve_once(http_response("401 Unauthorized", &body));
+        let err = exchange_assertion_for_token(
+            Zeroizing::new(ASSERTION.to_string()),
+            "spiffe://x/y".to_string(),
+            &format!("http://127.0.0.1:{port}/token"),
+            &[],
+            &wr02_connector(),
+        )
+        .await
+        .expect_err("401 must fail");
+        server.join().unwrap();
+        let msg = err.to_string();
+        log_like_refresh(&err);
+        assert!(msg.contains("401"), "status must be reported: {msg}");
+        assert!(!msg.contains(ASSERTION), "assertion leaked: {msg}");
+        assert!(!msg.contains(TOKEN), "token leaked: {msg}");
+        crate::reverse::wr02_capture::assert_clean(&events, &[ASSERTION, TOKEN]);
+    }
+
+    #[tokio::test]
+    async fn wr02_jwt_assertion_malformed_json_not_echoed() {
+        let (events, _guard) = crate::reverse::wr02_capture::install();
+        let body = format!(r#"{{"access_token":"{TOKEN}", "echo":"{ASSERTION}" "#);
+        let (port, server) = serve_once(http_response("200 OK", &body));
+        let err = exchange_assertion_for_token(
+            Zeroizing::new(ASSERTION.to_string()),
+            "spiffe://x/y".to_string(),
+            &format!("http://127.0.0.1:{port}/token"),
+            &[],
+            &wr02_connector(),
+        )
+        .await
+        .expect_err("malformed JSON must fail");
+        server.join().unwrap();
+        let msg = err.to_string();
+        log_like_refresh(&err);
+        assert!(matches!(err, ProxyError::OAuth2Exchange(_)), "{msg}");
+        assert!(!msg.contains(ASSERTION), "assertion leaked: {msg}");
+        assert!(!msg.contains(TOKEN), "token leaked: {msg}");
+        crate::reverse::wr02_capture::assert_clean(&events, &[ASSERTION, TOKEN]);
     }
 }
