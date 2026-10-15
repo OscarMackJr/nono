@@ -625,3 +625,23 @@ no Windows action; relates to #2019/#2093); NEP-0004 opt-in Linux namespace isol
 5. NEP-0001: approve "follow selectively, fork-authored" for alias removals, pending the alias inventory.
 6. `idna` (and any other new dependency) approval for #1676; sigstore-sign 0.14 bump review.
 7. Release leapfrog: fork tag must pass upstream v0.80.0; decide when the next fork tag is cut relative to UPST13.
+
+## Section 7 resolutions (operator, 2026-10-15)
+
+1. **APPROVED, start now.** v3.8 = Phases 121-127 as proposed; v3.8 opens without waiting on v3.5 or Phase 120.
+   Phase 121 is trimmed: GHSA-8r33 + #1828 already shipped (quick 261014-lgu/-mrh), so 121 = GHSA-6542 +
+   the 12-commit disposition table + regression coverage of the 261014 proxy fixes. Three milestones are now
+   open (v3.5, v3.7, v3.8): append-only edits to REQUIREMENTS/ROADMAP, hand-edit STATE.md, no SDK STATE writers.
+2. **DONE** (fast-path quick tasks 261014-lgu, -mrh).
+3. **Phase 121 owns the 12-commit table. #1538 = DEFER (operator)**: no remote audit-delivery surface in v3.8.
+   #1525 = SKIP on Windows (Linux-only; Phase 124 only if Linux parity needs it).
+4. **DONE** (#2125, options 1+2; option 3 adopted locally).
+5. **Follow selectively, fork-authored, in Phase 127**, gated on the alias inventory; keep aliases used by
+   Windows profiles / HKLM policy / MSI docs; keep `nono learn`.
+6. **`idna` APPROVED** as a direct dep for #1676 (already in Cargo.lock at 1.1.0 via `url`). **sigstore gets its own
+   plan in Phase 122.** Correction to this review: the fork is at sigstore **0.8.0**, not 0.11, so the bump is
+   0.8 -> 0.14. Read the API diff against `crates/nono/src/trust/` first, rebuild nono-py, `cargo audit`. Fall back
+   to the newest clean version if 0.14 breaks the attestation format.
+7. **v0.66.1 RETIRED (never pushed).** It predates the GHSA-8r33 / `#` / `//..` fixes. v3.5 go-live (signing, MSI,
+   UAT) becomes the vehicle for **v0.81.0, cut at Phase 127**. Still gated on the Azure Trusted Signing repair
+   (403 since 2026-07-29), which can proceed in parallel.
