@@ -1450,7 +1450,15 @@ pub fn load_embedded_policy() -> Result<Policy> {
     }
 
     let json = crate::config::embedded::embedded_policy_json();
+    #[cfg_attr(test, allow(unused_mut))]
     let mut policy = load_policy(json)?;
+    // WR-04: unit tests run in parallel in one process and pack tests point
+    // the config dir at fixtures (some deliberately untrusted). The cache is
+    // first-caller-wins, so reading pack groups here under `cfg(test)` would
+    // make every unlocked caller depend on whichever env was live at first
+    // call. Tests that need pack groups call `load_package_groups` directly.
+    // Production builds always merge (and fail closed on) pack groups.
+    #[cfg(not(test))]
     load_package_groups(&mut policy)?;
     // Another thread may have raced us; that's fine — OnceLock keeps the
     // first value and our `policy` is simply dropped.
@@ -3750,6 +3758,22 @@ mod tests {
                 result.is_err(),
                 "a corrupt lockfile must fail closed, not be swallowed"
             );
+        });
+    }
+
+    /// WR-04: the OnceLock-cached `load_embedded_policy()` must not depend on
+    /// the process-wide config-dir env that pack tests override. Under the
+    /// override, an untrusted pack with `groups.json` makes
+    /// `load_package_groups` fail; a cold-cache caller (any test that does not
+    /// hold the env lock) would otherwise get `Err` and panic on `.expect`.
+    #[test]
+    fn load_embedded_policy_does_not_read_pack_groups_in_tests() {
+        with_pack_config_env(|| {
+            write_pack_groups_json();
+            write_pack_lockfile(&[("groups.json", sha256_hex_of(PACK_GROUPS_JSON.as_bytes()))]);
+            let policy = load_embedded_policy()
+                .expect("cached embedded policy must not read pack groups under cfg(test)");
+            assert!(!policy.groups.contains_key("acme_widget_group"));
         });
     }
 
