@@ -7,7 +7,7 @@ parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 retired 2026-10-15, release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15; Phase 121 next
+parallel_milestone_2_status: opened 2026-10-15; Phase 121 complete 2026-10-15; Phase 122 next
 shipped_milestone: v3.6
 shipped_milestone_name: "UPST12: Upstream Sync v0.66.0 -> v0.69.0"
 shipped_date: 2026-08-08
@@ -40,7 +40,7 @@ Absorb `nolabs-ai/nono` `v0.69.0..v0.80.0` security-first, without regressing th
 
 Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files). 123 and 124 have no hard dependencies (124 can run parallel to 122/123). 125 and 126 depend on 123. 127 is last and owns the version decision.
 
-- [ ] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 0/10 plans (planned 2026-10-15)
+- [x] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 10/10 plans (completed 2026-10-15)
 - [ ] **Phase 122: Network Filter + Credential-Route Hardening** — 0/? plans
 - [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/? plans
 - [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
@@ -506,20 +506,20 @@ integration; commit counts are explicitly not the sizing basis):
   4. Gates green: `cargo fmt --check`, workspace clippy `-D warnings -D clippy::unwrap_used`, tests run ≥1 per selector.
 **Plans**: 10 plans in 5 waves
 Wave 1
-- [ ] 121-01-PLAN.md — UPSEC-01 pack trust: coverage, same-file binding, pre-pass, `verify_pack_trust` (cross-target clippy)
-- [ ] 121-02-PLAN.md — UPSEC-02 literal-verdict corpus on both evaluators (`config/endpoint_regression.rs`)
-- [ ] 121-05-PLAN.md — UPSEC-02 WR-D oauth2 post-fetch seam + no-leak tests
-- [ ] 121-08-PLAN.md — UPSEC-03 12-commit disposition table
+- [x] 121-01-PLAN.md — UPSEC-01 pack trust: coverage, same-file binding, pre-pass, `verify_pack_trust` (cross-target clippy)
+- [x] 121-02-PLAN.md — UPSEC-02 literal-verdict corpus on both evaluators (`config/endpoint_regression.rs`)
+- [x] 121-05-PLAN.md — UPSEC-02 WR-D oauth2 post-fetch seam + no-leak tests
+- [x] 121-08-PLAN.md — UPSEC-03 12-commit disposition table
 Wave 2 *(blocked on Wave 1 completion)*
-- [ ] 121-03-PLAN.md — UPSEC-02 reverse.rs follow-ups: oracle removal, WR-C, WR-05, I-3, I-4
-- [ ] 121-06-PLAN.md — UPSEC-02 WR-03 load-time validation (D-22)
-- [ ] 121-07-PLAN.md — UPSEC-01 D-20 groups.json trust + query_ext mirror test (cross-target clippy)
+- [x] 121-03-PLAN.md — UPSEC-02 reverse.rs follow-ups: oracle removal, WR-C, WR-05, I-3, I-4
+- [x] 121-06-PLAN.md — UPSEC-02 WR-03 load-time validation (D-22)
+- [x] 121-07-PLAN.md — UPSEC-01 D-20 groups.json trust + query_ext mirror test (cross-target clippy)
 Wave 3 *(blocked on Wave 2 completion)*
-- [ ] 121-04-PLAN.md — UPSEC-02 D-21 SPIFFE handler seams + WR-D auth-path no-leak tests
+- [x] 121-04-PLAN.md — UPSEC-02 D-21 SPIFFE handler seams + WR-D auth-path no-leak tests
 Wave 4 *(blocked on Wave 3 completion; runs alone)*
-- [ ] 121-09-PLAN.md — D-09 proxy perturbation proof
+- [x] 121-09-PLAN.md — D-09 proxy perturbation proof
 Wave 5 *(blocked on Wave 4 completion; runs alone)*
-- [ ] 121-10-PLAN.md — pack-trust perturbation proof, D-19 status check, phase gates
+- [x] 121-10-PLAN.md — pack-trust perturbation proof, D-19 status check, phase gates
 
 ### Phase 122: Network Filter + Credential-Route Hardening
 **Goal**: Egress decisions are made on normalized names before any DNS, port-qualified denies work, proxy flag combinations that silently weaken the fence are rejected, and dependencies are current.
@@ -620,7 +620,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
 | 118. Per-Session Enforcement Receipts | v3.7 | 10/10 | Complete with 2 items OPEN — Task 3's human-verify gate FAILED and narrowed D-08 to write-integrity only (receipts are NOT read-confidential); code review found 6 Criticals, all fixed + re-verified; verifier 4/4 SC, status `human_needed`. CR-05 closed on all 3 producers 2026-09-06 (a583566e, live-verified on the AppContainer arm). OPEN: RCPT-02 requirement text says "HMAC-chained" but a KEYLESS SHA-256 chain shipped (D-25) — needs amendment or an accepted-divergence record | 2026-09-06 |
 | 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 6/6 | Complete — all 3 waves shipped: Wave 1 (119-01 D-15 payload-surface discovery scan; 119-02 D-08 PPL probe — **MEASUREMENT OBTAINED 2026-09-08** after the GLE=203 blocker was root-caused and fixed (`497fc687`): confined child DENIED `PROCESS_VM_WRITE` and `PROCESS_TERMINATE` on its supervisor (`ERROR_ACCESS_DENIED` both), cannot enumerate the process list, `THREAD_SET_CONTEXT` remains UNMEASURED, see §9 of `119-D08-PPL-PROBE-RESULT.md`; 119-03 nono shell render defect root-caused + FIXED, regression-tested; 119-04 D-04 run-banner pointer + subprocess-capture test, both cross-target clippy gates GREEN); Wave 2 (119-05 `proj/ADR-119-windows-technique-decision-log.md`, six §4 techniques ruled in/out); Wave 3 (119-06 published `docs/cli/internals/security-boundary.mdx`, cross-links, `docs.json` nav entry, phase-gate verification — BOUND-01/BOUND-02 flipped Complete in REQUIREMENTS.md, all 4 ROADMAP success criteria confirmed TRUE, commit `afa254b3`) | 2026-09-08 |
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
-| 121. Proxy Path-Policy + Pack-Trust Fail-Closed | v3.8 | 0/? | Not started | - |
+| 121. Proxy Path-Policy + Pack-Trust Fail-Closed | v3.8 | 10/10 | Complete | 2026-10-15 |
 | 122. Network Filter + Credential-Route Hardening | v3.8 | 0/? | Not started | - |
 | 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 0/? | Not started | - |
 | 124. Unix-Tier Security Parity | v3.8 | 0/? | Not started | - |

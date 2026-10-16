@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 PLANNED 2026-10-15 (10 plans / 5 waves; checker passed after 1 revision round), ready to execute
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 next
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -406,6 +406,9 @@ Last activity: 2026-08-06 -- Phase 114 PLANNED (research + pattern map + VALIDAT
 **Operator decisions outstanding (2026-10-15):**
 - **Approve `proj/SPEC-windows-verification-wave-1.md`** (quick `261015-fxe`) and answer **Q1** (may tests run on this CrowdStrike Falcon-managed dev host?) and **Q5** (reversible loopback-exemption / `auditpol` changes allowed, or LAN lab IP only?). Q2-Q4 and Q6-Q9 can be answered as work proceeds. F-1 (possible daemon fail-open) to be pre-registered with a failing test per Q7.
 - **Confirm #983 disposition** in Phase 121's UPST13 table (PROPOSED SKIP / fork-preserve).
+- **Phase 121 WR-03 design item** (skipped by review-fix as architectural; see `121-REVIEW-FIX.md`): pack profile bytes are parsed before pack verification and not bound to the verified bytes; pack hook scripts are re-read after verification; `install_profile_hooks` copies hooks from an unverified pack on `--dry-run`. Pick digest-carrying vs verify-before-parse as one design, and correct the "one read" claim in `121-01-SUMMARY.md` in the same change.
+- **Phase 121 manual UAT:** signed-pack positive path (`nono pull <signed ref> --force`, run a profile using it, confirm shipped groups merge). Since WR-04 this is the only coverage of the production-only `load_embedded_policy` -> `load_package_groups` call.
+- **Release note (v0.81.0):** a `url_path` credential containing `/` (e.g. standard base64) now refuses to load; remedy is base64url or `inject_mode: header`. Packs that ship `groups.json` must pass pack trust (`nono pull <ref> --force` for older installs).
 
 Two host-gated distribution todos are IN SCOPE for v3.5 (CHOST-03 / FUT-03 drain), to be run on the Azure Win11 VM (Phase 106):
 
@@ -530,13 +533,16 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 
 ## Session Continuity
 
-Last session: 2026-10-15 (end of day) — **v3.8 Phase 121 PLANNED + Windows verification wave 1 SPEC written. RESUME WITH PHASE 121 EXECUTION.**
+Last session: 2026-10-15 (late) — **v3.8 Phase 121 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED; operator APPROVED close. RESUME WITH `/gsd:discuss-phase 122` (or plan-phase).**
+- 10/10 plans done (01..10 SUMMARYs). Code review `008aa839` (1 Critical, 5 Warning, 4 Info); fixes `b696acd1` CR-01 (refuse `/` in url_path credentials), `7f627814` WR-01, `592984b8` WR-04, `d1dc6788` WR-05, `22d92765` WR-02 (verify at installer install paths); WR-03 skipped (architectural, see Pending Todos). Report `44570dcd`; verification `c6d4c987` (4/4 SC, 55/55 must-haves, human_needed). Orchestrator gates on HEAD: fmt 0, workspace clippy 0, proxy lib 418, payload_surface_scan 4, CLI touched modules 172, linux cross clippy 0, darwin zigbuild clippy 0. Info IN-02..IN-04 open. **NOT PUSHED - push hold persists.**
+
+Previously: 2026-10-15 (end of day) — **v3.8 Phase 121 PLANNED + Windows verification wave 1 SPEC written.**
 - **Phase 121 planned** (`62276ced` research/validation/D-20..D-23, `b171d609` plans): 10 plans / 5 waves. Wave 1 = 01 (pack trust, cross-target clippy), 02 (corpus on both evaluators), 05 (oauth2 no-leak), 08 (12-commit table); Wave 2 = 03, 06, 07; Wave 3 = 04 (SPIFFE handler seams, D-21); Wave 4 = 09 (proxy perturbation, ALONE); Wave 5 = 10 (pack-trust perturbation + D-19 + gates, ALONE). Checker: 0 blockers after 1 revision round; decision gate counted 23/23 (real, not vacuous).
 - Post-research operator decisions D-20 (groups.json folded into UPSEC-01, incl. `load_package_groups` swallowing lockfile errors), D-21 (test seams for gate sites 2+3), D-22 (substituted-path rule; REWORDED to match plan 06 — `/` allowed, ambiguous path or introduced empty/`.`/`..` segment rejected), D-23 (`package.json` bundle entry required, fail closed).
 - Still open for 121: **#983** is recorded as PROPOSED SKIP (fork-preserve) awaiting operator confirmation; positive-path signed-pack check is a manual-UAT item in plan 10.
 - **Quick `261015-fxe`** (`850e3b68` spec, `53dc324a` artifacts): `proj/SPEC-windows-verification-wave-1.md`, 42 cases WS1-WS4, F-1..F-6 UNCONFIRMED (F-1: daemon may accept `filtering-probe-failed` as installed — possible fail-open). **Awaiting operator approval + answers to Q1 (Falcon host) and Q5 (host-state changes), which gate execution.** Execution becomes a follow-on milestone (phase split A-F proposed in the spec; placement is an operator call — three milestones already open). Nothing run on the host.
 
-Next: `/gsd:execute-phase 121`.
+Next: `/gsd:discuss-phase 122` (Network Filter + Credential-Route Hardening; depends on 121).
 
 Previously: 2026-10-15 (later) — **v3.8 Phase 121 context gathered.** `121-CONTEXT.md` + `121-DISCUSSION-LOG.md` written, 19 decisions (D-01..D-19) across 4 areas: GHSA-6542 fix breadth, regression-suite shape, follow-up triage, disclosure hygiene. Load-bearing points:
 - UPSEC-01 fixes the whole **skip-class** in `verify_stored_bundles`: the missing-path `continue`, a coverage invariant (every lockfile artifact has exactly one signer-verified bundle entry, so an empty `[]` bundle no longer passes), same-file binding of the hash and signer checks, and rejection of extra entries. All use `PackageVerification`.

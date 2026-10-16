@@ -226,9 +226,9 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 
 ### Proxy Path-Policy + Pack-Trust Fail-Closed (UPSEC) — Phase 121
 
-- [ ] **UPSEC-01** *(GHSA-6542, upstream `fb450213`)*: A bundle entry whose `installed_path` cannot be resolved fails `verify_stored_bundles` (fail closed) instead of skipping Sigstore verification. Pinned by a test that fails on the pre-change fork.
-- [ ] **UPSEC-02**: The endpoint-policy fixes already shipped by quick tasks 261014-lgu / -mrh / -s2p (GHSA-8r33 normalization, #1828 `*` stops at `/`, above-root `..` deny, `#` and empty-segment ambiguity, the forward-path equality gate at all 3 forwarding sites, loopback-only plaintext `http://`) are covered by a consolidated regression suite that runs against BOTH `CompiledEndpointRules::is_allowed` and `CompiledEndpointPolicy::evaluate`, and the open test-strength follow-ups (261014-mrh WR-03/04/05, -ovs WR-C/WR-D, -s2p I-3/I-4) are closed or explicitly dispositioned.
-- [ ] **UPSEC-03**: The 12-commit Uncovered-Window disposition table exists as an audit artifact with one disposition per commit (Section 2.B evidence; #1538 = DEFER (operator); #1525 = SKIP on Windows; #1428 / #1392 / #1497 → NETH-05; #1254 → APPR-03).
+- [x] **UPSEC-01** *(GHSA-6542, upstream `fb450213`)*: A bundle entry whose `installed_path` cannot be resolved fails `verify_stored_bundles` (fail closed) instead of skipping Sigstore verification. Pinned by a test that fails on the pre-change fork.
+- [x] **UPSEC-02**: The endpoint-policy fixes already shipped by quick tasks 261014-lgu / -mrh / -s2p (GHSA-8r33 normalization, #1828 `*` stops at `/`, above-root `..` deny, `#` and empty-segment ambiguity, the forward-path equality gate at all 3 forwarding sites, loopback-only plaintext `http://`) are covered by a consolidated regression suite that runs against BOTH `CompiledEndpointRules::is_allowed` and `CompiledEndpointPolicy::evaluate`, and the open test-strength follow-ups (261014-mrh WR-03/04/05, -ovs WR-C/WR-D, -s2p I-3/I-4) are closed or explicitly dispositioned.
+- [x] **UPSEC-03**: The 12-commit Uncovered-Window disposition table exists as an audit artifact with one disposition per commit (Section 2.B evidence; #1538 = DEFER (operator); #1525 = SKIP on Windows; #1428 / #1392 / #1497 → NETH-05; #1254 → APPR-03).
 
 ### Network Filter + Credential-Route Hardening (NETH) — Phase 122
 
@@ -298,9 +298,9 @@ Phase numbering continues from Phase 120 → Phase 121+ (v3.5 owns 101-107, v3.7
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| UPSEC-01 | Phase 121 | Pending |
-| UPSEC-02 | Phase 121 | Pending (fixes shipped via quick 261014-*; consolidated regression + follow-ups pending) |
-| UPSEC-03 | Phase 121 | Pending |
+| UPSEC-01 | Phase 121 | Complete (2026-10-15) |
+| UPSEC-02 | Phase 121 | Complete (2026-10-15; review CR-01 tightened: no `/` in url_path credentials) |
+| UPSEC-03 | Phase 121 | Complete (2026-10-15; #983 PROPOSED SKIP awaits operator confirmation) |
 | NETH-01 | Phase 122 | Pending |
 | NETH-02 | Phase 122 | Pending |
 | NETH-03 | Phase 122 | Pending |
