@@ -127,7 +127,9 @@ pub async fn handle_external_proxy(
 
     // Check cloud metadata deny list.
     // Cloud metadata endpoints are always blocked even through enterprise proxies.
-    let check = ctx.filter.check_host(&host, port).await?;
+    // Name-only (D-24): the enterprise proxy resolves the name, so no local
+    // lookup and no resolution-failure deny here.
+    let check = ctx.filter.check_name_only(&host, port)?;
     if !check.result.is_allowed() {
         let reason = check.result.reason();
         audit::log_denied(
@@ -316,8 +318,14 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().unwrap();
         let resolving = concat!("filter.check_", "host(");
         let name_only = concat!("filter.check_name_", "only(");
-        assert!(prod.contains(name_only), "external.rs must use the name-only gate");
-        assert!(!prod.contains(resolving), "external.rs must not resolve locally");
+        assert!(
+            prod.contains(name_only),
+            "external.rs must use the name-only gate"
+        );
+        assert!(
+            !prod.contains(resolving),
+            "external.rs must not resolve locally"
+        );
     }
 
     #[test]

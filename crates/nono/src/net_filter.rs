@@ -44,6 +44,12 @@ pub enum FilterResult {
         /// Stable class label only; never the raw host.
         class: &'static str,
     },
+    /// An allowed name could not be resolved (lookup error or zero addresses)
+    /// on a direct-resolution path (Phase 122 D-09). Fail secure.
+    DenyResolutionFailed {
+        /// Canonical name that failed to resolve.
+        host: String,
+    },
 }
 
 impl FilterResult {
@@ -72,6 +78,9 @@ impl FilterResult {
             }
             FilterResult::DenyMalformed { class } => {
                 format!("host rejected: not a valid hostname ({})", class)
+            }
+            FilterResult::DenyResolutionFailed { host } => {
+                format!("host {} denied: resolution failed", host)
             }
         }
     }
@@ -106,7 +115,7 @@ fn is_link_local(ip: &IpAddr) -> bool {
 /// These are cloud metadata endpoints commonly targeted for SSRF attacks.
 ///
 /// Single source of truth (Phase 122 D-07): the union of the core deny list
-/// and the proxy `ALWAYS_DENIED_HOSTS`.
+/// and the former proxy-private list (now removed).
 pub const CLOUD_METADATA_HOSTS: &[&str] = &[
     "169.254.169.254",
     "fd00:ec2::254",

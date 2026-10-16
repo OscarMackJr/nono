@@ -1808,38 +1808,27 @@ fn parse_upstream_url(url_str: &str) -> Result<(UpstreamScheme, String, u16, Str
 /// Connect to an upstream host over TLS using pre-resolved addresses.
 ///
 /// Uses the pre-resolved `SocketAddr`s from the filter check to prevent
-/// DNS rebinding TOCTOU. Falls back to hostname resolution only if no
-/// pre-resolved addresses are available.
+/// DNS rebinding TOCTOU. Empty `resolved_addrs` is an error: there is no
+/// fallback to hostname resolution (D-05).
 ///
 /// The `TlsConnector` is shared across all connections (created once at
 /// server startup with the system root certificate store).
 async fn connect_upstream_tls(
     host: &str,
-    port: u16,
+    _port: u16,
     resolved_addrs: &[SocketAddr],
     connector: &TlsConnector,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tcp = if resolved_addrs.is_empty() {
-        // Fallback: no pre-resolved addresses (shouldn't happen in practice)
-        let addr = format!("{}:{}", host, port);
-        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                return Err(ProxyError::UpstreamConnect {
-                    host: host.to_string(),
-                    reason: e.to_string(),
-                });
-            }
-            Err(_) => {
-                return Err(ProxyError::UpstreamConnect {
-                    host: host.to_string(),
-                    reason: "connection timed out".to_string(),
-                });
-            }
-        }
-    } else {
-        connect_to_resolved(resolved_addrs, host).await?
-    };
+    // D-05: never fall back to an implicit OS lookup of the raw host. Empty
+    // `resolved_addrs` is a fail-secure error; the only dial is to addresses
+    // that passed the filter.
+    if resolved_addrs.is_empty() {
+        return Err(ProxyError::UpstreamConnect {
+            host: host.to_string(),
+            reason: "no resolved addresses".to_string(),
+        });
+    }
+    let tcp = connect_to_resolved(resolved_addrs, host).await?;
 
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
         ProxyError::UpstreamConnect {

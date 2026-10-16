@@ -404,6 +404,7 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
         return Err(no_proxy_config_error("catch-all '*' is not allowed"));
     }
 
+    let mut prefix = "";
     let host = if let Some(suffix) = pattern.strip_prefix("*.") {
         if suffix.is_empty() {
             return Err(no_proxy_config_error(
@@ -415,6 +416,7 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
                 "wildcards are only allowed as a leading '*.'",
             ));
         }
+        prefix = "*.";
         suffix
     } else if let Some(suffix) = pattern.strip_prefix('.') {
         if suffix.is_empty() {
@@ -425,6 +427,7 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
                 "wildcards are only allowed as a leading '*.'",
             ));
         }
+        prefix = ".";
         suffix
     } else {
         if pattern.contains('*') {
@@ -435,13 +438,21 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
         pattern
     };
 
-    let host = normalise_no_proxy_host(host);
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return Err(no_proxy_config_error(
-            "entry host must be a non-empty hostname or IP literal",
-        ));
-    }
-    if no_proxy_pattern_overlaps_always_denied_host(pattern) {
+    // Same normalizer as the proxy filter (D-07): a trailing dot is accepted
+    // as normalized; anything un-normalizable is a load error.
+    let bracket_stripped = host.trim_matches(['[', ']']);
+    let host = normalize_no_proxy_label(bracket_stripped).map_err(|class| {
+        no_proxy_config_error(format!(
+            "entry host must be a non-empty hostname or IP literal ({class})"
+        ))
+    })?;
+    // Metadata overlap is checked on BOTH the raw pattern (client-suffix
+    // semantics) and the canonical pattern (trailing dot, case, fullwidth
+    // dots, numeric IPv4 spellings), so no spelling slips through.
+    let canonical_pattern = format!("{prefix}{host}");
+    if no_proxy_pattern_overlaps_always_denied_host(pattern)
+        || no_proxy_pattern_overlaps_always_denied_host(&canonical_pattern)
+    {
         return Err(no_proxy_config_error(
             "entry overlaps a proxy-denied metadata host",
         ));
@@ -459,7 +470,7 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
         }
         return Ok(());
     }
-    if normalise_no_proxy_host(pattern) == host && host.contains('.') {
+    if prefix.is_empty() && host.contains('.') {
         return Err(no_proxy_config_error(
             "bare multi-label domains are not allowed; use an explicit leading-dot or '*.' suffix pattern",
         ));
@@ -476,22 +487,12 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
     ))
 }
 
-/// Hosts that must never be reachable via a `no_proxy` bypass, regardless of
-/// what the operator configures — mirrors the proxy `HostFilter`'s
-/// non-overridable cloud-metadata deny list at the client-bypass boundary.
-const ALWAYS_DENIED_HOSTS: &[&str] = &[
-    "169.254.169.254",
-    "fd00:ec2::254",
-    "metadata.google.internal",
-    "metadata.azure.internal",
-];
-
-pub(crate) fn parse_host_ip_literal(host: &str) -> Option<IpAddr> {
-    normalise_no_proxy_host(host).parse::<IpAddr>().ok()
-}
+/// Hosts that must never be reachable via a `no_proxy` bypass are the core
+/// `CLOUD_METADATA_HOSTS` list (one list, Phase 122 D-07).
+use nono::net_filter::CLOUD_METADATA_HOSTS;
 
 pub(crate) fn is_proxy_denied_metadata_ip(ip: &IpAddr) -> bool {
-    ALWAYS_DENIED_HOSTS
+    CLOUD_METADATA_HOSTS
         .iter()
         .filter_map(|host| host.parse::<IpAddr>().ok())
         .any(|denied| denied == *ip)
@@ -500,7 +501,7 @@ pub(crate) fn is_proxy_denied_metadata_ip(ip: &IpAddr) -> bool {
 // Mirrors the proxy HostFilter's non-overridable metadata deny list at the
 // client-bypass boundary: NO_PROXY must not let clients skip that filter.
 fn no_proxy_pattern_overlaps_always_denied_host(pattern: &str) -> bool {
-    ALWAYS_DENIED_HOSTS
+    CLOUD_METADATA_HOSTS
         .iter()
         .any(|denied| no_proxy_entry_overlaps_host_pattern(pattern, denied))
 }
@@ -518,9 +519,30 @@ fn is_link_local_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Lightweight pattern normalizer used for overlap and matching. It is
+/// deliberately NOT the core normalizer: numeric-IPv4 shorthand would turn a
+/// bare `254` label into `0.0.0.254` and silently change client-suffix overlap
+/// semantics. Validation and the metadata deny check use
+/// [`normalize_no_proxy_label`] (the core normalizer) instead.
 fn normalise_no_proxy_host(host: &str) -> String {
     let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
     lower.parse::<IpAddr>().map_or(lower, |ip| ip.to_string())
+}
+
+/// Core-normalize one host label/IP. A bare IPv6 literal is bracketed first
+/// (the core normalizer accepts IPv6 only in `[v6]` form). Returns the canonical
+/// string (IPv6 unbracketed) or the rejection class.
+fn normalize_no_proxy_label(host: &str) -> std::result::Result<String, &'static str> {
+    let bracketed;
+    let input = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        bracketed = format!("[{host}]");
+        bracketed.as_str()
+    } else {
+        host
+    };
+    nono::net_filter::normalize_host(input)
+        .map(|n| n.canonical())
+        .map_err(|class| class.as_str())
 }
 
 /// Configuration for a reverse proxy credential route.

@@ -1,12 +1,11 @@
 //! Async host filtering wrapping the library's [`HostFilter`](nono::HostFilter).
 //!
-//! Performs DNS resolution via `tokio::net::lookup_host()`, checks resolved
+//! Decides on the normalized name before any DNS, then resolves and checks resolved
 //! IPs against the link-local range (cloud metadata SSRF protection), and
 //! validates the hostname against the cloud metadata deny list and allowlist.
 
-use crate::config::{is_proxy_denied_metadata_ip, parse_host_ip_literal};
 use crate::error::Result;
-use nono::net_filter::{FilterResult, HostFilter};
+use nono::net_filter::{normalize_host, FilterResult, HostFilter};
 use std::net::{IpAddr, SocketAddr};
 use tracing::debug;
 
@@ -68,57 +67,29 @@ impl ProxyFilter {
 
     /// Check a host against the filter with async DNS resolution.
     ///
-    /// Resolves the hostname to IP addresses, then checks all resolved IPs
-    /// against the link-local deny range (cloud metadata SSRF protection).
-    /// If any resolved IP is link-local, the request is blocked.
+    /// The name is decided FIRST (normalize, deny list, cloud metadata,
+    /// allowlist) and a denied or disallowed name never reaches the resolver,
+    /// in allow-all mode too (NETH-01, D-10). Only then is the CANONICAL name
+    /// resolved and every resolved IP checked against the link-local and
+    /// metadata ranges. An allowed name whose lookup fails or returns no
+    /// address is denied (D-09).
     ///
     /// On success, returns both the filter result and the resolved socket
     /// addresses. Callers MUST use `resolved_addrs` to connect to the upstream
     /// instead of re-resolving the hostname, eliminating the DNS rebinding
     /// TOCTOU window.
     pub async fn check_host(&self, host: &str, port: u16) -> Result<CheckResult> {
-        // Metadata-literal short-circuit: catches encodings (e.g. AWS IMDSv6
-        // "fd00:ec2::254" in its various IPv6 representations) that the
-        // link-local range check alone would miss, since fd00::/8 is a
-        // Unique Local Address, not link-local. Checked before DNS so a
-        // literal IP host is denied without a network round-trip.
-        if let Some(result) = proxy_metadata_filter_result(host, &[]) {
-            return Ok(CheckResult {
-                result,
-                resolved_addrs: Vec::new(),
-            });
-        }
-
-        // Resolve DNS
-        let addr_str = format!("{}:{}", host, port);
-        let resolved: Vec<SocketAddr> = match tokio::net::lookup_host(&addr_str).await {
-            Ok(addrs) => addrs.collect(),
-            Err(e) => {
-                debug!("DNS resolution failed for {}: {}", host, e);
-                // If DNS fails, we still check the hostname against deny list
-                // (cloud metadata hostnames don't need DNS resolution to be blocked)
-                Vec::new()
-            }
-        };
-
-        let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
-        let result = proxy_metadata_filter_result(host, &resolved_ips)
-            .unwrap_or_else(|| self.inner.check_host(host, &resolved_ips));
-
-        // Only return resolved addrs on allow to prevent misuse
-        let addrs = if result.is_allowed() {
-            resolved
-        } else {
-            Vec::new()
-        };
-
-        Ok(CheckResult {
-            result,
-            resolved_addrs: addrs,
+        self.check_host_with_resolver(host, port, |addr| async move {
+            let addrs = tokio::net::lookup_host(addr).await?;
+            Ok(addrs.collect::<Vec<SocketAddr>>())
         })
+        .await
     }
 
     /// Resolver-injectable form of [`ProxyFilter::check_host`] (test seam).
+    ///
+    /// `resolve` receives `"{canonical}:{port}"` and is invoked at most once,
+    /// and never for a denied, disallowed or un-normalizable name.
     pub(crate) async fn check_host_with_resolver<R, Fut>(
         &self,
         host: &str,
@@ -129,48 +100,77 @@ impl ProxyFilter {
         R: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
     {
-        if let Some(result) = proxy_metadata_filter_result(host, &[]) {
-            return Ok(CheckResult {
-                result,
-                resolved_addrs: Vec::new(),
-            });
-        }
-        let addr_str = format!("{}:{}", host, port);
-        let resolved: Vec<SocketAddr> = match resolve(addr_str).await {
-            Ok(addrs) => addrs,
-            Err(e) => {
-                debug!("DNS resolution failed for {}: {}", host, e);
-                Vec::new()
-            }
+        let canonical = match self.name_gate(host) {
+            Ok(canonical) => canonical,
+            Err(result) => return Ok(denied(result)),
         };
+
+        // An IP literal needs no DNS; the literal is the resolution.
+        let resolved: Vec<SocketAddr> = match canonical.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => match resolve(format!("{canonical}:{port}")).await {
+                Ok(addrs) => addrs,
+                Err(e) => {
+                    debug!("DNS resolution failed for {}: {}", canonical, e);
+                    Vec::new()
+                }
+            },
+        };
+
+        // D-09: an allowed name that does not resolve is denied.
+        if resolved.is_empty() {
+            return Ok(denied(FilterResult::DenyResolutionFailed {
+                host: canonical,
+            }));
+        }
+
         let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
-        let result = proxy_metadata_filter_result(host, &resolved_ips)
-            .unwrap_or_else(|| self.inner.check_host(host, &resolved_ips));
-        let addrs = if result.is_allowed() {
+        let result = self.inner.check_resolved(&canonical, &resolved_ips);
+
+        // Only return resolved addrs on allow to prevent misuse (rebinding).
+        let resolved_addrs = if result.is_allowed() {
             resolved
         } else {
             Vec::new()
         };
         Ok(CheckResult {
             result,
-            resolved_addrs: addrs,
+            resolved_addrs,
         })
     }
 
-    /// Name-only policy gate (no DNS, no resolution-failure deny). Used by the
-    /// external enterprise-proxy path, where the upstream proxy resolves.
+    /// Name-only policy gate: normalize, deny list, metadata and allowlist,
+    /// with no DNS and no resolution-failure deny (D-24). Used by the external
+    /// enterprise-proxy path, where the upstream proxy resolves the name.
     pub fn check_name_only(&self, host: &str, _port: u16) -> Result<CheckResult> {
+        let result = match self.name_gate(host) {
+            Ok(_) => FilterResult::Allow,
+            Err(result) => result,
+        };
         Ok(CheckResult {
-            result: self.check_host_with_ips(host, &[]),
+            result,
             resolved_addrs: Vec::new(),
         })
+    }
+
+    /// Pre-DNS name verdict. `Ok(canonical)` to proceed, `Err(deny)` otherwise.
+    fn name_gate(&self, host: &str) -> std::result::Result<String, FilterResult> {
+        if let Some(deny) = self.inner.check_name(host) {
+            return Err(deny);
+        }
+        // check_name succeeded so normalization succeeded; fail closed anyway.
+        match normalize_host(host) {
+            Ok(n) => Ok(n.canonical()),
+            Err(class) => Err(FilterResult::DenyMalformed {
+                class: class.as_str(),
+            }),
+        }
     }
 
     /// Check a host with pre-resolved IPs (no DNS lookup).
     #[must_use]
     pub fn check_host_with_ips(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
-        proxy_metadata_filter_result(host, resolved_ips)
-            .unwrap_or_else(|| self.inner.check_host(host, resolved_ips))
+        self.inner.check_host(host, resolved_ips)
     }
 
     /// Number of allowed hosts configured.
@@ -180,22 +180,11 @@ impl ProxyFilter {
     }
 }
 
-/// Deny a request whose hostname (as an IP literal) or resolved IP matches
-/// the `nono-proxy`-owned `ALWAYS_DENIED_HOSTS` list (config.rs), regardless
-/// of any allowlist. This mirrors `HostFilter`'s own non-overridable
-/// cloud-metadata deny list at the client-bypass boundary — 109-CONTEXT.md
-/// D-06 requires no_proxy validation and proxy-time enforcement to agree on
-/// what "always denied" means, so an entry rejected at no_proxy validation
-/// time cannot be reached by a different code path here.
-fn proxy_metadata_filter_result(host: &str, resolved_ips: &[IpAddr]) -> Option<FilterResult> {
-    if parse_host_ip_literal(host).is_some_and(|ip| is_proxy_denied_metadata_ip(&ip))
-        || resolved_ips.iter().any(is_proxy_denied_metadata_ip)
-    {
-        return Some(FilterResult::DenyHost {
-            host: host.to_string(),
-        });
+fn denied(result: FilterResult) -> CheckResult {
+    CheckResult {
+        result,
+        resolved_addrs: Vec::new(),
     }
-    None
 }
 
 #[cfg(test)]
@@ -393,7 +382,11 @@ mod tests {
             ProxyFilter::new(&["*.example".to_string()])
                 .with_denied_hosts(&["xn--bcher-kva.example".to_string()]),
         ] {
-            for host in ["xn--bcher-kva.example", "B\u{dc}CHER.example.", "bücher.example"] {
+            for host in [
+                "xn--bcher-kva.example",
+                "B\u{dc}CHER.example.",
+                "bücher.example",
+            ] {
                 let (res, calls) = run_with(&filter, host, Ok(vec![public_addr()])).await;
                 assert!(!res.result.is_allowed(), "{host:?}: {:?}", res.result);
                 assert!(calls.is_empty(), "{host:?} reached the resolver");

@@ -64,8 +64,20 @@ fn corpus() -> Vec<Row> {
     vec![
         // Cloud metadata: every spelling is denied everywhere.
         row("md_google", "metadata.google.internal", NONE, NONE, Denied),
-        row("md_google_upper", "METADATA.google.internal", NONE, NONE, Denied),
-        row("md_google_dot", "metadata.google.internal.", NONE, NONE, Denied),
+        row(
+            "md_google_upper",
+            "METADATA.google.internal",
+            NONE,
+            NONE,
+            Denied,
+        ),
+        row(
+            "md_google_dot",
+            "metadata.google.internal.",
+            NONE,
+            NONE,
+            Denied,
+        ),
         row(
             "md_google_fullwidth_dots",
             "metadata\u{ff0e}google\u{ff0e}internal",
@@ -73,20 +85,50 @@ fn corpus() -> Vec<Row> {
             NONE,
             Denied,
         ),
-        row("md_azure_dot", "metadata.azure.internal.", NONE, NONE, Denied),
+        row(
+            "md_azure_dot",
+            "metadata.azure.internal.",
+            NONE,
+            NONE,
+            Denied,
+        ),
         row("md_ipv4", "169.254.169.254", NONE, NONE, Denied),
         row("md_ipv4_dot", "169.254.169.254.", NONE, NONE, Denied),
         row("md_ipv4_hex", "0xa9fea9fe", NONE, NONE, Denied),
         row("md_ipv4_decimal", "2852039166", NONE, NONE, Denied),
         row("md_ipv6_bracketed", "[fd00:ec2::254]", NONE, NONE, Denied),
-        row("md_over_allow", "metadata.google.internal.", NONE, GOOD, Denied),
+        row(
+            "md_over_allow",
+            "metadata.google.internal.",
+            NONE,
+            GOOD,
+            Denied,
+        ),
         // Configured deny list: variants of a denied name.
         row("deny_exact", "evil.com", EVIL, NONE, Denied),
         row("deny_upper_dot", "EVIL.com.", EVIL, NONE, Denied),
         row("deny_fullwidth", "evil\u{ff0e}com", EVIL, NONE, Denied),
-        row("deny_punycode_vs_unicode", "xn--bcher-kva.example", BUCHER, NONE, Denied),
-        row("deny_unicode_vs_unicode", "B\u{dc}CHER.example.", BUCHER, NONE, Denied),
-        row("deny_wins_over_allow", "evil.good.com", &["evil.good.com"], GOOD, Denied),
+        row(
+            "deny_punycode_vs_unicode",
+            "xn--bcher-kva.example",
+            BUCHER,
+            NONE,
+            Denied,
+        ),
+        row(
+            "deny_unicode_vs_unicode",
+            "B\u{dc}CHER.example.",
+            BUCHER,
+            NONE,
+            Denied,
+        ),
+        row(
+            "deny_wins_over_allow",
+            "evil.good.com",
+            &["evil.good.com"],
+            GOOD,
+            Denied,
+        ),
         // Un-normalizable.
         row("bad_nul", "bad\0host", NONE, NONE, Malformed),
         row("bad_double_dot", "a..b", NONE, NONE, Malformed),
@@ -171,7 +213,12 @@ async fn proxy_filter_matches_literal_verdicts() {
             .check_host_with_resolver(r.host, 443, move |_| std::future::ready(Ok(vec![public])))
             .await
             .unwrap();
-        assert_eq!(classify(&res.result), r.expect, "ProxyFilter, row {}", r.name);
+        assert_eq!(
+            classify(&res.result),
+            r.expect,
+            "ProxyFilter, row {}",
+            r.name
+        );
     }
 }
 
@@ -209,11 +256,19 @@ async fn three_consumers_agree_on_the_classification_rule() {
         );
         assert_eq!(core, proxy, "core vs proxy, row {}", r.name);
         if r.deny.is_empty() && r.allow.is_empty() {
-            assert_eq!(core, no_proxy_verdict(r.host), "core vs no_proxy, row {}", r.name);
+            assert_eq!(
+                core,
+                no_proxy_verdict(r.host),
+                "core vs no_proxy, row {}",
+                r.name
+            );
             compared += 1;
         }
     }
-    assert!(compared >= 15, "no_proxy leg compared too few rows: {compared}");
+    assert!(
+        compared >= 15,
+        "no_proxy leg compared too few rows: {compared}"
+    );
 }
 
 #[test]
