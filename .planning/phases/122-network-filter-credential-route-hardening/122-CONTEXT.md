@@ -89,6 +89,38 @@ Out of scope here: a confined child resolving names *itself*, through the system
   - Plain advisory bumps (`cargo update` and targeted bumps) land first, so the rest of the phase is tested on current dependencies.
   - The sigstore bump is the **last plan and runs alone**, so a fallback or revert doesn't tangle with the filter work.
 
+### Post-research operator resolutions (2026-10-16, after 122-RESEARCH.md)
+- **D-23:** **#1497 is recorded as ALREADY SAFE, with characterization tests.**
+  - The fork never adds credential-route upstreams to the allowlist, so a credential-only config is already allow-all.
+  - D-16's hard error therefore applies to #1392 only. Do not port upstream's auto-add behaviour; it would widen the allowlist.
+  - The #1497 characterization tests pass on the pre-change fork. They are an explicit, recorded exception to D-04's "RED first" rule.
+- **D-24:** **D-09 is scoped to direct-resolution paths.**
+  - On the external enterprise-proxy path (`external.rs`, which calls `check_host` only as a policy gate while the upstream proxy does the DNS), the check is name-only: normalize, deny list, and metadata check, all pre-DNS.
+  - Deny on local resolution failure does not apply on that path, because internal corporate names may not resolve locally.
+  - Every direct path keeps D-09.
+- **D-25:** **NETH-06 "clean" means zero `cargo audit` vulnerabilities.**
+  - The five remaining unmaintained-crate warnings are listed in the plan as known and out of scope. They are not blocking.
+  - Remove the two existing `.cargo/audit.toml` ignores that the bumps make unnecessary.
+  - D-21 still holds: no new ignore without operator sign-off.
+- **D-26:** **NETH-05 per-PR dispositions are confirmed:**
+
+  | PR | Disposition | Detail |
+  |---|---|---|
+  | #1913 | ALREADY PRESENT | Cite `oauth2.rs`; no code change. |
+  | #1976 | ABSORB | Reuse the chunked-body decoder. |
+  | #1682 | ABSORB | |
+  | #1766 | SKIP | Conflicts with the fork's WR-12 standalone-proxy audit drain. |
+  | #1686 | DEFER | The fork has no `run --extends` to match. |
+  | #1606 | SKIP | MEDIUM confidence; record the evidence. |
+  | #1392 | ABSORB | Upstream proxy + block-net is a hard error. |
+  | #1428 | ABSORB, adapted | Limits live in `ProxyConfig`/profile, not a new `RouteConfig` field. |
+  | #1789 | ADAPTED | Add the missing `verify_profile_packs` gate to `nono proxy` (`proxy_command::build_launch_options`) so unverified packs cannot contribute credential routes. No new `credential_providers`/`credential_routes` data model. |
+
+  Each disposition is recorded with its evidence in a per-PR table.
+- **D-27:** **sigstore target.**
+  - Try 0.15.0 first (newest; MSRV 1.86 ≤ workspace 1.95). Fall back to 0.14.0, then older, under the D-20 bar. Record the result.
+  - D-20(a) needs a golden bundle minted on the current 0.8 stack, committed in an earlier task of the sigstore plan before the bump. No such fixture exists today.
+
 ### Claude's Discretion
 - The shape of the test seam for the recording resolver: trait injection, a resolver closure, or a cfg(test) hook. It must prove that `lookup_host` is not called for a denied or disallowed name.
 - Error and audit message wording, within D-05/D-06/D-16 (name the class or entry, never a secret).
