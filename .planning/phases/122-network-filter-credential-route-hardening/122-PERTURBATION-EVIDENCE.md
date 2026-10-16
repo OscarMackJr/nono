@@ -44,3 +44,32 @@ Selectors: rows 1-3b `cargo test -p nono-sandbox --lib capability::tests::test_l
 ### Pre-change RED proof
 
 Run on stubs (`normalize_host` lowercase-only, `check_name` pre-change logic, `check_resolved` link-local only): `cargo test -p nono-sandbox --lib net_filter` = 41 tests run, 33 passed (original 30 + 3 characterization), 8 RED on assertion: normalize_host_accept_corpus, normalize_host_reject_corpus, check_name_denies_every_metadata_variant_in_both_modes, check_name_denies_every_explicit_deny_variant_in_both_modes, check_name_strict_and_allowlist_verdicts, check_name_unnormalizable_is_denied_with_class_only, check_resolved_denies_link_local_and_metadata_ips, check_host_composes_name_then_resolved_on_canonical_host.
+
+### Perturbation rows (post-implementation, impl commit 2943e2cf + gap commit f7268e38)
+
+Selector for every row: `cargo test -p nono-sandbox --lib net_filter` (42 tests after the gap commit; row 1's first run was 41 tests, see Suite gaps). Each row applied by a single scripted regex replace, then `git checkout -- crates/nono/src/net_filter.rs`; `git status --porcelain crates/` empty after every row.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `normalize_host`: control/whitespace rejection replaced by `if false` | 1 red of 42: normalize_host_reject_classes_are_literal (after gap closure; 0 red of 41 before) | restored |
+| 2 | `normalize_host`: trailing-dot strip removed | 5 red of 41: check_name_denies_every_metadata_variant_in_both_modes, check_name_strict_and_allowlist_verdicts, check_name_denies_every_explicit_deny_variant_in_both_modes, check_host_composes_name_then_resolved_on_canonical_host, normalize_host_accept_corpus | restored |
+| 3 | `normalize_host`: `trim_end_matches('.')` (strip ALL trailing dots) | 2 red of 41: check_name_unnormalizable_is_denied_with_class_only, normalize_host_reject_corpus (`example.com..` accepted) | restored |
+| 4 | `normalize_host`: empty-label check reduced to `is_empty()` | 2 red of 41: check_name_unnormalizable_is_denied_with_class_only, normalize_host_reject_corpus | restored |
+| 5 | `normalize_host`: IDNA step replaced by `to_lowercase()` | 5 red of 42: check_name_denies_every_metadata_variant_in_both_modes, normalize_host_accept_corpus, check_name_denies_every_explicit_deny_variant_in_both_modes, normalize_host_reject_corpus, normalize_host_reject_classes_are_literal (first attempt did not compile: type annotation in the scratch edit; redone) | restored |
+| 6 | `normalize_host`: numeric-IPv4 arm returns Domain instead of Ip | 3 red of 41: check_host_composes_name_then_resolved_on_canonical_host, check_name_denies_every_metadata_variant_in_both_modes, normalize_host_accept_corpus | restored |
+| 7 | `normalize_host`: IPv6-bracket branch disabled | 2 red of 41: check_name_denies_every_metadata_variant_in_both_modes, normalize_host_accept_corpus | restored |
+| 8 | `normalize_host`: length cap `if false` | 1 red of 41: normalize_host_reject_corpus | restored |
+| 9 | `check_name`: metadata compare on RAW lowercased host | 2 red of 41: check_name_denies_every_metadata_variant_in_both_modes, check_host_composes_name_then_resolved_on_canonical_host | restored |
+| 10 | `CLOUD_METADATA_HOSTS`: `fd00:ec2::254` entry removed | 3 red of 41: check_name_denies_every_metadata_variant_in_both_modes, check_resolved_denies_link_local_and_metadata_ips, metadata_hosts_const_contains_union | restored |
+| 11 | `check_name`: early `return None` in allow-all mode before deny/metadata | 6 red of 41: check_host_composes_name_then_resolved_on_canonical_host, check_name_denies_every_explicit_deny_variant_in_both_modes, check_name_denies_every_metadata_variant_in_both_modes, test_user_deny_case_insensitive, test_user_deny_host_exact, test_user_deny_host_wildcard | restored |
+| 12 | `check_name`: strict-empty branch disabled (`if false`) | 2 red of 41: check_name_strict_and_allowlist_verdicts, test_strict_filter_empty_allowlist_denies | restored |
+| 13 | `check_name`: un-normalizable branch returns `None` | 1 red of 41: check_name_unnormalizable_is_denied_with_class_only | restored |
+
+## Suite gaps (NETH-01/02 core)
+
+- Row 1 initially turned nothing red (0 of 41). Reason: `idna` with `AsciiDenyList::URL` already rejects NUL, space, tab, DEL, C1, nbsp, U+3000 and U+2028 (all seven extra inputs added to the corpus were also rejected without the explicit pre-check), so the explicit control/whitespace check is defense in depth and only its class label (`control-character` vs `invalid-idna`) is observable. Closed in commit f7268e38 (committed alone) by `normalize_host_reject_classes_are_literal`, which pins the class label per input. Row 1 then redone: red.
+- Honest residual: the explicit pre-check has no behavioural effect on accept/reject today; it is retained as defense in depth against an `idna` change and for a stable audit class.
+
+## End state (NETH-01/02 core)
+
+`git status --porcelain crates/` printed nothing after the last row (empty).
