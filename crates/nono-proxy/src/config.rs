@@ -1110,7 +1110,8 @@ pub(crate) fn url_path_has_dot_segment(path: &str) -> bool {
 /// Static `url_path` template validation (WR-03, D-11).
 ///
 /// The pattern and the (effective) replacement must each contain exactly one
-/// `{}`, and with `{}` replaced by a harmless segment must not be ambiguous
+/// `{}`, must start with `/` (WR-01: otherwise the splice lands in the URL
+/// authority), and with `{}` replaced by a harmless segment must not be ambiguous
 /// under [`path_is_ambiguous`] (the single atom source), contain a `.` / `..`
 /// segment, or an interior empty segment. A trailing `/` is allowed.
 /// The error names the route and the class only.
@@ -1131,6 +1132,14 @@ fn validate_url_path_templates(
             )));
         }
         let probe = value.replace("{}", "x");
+        // WR-01: the upstream URL is `upstream + transformed_path`; a template
+        // that does not start with `/` would be spliced onto the host, letting
+        // the credential land in the URL authority.
+        if !probe.starts_with('/') {
+            return Err(route_config_error(format!(
+                "route '{route_label}': {field} must start with '/'; refusing to start"
+            )));
+        }
         let trailing_ok = usize::from(probe.split('?').next().unwrap_or(&probe).ends_with('/'));
         if path_is_ambiguous(&probe)
             || url_path_has_dot_segment(&probe)
@@ -3191,6 +3200,35 @@ mod tests {
         for pat in ["/bot{}/../x", "/bot{}//x", "/bot{}/%2e", "/bot{}/a;b"] {
             let r = wr03_url_path_route(Some(pat), None);
             assert!(r.validate().is_err(), "pattern {pat:?} must be rejected");
+        }
+    }
+
+    /// WR-01: a template whose probe does not start with `/` would be spliced
+    /// straight onto the upstream host (`https://host` + `x/...`), letting the
+    /// credential land in the URL authority. Refused at load for both fields.
+    #[test]
+    fn wr01_url_path_template_must_start_with_slash() {
+        for repl in ["{}/", "x{}", "bot{}/getMe", "./bot{}/", "?{}"] {
+            let r = wr03_url_path_route(Some("/bot{}/"), Some(repl));
+            let err = r
+                .validate()
+                .expect_err(&format!("replacement {repl:?} must be rejected"));
+            let text = err.to_string();
+            assert!(text.contains("route 'tg'"), "names the route: {text}");
+            assert!(
+                text.contains("must start with '/'"),
+                "names the class: {text}"
+            );
+        }
+        for pat in ["bot{}/", "{}/", "x{}"] {
+            // Replacement defaults to the pattern, and the explicit one is fine.
+            for repl in [None, Some("/bot{}/")] {
+                let r = wr03_url_path_route(Some(pat), repl);
+                assert!(
+                    r.validate().is_err(),
+                    "pattern {pat:?} / {repl:?} must be rejected"
+                );
+            }
         }
     }
 

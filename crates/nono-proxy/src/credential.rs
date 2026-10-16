@@ -554,7 +554,11 @@ const KEYRING_SERVICE: &str = nono::keystore::DEFAULT_SERVICE;
 ///   only the credential's last segment on the wire. Standard-base64 tokens
 ///   that contain `/` are refused; use a base64url-encoded credential or the
 ///   `header` inject mode instead.
-/// - `?` in the credential.
+/// - `?` in the credential, and `@` (an authority delimiter; WR-01). `:` is
+///   NOT rejected: Telegram-style `id:token` bot credentials, the canonical
+///   url_path use, contain it, and the template's required leading `/`
+///   (`validate_url_path_templates`) keeps the credential out of the
+///   authority, where `:` would matter.
 /// - a substituted path that is ambiguous under [`path_is_ambiguous`] (same
 ///   atom source as the matcher), contains a `.` / `..` segment, or has more
 ///   empty segments than the placeholder form.
@@ -579,6 +583,7 @@ fn validate_substituted_url_path(
     let baseline = Zeroizing::new(replacement.replace("{}", "x"));
     let probe = Zeroizing::new(replacement.replace("{}", secret));
     let shaped = secret.contains('?')
+        || secret.contains('@')
         || path_is_ambiguous(&probe)
         || url_path_has_dot_segment(&probe)
         || url_path_empty_segments(&probe) > url_path_empty_segments(&baseline);
@@ -1142,7 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn wr03_path_shaping_credentials_fail_closed() {
-        let rows: [(&'static str, &str); 11] = [
+        let rows: [(&'static str, &str); 12] = [
             ("NONO_WR03_BAD_0", ".."),
             ("NONO_WR03_BAD_1", "a/../b"),
             ("NONO_WR03_BAD_2", "a//b"),
@@ -1154,6 +1159,8 @@ mod tests {
             ("NONO_WR03_BAD_8", "/abc"),
             ("NONO_WR03_BAD_9", "abc/"),
             ("NONO_WR03_BAD_10", "a?b"),
+            // WR-01: authority delimiter, refused in any url_path credential.
+            ("NONO_WR03_BAD_11", "u@evil.example"),
         ];
         for (env, cred) in rows {
             let _g = TestEnvGuard::set(env, cred);
