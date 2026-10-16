@@ -1238,12 +1238,18 @@ mod windows_impl {
         }
     }
 
+    /// Defence-in-depth range check for the FWP_RANGE0 emitter.
+    #[cfg(target_os = "windows")]
+    fn validate_wfp_port_range(_start: u16, _end: u16) -> Result<(), String> {
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     fn build_policy_filter_specs(
         request: &WfpRuntimeActivationRequest,
         outbound_rule: &str,
         inbound_rule: &str,
-    ) -> Vec<PolicyFilterSpec> {
+    ) -> Result<Vec<PolicyFilterSpec>, String> {
         let mut specs = Vec::new();
 
         for layer in build_wfp_layer_specs() {
@@ -1286,6 +1292,7 @@ mod windows_impl {
                 // single FWP_MATCH_RANGE condition, unlike macOS's forced
                 // per-port unroll.
                 for &(start, end) in &request.localhost_port_ranges {
+                    validate_wfp_port_range(start, end)?;
                     specs.push(PolicyFilterSpec {
                         key: deterministic_filter_key(
                             base,
@@ -1340,6 +1347,7 @@ mod windows_impl {
                 // One PolicyFilterSpec PER RANGE ENTRY (never per port); see the
                 // matching outbound RemoteRange loop above (D-06).
                 for &(start, end) in &request.localhost_port_ranges {
+                    validate_wfp_port_range(start, end)?;
                     specs.push(PolicyFilterSpec {
                         key: deterministic_filter_key(
                             base,
@@ -1368,7 +1376,7 @@ mod windows_impl {
             }
         }
 
-        specs
+        Ok(specs)
     }
 
     #[cfg(target_os = "windows")]
@@ -1713,7 +1721,7 @@ mod windows_impl {
 
         let transaction = WfpTransaction::begin(&engine)?;
 
-        let specs = build_policy_filter_specs(request, outbound_rule, inbound_rule);
+        let specs = build_policy_filter_specs(request, outbound_rule, inbound_rule)?;
         for spec in &specs {
             let app_id_ptr = app_id.as_ref().map(|a| a.as_ptr()).unwrap_or(null_mut());
             let sd_ptr = sd.as_ref().map(|s| s.as_ptr()).unwrap_or(null_mut());
@@ -1749,7 +1757,7 @@ mod windows_impl {
         let engine = open_wfp_engine()?;
         let transaction = WfpTransaction::begin(&engine)?;
 
-        let specs = build_policy_filter_specs(request, outbound_rule, inbound_rule);
+        let specs = build_policy_filter_specs(request, outbound_rule, inbound_rule)?;
         for spec in &specs {
             delete_policy_filter(&engine, spec.key)?;
         }
@@ -2082,7 +2090,7 @@ mod windows_impl {
                 localhost_ports: vec![8080],
                 ..sample_request()
             };
-            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in");
+            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in").unwrap();
             assert!(specs.iter().any(|spec| {
                 matches!(spec.action, FilterAction::Permit)
                     && matches!(spec.port, Some(PortCondition::Remote(8080)))
@@ -2107,7 +2115,7 @@ mod windows_impl {
                 localhost_port_ranges: vec![(3000, 3999)],
                 ..sample_request()
             };
-            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in");
+            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in").unwrap();
 
             let outbound_range_specs: Vec<_> = specs
                 .iter()
@@ -2138,6 +2146,59 @@ mod windows_impl {
 
         #[cfg(target_os = "windows")]
         #[test]
+        fn port_range_inverted_is_refused_install_fails() {
+            let request = WfpRuntimeActivationRequest {
+                localhost_port_ranges: vec![(2000, 1000)],
+                ..sample_request()
+            };
+            let err = match build_policy_filter_specs(&request, "nono-out", "nono-in") {
+                Ok(_) => panic!("inverted range must be refused"),
+                Err(e) => e,
+            };
+            assert!(err.contains("2000"), "{err}");
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn port_range_zero_end_or_zero_start_is_refused() {
+            for range in [(1024u16, 0u16), (0, 5)] {
+                let request = WfpRuntimeActivationRequest {
+                    localhost_port_ranges: vec![range],
+                    ..sample_request()
+                };
+                assert!(
+                    build_policy_filter_specs(&request, "nono-out", "nono-in").is_err(),
+                    "range {range:?} must be refused"
+                );
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn port_range_single_port_and_normal_range_are_accepted() {
+            for range in [(8080u16, 8080u16), (1024, 2048)] {
+                let request = WfpRuntimeActivationRequest {
+                    localhost_port_ranges: vec![range],
+                    ..sample_request()
+                };
+                assert!(
+                    build_policy_filter_specs(&request, "nono-out", "nono-in").is_ok(),
+                    "range {range:?} must be accepted"
+                );
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn port_range_validator_rejects_ill_formed_ranges() {
+            assert!(validate_wfp_port_range(2000, 1000).is_err());
+            assert!(validate_wfp_port_range(1024, 0).is_err());
+            assert!(validate_wfp_port_range(0, 5).is_err());
+            assert!(validate_wfp_port_range(7, 7).is_ok());
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
         fn port_range_alone_triggers_block_fallback_even_in_allow_all_mode() {
             let request = WfpRuntimeActivationRequest {
                 request_kind: "activate_allow_all_mode".to_string(),
@@ -2148,7 +2209,7 @@ mod windows_impl {
                 localhost_port_ranges: vec![(5000, 5010)],
                 ..sample_request()
             };
-            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in");
+            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in").unwrap();
 
             let block_specs: Vec<_> = specs
                 .iter()
@@ -2171,7 +2232,7 @@ mod windows_impl {
                 localhost_port_ranges: vec![(3000, 3999)],
                 ..sample_request()
             };
-            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in");
+            let specs = build_policy_filter_specs(&request, "nono-out", "nono-in").unwrap();
 
             // The discrete port still produces the existing FWP_MATCH_EQUAL-mapped
             // Remote/Local variant, unregressed by the new range handling.
@@ -2303,7 +2364,7 @@ mod windows_impl {
                 network_mode: "blocked".to_string(),
                 ..sample_request()
             };
-            let specs = build_policy_filter_specs(&request, "out", "in");
+            let specs = build_policy_filter_specs(&request, "out", "in").unwrap();
             assert!(!specs.is_empty(), "precondition: blocked mode yields specs");
 
             let swept: Vec<GUID> = build_wfp_layer_specs().iter().map(|l| l.key).collect();

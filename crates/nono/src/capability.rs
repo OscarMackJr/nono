@@ -2928,6 +2928,47 @@ mod tests {
     }
 
     #[test]
+    fn test_localhost_port_range_rejects_zero_end() {
+        let err = CapabilitySet::new()
+            .allow_localhost_port_range(1024, 0)
+            .expect_err("end == 0 must be rejected");
+        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")), "{err:?}");
+
+        let mut caps = CapabilitySet::new();
+        let err = caps
+            .add_localhost_port_range(1024, 0)
+            .expect_err("end == 0 must be rejected (mutable)");
+        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")), "{err:?}");
+    }
+
+    #[test]
+    fn test_localhost_port_range_rejects_inverted() {
+        let err = CapabilitySet::new()
+            .allow_localhost_port_range(2000, 1000)
+            .expect_err("end < start must be rejected");
+        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")), "{err:?}");
+
+        let mut caps = CapabilitySet::new();
+        let err = caps
+            .add_localhost_port_range(2000, 1000)
+            .expect_err("end < start must be rejected (mutable)");
+        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")), "{err:?}");
+    }
+
+    #[test]
+    fn test_localhost_port_range_accepts_single_port() {
+        let caps = CapabilitySet::new()
+            .allow_localhost_port_range(8080, 8080)
+            .expect("start == end is a valid single-port range");
+        assert_eq!(caps.localhost_port_ranges(), &[(8080, 8080)]);
+
+        let mut caps = CapabilitySet::new();
+        caps.add_localhost_port_range(8080, 8080)
+            .expect("start == end is valid (mutable)");
+        assert_eq!(caps.localhost_port_ranges(), &[(8080, 8080)]);
+    }
+
+    #[test]
     fn test_merge_port_ranges_empty() {
         assert_eq!(merge_port_ranges(&[]), Vec::<(u16, u16)>::new());
     }
