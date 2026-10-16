@@ -114,8 +114,6 @@ pub const CLOUD_METADATA_HOSTS: &[&str] = &[
     "metadata.azure.internal",
 ];
 
-const DENY_HOSTS: &[&str] = CLOUD_METADATA_HOSTS;
-
 /// A hostname after normalization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizedHost {
@@ -157,9 +155,136 @@ impl HostClass {
     }
 }
 
-/// Normalize a raw hostname (STUB: lowercase only).
+/// Maximum DNS name length in bytes (without the trailing dot).
+const MAX_HOST_LEN: usize = 253;
+
+/// Normalize a raw hostname into its single canonical form (Phase 122 D-07).
+///
+/// Every consumer (core `HostFilter`, the proxy filter, `no_proxy`
+/// validation) must agree on what a name is, so matching, deny decisions and
+/// DNS resolution all use the value returned here. Order of checks:
+///
+/// 1. Reject empty input, control characters and whitespace (NUL passes plain
+///    IDNA, so this is mandatory).
+/// 2. `[...]` is parsed as an IPv6 literal.
+/// 3. UTS-46 `to_ascii` with the URL forbidden-code-point list: case folding,
+///    fullwidth/ideographic dots, ignored soft hyphen, punycode.
+/// 4. Exactly ONE trailing dot is stripped (after IDNA); empty labels are
+///    rejected.
+/// 5. `url::Host::parse` resolves numeric IPv4 spellings (`0xa9fea9fe`,
+///    `2852039166`, `169.254.169.254.`).
+/// 6. Length cap.
+///
+/// # Errors
+///
+/// Returns the [`HostClass`] describing why the host is un-normalizable. The
+/// caller must deny such a host (D-05): never match it, never resolve it.
 pub fn normalize_host(raw: &str) -> Result<NormalizedHost, HostClass> {
-    Ok(NormalizedHost::Domain(raw.to_lowercase()))
+    if raw.is_empty() {
+        return Err(HostClass::Empty);
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HostClass::ControlChar);
+    }
+    // Cheap pre-cap so oversized input never reaches the IDNA machinery.
+    if raw.len() > MAX_HOST_LEN.saturating_mul(4) {
+        return Err(HostClass::TooLong);
+    }
+
+    if let Some(inner) = raw.strip_prefix('[') {
+        let inner = inner.strip_suffix(']').ok_or(HostClass::Malformed)?;
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|v6| NormalizedHost::Ip(IpAddr::V6(v6)))
+            .map_err(|_| HostClass::Malformed);
+    }
+
+    let ascii = idna::uts46::Uts46::new()
+        .to_ascii(
+            raw.as_bytes(),
+            idna::uts46::AsciiDenyList::URL,
+            idna::uts46::Hyphens::Allow,
+            idna::uts46::DnsLength::Ignore,
+        )
+        .map_err(|_| HostClass::InvalidIdna)?;
+
+    let canon = ascii.strip_suffix('.').unwrap_or(&ascii);
+    if canon.is_empty() || canon.starts_with('.') || canon.ends_with('.') || canon.contains("..") {
+        return Err(HostClass::EmptyLabel);
+    }
+
+    match url::Host::parse(canon) {
+        Ok(url::Host::Ipv4(v4)) => Ok(NormalizedHost::Ip(IpAddr::V4(v4))),
+        Ok(url::Host::Ipv6(v6)) => Ok(NormalizedHost::Ip(IpAddr::V6(v6))),
+        Ok(url::Host::Domain(_)) => {
+            if canon.len() > MAX_HOST_LEN {
+                return Err(HostClass::TooLong);
+            }
+            Ok(NormalizedHost::Domain(canon.to_ascii_lowercase()))
+        }
+        Err(_) => Err(HostClass::Malformed),
+    }
+}
+
+impl NormalizedHost {
+    /// The canonical string form used for matching and forwarding.
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match self {
+            NormalizedHost::Domain(d) => d.clone(),
+            NormalizedHost::Ip(ip) => ip.to_string(),
+        }
+    }
+}
+
+/// Canonical IP for comparison: IPv4-mapped IPv6 collapses to IPv4.
+fn canonical_ip(ip: &IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(*ip, IpAddr::V4),
+        IpAddr::V4(_) => *ip,
+    }
+}
+
+/// Whether a normalized host is a cloud metadata endpoint.
+fn is_metadata_host(host: &NormalizedHost) -> bool {
+    CLOUD_METADATA_HOSTS.iter().any(|entry| match host {
+        NormalizedHost::Ip(ip) => entry
+            .parse::<IpAddr>()
+            .is_ok_and(|e| canonical_ip(&e) == canonical_ip(ip)),
+        NormalizedHost::Domain(d) => d == entry,
+    })
+}
+
+/// Whether a resolved IP is a cloud metadata address.
+fn is_metadata_ip(ip: &IpAddr) -> bool {
+    let ip = canonical_ip(ip);
+    CLOUD_METADATA_HOSTS
+        .iter()
+        .filter_map(|entry| entry.parse::<IpAddr>().ok())
+        .any(|e| canonical_ip(&e) == ip)
+}
+
+/// Normalize a configured host entry; an entry that cannot be normalized is
+/// kept lowercased so it can never match a normalized host (an allowlist
+/// entry must not vanish, which would turn the list into allow-all).
+fn normalize_entry(entry: &str) -> String {
+    match normalize_host(entry) {
+        Ok(n) => n.canonical(),
+        Err(_) => entry.to_lowercase(),
+    }
+}
+
+/// Normalize a configured entry that may start with `*`. `*.example.com`
+/// becomes `.example.com`; other `*` forms keep the legacy lowercase handling
+/// (reworked in plan 05).
+fn normalize_pattern(entry: &str) -> (bool, String) {
+    if let Some(rest) = entry.strip_prefix('*') {
+        if let Some(domain) = rest.strip_prefix('.') {
+            return (true, format!(".{}", normalize_entry(domain)));
+        }
+        return (true, rest.to_lowercase());
+    }
+    (false, normalize_entry(entry))
 }
 
 /// A filter for host-based network access control.
@@ -199,19 +324,17 @@ impl HostFilter {
         let mut suffixes = Vec::new();
 
         for host in allowed_hosts {
-            let lower = host.to_lowercase();
-            if let Some(suffix) = lower.strip_prefix('*') {
-                // *.example.com -> .example.com
-                suffixes.push(suffix.to_string());
-            } else {
-                exact.push(lower);
+            // *.example.com -> .example.com (normalized like a request host)
+            match normalize_pattern(host) {
+                (true, suffix) => suffixes.push(suffix),
+                (false, exact_host) => exact.push(exact_host),
             }
         }
 
         Self {
             allowed_hosts: exact,
             allowed_suffixes: suffixes,
-            deny_hosts: DENY_HOSTS.iter().map(|s| s.to_lowercase()).collect(),
+            deny_hosts: Vec::new(),
             deny_suffixes: Vec::new(),
             strict: false,
         }
@@ -233,7 +356,7 @@ impl HostFilter {
         Self {
             allowed_hosts: Vec::new(),
             allowed_suffixes: Vec::new(),
-            deny_hosts: DENY_HOSTS.iter().map(|s| s.to_lowercase()).collect(),
+            deny_hosts: Vec::new(),
             deny_suffixes: Vec::new(),
             strict: false,
         }
@@ -255,17 +378,20 @@ impl HostFilter {
     #[must_use]
     pub fn with_denied_hosts(mut self, denied: &[String]) -> Self {
         for host in denied {
-            let lower = host.to_lowercase();
-            if let Some(suffix) = lower.strip_prefix('*') {
-                self.deny_suffixes.push(suffix.to_string());
-            } else {
-                self.deny_hosts.push(lower);
+            match normalize_pattern(host) {
+                (true, suffix) => self.deny_suffixes.push(suffix),
+                (false, exact_host) => self.deny_hosts.push(exact_host),
             }
         }
         self
     }
 
     /// Check a host against the filter.
+    ///
+    /// Composition of [`HostFilter::check_name`] (pre-DNS) and
+    /// [`HostFilter::check_resolved`] (post-DNS). The CANONICAL host is
+    /// passed forward, so the name that was matched is the name that was
+    /// checked against the resolved addresses.
     ///
     /// `resolved_ips` should contain the DNS-resolved IP addresses for the host.
     /// The caller is responsible for performing DNS resolution before calling this
@@ -274,115 +400,104 @@ impl HostFilter {
     ///
     /// # Check Order
     ///
-    /// 1. Deny hosts (exact match against cloud metadata hostnames and any
-    ///    caller-supplied exact deny entries from `with_denied_hosts`), then
-    ///    deny suffixes (wildcard match against caller-supplied deny entries)
-    ///    — deny always wins over allow
-    /// 2. Link-local IP check (resolved IPs in 169.254.0.0/16 or fe80::/10)
-    /// 3. Allowlist (exact host match, then wildcard subdomain match)
-    /// 4. Default deny (if not in allowlist and allowlist is non-empty)
+    /// 1. Normalize (un-normalizable host is denied)
+    /// 2. Cloud metadata hosts, then deny hosts and deny suffixes — deny
+    ///    always wins over allow, in every mode
+    /// 3. Allowlist / strict default deny
+    /// 4. Resolved IPs: link-local (169.254.0.0/16, fe80::/10) and metadata
     #[must_use]
     pub fn check_host(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
-        let lower_host = host.to_lowercase();
-
-        // 1. Check deny hosts
-        if self.deny_hosts.contains(&lower_host) {
-            return FilterResult::DenyHost {
-                host: host.to_string(),
-            };
+        if let Some(denied) = self.check_name(host) {
+            return denied;
         }
-
-        // 1b. Check deny suffixes (wildcard match). Deny always wins over
-        // allow — evaluated before the allowlist and before the link-local
-        // check, matching upstream 3b207eeb's ordering (ADR-108).
-        for suffix in &self.deny_suffixes {
-            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
-                return FilterResult::DenyHost {
-                    host: host.to_string(),
-                };
+        // check_name succeeded, so normalization succeeded; forward the
+        // canonical name. A failure here is unreachable, but fails closed.
+        let canonical = match normalize_host(host) {
+            Ok(n) => n.canonical(),
+            Err(class) => {
+                return FilterResult::DenyMalformed {
+                    class: class.as_str(),
+                }
             }
-        }
-
-        // 2. Check resolved IPs for link-local addresses (cloud metadata protection)
-        for ip in resolved_ips {
-            if is_link_local(ip) {
-                return FilterResult::DenyLinkLocal { ip: *ip };
-            }
-        }
-
-        // 3. Empty allowlist: deny when strict, allow otherwise.
-        if self.allowed_hosts.is_empty() && self.allowed_suffixes.is_empty() {
-            if self.strict {
-                return FilterResult::DenyNotAllowed {
-                    host: host.to_string(),
-                };
-            }
-            return FilterResult::Allow;
-        }
-
-        // 4. Check exact host match
-        if self.allowed_hosts.contains(&lower_host) {
-            return FilterResult::Allow;
-        }
-
-        // 5. Check wildcard subdomain match
-        for suffix in &self.allowed_suffixes {
-            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
-                return FilterResult::Allow;
-            }
-        }
-
-        // 6. Not in allowlist
-        FilterResult::DenyNotAllowed {
-            host: host.to_string(),
-        }
+        };
+        self.check_resolved(&canonical, resolved_ips)
     }
 
-    /// Pre-DNS check (STUB: pre-change semantics, no normalization).
+    /// Pre-DNS check: decides from the NAME alone, with no IPs and no I/O.
     ///
-    /// `None` means "proceed to DNS resolution".
+    /// Returns `Some(deny)` to refuse the request before any resolution, or
+    /// `None` to proceed to DNS and then [`HostFilter::check_resolved`]. The
+    /// deny list and the cloud metadata list apply in every mode, including
+    /// allow-all (D-10). An un-normalizable host is denied with its class
+    /// label only (D-05).
     #[must_use]
     pub fn check_name(&self, host: &str) -> Option<FilterResult> {
-        let lower_host = host.to_lowercase();
-        if self.deny_hosts.contains(&lower_host) {
-            return Some(FilterResult::DenyHost {
-                host: host.to_string(),
-            });
+        let normalized = match normalize_host(host) {
+            Ok(n) => n,
+            Err(class) => {
+                return Some(FilterResult::DenyMalformed {
+                    class: class.as_str(),
+                })
+            }
+        };
+        let canonical = normalized.canonical();
+        let deny = || {
+            Some(FilterResult::DenyHost {
+                host: canonical.clone(),
+            })
+        };
+
+        // 1. Cloud metadata endpoints (non-overridable).
+        if is_metadata_host(&normalized) {
+            return deny();
+        }
+
+        // 2. Explicit deny hosts, then deny suffixes (deny wins over allow).
+        if self.deny_hosts.contains(&canonical) {
+            return deny();
         }
         for suffix in &self.deny_suffixes {
-            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
-                return Some(FilterResult::DenyHost {
-                    host: host.to_string(),
-                });
+            if canonical.ends_with(suffix.as_str()) && canonical.len() > suffix.len() {
+                return deny();
             }
         }
+
+        // 3. Empty allowlist: deny when strict, proceed otherwise.
         if self.allowed_hosts.is_empty() && self.allowed_suffixes.is_empty() {
             if self.strict {
-                return Some(FilterResult::DenyNotAllowed {
-                    host: host.to_string(),
-                });
+                return Some(FilterResult::DenyNotAllowed { host: canonical });
             }
             return None;
         }
-        if self.allowed_hosts.contains(&lower_host) {
+
+        // 4. Exact host match.
+        if self.allowed_hosts.contains(&canonical) {
             return None;
         }
+
+        // 5. Wildcard subdomain match.
         for suffix in &self.allowed_suffixes {
-            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
+            if canonical.ends_with(suffix.as_str()) && canonical.len() > suffix.len() {
                 return None;
             }
         }
-        Some(FilterResult::DenyNotAllowed {
-            host: host.to_string(),
-        })
+
+        // 6. Not in allowlist.
+        Some(FilterResult::DenyNotAllowed { host: canonical })
     }
 
-    /// Post-DNS check (STUB): link-local resolved addresses.
+    /// Post-DNS check: refuses resolved addresses that are link-local
+    /// (cloud metadata protection, DNS rebinding) or a metadata address.
     #[must_use]
-    pub fn check_resolved(&self, _host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
+    pub fn check_resolved(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
         for ip in resolved_ips {
             if is_link_local(ip) {
                 return FilterResult::DenyLinkLocal { ip: *ip };
+            }
+            if is_metadata_ip(ip) {
+                return FilterResult::DenyHost {
+                    host: host.to_string(),
+                };
             }
         }
         FilterResult::Allow
