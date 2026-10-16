@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 next
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 CONTEXT gathered 2026-10-15 (D-01..D-22), ready to plan
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -543,7 +543,7 @@ Previously: 2026-10-15 (end of day) — **v3.8 Phase 121 PLANNED + Windows verif
 - Still open for 121: **#983** is recorded as PROPOSED SKIP (fork-preserve) awaiting operator confirmation; positive-path signed-pack check is a manual-UAT item in plan 10.
 - **Quick `261015-fxe`** (`850e3b68` spec, `53dc324a` artifacts): `proj/SPEC-windows-verification-wave-1.md`, 42 cases WS1-WS4, F-1..F-6 UNCONFIRMED (F-1: daemon may accept `filtering-probe-failed` as installed — possible fail-open). **Awaiting operator approval + answers to Q1 (Falcon host) and Q5 (host-state changes), which gate execution.** Execution becomes a follow-on milestone (phase split A-F proposed in the spec; placement is an operator call — three milestones already open). Nothing run on the host.
 
-Next: `/gsd:discuss-phase 122` (Network Filter + Credential-Route Hardening; depends on 121).
+Next: `/gsd:plan-phase 122`. Context gathered 2026-10-15 (`122-CONTEXT.md`, D-01..D-22): one core normalizer, deny + metadata checks before DNS in every mode, malformed entries are fatal, host:port deny-only with deny-wins, #1428/#1789 absorbed (#1789 from verified sources only), #1392/#1497 hard errors, sigstore last and alone with an old-bundle-still-verifies bar, `cargo audit` ignores need operator sign-off.
 
 Previously: 2026-10-15 (later) — **v3.8 Phase 121 context gathered.** `121-CONTEXT.md` + `121-DISCUSSION-LOG.md` written, 19 decisions (D-01..D-19) across 4 areas: GHSA-6542 fix breadth, regression-suite shape, follow-up triage, disclosure hygiene. Load-bearing points:
 - UPSEC-01 fixes the whole **skip-class** in `verify_stored_bundles`: the missing-path `continue`, a coverage invariant (every lockfile artifact has exactly one signer-verified bundle entry, so an empty `[]` bundle no longer passes), same-file binding of the hash and signer checks, and rejection of extra entries. All use `PackageVerification`.
