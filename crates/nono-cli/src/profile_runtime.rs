@@ -848,8 +848,16 @@ pub(crate) fn prepare_profile_with_context(
         // execution of pack-shipped code; a preview executes nothing, so it is
         // not a verification boundary. Skipping it here keeps `--dry-run`
         // usable to inspect a pack's profile before a managed `nono pull`
-        // completes (or while recovering missing metadata). A real run still
-        // hits verify_profile_packs below and is rejected if unverified.
+        // completes. A real run still hits verify_profile_packs below and is
+        // rejected if unverified.
+        //
+        // WR-05: this is NOT a recovery path for packs with broken metadata.
+        // Any installed pack that ships `groups.json` is fully trust-verified
+        // on EVERY invocation, `--dry-run` included, because pack groups are
+        // policy merged by `policy::load_embedded_policy` ->
+        // `load_package_groups` (fail closed). Such a pack with a missing
+        // trust bundle or lockfile entry aborts `--dry-run` too; the remedy
+        // is `nono pull <pack> --force`.
         if args.dry_run {
             if !packs_to_verify.is_empty() && !silent {
                 eprintln!(
