@@ -1027,7 +1027,7 @@ fn write_supporting_artifacts(
 /// Explicitly rejects artifacts that attempt to overwrite reserved files
 /// (`package.json`, `.nono-trust.bundle`) — defense-in-depth against
 /// attacker-crafted manifests that poison the trust record (T-48-08-01).
-fn installed_artifact_relative_path(artifact: &ArtifactEntry) -> Result<String> {
+pub(crate) fn installed_artifact_relative_path(artifact: &ArtifactEntry) -> Result<String> {
     let path = match artifact.artifact_type {
         ArtifactType::Profile => {
             let install_name = artifact.install_as.as_deref().ok_or_else(|| {
@@ -1074,7 +1074,7 @@ fn installed_artifact_relative_path(artifact: &ArtifactEntry) -> Result<String> 
 /// Pre-installation check that all artifacts in a manifest install to distinct
 /// paths within the package directory. Detects conflicts before any files are
 /// written, preventing silent overwrites.
-fn validate_manifest_install_paths(manifest: &PackageManifest) -> Result<()> {
+pub(crate) fn validate_manifest_install_paths(manifest: &PackageManifest) -> Result<()> {
     let mut installed_paths = HashSet::with_capacity(manifest.artifacts.len());
     for artifact in &manifest.artifacts {
         let installed_path = installed_artifact_relative_path(artifact)?;

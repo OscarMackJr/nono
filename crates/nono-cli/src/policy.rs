@@ -1470,7 +1470,9 @@ pub fn load_embedded_policy() -> Result<Policy> {
 ///
 /// Each installed package may ship a `groups.json` alongside its other
 /// artifacts. Those groups are security policy, so a pack's `groups.json` is
-/// merged only when it is a lockfile artifact of that pack, the pack passes
+/// merged only when the pack manifest declares a Groups artifact (found by
+/// type through the installer's key -> install-path mapping, not by a literal
+/// `groups.json` key) that is a lockfile artifact of that pack, the pack passes
 /// the same end-to-end trust verification as every other pack artifact
 /// (lockfile SHA-256 plus Sigstore bundle and signer pin), and the bytes that
 /// are parsed hash to the lockfile value (one read, same file). Merged groups
@@ -1489,9 +1491,24 @@ pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
             continue;
         }
 
+        // WR-02: the Groups artifact is found by its manifest type through the
+        // installer's own key -> install-path mapping (it is always installed
+        // as `groups.json`, whatever name it was published under). The layout
+        // is read once and the same manifest bytes are trust-verified below.
+        let install_dir = package::package_install_dir(namespace, name)?;
+        let layout = crate::profile_runtime::read_pack_layout(package_key, &install_dir, locked)?;
+        let groups_key = layout
+            .groups_key()
+            .ok_or_else(|| NonoError::PackageVerification {
+                package: package_key.clone(),
+                reason: format!(
+                    "pack '{package_key}' ships groups.json that is not a declared Groups \
+                     artifact - reinstall with: nono pull {package_key} --force"
+                ),
+            })?;
         let expected_sha256 = locked
             .artifacts
-            .get("groups.json")
+            .get(groups_key)
             .map(|artifact| artifact.sha256.as_str())
             .ok_or_else(|| NonoError::PackageVerification {
                 package: package_key.clone(),
@@ -1501,8 +1518,7 @@ pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
                 ),
             })?;
 
-        let install_dir = package::package_install_dir(namespace, name)?;
-        crate::profile_runtime::verify_pack_trust(package_key, &install_dir, locked)?;
+        crate::profile_runtime::verify_pack_trust(package_key, &install_dir, locked, &layout)?;
 
         // Single read: the bytes hashed here are the bytes parsed below.
         let bytes = std::fs::read(&groups_path).map_err(|e| NonoError::ConfigRead {
@@ -3680,6 +3696,18 @@ mod tests {
         std::fs::write(dir.join("groups.json"), PACK_GROUPS_JSON).expect("write groups.json");
     }
 
+    /// Write the pack manifest (`package.json`) declaring `artifacts`.
+    fn write_pack_manifest(artifacts: serde_json::Value) {
+        let dir = package::package_install_dir("acme", "widget").expect("install dir");
+        std::fs::create_dir_all(&dir).expect("create pack dir");
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "name": "widget",
+            "artifacts": artifacts,
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).expect("write manifest");
+    }
+
     fn fresh_policy() -> Policy {
         load_policy(sample_policy_json()).expect("parse failed")
     }
@@ -3697,6 +3725,7 @@ mod tests {
     fn load_package_groups_rejects_groups_json_without_trust_bundle() {
         with_pack_config_env(|| {
             write_pack_groups_json();
+            write_pack_manifest(serde_json::json!([{ "type": "groups", "path": "groups.json" }]));
             write_pack_lockfile(&[("groups.json", sha256_hex_of(PACK_GROUPS_JSON.as_bytes()))]);
             let mut policy = fresh_policy();
             let before = policy.groups.len();
@@ -3705,7 +3734,7 @@ mod tests {
             let err = result.expect_err("groups.json without a trust bundle must be rejected");
             let msg = err.to_string();
             assert!(
-                msg.contains(".nono-trust.bundle") || msg.contains("nono pull"),
+                msg.contains(".nono-trust.bundle"),
                 "unexpected error: {msg}"
             );
             assert!(msg.contains("--force"), "unexpected error: {msg}");
@@ -3716,15 +3745,78 @@ mod tests {
     fn load_package_groups_rejects_groups_json_not_in_lockfile() {
         with_pack_config_env(|| {
             write_pack_groups_json();
+            write_pack_manifest(serde_json::json!([
+                { "type": "profile", "path": "profile.json", "install_as": "p" }
+            ]));
             write_pack_lockfile(&[("profile.json", sha256_hex_of(b"{}"))]);
             let mut policy = fresh_policy();
             let before = policy.groups.len();
             let result = load_package_groups(&mut policy);
             assert_group_not_merged(&policy, before);
-            let err = result.expect_err("groups.json absent from the lockfile must be rejected");
+            let err = result.expect_err("groups.json not declared by the pack must be rejected");
             let msg = err.to_string();
-            assert!(msg.contains("groups.json"), "unexpected error: {msg}");
+            assert!(
+                msg.contains("groups.json that is not a declared Groups"),
+                "unexpected error: {msg}"
+            );
             assert!(msg.contains("--force"), "unexpected error: {msg}");
+        });
+    }
+
+    /// WR-02: a Groups artifact published under another name is installed as
+    /// `groups.json`; it must be found by its manifest type, not by the literal
+    /// lockfile key. With `bundle: {}` stubbed the pack must reach the Sigstore
+    /// stage instead of being rejected as "not a lockfile artifact".
+    #[test]
+    fn load_package_groups_finds_groups_artifact_by_type_not_key() {
+        with_pack_config_env(|| {
+            write_pack_groups_json();
+            let groups_sha = sha256_hex_of(PACK_GROUPS_JSON.as_bytes());
+            write_pack_lockfile(&[("policy-groups.json", groups_sha.clone())]);
+            let dir = package::package_install_dir("acme", "widget").expect("install dir");
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "name": "widget",
+                "artifacts": [{ "type": "groups", "path": "policy-groups.json" }],
+            }))
+            .expect("manifest");
+            std::fs::write(dir.join("package.json"), &manifest).expect("write manifest");
+            let bundle = serde_json::json!([
+                {
+                    "artifact": "package.json",
+                    "installed_path": "package.json",
+                    "digest": sha256_hex_of(&manifest),
+                    "bundle": {},
+                },
+                {
+                    "artifact": "policy-groups.json",
+                    "installed_path": "groups.json",
+                    "digest": groups_sha,
+                    "bundle": {},
+                },
+            ]);
+            std::fs::write(dir.join(".nono-trust.bundle"), bundle.to_string())
+                .expect("write bundle");
+            let mut policy = fresh_policy();
+            let before = policy.groups.len();
+            let result = load_package_groups(&mut policy);
+            assert_group_not_merged(&policy, before);
+            let msg = result
+                .expect_err("stub bundles cannot pass Sigstore")
+                .to_string();
+            for phrase in [
+                "not a lockfile artifact",
+                "not a declared",
+                "missing artifact",
+                "does not match",
+                "not declared",
+                "no install path",
+            ] {
+                assert!(
+                    !msg.contains(phrase),
+                    "groups artifact rejected by a non-crypto check ({phrase}): {msg}"
+                );
+            }
         });
     }
 
@@ -3732,6 +3824,7 @@ mod tests {
     fn load_package_groups_rejects_groups_json_with_tampered_bytes() {
         with_pack_config_env(|| {
             write_pack_groups_json();
+            write_pack_manifest(serde_json::json!([{ "type": "groups", "path": "groups.json" }]));
             write_pack_lockfile(&[("groups.json", sha256_hex_of(b"different bytes"))]);
             let dir = package::package_install_dir("acme", "widget").expect("install dir");
             std::fs::write(dir.join(".nono-trust.bundle"), "[]").expect("write bundle");

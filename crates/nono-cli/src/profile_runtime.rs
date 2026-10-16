@@ -152,9 +152,14 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
             }
         })?;
 
-        // Verify that session hook scripts attributed to this pack are declared
-        // artifacts in the lockfile. A hook script that exists on disk but is
-        // not in the lockfile artifacts was never attested by Sigstore — reject it.
+        // WR-02: read the install layout (installer's key -> path mapping) once;
+        // the same manifest bytes are trust-verified by verify_pack_trust below.
+        let layout = read_pack_layout(pack_ref, &install_dir, locked_pkg)?;
+
+        // Verify that session hook scripts attributed to this pack are the
+        // installed location of a locked artifact (installer mapping). A hook
+        // script that exists on disk but is not a locked artifact was never
+        // attested by Sigstore — reject it.
         for script_path in [&profile.session_hooks.before, &profile.session_hooks.after]
             .into_iter()
             .flatten()
@@ -177,7 +182,7 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
                 .ok_or_else(|| {
                     nono::NonoError::PackageInstall("Invalid script_path characters".to_string())
                 })?;
-            if !locked_pkg.artifacts.contains_key(relative_path) {
+            if !layout.is_locked_install_path(Path::new(relative_path)) {
                 return Err(nono::NonoError::PackageInstall(format!(
                     "session_hook with path {} is not a declared artifact in the pack lockfile",
                     script_path.display()
@@ -185,15 +190,143 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
             }
         }
 
-        verify_pack_trust(pack_ref, &install_dir, locked_pkg)?;
+        verify_pack_trust(pack_ref, &install_dir, locked_pkg, &layout)?;
     }
 
     Ok(())
 }
 
-/// Verify an installed pack's artifacts end to end: SHA-256 of every locked
-/// artifact against the lockfile, then the stored Sigstore bundles with the
-/// coverage invariant and signer pin.
+/// Install layout of a pack, derived from its own `package.json` with the
+/// installer's mapping (WR-02).
+///
+/// The lockfile key and the trust-bundle `artifact` of an artifact are its
+/// download filename (the manifest `path`), while the installer places it at a
+/// type-derived path (`profiles/<install_as>.json`, `instructions/<file>`,
+/// `groups.json`, ...). The verifier must locate files the same way, so the
+/// mapping is computed with the installer's own
+/// [`crate::package_cmd::installed_artifact_relative_path`], never re-derived.
+///
+/// `manifest_bytes` are the exact bytes the mapping was parsed from; the
+/// trust-bundle pass Sigstore-verifies these same bytes for the `package.json`
+/// entry, so the mapping is only trusted once the manifest it came from is.
+pub(crate) struct PackLayout {
+    manifest_bytes: Vec<u8>,
+    /// Lockfile key -> install-relative path. Always contains `package.json`.
+    paths: BTreeMap<String, PathBuf>,
+    /// Lockfile key of the pack's Groups artifact, if the manifest declares one.
+    groups_key: Option<String>,
+}
+
+impl PackLayout {
+    /// Lockfile key of the manifest-declared Groups artifact, if any.
+    pub(crate) fn groups_key(&self) -> Option<&str> {
+        self.groups_key.as_deref()
+    }
+
+    fn installed_path(&self, artifact_name: &str) -> Option<&Path> {
+        self.paths.get(artifact_name).map(PathBuf::as_path)
+    }
+
+    /// Is `relative` (component-equal) the install path of a pack artifact
+    /// other than the manifest itself? Every such artifact is a lockfile
+    /// artifact (enforced by [`read_pack_layout`]).
+    fn is_locked_install_path(&self, relative: &Path) -> bool {
+        self.paths.iter().any(|(key, path)| {
+            key != PACKAGE_MANIFEST_ARTIFACT && path.components().eq(relative.components())
+        })
+    }
+}
+
+/// Read `package.json` once and map every artifact key to its install path.
+///
+/// Fails closed when the manifest is missing or unparseable, when the
+/// installer's mapping rejects an artifact (or two artifacts collide), when a
+/// lockfile artifact is not declared by the manifest (unmapped), or when a
+/// manifest artifact is absent from the lockfile (it would be loadable but
+/// never hash-checked).
+pub(crate) fn read_pack_layout(
+    pack_ref: &str,
+    install_dir: &Path,
+    locked_pkg: &package::LockedPackage,
+) -> crate::Result<PackLayout> {
+    let verification_error = |reason: String| nono::NonoError::PackageVerification {
+        package: pack_ref.to_string(),
+        reason,
+    };
+    let manifest_path = install_dir.join(PACKAGE_MANIFEST_ARTIFACT);
+    let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| {
+        verification_error(format!(
+            "pack '{}' manifest {} could not be read ({}) - reinstall with: nono pull {} --force",
+            pack_ref, PACKAGE_MANIFEST_ARTIFACT, e, pack_ref
+        ))
+    })?;
+    let manifest: package::PackageManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            verification_error(format!(
+                "pack '{}' manifest {} is not valid ({}) - reinstall with: nono pull {} --force",
+                pack_ref, PACKAGE_MANIFEST_ARTIFACT, e, pack_ref
+            ))
+        })?;
+    crate::package_cmd::validate_manifest_install_paths(&manifest).map_err(|e| {
+        verification_error(format!(
+            "pack '{}' manifest has an invalid install layout ({}) - reinstall with: nono pull {} --force",
+            pack_ref, e, pack_ref
+        ))
+    })?;
+
+    let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    paths.insert(
+        PACKAGE_MANIFEST_ARTIFACT.to_string(),
+        PathBuf::from(PACKAGE_MANIFEST_ARTIFACT),
+    );
+    let mut groups_key = None;
+    for artifact in &manifest.artifacts {
+        let relative = crate::package_cmd::installed_artifact_relative_path(artifact)
+            .map_err(|e| {
+                verification_error(format!(
+                    "pack '{}' manifest artifact '{}' has no valid install path ({}) - reinstall with: nono pull {} --force",
+                    pack_ref, artifact.path, e, pack_ref
+                ))
+            })?;
+        if paths
+            .insert(artifact.path.clone(), PathBuf::from(relative))
+            .is_some()
+        {
+            return Err(verification_error(format!(
+                "pack '{}' manifest declares artifact '{}' more than once - reinstall with: nono pull {} --force",
+                pack_ref, artifact.path, pack_ref
+            )));
+        }
+        if !locked_pkg.artifacts.contains_key(&artifact.path) {
+            return Err(verification_error(format!(
+                "pack '{}' manifest artifact '{}' is not in the lockfile - reinstall with: nono pull {} --force",
+                pack_ref, artifact.path, pack_ref
+            )));
+        }
+        if artifact.artifact_type == package::ArtifactType::Groups {
+            groups_key = Some(artifact.path.clone());
+        }
+    }
+    for locked_name in locked_pkg.artifacts.keys() {
+        if !paths.contains_key(locked_name) {
+            return Err(verification_error(format!(
+                "lockfile artifact '{}' is not declared by the manifest of pack '{}' - reinstall with: nono pull {} --force",
+                locked_name, pack_ref, pack_ref
+            )));
+        }
+    }
+    Ok(PackLayout {
+        manifest_bytes,
+        paths,
+        groups_key,
+    })
+}
+
+/// Verify an installed pack's artifacts end to end against `layout` (from
+/// [`read_pack_layout`], whose manifest bytes are the ones verified here): the
+/// stored trust bundle and signer pin must exist, then SHA-256 of every locked
+/// artifact (at its installer-mapped path) against the lockfile, then the
+/// stored Sigstore bundles with the coverage invariant and signer pin.
 ///
 /// Shared entry point for every loader that reads files out of a pack install
 /// directory (profile packs and pack policy groups): nothing is loaded from the
@@ -203,19 +336,40 @@ pub(crate) fn verify_pack_trust(
     pack_ref: &str,
     install_dir: &Path,
     locked_pkg: &package::LockedPackage,
+    layout: &PackLayout,
 ) -> crate::Result<()> {
-    verify_locked_artifact_hashes(pack_ref, install_dir, locked_pkg)?;
-    verify_pack_bundle(pack_ref, install_dir, locked_pkg)
+    let bundle_path = require_pack_bundle(pack_ref, install_dir)?;
+    let pinned_signer = require_signer_pin(pack_ref, locked_pkg)?;
+    verify_locked_artifact_hashes(pack_ref, install_dir, locked_pkg, layout)?;
+    verify_stored_bundles(
+        install_dir,
+        &bundle_path,
+        pack_ref,
+        Some(pinned_signer),
+        &locked_pkg.artifacts,
+        layout,
+    )
 }
 
-/// Check each locked artifact exists in `install_dir` and matches its lockfile SHA-256.
+/// Check each locked artifact exists at its installer-mapped path in
+/// `install_dir` and matches its lockfile SHA-256.
 fn verify_locked_artifact_hashes(
     pack_ref: &str,
     install_dir: &Path,
     locked_pkg: &package::LockedPackage,
+    layout: &PackLayout,
 ) -> crate::Result<()> {
     for (artifact_name, locked_artifact) in &locked_pkg.artifacts {
-        let artifact_path = install_dir.join(artifact_name);
+        let relative = layout.installed_path(artifact_name).ok_or_else(|| {
+            nono::NonoError::PackageVerification {
+                package: pack_ref.to_string(),
+                reason: format!(
+                    "lockfile artifact '{}' has no install path in pack '{}' - reinstall with: nono pull {} --force",
+                    artifact_name, pack_ref, pack_ref
+                ),
+            }
+        })?;
+        let artifact_path = install_dir.join(relative);
         if !artifact_path.exists() {
             return Err(nono::NonoError::PackageInstall(format!(
                 "pack '{}' is missing artifact '{}'. Reinstall with: nono pull {} --force",
@@ -247,15 +401,10 @@ fn verify_locked_artifact_hashes(
     Ok(())
 }
 
-/// Require a stored trust bundle and a lockfile signer pin, then verify the bundles.
-fn verify_pack_bundle(
-    pack_ref: &str,
-    install_dir: &Path,
-    locked_pkg: &package::LockedPackage,
-) -> crate::Result<()> {
-    // D-20 replay of db073750 (C4): require a .nono-trust.bundle — if the
-    // bundle is missing the pack cannot be re-verified and the install is
-    // considered corrupted. Fail hard so users know to reinstall.
+/// D-20 replay of db073750 (C4): require a .nono-trust.bundle — if the
+/// bundle is missing the pack cannot be re-verified and the install is
+/// considered corrupted. Fail hard so users know to reinstall.
+fn require_pack_bundle(pack_ref: &str, install_dir: &Path) -> crate::Result<PathBuf> {
     let bundle_path = install_dir.join(".nono-trust.bundle");
     if !bundle_path.exists() {
         return Err(nono::NonoError::PackageVerification {
@@ -266,8 +415,15 @@ fn verify_pack_bundle(
             ),
         });
     }
+    Ok(bundle_path)
+}
 
-    let pinned_signer = locked_pkg
+/// Require the lockfile signer pin for the pack.
+fn require_signer_pin<'a>(
+    pack_ref: &str,
+    locked_pkg: &'a package::LockedPackage,
+) -> crate::Result<&'a str> {
+    locked_pkg
         .provenance
         .as_ref()
         .map(|p| p.signer_identity.as_str())
@@ -277,14 +433,7 @@ fn verify_pack_bundle(
                 "pack '{}' has no signer identity in the lockfile - reinstall with: nono pull {} --force",
                 pack_ref, pack_ref
             ),
-        })?;
-    verify_stored_bundles(
-        install_dir,
-        &bundle_path,
-        pack_ref,
-        Some(pinned_signer),
-        &locked_pkg.artifacts,
-    )
+        })
 }
 
 /// Bundle entry name for the pack manifest, which the lockfile does not list.
@@ -308,6 +457,7 @@ fn verify_stored_bundles(
     pack_ref: &str,
     pinned_signer: Option<&str>,
     locked_artifacts: &BTreeMap<String, package::LockedArtifact>,
+    layout: &PackLayout,
 ) -> crate::Result<()> {
     let verification_error = |reason: String| nono::NonoError::PackageVerification {
         package: pack_ref.to_string(),
@@ -428,24 +578,38 @@ fn verify_stored_bundles(
             )));
         }
 
-        // The file that is hashed and signer-checked is the file at the
-        // artifact's own key: installed_path must be component-equal to it.
+        // The file that is hashed and signer-checked is the file the
+        // installer placed for this artifact (WR-02): installed_path must be
+        // component-equal to the installer's mapping of the artifact key, as
+        // read from the manifest. An unmapped artifact fails closed.
+        let expected_path = layout.installed_path(artifact_name).ok_or_else(|| {
+            verification_error(format!(
+                "trust bundle entry for '{}' has no install path in the pack manifest - reinstall with: nono pull {} --force",
+                artifact_name, pack_ref
+            ))
+        })?;
         if !safe_installed_path
             .components()
-            .eq(Path::new(artifact_name).components())
+            .eq(expected_path.components())
         {
             return Err(verification_error(format!(
-                "trust bundle entry for '{}' has installed_path '{}' which does not match artifact - reinstall with: nono pull {} --force",
+                "trust bundle entry for '{}' has installed_path '{}' which does not match artifact install location - reinstall with: nono pull {} --force",
                 artifact_name, installed_path, pack_ref
             )));
         }
 
-        let artifact_bytes = std::fs::read(&artifact_path).map_err(|e| {
-            nono::NonoError::PackageInstall(format!(
-                "failed to read '{}' for bundle verification in pack '{}': {}",
-                artifact_name, pack_ref, e
-            ))
-        })?;
+        // The manifest is verified from the exact bytes its layout was parsed
+        // from (one read), not from a re-read of package.json.
+        let artifact_bytes = if artifact_name == PACKAGE_MANIFEST_ARTIFACT {
+            layout.manifest_bytes.clone()
+        } else {
+            std::fs::read(&artifact_path).map_err(|e| {
+                nono::NonoError::PackageInstall(format!(
+                    "failed to read '{}' for bundle verification in pack '{}': {}",
+                    artifact_name, pack_ref, e
+                ))
+            })?
+        };
         let actual_digest = Sha256::digest(&artifact_bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -1337,10 +1501,10 @@ mod tests {
     fn verify_profile_packs_requires_trust_bundle_for_locked_pack() {
         let result = with_config_env(|config_dir| {
             let install_dir = create_pack_dir(config_dir, "acme", "widget");
-            let artifact_bytes = br#"{"meta":{"name":"widget"}}"#;
-            std::fs::write(install_dir.join("package.json"), artifact_bytes)
+            let artifact_bytes = manifest_json(&[]);
+            std::fs::write(install_dir.join("package.json"), &artifact_bytes)
                 .expect("failed to write package artifact");
-            write_lockfile_with_artifact("acme/widget", "package.json", artifact_bytes);
+            write_lockfile_with_artifact("acme/widget", "package.json", &artifact_bytes);
 
             super::verify_profile_packs(&["acme/widget".to_string()], &Profile::default())
         });
@@ -1428,6 +1592,17 @@ mod tests {
         locked: &[(&str, &[u8])],
         entries: Vec<serde_json::Value>,
     ) -> crate::Result<()> {
+        run_pack_trust_with_hook(files, locked, entries, None)
+    }
+
+    /// [`run_pack_trust`] with an optional `before` session hook attributed to
+    /// the pack, at `hook_rel` inside the install directory.
+    fn run_pack_trust_with_hook(
+        files: &[(&str, &[u8])],
+        locked: &[(&str, &[u8])],
+        entries: Vec<serde_json::Value>,
+        hook_rel: Option<&str>,
+    ) -> crate::Result<()> {
         with_config_env(|config_dir| {
             let install_dir = create_pack_dir(config_dir, "acme", "widget");
             for (name, bytes) in files {
@@ -1443,20 +1618,52 @@ mod tests {
                 serde_json::to_string(&entries).expect("failed to serialize bundle"),
             )
             .expect("failed to write trust bundle");
-            super::verify_profile_packs(&["acme/widget".to_string()], &Profile::default())
+            let mut profile = Profile::default();
+            if let Some(rel) = hook_rel {
+                profile.session_hooks.before = Some(crate::profile::SessionHook {
+                    script: install_dir.join(rel),
+                    timeout_secs: None,
+                    source_pack: Some(crate::package::PackageRef {
+                        namespace: "acme".to_string(),
+                        name: "widget".to_string(),
+                        version: None,
+                    }),
+                });
+            }
+            super::verify_profile_packs(&["acme/widget".to_string()], &profile)
         })
     }
 
-    const PKG: &[u8] = br#"{"meta":{"name":"widget"}}"#;
     const HOOK: &[u8] = b"#!/bin/sh\necho before\n";
+
+    /// Manifest for hook artifacts whose manifest path already equals the
+    /// installer's path (`hooks/<file>`), plus `profiles/<n>.json` profiles.
+    fn pkg_for(keys: &[&str]) -> Vec<u8> {
+        let specs: Vec<(&str, &str, Option<&str>)> = keys
+            .iter()
+            .map(|k| {
+                if let Some(stem) = k
+                    .strip_prefix("profiles/")
+                    .and_then(|r| r.strip_suffix(".json"))
+                {
+                    (*k, "profile", Some(stem))
+                } else {
+                    assert!(k.starts_with("hooks/"), "unsupported fixture key {k}");
+                    (*k, "hook", None)
+                }
+            })
+            .collect();
+        manifest_json(&specs)
+    }
 
     #[test]
     fn verify_stored_bundles_rejects_entry_with_unresolvable_installed_path() {
+        let pkg = pkg_for(&["hooks/before.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("hooks/before.sh", HOOK)],
-            &[("package.json", PKG), ("hooks/before.sh", HOOK)],
+            &[("package.json", pkg.as_slice()), ("hooks/before.sh", HOOK)],
+            &[("hooks/before.sh", HOOK)],
             vec![
-                good_entry("package.json", PKG),
+                good_entry("package.json", &pkg),
                 bundle_entry(
                     "hooks/before.sh",
                     "hooks/does-not-exist.sh",
@@ -1472,8 +1679,9 @@ mod tests {
 
     #[test]
     fn verify_stored_bundles_rejects_empty_bundle_for_locked_artifacts() {
+        let pkg = pkg_for(&["hooks/before.sh"]);
         let err = run_pack_trust(
-            &[("hooks/before.sh", HOOK)],
+            &[("package.json", pkg.as_slice()), ("hooks/before.sh", HOOK)],
             &[("hooks/before.sh", HOOK)],
             vec![],
         )
@@ -1487,28 +1695,37 @@ mod tests {
 
     #[test]
     fn verify_stored_bundles_rejects_locked_artifact_without_bundle_entry() {
+        let pkg = pkg_for(&["hooks/a.sh", "hooks/b.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a"), ("b.json", b"b")],
-            &[("package.json", PKG), ("a.json", b"a"), ("b.json", b"b")],
-            vec![good_entry("package.json", PKG), good_entry("a.json", b"a")],
+            &[
+                ("package.json", pkg.as_slice()),
+                ("hooks/a.sh", b"a"),
+                ("hooks/b.sh", b"b"),
+            ],
+            &[("hooks/a.sh", b"a"), ("hooks/b.sh", b"b")],
+            vec![
+                good_entry("package.json", &pkg),
+                good_entry("hooks/a.sh", b"a"),
+            ],
         )
         .expect_err("uncovered locked artifact must fail");
         assert!(
             err.to_string()
-                .contains("no trust bundle entry for 'b.json'"),
+                .contains("no trust bundle entry for 'hooks/b.sh'"),
             "got: {err}"
         );
     }
 
     #[test]
     fn verify_stored_bundles_rejects_duplicate_bundle_entries() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a")],
-            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            &[("hooks/a.sh", b"a")],
             vec![
-                good_entry("package.json", PKG),
-                good_entry("a.json", b"a"),
-                good_entry("a.json", b"a"),
+                good_entry("package.json", &pkg),
+                good_entry("hooks/a.sh", b"a"),
+                good_entry("hooks/a.sh", b"a"),
             ],
         )
         .expect_err("duplicate entries must fail");
@@ -1517,11 +1734,12 @@ mod tests {
 
     #[test]
     fn verify_stored_bundles_rejects_entry_not_in_lockfile() {
+        let pkg = pkg_for(&[]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("hooks/extra.sh", HOOK)],
-            &[("package.json", PKG)],
+            &[("package.json", pkg.as_slice()), ("hooks/extra.sh", HOOK)],
+            &[],
             vec![
-                good_entry("package.json", PKG),
+                good_entry("package.json", &pkg),
                 good_entry("hooks/extra.sh", HOOK),
             ],
         )
@@ -1534,19 +1752,20 @@ mod tests {
 
     #[test]
     fn verify_stored_bundles_rejects_installed_path_that_differs_from_artifact() {
+        let pkg = pkg_for(&["profiles/a.json"]);
         let err = run_pack_trust(
             &[
-                ("package.json", PKG),
+                ("package.json", pkg.as_slice()),
                 ("profiles/a.json", b"aaa"),
                 ("profiles/b.json", b"bbb"),
             ],
-            &[("package.json", PKG), ("profiles/a.json", b"aaa")],
+            &[("profiles/a.json", b"aaa")],
             vec![
-                good_entry("package.json", PKG),
+                good_entry("package.json", &pkg),
                 bundle_entry("profiles/a.json", "profiles/b.json", &sha256_hex(b"bbb")),
             ],
         )
-        .expect_err("installed_path differing from the artifact key must fail");
+        .expect_err("installed_path differing from the installer's path must fail");
         assert!(
             err.to_string().contains("does not match artifact"),
             "got: {err}"
@@ -1555,24 +1774,28 @@ mod tests {
 
     #[test]
     fn verify_stored_bundles_rejects_entry_digest_that_differs_from_file_bytes() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a")],
-            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            &[("hooks/a.sh", b"a")],
             vec![
-                good_entry("package.json", PKG),
-                bundle_entry("a.json", "a.json", &sha256_hex(b"other bytes")),
+                good_entry("package.json", &pkg),
+                bundle_entry("hooks/a.sh", "hooks/a.sh", &sha256_hex(b"other bytes")),
             ],
         )
         .expect_err("entry digest differing from file bytes must fail");
         assert!(err.to_string().contains("digest"), "got: {err}");
     }
 
+    /// `package.json` is also locked here, so the lockfile-coverage check is
+    /// the one that requires its bundle entry.
     #[test]
     fn verify_stored_bundles_requires_package_json_entry() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a")],
-            &[("package.json", PKG), ("a.json", b"a")],
-            vec![good_entry("a.json", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            vec![good_entry("hooks/a.sh", b"a")],
         )
         .expect_err("bundle without a package.json entry must fail");
         let text = err.to_string();
@@ -1584,10 +1807,11 @@ mod tests {
     /// check (not the lockfile-coverage check) can require its bundle entry.
     #[test]
     fn verify_stored_bundles_requires_package_json_entry_when_unlocked() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a")],
-            &[("a.json", b"a")],
-            vec![good_entry("a.json", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            &[("hooks/a.sh", b"a")],
+            vec![good_entry("hooks/a.sh", b"a")],
         )
         .expect_err("bundle without a package.json entry must fail even when unlocked");
         let text = err.to_string();
@@ -1602,30 +1826,40 @@ mod tests {
     #[test]
     fn verify_stored_bundles_rejects_file_that_differs_from_lockfile_digest() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("a.json"), b"a").expect("write artifact");
+        let pkg = pkg_for(&["hooks/a.sh"]);
+        std::fs::create_dir_all(dir.path().join("hooks")).expect("create hooks dir");
+        std::fs::write(dir.path().join("hooks/a.sh"), b"a").expect("write artifact");
         let bundle_path = dir.path().join(".nono-trust.bundle");
         std::fs::write(
             &bundle_path,
             serde_json::to_string(&vec![
-                good_entry("package.json", PKG),
-                good_entry("a.json", b"a"),
+                good_entry("package.json", &pkg),
+                good_entry("hooks/a.sh", b"a"),
             ])
             .expect("serialize"),
         )
         .expect("write bundle");
-        std::fs::write(dir.path().join("package.json"), PKG).expect("write manifest");
-        let mut locked = std::collections::BTreeMap::new();
-        locked.insert(
-            "a.json".to_string(),
+        std::fs::write(dir.path().join("package.json"), &pkg).expect("write manifest");
+        let mut locked_pkg = crate::package::LockedPackage::default();
+        locked_pkg.artifacts.insert(
+            "hooks/a.sh".to_string(),
             crate::package::LockedArtifact {
                 sha256: sha256_hex(b"different"),
-                artifact_type: crate::package::ArtifactType::Profile,
+                artifact_type: crate::package::ArtifactType::Hook,
                 installed_path: None,
             },
         );
-        let err =
-            super::verify_stored_bundles(dir.path(), &bundle_path, "acme/widget", None, &locked)
-                .expect_err("file differing from the lockfile digest must fail");
+        let layout = super::read_pack_layout("acme/widget", dir.path(), &locked_pkg)
+            .expect("installer-shaped layout");
+        let err = super::verify_stored_bundles(
+            dir.path(),
+            &bundle_path,
+            "acme/widget",
+            None,
+            &locked_pkg.artifacts,
+            &layout,
+        )
+        .expect_err("file differing from the lockfile digest must fail");
         assert!(
             err.to_string()
                 .contains("does not match the lockfile digest"),
@@ -1636,12 +1870,13 @@ mod tests {
     /// Ordering guard: validation of installed_path precedes the existence check.
     #[test]
     fn verify_stored_bundles_rejects_unsafe_installed_path_before_existence_check() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
-            &[("package.json", PKG), ("a.json", b"a")],
-            &[("package.json", PKG), ("a.json", b"a")],
+            &[("package.json", pkg.as_slice()), ("hooks/a.sh", b"a")],
+            &[("hooks/a.sh", b"a")],
             vec![
-                bundle_entry("a.json", "../escape", &sha256_hex(b"a")),
-                good_entry("package.json", PKG),
+                bundle_entry("hooks/a.sh", "../escape", &sha256_hex(b"a")),
+                good_entry("package.json", &pkg),
             ],
         )
         .expect_err("unsafe installed_path must fail");
@@ -1654,22 +1889,227 @@ mod tests {
     /// The bad entry is listed last; earlier entries must not mask it.
     #[test]
     fn verify_stored_bundles_rejects_bad_entry_listed_last() {
+        let pkg = pkg_for(&["hooks/a.sh"]);
         let err = run_pack_trust(
             &[
-                ("package.json", PKG),
-                ("a.json", b"a"),
+                ("package.json", pkg.as_slice()),
+                ("hooks/a.sh", b"a"),
                 ("hooks/extra.sh", HOOK),
             ],
-            &[("package.json", PKG), ("a.json", b"a")],
+            &[("hooks/a.sh", b"a")],
             vec![
-                good_entry("package.json", PKG),
-                good_entry("a.json", b"a"),
+                good_entry("package.json", &pkg),
+                good_entry("hooks/a.sh", b"a"),
                 good_entry("hooks/extra.sh", HOOK),
             ],
         )
         .expect_err("bad entry listed last must still fail before any bundle parse");
         assert!(
             err.to_string().contains("not in the lockfile"),
+            "got: {err}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // WR-02: the verifier locates artifacts with the installer's mapping.
+    // -------------------------------------------------------------------------
+
+    /// package.json declaring `artifacts` as (manifest path, type, install_as).
+    fn manifest_json(artifacts: &[(&str, &str, Option<&str>)]) -> Vec<u8> {
+        let arts: Vec<serde_json::Value> = artifacts
+            .iter()
+            .map(|(path, ty, install_as)| {
+                let mut v = serde_json::json!({ "type": ty, "path": path });
+                if let Some(n) = install_as {
+                    v["install_as"] = serde_json::json!(n);
+                }
+                v
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "name": "widget",
+            "artifacts": arts,
+        }))
+        .expect("serialize manifest")
+    }
+
+    /// Error text of every non-crypto pre-pass rejection. A pack laid out the
+    /// way the installer lays it out must get past all of them.
+    const PRE_PASS_PHRASES: &[&str] = &[
+        "missing artifact",
+        "tampered",
+        "points at a missing path",
+        "does not match",
+        "not in the lockfile",
+        "no trust bundle entry",
+        "not declared",
+        "no install path",
+        "unsafe installed_path",
+        "duplicate",
+        "manifest",
+    ];
+
+    /// Installer-shaped pack whose lockfile keys differ from the install paths
+    /// (profile `claude.json` -> `profiles/claude.json`, instruction
+    /// `CLAUDE.md` -> `instructions/CLAUDE.md`, hook `src/before.sh` ->
+    /// `hooks/before.sh`). With `bundle: {}` stubbed it must clear every
+    /// non-crypto check and fail only at the Sigstore stage.
+    #[test]
+    fn verify_pack_trust_follows_installer_layout_when_key_differs_from_path() {
+        let pkg = manifest_json(&[
+            ("claude.json", "profile", Some("claude")),
+            ("CLAUDE.md", "instruction", None),
+            ("src/before.sh", "hook", None),
+        ]);
+        // The fixture's install paths are the installer's own output.
+        let manifest: crate::package::PackageManifest =
+            serde_json::from_slice(&pkg).expect("parse manifest");
+        let installed: Vec<String> = manifest
+            .artifacts
+            .iter()
+            .map(|a| {
+                crate::package_cmd::installed_artifact_relative_path(a).expect("installer path")
+            })
+            .collect();
+        assert_eq!(
+            installed,
+            [
+                "profiles/claude.json",
+                "instructions/CLAUDE.md",
+                "hooks/before.sh"
+            ]
+        );
+        let profile: &[u8] = br#"{"meta":{"name":"claude"}}"#;
+        let instr: &[u8] = b"# instructions\n";
+        let err = run_pack_trust(
+            &[
+                ("package.json", pkg.as_slice()),
+                ("profiles/claude.json", profile),
+                ("instructions/CLAUDE.md", instr),
+                ("hooks/before.sh", HOOK),
+            ],
+            &[
+                ("claude.json", profile),
+                ("CLAUDE.md", instr),
+                ("src/before.sh", HOOK),
+            ],
+            vec![
+                good_entry("package.json", pkg.as_slice()),
+                bundle_entry("claude.json", "profiles/claude.json", &sha256_hex(profile)),
+                bundle_entry("CLAUDE.md", "instructions/CLAUDE.md", &sha256_hex(instr)),
+                bundle_entry("src/before.sh", "hooks/before.sh", &sha256_hex(HOOK)),
+            ],
+        )
+        .expect_err("stub bundles cannot pass Sigstore");
+        let text = err.to_string();
+        for phrase in PRE_PASS_PHRASES {
+            assert!(
+                !text.contains(phrase),
+                "installer-shaped pack was rejected by a non-crypto check ({phrase}): {text}"
+            );
+        }
+    }
+
+    /// A lockfile artifact the manifest does not declare has no installer
+    /// mapping and must fail closed.
+    #[test]
+    fn verify_pack_trust_rejects_lockfile_artifact_not_in_manifest() {
+        let pkg = manifest_json(&[("hooks/a.sh", "hook", None)]);
+        let err = run_pack_trust(
+            &[
+                ("package.json", pkg.as_slice()),
+                ("hooks/a.sh", b"a"),
+                ("hooks/b.sh", b"b"),
+            ],
+            &[("hooks/a.sh", b"a"), ("hooks/b.sh", b"b")],
+            vec![
+                good_entry("package.json", pkg.as_slice()),
+                good_entry("hooks/a.sh", b"a"),
+                good_entry("hooks/b.sh", b"b"),
+            ],
+        )
+        .expect_err("unmapped lockfile artifact must fail");
+        let text = err.to_string();
+        assert!(text.contains("not declared"), "got: {text}");
+        assert!(text.contains("--force"), "got: {text}");
+    }
+
+    /// A manifest artifact absent from the lockfile would be loadable without
+    /// ever being hash-checked; it must fail closed.
+    #[test]
+    fn verify_pack_trust_rejects_manifest_artifact_not_in_lockfile() {
+        let pkg = manifest_json(&[
+            ("hooks/a.sh", "hook", None),
+            ("p.json", "profile", Some("p")),
+        ]);
+        let err = run_pack_trust(
+            &[
+                ("package.json", pkg.as_slice()),
+                ("hooks/a.sh", b"a"),
+                ("profiles/p.json", b"{}"),
+            ],
+            &[("hooks/a.sh", b"a")],
+            vec![
+                good_entry("package.json", pkg.as_slice()),
+                good_entry("hooks/a.sh", b"a"),
+            ],
+        )
+        .expect_err("manifest artifact outside the lockfile must fail");
+        let text = err.to_string();
+        assert!(
+            text.contains("manifest artifact 'p.json' is not in the lockfile"),
+            "got: {text}"
+        );
+    }
+
+    /// WR-02: a pack session hook is accepted when its script is the
+    /// installer's location of a locked artifact, even when the lockfile key
+    /// (manifest path) differs from that location.
+    #[test]
+    fn verify_profile_packs_session_hook_uses_installer_path() {
+        let pkg = manifest_json(&[("src/before.sh", "hook", None)]);
+        let err = run_pack_trust_with_hook(
+            &[("package.json", pkg.as_slice()), ("hooks/before.sh", HOOK)],
+            &[("src/before.sh", HOOK)],
+            vec![
+                good_entry("package.json", &pkg),
+                bundle_entry("src/before.sh", "hooks/before.sh", &sha256_hex(HOOK)),
+            ],
+            Some("hooks/before.sh"),
+        )
+        .expect_err("stub bundles cannot pass Sigstore");
+        let text = err.to_string();
+        assert!(!text.contains("not a declared artifact"), "got: {text}");
+        for phrase in PRE_PASS_PHRASES {
+            assert!(
+                !text.contains(phrase),
+                "non-crypto rejection ({phrase}): {text}"
+            );
+        }
+    }
+
+    /// A pack session hook that is not the installed location of any locked
+    /// artifact is rejected before any trust verification.
+    #[test]
+    fn verify_profile_packs_rejects_undeclared_session_hook() {
+        let pkg = manifest_json(&[("src/before.sh", "hook", None)]);
+        let err = run_pack_trust_with_hook(
+            &[
+                ("package.json", pkg.as_slice()),
+                ("hooks/before.sh", HOOK),
+                ("hooks/rogue.sh", HOOK),
+            ],
+            &[("src/before.sh", HOOK)],
+            vec![
+                good_entry("package.json", &pkg),
+                bundle_entry("src/before.sh", "hooks/before.sh", &sha256_hex(HOOK)),
+            ],
+            Some("hooks/rogue.sh"),
+        )
+        .expect_err("undeclared session hook must fail");
+        assert!(
+            err.to_string().contains("not a declared artifact"),
             "got: {err}"
         );
     }
