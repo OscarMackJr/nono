@@ -537,29 +537,42 @@ impl CredentialStore {
 /// Uses the same constant as `nono::keystore::DEFAULT_SERVICE` to ensure consistency.
 const KEYRING_SERVICE: &str = nono::keystore::DEFAULT_SERVICE;
 
-/// Build a default TLS connector (webpki roots + OS trust store) for the
-/// RFC 7523 jwt-bearer token exchange against a route's `oauth2.token_url`.
-///
-/// Reuses [`crate::route::build_base_root_store`] — the same root store
-/// construction `server.rs`'s shared connector and `route.rs`'s per-route
-/// custom-CA connector both use — rather than inventing a second root-store
-/// idiom in this file.
 /// Load-time check that splicing `secret` into a `url_path` replacement cannot
-/// shape the upstream path (WR-03, D-22).
+/// shape the upstream path (WR-03, D-22, CR-01).
 ///
-/// The forward gate's expected side is the post-transform path, so the
-/// credential splice is not covered by it; this probe is the control. The
-/// substituted path must pass [`path_is_ambiguous`] (same atom source as the
-/// matcher), introduce no `.` / `..` segment and no additional empty segment
-/// relative to the placeholder form, and the secret must not carry a `?`.
-/// A `/` inside the secret is NOT rejected outright (base64 tokens contain
-/// it); only an introduced empty, `.` or `..` segment is. The error names the
-/// route and the class only, never the secret.
+/// The forward gate cannot see the credential splice in `url_path` mode: the
+/// endpoint policy evaluates the pre-transform path (phantom token in place),
+/// while the gate compares the wire path with the post-transform string that
+/// the upstream URL is built from. This load-time rejection is therefore the
+/// control that makes the spliced path structurally equal to the evaluated
+/// one: the credential must stay inside the single segment the phantom token
+/// occupied, so any agent-supplied `..` pops the same segment in both.
+///
+/// Rejected (fail closed):
+/// - any `/` in the credential, unconditionally. A `/` adds segments, so an
+///   agent `..` that pops the whole phantom segment in the evaluated path pops
+///   only the credential's last segment on the wire. Standard-base64 tokens
+///   that contain `/` are refused; use a base64url-encoded credential or the
+///   `header` inject mode instead.
+/// - `?` in the credential.
+/// - a substituted path that is ambiguous under [`path_is_ambiguous`] (same
+///   atom source as the matcher), contains a `.` / `..` segment, or has more
+///   empty segments than the placeholder form.
+///
+/// The error names the route and the class only, never the secret.
 fn validate_substituted_url_path(
     route_label: &str,
     replacement: Option<&str>,
     secret: &str,
 ) -> Result<()> {
+    if secret.contains('/') {
+        return Err(ProxyError::Credential(format!(
+            "route '{route_label}': credential contains '/', which is not allowed in \
+             url_path inject mode (path-shaping: it adds path segments around the \
+             token); use a base64url-encoded credential or inject_mode 'header'; \
+             refusing to load"
+        )));
+    }
     let Some(replacement) = replacement else {
         return Ok(());
     };
@@ -579,6 +592,13 @@ fn validate_substituted_url_path(
     Ok(())
 }
 
+/// Build a default TLS connector (webpki roots + OS trust store) for the
+/// RFC 7523 jwt-bearer token exchange against a route's `oauth2.token_url`.
+///
+/// Reuses [`crate::route::build_base_root_store`] — the same root store
+/// construction `server.rs`'s shared connector and `route.rs`'s per-route
+/// custom-CA connector both use — rather than inventing a second root-store
+/// idiom in this file.
 fn build_default_tls_connector() -> Result<TlsConnector> {
     let root_store = crate::route::build_base_root_store();
     let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1063,8 +1083,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wr03_benign_and_base64_credentials_load() {
-        for (i, cred) in ["abc123", "abc/def+ghi=="].iter().enumerate() {
+    async fn wr03_benign_and_base64url_credentials_load() {
+        // Telegram-style `id:token` and base64url (`-`, `_`, `=`) carry no `/`.
+        for (i, cred) in ["abc123", "123456:abc_def-ghi=="].iter().enumerate() {
             let env: &'static str = ["NONO_WR03_OK_0", "NONO_WR03_OK_1"][i];
             let _g = TestEnvGuard::set(env, cred);
             let routes = vec![wr03_route(env, "/bot{}/getMe")];
@@ -1073,6 +1094,50 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{cred} must load: {e}"));
             assert!(store.get("tg").is_some());
         }
+    }
+
+    /// CR-01 regression. Route `inject_mode: url_path`, `path_pattern:
+    /// "/bot{}/"`, allow rule `GET /bot*/getMe`, credential `abc/def`. The
+    /// agent request `/bot<phantom>/../botZ/getMe` is evaluated as
+    /// `/botZ/getMe` (the `..` pops the whole phantom segment), but after the
+    /// splice the wire path is `/botabc/def/../botZ/getMe` -> `/botabc/botZ/getMe`
+    /// (the `..` pops only the credential's last segment). The forward gate
+    /// cannot see the splice, so the only control is refusing a `/` in a
+    /// url_path credential at load. Standard-base64 tokens containing `/` are
+    /// refused too; the error points at base64url or header mode.
+    #[tokio::test]
+    async fn cr01_slash_in_url_path_credential_refused_at_load() {
+        let rows: [(&'static str, &str, &str); 4] = [
+            ("NONO_CR01_0", "abc/def", "/bot{}/"),
+            ("NONO_CR01_1", "abc/def+ghi==", "/bot{}/getMe"),
+            ("NONO_CR01_2", "abc/def", "/bot{}/getMe"),
+            ("NONO_CR01_3", "SECRET-CR01/x", "/bot{}/"),
+        ];
+        for (env, cred, replacement) in rows {
+            let _g = TestEnvGuard::set(env, cred);
+            let mut route = wr03_route(env, replacement);
+            route.path_pattern = Some("/bot{}/".to_string());
+            let err = CredentialStore::load(&[route])
+                .await
+                .expect_err("a '/' in a url_path credential must be refused at load");
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains(cred) && !debug.contains(cred),
+                "error must never contain the credential"
+            );
+            assert!(!display.contains("SECRET-CR01") && !debug.contains("SECRET-CR01"));
+            assert!(display.contains("route 'tg'"), "error names the route");
+            assert!(display.contains("'/'"), "error names the class");
+            assert!(display.contains("base64url"), "error names the remedy");
+        }
+        // Also refused when the route has no path_replacement and no
+        // path_pattern (the check is on the credential, not the template).
+        let _g = TestEnvGuard::set("NONO_CR01_NOPAT", "abc/def");
+        let mut route = wr03_route("NONO_CR01_NOPAT", "/bot{}/");
+        route.path_pattern = None;
+        route.path_replacement = None;
+        assert!(CredentialStore::load(&[route]).await.is_err());
     }
 
     #[tokio::test]

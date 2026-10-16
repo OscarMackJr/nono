@@ -367,8 +367,13 @@ pub async fn handle_reverse_proxy(
         strip_userinfo(&route.upstream)
     );
 
-    // WR-01: the path put on the wire must equal what the endpoint policy
-    // evaluated. Runs before the host check and any credential use.
+    // WR-01: the path put on the wire must equal the path the upstream URL was
+    // built from. Runs before the host check and any credential use. In
+    // url_path mode `transformed_path` is post-splice while the policy
+    // evaluated the pre-splice `upstream_path`, so this gate cannot see the
+    // splice; the load-time credential rejection (no '/', no dot segment, no
+    // ambiguity atom; `validate_substituted_url_path`) is what keeps the two
+    // structurally equal (CR-01).
     let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
         resolve_upstream_target(&route.upstream, &transformed_path, &upstream_url)?
     else {
@@ -1643,9 +1648,10 @@ async fn connect_upstream(
 ///
 /// The ONLY production caller of [`parse_upstream_url`]. Returns `Ok(None)`
 /// when the path that would go on the wire does not normalize (via the
-/// matcher's normalizer) to `request_path`, the string the endpoint policy
-/// evaluated; the caller must then fail closed with a 403 and never contact
-/// the origin.
+/// matcher's normalizer) to `request_path`; the caller must then fail closed
+/// with a 403 and never contact the origin. `request_path` is what the policy
+/// evaluated except in url_path/query_param inject mode, where it is the
+/// post-transform path (see [`crate::config::forward_path_matches_policy`]).
 fn resolve_upstream_target(
     route_upstream: &str,
     request_path: &str,

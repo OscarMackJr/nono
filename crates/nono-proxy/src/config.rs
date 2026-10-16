@@ -1618,11 +1618,22 @@ pub(crate) fn path_is_ambiguous(path: &str) -> bool {
 
 /// Forwarded-path equality gate (WR-01): does the path that goes on the wire
 /// to the origin, minus the route base path, normalize (via the MATCHER's
-/// [`normalize_path`]) to exactly what the endpoint policy evaluated?
+/// [`normalize_path`]) to exactly the path the upstream URL was built from?
+/// Outside the credential-splicing inject modes that is the path the endpoint
+/// policy evaluated; see below for `url_path` mode.
 ///
-/// `request_path` is the exact string the policy evaluated (post-transform in
-/// `url_path` inject mode). `wire_path` is the path (plus optional query)
-/// produced by the URL parser for the upstream request.
+/// `request_path` is the string the upstream URL was built from. In `header`
+/// and `basic_auth` modes that is exactly the path the policy evaluated. In
+/// `url_path` (and `query_param`) inject mode it is the POST-transform path,
+/// while the policy evaluated the PRE-transform path (phantom token in place):
+/// this gate cannot see the credential splice and only proves the URL parser
+/// kept the transformed path intact. What makes the spliced path structurally
+/// equal to the evaluated one in `url_path` mode is the load-time credential
+/// rejection in `credential.rs` (`validate_substituted_url_path`: no `/`, no
+/// dot segment, no ambiguity atom, no added empty segment), which keeps the
+/// credential inside the single segment the phantom token occupied.
+/// `wire_path` is the path (plus optional query) produced by the URL parser
+/// for the upstream request.
 ///
 /// The reference is deliberately the matcher's normalizer and not a
 /// url-crate-style canonical form: a self-canonical comparison keeps empty
