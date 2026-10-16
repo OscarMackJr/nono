@@ -38,6 +38,12 @@ pub enum FilterResult {
         /// The hostname that was not found in any allowlist
         host: String,
     },
+    /// Host could not be normalized (invalid IDNA, control character, empty
+    /// label, ...). Never matched, never resolved (Phase 122 D-05).
+    DenyMalformed {
+        /// Stable class label only; never the raw host.
+        class: &'static str,
+    },
 }
 
 impl FilterResult {
@@ -63,6 +69,9 @@ impl FilterResult {
             }
             FilterResult::DenyNotAllowed { host } => {
                 format!("host {} is not in the allowlist", host)
+            }
+            FilterResult::DenyMalformed { class } => {
+                format!("host rejected: not a valid hostname ({})", class)
             }
         }
     }
@@ -95,11 +104,63 @@ fn is_link_local(ip: &IpAddr) -> bool {
 
 /// Hosts that are always denied regardless of allowlist configuration.
 /// These are cloud metadata endpoints commonly targeted for SSRF attacks.
-const DENY_HOSTS: &[&str] = &[
+///
+/// Single source of truth (Phase 122 D-07): the union of the core deny list
+/// and the proxy `ALWAYS_DENIED_HOSTS`.
+pub const CLOUD_METADATA_HOSTS: &[&str] = &[
     "169.254.169.254",
+    "fd00:ec2::254",
     "metadata.google.internal",
     "metadata.azure.internal",
 ];
+
+const DENY_HOSTS: &[&str] = CLOUD_METADATA_HOSTS;
+
+/// A hostname after normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NormalizedHost {
+    /// A canonical ASCII (punycode) lowercase domain name, no trailing dot.
+    Domain(String),
+    /// An IP literal (including numeric IPv4 forms such as `0xa9fea9fe`).
+    Ip(IpAddr),
+}
+
+/// Why a host could not be normalized. The label never echoes the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostClass {
+    /// Empty input.
+    Empty,
+    /// Control or whitespace character present.
+    ControlChar,
+    /// Empty DNS label (leading dot, `..`, extra trailing dot).
+    EmptyLabel,
+    /// Invalid IDNA / punycode.
+    InvalidIdna,
+    /// Name longer than the DNS maximum.
+    TooLong,
+    /// Otherwise malformed (bad IPv6 literal, forbidden code point).
+    Malformed,
+}
+
+impl HostClass {
+    /// Stable class label, safe to log.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HostClass::Empty => "empty",
+            HostClass::ControlChar => "control-character",
+            HostClass::EmptyLabel => "empty-label",
+            HostClass::InvalidIdna => "invalid-idna",
+            HostClass::TooLong => "too-long",
+            HostClass::Malformed => "malformed",
+        }
+    }
+}
+
+/// Normalize a raw hostname (STUB: lowercase only).
+pub fn normalize_host(raw: &str) -> Result<NormalizedHost, HostClass> {
+    Ok(NormalizedHost::Domain(raw.to_lowercase()))
+}
 
 /// A filter for host-based network access control.
 ///
@@ -275,6 +336,56 @@ impl HostFilter {
         FilterResult::DenyNotAllowed {
             host: host.to_string(),
         }
+    }
+
+    /// Pre-DNS check (STUB: pre-change semantics, no normalization).
+    ///
+    /// `None` means "proceed to DNS resolution".
+    #[must_use]
+    pub fn check_name(&self, host: &str) -> Option<FilterResult> {
+        let lower_host = host.to_lowercase();
+        if self.deny_hosts.contains(&lower_host) {
+            return Some(FilterResult::DenyHost {
+                host: host.to_string(),
+            });
+        }
+        for suffix in &self.deny_suffixes {
+            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
+                return Some(FilterResult::DenyHost {
+                    host: host.to_string(),
+                });
+            }
+        }
+        if self.allowed_hosts.is_empty() && self.allowed_suffixes.is_empty() {
+            if self.strict {
+                return Some(FilterResult::DenyNotAllowed {
+                    host: host.to_string(),
+                });
+            }
+            return None;
+        }
+        if self.allowed_hosts.contains(&lower_host) {
+            return None;
+        }
+        for suffix in &self.allowed_suffixes {
+            if lower_host.ends_with(suffix.as_str()) && lower_host.len() > suffix.len() {
+                return None;
+            }
+        }
+        Some(FilterResult::DenyNotAllowed {
+            host: host.to_string(),
+        })
+    }
+
+    /// Post-DNS check (STUB): link-local resolved addresses.
+    #[must_use]
+    pub fn check_resolved(&self, _host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
+        for ip in resolved_ips {
+            if is_link_local(ip) {
+                return FilterResult::DenyLinkLocal { ip: *ip };
+            }
+        }
+        FilterResult::Allow
     }
 
     /// Number of allowed hosts (exact + wildcard)
@@ -616,5 +727,322 @@ mod tests {
             !f.check_host("anthropic.com.evil.com", &ip).is_allowed(),
             "anthropic.com.evil.com must NOT be allowed (suffix injection rejected)"
         );
+    }
+
+    // ========================================================================
+    // Phase 122 NETH-01/02: shared host normalizer + pre/post-DNS split.
+    // Every expected value below is a hand-written LITERAL.
+    // ========================================================================
+
+    struct DomRow {
+        name: &'static str,
+        input: &'static str,
+        expect: NormalizedHost,
+    }
+
+    fn dom(s: &str) -> NormalizedHost {
+        NormalizedHost::Domain(s.to_string())
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> NormalizedHost {
+        NormalizedHost::Ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+    }
+
+    #[test]
+    fn normalize_host_accept_corpus() {
+        let rows = vec![
+            DomRow {
+                name: "mixed case + trailing dot",
+                input: "Example.COM.",
+                expect: dom("example.com"),
+            },
+            DomRow {
+                name: "ideographic full stop",
+                input: "EXAMPLE\u{3002}com",
+                expect: dom("example.com"),
+            },
+            DomRow {
+                name: "idn to punycode",
+                input: "b\u{fc}cher.de",
+                expect: dom("xn--bcher-kva.de"),
+            },
+            DomRow {
+                name: "fullwidth dots",
+                input: "metadata\u{ff0e}google\u{ff0e}internal",
+                expect: dom("metadata.google.internal"),
+            },
+            DomRow {
+                name: "soft hyphen ignored",
+                input: "exam\u{ad}ple.com",
+                expect: dom("example.com"),
+            },
+            DomRow {
+                name: "underscore allowed",
+                input: "a_b.example.com",
+                expect: dom("a_b.example.com"),
+            },
+            DomRow {
+                name: "hex ipv4",
+                input: "0xa9fea9fe",
+                expect: v4(169, 254, 169, 254),
+            },
+            DomRow {
+                name: "decimal ipv4",
+                input: "2852039166",
+                expect: v4(169, 254, 169, 254),
+            },
+            DomRow {
+                name: "ipv4 trailing dot",
+                input: "169.254.169.254.",
+                expect: v4(169, 254, 169, 254),
+            },
+            DomRow {
+                name: "bracketed ipv6",
+                input: "[::1]",
+                expect: NormalizedHost::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            },
+        ];
+        for row in rows {
+            assert_eq!(
+                normalize_host(row.input),
+                Ok(row.expect),
+                "row: {}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_host_reject_corpus() {
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        let rows: Vec<(&str, &str)> = vec![
+            ("empty", ""),
+            ("lone dot", "."),
+            ("double dot", "a..b"),
+            ("leading dot", ".a"),
+            ("nul", "exa\0mple.com"),
+            ("space", "ex ample.com"),
+            ("percent", "ex%41mple.com"),
+            ("bare xn--", "xn--"),
+            ("bad punycode", "xn--zz"),
+            ("port", "example.com:443"),
+            ("two trailing dots", "example.com.."),
+            ("too long", long.as_str()),
+        ];
+        for (name, input) in rows {
+            assert!(
+                normalize_host(input).is_err(),
+                "row must be rejected: {}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_host_literal_punycode_equals_idna_output() {
+        assert_eq!(
+            idna::domain_to_ascii("b\u{fc}cher.de").unwrap(),
+            "xn--bcher-kva.de"
+        );
+    }
+
+    #[test]
+    fn metadata_hosts_const_contains_union() {
+        for h in [
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "metadata.google.internal",
+            "metadata.azure.internal",
+        ] {
+            assert!(CLOUD_METADATA_HOSTS.contains(&h), "missing {}", h);
+        }
+        assert_eq!(CLOUD_METADATA_HOSTS.len(), 4);
+    }
+
+    #[test]
+    fn check_name_denies_every_metadata_variant_in_both_modes() {
+        let variants = [
+            "metadata.google.internal",
+            "METADATA.Google.INTERNAL",
+            "metadata.google.internal.",
+            "metadata\u{ff0e}google\u{ff0e}internal",
+            "metadata.goo\u{ad}gle.internal",
+            "metadata.azure.internal.",
+            "Metadata.Azure.Internal",
+            "169.254.169.254",
+            "169.254.169.254.",
+            "0xa9fea9fe",
+            "2852039166",
+            "[fd00:ec2::254]",
+        ];
+        let filters = [
+            HostFilter::allow_all(),
+            HostFilter::new(&[
+                "metadata.google.internal".to_string(),
+                "*.internal".to_string(),
+            ]),
+            HostFilter::new_strict(&["metadata.azure.internal".to_string()]),
+        ];
+        for f in &filters {
+            for v in variants {
+                let r = f.check_name(v);
+                assert!(
+                    matches!(r, Some(FilterResult::DenyHost { .. })),
+                    "variant {:?} must be DenyHost, got {:?}",
+                    v,
+                    r
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_name_denies_every_explicit_deny_variant_in_both_modes() {
+        let deny = vec![
+            "evil.com".to_string(),
+            "b\u{fc}cher.de".to_string(),
+            "*.ads.example.com".to_string(),
+        ];
+        let variants = [
+            "evil.com",
+            "EVIL.com.",
+            "evil\u{3002}com",
+            "ev\u{ad}il.com",
+            "xn--bcher-kva.de",
+            "B\u{dc}CHER.de.",
+            "t.ads.example.com.",
+            "T.ADS.example.com",
+        ];
+        let filters = [
+            HostFilter::allow_all().with_denied_hosts(&deny),
+            HostFilter::new(&[
+                "evil.com".to_string(),
+                "*.example.com".to_string(),
+                "xn--bcher-kva.de".to_string(),
+            ])
+            .with_denied_hosts(&deny),
+        ];
+        for f in &filters {
+            for v in variants {
+                let r = f.check_name(v);
+                assert!(
+                    matches!(r, Some(FilterResult::DenyHost { .. })),
+                    "variant {:?} must be DenyHost, got {:?}",
+                    v,
+                    r
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_name_strict_and_allowlist_verdicts() {
+        let strict = HostFilter::new_strict(&[]);
+        assert!(matches!(
+            strict.check_name("example.com"),
+            Some(FilterResult::DenyNotAllowed { .. })
+        ));
+
+        let f = HostFilter::new(&[
+            "api.example.com".to_string(),
+            "*.googleapis.com".to_string(),
+        ]);
+        assert_eq!(f.check_name("API.Example.COM."), None);
+        assert_eq!(f.check_name("storage.GoogleAPIs.com."), None);
+        assert!(matches!(
+            f.check_name("evil.com"),
+            Some(FilterResult::DenyNotAllowed { .. })
+        ));
+        assert!(matches!(
+            f.check_name("googleapis.com"),
+            Some(FilterResult::DenyNotAllowed { .. })
+        ));
+        assert_eq!(
+            HostFilter::allow_all().check_name("anything.example.org"),
+            None
+        );
+    }
+
+    #[test]
+    fn check_name_unnormalizable_is_denied_with_class_only() {
+        for f in [
+            HostFilter::allow_all(),
+            HostFilter::new(&["a.com".to_string()]),
+            HostFilter::new_strict(&[]),
+        ] {
+            for bad in [
+                "secret\0host.example",
+                "xn--zz",
+                "a..b",
+                "",
+                "example.com..",
+            ] {
+                let r = f.check_name(bad);
+                match r {
+                    Some(FilterResult::DenyMalformed { class }) => {
+                        assert!(!class.is_empty());
+                    }
+                    other => panic!("{:?} must be DenyMalformed, got {:?}", bad, other),
+                }
+            }
+            let r = f.check_name("secret\0host.example").unwrap();
+            assert!(
+                !r.reason().contains("secret"),
+                "reason must not echo the host: {}",
+                r.reason()
+            );
+            assert!(!r.is_allowed());
+        }
+    }
+
+    #[test]
+    fn check_resolved_denies_link_local_and_metadata_ips() {
+        let f = HostFilter::allow_all();
+        assert!(matches!(
+            f.check_resolved(
+                "x.example.com",
+                &[IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]
+            ),
+            FilterResult::DenyLinkLocal { .. }
+        ));
+        let fd00: Ipv6Addr = "fd00:ec2::254".parse().unwrap();
+        assert!(!f
+            .check_resolved("x.example.com", &[IpAddr::V6(fd00)])
+            .is_allowed());
+        assert!(f.check_resolved("x.example.com", &public_ip()).is_allowed());
+    }
+
+    #[test]
+    fn check_host_composes_name_then_resolved_on_canonical_host() {
+        let f = HostFilter::new(&["api.example.com".to_string()]);
+        assert!(f.check_host("API.Example.COM.", &public_ip()).is_allowed());
+        assert!(!f
+            .check_host(
+                "api.example.com",
+                &[IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))]
+            )
+            .is_allowed());
+        assert!(matches!(
+            f.check_host("METADATA.google.internal.", &public_ip()),
+            FilterResult::DenyHost { .. }
+        ));
+        assert!(matches!(
+            HostFilter::allow_all().check_host("0xa9fea9fe", &public_ip()),
+            FilterResult::DenyHost { .. }
+        ));
+    }
+
+    /// Plan 05 owns `*evil.com` (no dot) entries; this plan must not touch them.
+    #[test]
+    fn star_without_dot_entry_behaviour_unchanged_here() {
+        let f = HostFilter::new(&["*evil.com".to_string()]);
+        // Legacy suffix semantics: "evil.com" suffix, strictly longer host.
+        assert_eq!(f.check_name("xevil.com"), None);
     }
 }

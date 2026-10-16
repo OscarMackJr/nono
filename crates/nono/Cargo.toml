@@ -49,6 +49,10 @@ regress = "0.11"
 # URL component parsing for fail-closed OIDC issuer pinning (D-11 / T-20-04-03)
 url.workspace = true
 
+# Phase 122 D-01: UTS-46 host normalization for the shared net_filter normalizer
+# (already in Cargo.lock at 1.1.0 via url).
+idna = "1.1"
+
 # Unix socket IPC for supervisor
 libc = "0.2"
 

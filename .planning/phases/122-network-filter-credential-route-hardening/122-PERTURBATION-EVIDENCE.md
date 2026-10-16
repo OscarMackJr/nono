@@ -38,3 +38,9 @@ Selectors: rows 1-3b `cargo test -p nono-sandbox --lib capability::tests::test_l
 ## End state
 
 `git status --porcelain crates/` printed nothing after the last row (empty).
+
+## NETH-01/02 core (net_filter.rs)
+
+### Pre-change RED proof
+
+Run on stubs (`normalize_host` lowercase-only, `check_name` pre-change logic, `check_resolved` link-local only): `cargo test -p nono-sandbox --lib net_filter` = 41 tests run, 33 passed (original 30 + 3 characterization), 8 RED on assertion: normalize_host_accept_corpus, normalize_host_reject_corpus, check_name_denies_every_metadata_variant_in_both_modes, check_name_denies_every_explicit_deny_variant_in_both_modes, check_name_strict_and_allowlist_verdicts, check_name_unnormalizable_is_denied_with_class_only, check_resolved_denies_link_local_and_metadata_ips, check_host_composes_name_then_resolved_on_canonical_host.

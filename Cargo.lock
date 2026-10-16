@@ -2395,6 +2395,7 @@ dependencies = [
  "der",
  "getrandom 0.4.2",
  "globset",
+ "idna",
  "ignore",
  "jsonschema",
  "keyring",
