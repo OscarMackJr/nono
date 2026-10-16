@@ -118,6 +118,54 @@ impl ProxyFilter {
         })
     }
 
+    /// Resolver-injectable form of [`ProxyFilter::check_host`] (test seam).
+    pub(crate) async fn check_host_with_resolver<R, Fut>(
+        &self,
+        host: &str,
+        port: u16,
+        resolve: R,
+    ) -> Result<CheckResult>
+    where
+        R: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
+        if let Some(result) = proxy_metadata_filter_result(host, &[]) {
+            return Ok(CheckResult {
+                result,
+                resolved_addrs: Vec::new(),
+            });
+        }
+        let addr_str = format!("{}:{}", host, port);
+        let resolved: Vec<SocketAddr> = match resolve(addr_str).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                debug!("DNS resolution failed for {}: {}", host, e);
+                Vec::new()
+            }
+        };
+        let resolved_ips: Vec<IpAddr> = resolved.iter().map(|a| a.ip()).collect();
+        let result = proxy_metadata_filter_result(host, &resolved_ips)
+            .unwrap_or_else(|| self.inner.check_host(host, &resolved_ips));
+        let addrs = if result.is_allowed() {
+            resolved
+        } else {
+            Vec::new()
+        };
+        Ok(CheckResult {
+            result,
+            resolved_addrs: addrs,
+        })
+    }
+
+    /// Name-only policy gate (no DNS, no resolution-failure deny). Used by the
+    /// external enterprise-proxy path, where the upstream proxy resolves.
+    pub fn check_name_only(&self, host: &str, _port: u16) -> Result<CheckResult> {
+        Ok(CheckResult {
+            result: self.check_host_with_ips(host, &[]),
+            resolved_addrs: Vec::new(),
+        })
+    }
+
     /// Check a host with pre-resolved IPs (no DNS lookup).
     #[must_use]
     pub fn check_host_with_ips(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
@@ -252,5 +300,225 @@ mod tests {
         ))];
         let result = filter.check_host_with_ips("allowed.example", &resolved);
         assert!(!result.is_allowed());
+    }
+
+    // ========================================================================
+    // Phase 122 NETH-01 / D-05 / D-09 / D-10 / D-24: name verdict before DNS
+    // ========================================================================
+
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn public_addr() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96)), 443)
+    }
+
+    /// Run `check_host_with_resolver` with a recording resolver returning
+    /// `answer`, and return the result plus every name the resolver saw.
+    async fn run_with(
+        filter: &ProxyFilter,
+        host: &str,
+        answer: io::Result<Vec<SocketAddr>>,
+    ) -> (CheckResult, Vec<String>) {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        let result = filter
+            .check_host_with_resolver(host, 443, move |name| {
+                seen.lock().unwrap().push(name);
+                std::future::ready(answer)
+            })
+            .await
+            .unwrap();
+        let calls = log.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    fn modes() -> Vec<(&'static str, ProxyFilter)> {
+        vec![
+            (
+                "allow-all",
+                ProxyFilter::allow_all().with_denied_hosts(&["evil.com".to_string()]),
+            ),
+            (
+                "allowlist",
+                ProxyFilter::new(&["*.good.com".to_string()])
+                    .with_denied_hosts(&["evil.com".to_string()]),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn denied_and_unnormalizable_names_never_reach_the_resolver() {
+        let hosts = [
+            "evil.com",
+            "EVIL.com.",
+            "evil.com.",
+            "EVIL.COM",
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "METADATA.GOOGLE.INTERNAL",
+            "metadata.azure.internal.",
+            "169.254.169.254",
+            "169.254.169.254.",
+            "0xa9fea9fe",
+            "2852039166",
+            "[fd00:ec2::254]",
+            "bad\0host",
+            "a..b",
+            "",
+        ];
+        for (mode, filter) in modes() {
+            for host in hosts {
+                let (res, calls) = run_with(&filter, host, Ok(vec![public_addr()])).await;
+                assert!(
+                    !res.result.is_allowed(),
+                    "{mode}: {host:?} must be denied, got {:?}",
+                    res.result
+                );
+                assert!(
+                    calls.is_empty(),
+                    "{mode}: {host:?} reached the resolver: {calls:?}"
+                );
+                assert!(res.resolved_addrs.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_punycode_variant_never_reaches_the_resolver() {
+        for filter in [
+            ProxyFilter::allow_all().with_denied_hosts(&["b\u{fc}cher.example".to_string()]),
+            ProxyFilter::new(&["*.example".to_string()])
+                .with_denied_hosts(&["xn--bcher-kva.example".to_string()]),
+        ] {
+            for host in ["xn--bcher-kva.example", "B\u{dc}CHER.example.", "bücher.example"] {
+                let (res, calls) = run_with(&filter, host, Ok(vec![public_addr()])).await;
+                assert!(!res.result.is_allowed(), "{host:?}: {:?}", res.result);
+                assert!(calls.is_empty(), "{host:?} reached the resolver");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_name_in_allowlist_mode_never_reaches_the_resolver() {
+        let filter = ProxyFilter::new(&["*.good.com".to_string()]);
+        let (res, calls) = run_with(&filter, "other.com", Ok(vec![public_addr()])).await;
+        assert!(!res.result.is_allowed());
+        assert!(calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowed_name_resolves_the_canonical_form_exactly_once() {
+        let filter = ProxyFilter::new(&["*.good.com".to_string()]);
+        let (res, calls) = run_with(&filter, "API.Good.COM.", Ok(vec![public_addr()])).await;
+        assert!(res.result.is_allowed(), "{:?}", res.result);
+        assert_eq!(calls, vec!["api.good.com:443".to_string()]);
+        assert_eq!(res.resolved_addrs, vec![public_addr()]);
+    }
+
+    #[tokio::test]
+    async fn resolution_error_on_an_allowed_name_is_denied_with_reason() {
+        let filter = ProxyFilter::allow_all();
+        let err = Err(io::Error::new(io::ErrorKind::NotFound, "nxdomain"));
+        let (res, calls) = run_with(&filter, "ok.example", err).await;
+        assert_eq!(calls.len(), 1);
+        assert!(!res.result.is_allowed());
+        assert!(res.resolved_addrs.is_empty());
+        assert!(
+            res.result.reason().contains("resolution failed"),
+            "reason: {}",
+            res.result.reason()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_resolution_on_an_allowed_name_is_denied_with_reason() {
+        let filter = ProxyFilter::allow_all();
+        let (res, calls) = run_with(&filter, "ok.example", Ok(Vec::new())).await;
+        assert_eq!(calls.len(), 1);
+        assert!(!res.result.is_allowed());
+        assert!(
+            res.result.reason().contains("resolution failed"),
+            "reason: {}",
+            res.result.reason()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolved_link_local_is_denied_and_loopback_is_allowed() {
+        let filter = ProxyFilter::allow_all();
+        let ll = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)), 443);
+        let (res, _) = run_with(&filter, "ok.example", Ok(vec![ll])).await;
+        assert!(!res.result.is_allowed());
+        assert!(res.resolved_addrs.is_empty(), "rebinding guard");
+
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let (res, _) = run_with(&filter, "ok.example", Ok(vec![lo])).await;
+        assert!(res.result.is_allowed());
+        assert_eq!(res.resolved_addrs, vec![lo]);
+    }
+
+    #[tokio::test]
+    async fn resolved_metadata_ip_is_denied() {
+        let filter = ProxyFilter::allow_all();
+        let md = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
+            443,
+        );
+        let (res, _) = run_with(&filter, "ok.example", Ok(vec![md])).await;
+        assert!(!res.result.is_allowed());
+        assert!(res.resolved_addrs.is_empty());
+    }
+
+    // IPv6 literals reach the filter in bracketed form (CONNECT authority,
+    // absolute-form URIs): an allowed one is NOT denied as malformed and a
+    // metadata one is denied, both without a resolver call.
+    #[tokio::test]
+    async fn bracketed_ipv6_connect_target_is_classified_correctly() {
+        let filter = ProxyFilter::allow_all();
+        let lo6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let (res, calls) = run_with(&filter, "[::1]", Ok(vec![lo6])).await;
+        assert!(res.result.is_allowed(), "{:?}", res.result);
+        assert!(calls.len() <= 1);
+        assert!(!matches!(
+            res.result,
+            nono::net_filter::FilterResult::DenyMalformed { .. }
+        ));
+
+        let (res, calls) = run_with(&filter, "[fd00:ec2::254]", Ok(vec![lo6])).await;
+        assert!(!res.result.is_allowed());
+        assert!(calls.is_empty());
+    }
+
+    // ---- name-only (external enterprise-proxy path, D-24) -------------------
+
+    #[test]
+    fn name_only_denies_denied_and_metadata_variants_without_a_resolver() {
+        for (mode, filter) in modes() {
+            for host in [
+                "evil.com",
+                "EVIL.com.",
+                "metadata.google.internal.",
+                "0xa9fea9fe",
+                "[fd00:ec2::254]",
+                "a..b",
+            ] {
+                let res = filter.check_name_only(host, 443).unwrap();
+                assert!(!res.result.is_allowed(), "{mode}: {host:?}");
+                assert!(res.resolved_addrs.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn name_only_allows_an_allowed_unresolvable_name() {
+        let filter = ProxyFilter::new(&["*.good.test".to_string()]);
+        let res = filter.check_name_only("x.good.test", 443).unwrap();
+        assert!(res.result.is_allowed(), "{:?}", res.result);
+        assert!(res.resolved_addrs.is_empty());
+        let res = filter.check_name_only("other.test", 443).unwrap();
+        assert!(!res.result.is_allowed());
     }
 }

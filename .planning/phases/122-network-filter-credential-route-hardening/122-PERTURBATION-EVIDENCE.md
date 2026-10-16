@@ -73,3 +73,15 @@ Selector for every row: `cargo test -p nono-sandbox --lib net_filter` (42 tests 
 ## End state (NETH-01/02 core)
 
 `git status --porcelain crates/` printed nothing after the last row (empty).
+
+## NETH-01/02 proxy (filter.rs, config.rs, external.rs)
+
+### Pre-change RED proof
+
+Run on stubs (`check_host_with_resolver` = pre-change DNS-first logic through the closure; `check_name_only` = `check_host_with_ips(host, &[])`; no_proxy validators unchanged; `connect_upstream_tls` fallback intact).
+
+- `cargo test -p nono-sandbox-proxy --lib filter::`: 19 run, 13 passed, 6 RED on assertion: allowed_name_resolves_the_canonical_form_exactly_once, denied_and_unnormalizable_names_never_reach_the_resolver, denied_punycode_variant_never_reaches_the_resolver, disallowed_name_in_allowlist_mode_never_reaches_the_resolver, empty_resolution_on_an_allowed_name_is_denied_with_reason, resolution_error_on_an_allowed_name_is_denied_with_reason.
+- `cargo test -p nono-sandbox-proxy --lib host_regression`: 6 run, 3 RED: no_proxy_accepts_a_trailing_dot_suffix_entry_as_normalized, no_proxy_validators_agree_with_the_filters_on_unconfigured_rows, three_consumers_agree_on_the_classification_rule.
+- `reverse::s2p_tests::connect_upstream_tls_with_no_resolved_addrs_never_dials`: RED (pre-change fallback dials the host).
+- `external::tests::external_path_uses_name_only_gate_not_resolving_check`: RED.
+- `cargo test -p nono-sandbox-proxy --test spiffe_integration`: 6 passed (guard untouched).

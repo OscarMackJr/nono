@@ -308,6 +308,18 @@ async fn send_response(stream: &mut TcpStream, status: u16, reason: &str) -> Res
 mod tests {
     use super::*;
 
+    /// D-24: the enterprise-proxy path is name-only; it must not call the
+    /// resolving `check_host` (the enterprise proxy resolves the name).
+    #[test]
+    fn external_path_uses_name_only_gate_not_resolving_check() {
+        let src = include_str!("external.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let resolving = concat!("filter.check_", "host(");
+        let name_only = concat!("filter.check_name_", "only(");
+        assert!(prod.contains(name_only), "external.rs must use the name-only gate");
+        assert!(!prod.contains(resolving), "external.rs must not resolve locally");
+    }
+
     #[test]
     fn test_parse_connect_target() {
         let (host, port) = parse_connect_target("CONNECT api.openai.com:443 HTTP/1.1").unwrap();

@@ -6170,6 +6170,38 @@ mod s2p_tests {
 
     // ---- units --------------------------------------------------------------
 
+    /// W4 / D-05: empty `resolved_addrs` must never fall back to an implicit
+    /// OS DNS lookup of the raw host. A bound loopback listener addressed as
+    /// "localhost" must see ZERO accepted connections.
+    #[tokio::test]
+    async fn connect_upstream_tls_with_no_resolved_addrs_never_dials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let res = connect_upstream_tls("localhost", port, &[], &empty_connector()).await;
+        assert!(
+            matches!(res, Err(ProxyError::UpstreamConnect { .. })),
+            "empty resolved_addrs must be a fail-secure UpstreamConnect error"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "empty resolved_addrs reached the OS resolver / socket"
+        );
+        accept_task.abort();
+
+        let res = connect_to_resolved(&[], "localhost").await;
+        assert!(matches!(res, Err(ProxyError::UpstreamConnect { .. })));
+    }
+
     #[test]
     fn s2p_parse_upstream_url_returns_scheme() {
         let (s, h, p, _) = parse_upstream_url("http://127.0.0.1:9000/x").unwrap();
