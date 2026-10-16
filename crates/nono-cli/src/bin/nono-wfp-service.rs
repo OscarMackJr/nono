@@ -1239,8 +1239,16 @@ mod windows_impl {
     }
 
     /// Defence-in-depth range check for the FWP_RANGE0 emitter.
+    ///
+    /// Refuses `start == 0`, `end == 0` and `end < start`. The install fails
+    /// (nothing is committed) rather than skipping the filter.
     #[cfg(target_os = "windows")]
-    fn validate_wfp_port_range(_start: u16, _end: u16) -> Result<(), String> {
+    fn validate_wfp_port_range(start: u16, end: u16) -> Result<(), String> {
+        if start == 0 || end == 0 || end < start {
+            return Err(format!(
+                "refusing ill-formed localhost port range {start}-{end}                  (start and end must be non-zero and end >= start)"
+            ));
+        }
         Ok(())
     }
 
@@ -1582,10 +1590,12 @@ mod windows_impl {
                     });
                 }
                 PortCondition::RemoteRange(start, end) | PortCondition::LocalRange(start, end) => {
-                    // T-110-16: trust the already-validated (start, end) tuple
-                    // as received - no reordering/re-check here. Validation
-                    // happened upstream (capability.rs/profile_runtime.rs/
-                    // manifest_convert.rs) before this IPC request was built.
+                    // T-110-16 / D-19: defence in depth. The emitter independently
+                    // refuses `start == 0 || end == 0 || end < start` for input
+                    // that bypassed capability validation (for example IPC from
+                    // an older client). The install fails; the filter is never
+                    // skipped.
+                    validate_wfp_port_range(start, end)?;
                     let field_key = match port {
                         PortCondition::RemoteRange(..) => FWPM_CONDITION_IP_REMOTE_PORT,
                         _ => FWPM_CONDITION_IP_LOCAL_PORT,

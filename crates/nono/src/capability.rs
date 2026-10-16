@@ -1158,15 +1158,27 @@ impl CapabilitySet {
     /// Allow bidirectional localhost TCP on an inclusive port range (builder
     /// pattern), additive to [`Self::allow_localhost_port`].
     ///
-    /// Returns an error if `start == 0` — port `0` has no defined meaning in
-    /// a range (the wildcard-outbound semantics of `allow_localhost_port(0)`
-    /// stay exclusive to the discrete-port API).
+    /// Returns an error if `start == 0`, `end == 0` (port `0` has no defined
+    /// meaning in a range; the wildcard-outbound semantics of
+    /// `allow_localhost_port(0)` stay exclusive to the discrete-port API) or
+    /// `end < start` (inverted). `start == end` is a valid single-port range.
     pub fn allow_localhost_port_range(mut self, start: u16, end: u16) -> Result<Self> {
         if start == 0 {
             return Err(NonoError::ConfigParse(
                 "port range starting at 0 is invalid; port 0 has no defined meaning in a range"
                     .to_string(),
             ));
+        }
+        if end == 0 {
+            return Err(NonoError::ConfigParse(
+                "port range ending at 0 is invalid; port 0 has no defined meaning in a range"
+                    .to_string(),
+            ));
+        }
+        if end < start {
+            return Err(NonoError::ConfigParse(format!(
+                "port range {start}-{end} is inverted: end must be >= start"
+            )));
         }
         self.localhost_port_ranges.push((start, end));
         Ok(self)
@@ -1344,13 +1356,25 @@ impl CapabilitySet {
     }
 
     /// In-place equivalent of [`Self::allow_localhost_port_range`] for
-    /// mutable contexts. Rejects `start == 0` with a `ConfigParse` error.
+    /// mutable contexts. Rejects `start == 0`, `end == 0` and `end < start` with
+    /// a `ConfigParse` error; `start == end` is valid.
     pub fn add_localhost_port_range(&mut self, start: u16, end: u16) -> Result<()> {
         if start == 0 {
             return Err(NonoError::ConfigParse(
                 "port range starting at 0 is invalid; port 0 has no defined meaning in a range"
                     .to_string(),
             ));
+        }
+        if end == 0 {
+            return Err(NonoError::ConfigParse(
+                "port range ending at 0 is invalid; port 0 has no defined meaning in a range"
+                    .to_string(),
+            ));
+        }
+        if end < start {
+            return Err(NonoError::ConfigParse(format!(
+                "port range {start}-{end} is inverted: end must be >= start"
+            )));
         }
         self.localhost_port_ranges.push((start, end));
         Ok(())
@@ -2932,13 +2956,19 @@ mod tests {
         let err = CapabilitySet::new()
             .allow_localhost_port_range(1024, 0)
             .expect_err("end == 0 must be rejected");
-        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")), "{err:?}");
+        assert!(
+            matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")),
+            "{err:?}"
+        );
 
         let mut caps = CapabilitySet::new();
         let err = caps
             .add_localhost_port_range(1024, 0)
             .expect_err("end == 0 must be rejected (mutable)");
-        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")), "{err:?}");
+        assert!(
+            matches!(&err, NonoError::ConfigParse(m) if m.contains("ending at 0")),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2946,13 +2976,19 @@ mod tests {
         let err = CapabilitySet::new()
             .allow_localhost_port_range(2000, 1000)
             .expect_err("end < start must be rejected");
-        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")), "{err:?}");
+        assert!(
+            matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")),
+            "{err:?}"
+        );
 
         let mut caps = CapabilitySet::new();
         let err = caps
             .add_localhost_port_range(2000, 1000)
             .expect_err("end < start must be rejected (mutable)");
-        assert!(matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")), "{err:?}");
+        assert!(
+            matches!(&err, NonoError::ConfigParse(m) if m.contains("inverted")),
+            "{err:?}"
+        );
     }
 
     #[test]
