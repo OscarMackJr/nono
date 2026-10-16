@@ -2207,6 +2207,53 @@ mod windows_impl {
             assert!(validate_wfp_port_range(7, 7).is_ok());
         }
 
+        /// Structural guards (no WFP engine is available in unit tests): the
+        /// install path must propagate a range-refusal Err with `?` (so the
+        /// uncommitted transaction is dropped), and the FWP_RANGE0 arm must
+        /// call the validator itself.
+        #[cfg(target_os = "windows")]
+        fn production_source_without_whitespace() -> String {
+            let src = include_str!("nono-wfp-service.rs");
+            let prod = src.split_once("mod tests {").map(|(a, _)| a).unwrap_or(src);
+            prod.chars().filter(|c| !c.is_whitespace()).collect()
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn port_range_install_propagates_refusal_with_question_mark() {
+            let prod = production_source_without_whitespace();
+            let start = prod
+                .find("fninstall_wfp_policy_filters(")
+                .expect("install fn present");
+            let body = &prod[start..];
+            let end = body
+                .find("fnremove_wfp_policy_filters(")
+                .unwrap_or(body.len());
+            assert!(
+                body[..end]
+                    .contains("build_policy_filter_specs(request,outbound_rule,inbound_rule)?;"),
+                "install_wfp_policy_filters must propagate build_policy_filter_specs errors with ?"
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn port_range_emitter_arm_calls_validator_before_building_range() {
+            let prod = production_source_without_whitespace();
+            let arm = prod
+                .find(
+                    "PortCondition::RemoteRange(start,end)|PortCondition::LocalRange(start,end)=>{",
+                )
+                .expect("range arm present");
+            let body = &prod[arm..];
+            let v = body.find("validate_wfp_port_range(start,end)?;");
+            let r = body.find("range=FWP_RANGE0{");
+            assert!(
+                matches!((v, r), (Some(v), Some(r)) if v < r),
+                "the FWP_RANGE0 arm must call validate_wfp_port_range before constructing the range"
+            );
+        }
+
         #[cfg(target_os = "windows")]
         #[test]
         fn port_range_alone_triggers_block_fallback_even_in_allow_all_mode() {
