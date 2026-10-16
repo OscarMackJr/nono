@@ -943,6 +943,13 @@ mod tests {
             ("leading dot", ".a"),
             ("nul", "exa\0mple.com"),
             ("space", "ex ample.com"),
+            ("tab", "ex\tample.com"),
+            ("newline", "ex\nample.com"),
+            ("del", "ex\u{7f}ample.com"),
+            ("c1 next-line", "ex\u{85}ample.com"),
+            ("nbsp", "ex\u{a0}ample.com"),
+            ("ideographic space", "ex\u{3000}ample.com"),
+            ("line separator", "ex\u{2028}ample.com"),
             ("percent", "ex%41mple.com"),
             ("bare xn--", "xn--"),
             ("bad punycode", "xn--zz"),
@@ -957,6 +964,38 @@ mod tests {
                 name
             );
         }
+    }
+
+    /// The class label is part of the audit surface (D-05), so it is pinned.
+    /// The explicit control/whitespace pre-check is defense in depth over the
+    /// IDNA URL deny list; only the class label distinguishes it.
+    #[test]
+    fn normalize_host_reject_classes_are_literal() {
+        let rows: Vec<(&str, &str, HostClass)> = vec![
+            ("empty", "", HostClass::Empty),
+            ("nul", "exa\0mple.com", HostClass::ControlChar),
+            ("space", "ex ample.com", HostClass::ControlChar),
+            ("tab", "ex\tample.com", HostClass::ControlChar),
+            ("nbsp", "ex\u{a0}ample.com", HostClass::ControlChar),
+            ("double dot", "a..b", HostClass::EmptyLabel),
+            ("leading dot", ".a", HostClass::EmptyLabel),
+            ("two trailing dots", "example.com..", HostClass::EmptyLabel),
+            ("bad punycode", "xn--zz", HostClass::InvalidIdna),
+            ("unterminated v6", "[::1", HostClass::Malformed),
+            ("bad v6", "[zzz]", HostClass::Malformed),
+        ];
+        for (name, input, class) in rows {
+            assert_eq!(normalize_host(input), Err(class), "row: {}", name);
+        }
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert_eq!(normalize_host(&long), Err(HostClass::TooLong));
+        assert_eq!(HostClass::ControlChar.as_str(), "control-character");
     }
 
     #[test]
