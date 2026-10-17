@@ -779,7 +779,9 @@ fn cmd_restore(args: RollbackRestoreArgs) -> Result<()> {
         return Ok(());
     }
 
+    let link_diff = manager.compute_link_diff(&manifest)?;
     let applied = manager.restore_to(&manifest)?;
+    crate::rollback_ui::print_link_restore_summary(&link_diff);
 
     if applied.is_empty() {
         eprintln!("{} No changes needed (already matches snapshot).", prefix());
@@ -1208,7 +1210,7 @@ mod tests {
             let find =
                 |pat: &str| -> Vec<usize> { prod.match_indices(pat).map(|(i, _)| i).collect() };
             let restores = find(".restore_to(");
-            let diffs = find("compute_link_diff(&");
+            let diffs = find(".compute_link_diff(");
             let prints = find("print_link_restore_summary(&");
             assert!(!restores.is_empty(), "{name}: no restore_to call found");
             assert_eq!(restores.len(), diffs.len(), "{name}: diff per restore");

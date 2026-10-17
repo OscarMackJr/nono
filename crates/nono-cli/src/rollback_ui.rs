@@ -47,7 +47,9 @@ pub fn review_and_restore(
             theme::fg("Restoring...", t.text)
         );
 
+        let link_diff = manager.compute_link_diff(baseline)?;
         let applied = manager.restore_to(baseline)?;
+        print_link_restore_summary(&link_diff);
 
         eprintln!(
             "{} Restored {} files.",
@@ -67,12 +69,30 @@ pub fn review_and_restore(
 
 /// Build the single aggregate line for links the session removed that restore
 /// does not recreate. `None` when there is nothing to report.
-pub(crate) fn format_link_restore_summary(_diff: &LinkDiff) -> Option<String> {
-    None
+pub(crate) fn format_link_restore_summary(diff: &LinkDiff) -> Option<String> {
+    let n = diff.removed_by_session.len();
+    if n == 0 {
+        return None;
+    }
+    Some(format!(
+        "{n} link(s) removed during the session were not restored (restore never recreates links)"
+    ))
 }
 
 /// Print the aggregate link summary (one stderr line, no per-link warning).
-pub(crate) fn print_link_restore_summary(_diff: &LinkDiff) {}
+pub(crate) fn print_link_restore_summary(diff: &LinkDiff) {
+    for link in &diff.removed_by_session {
+        tracing::debug!(path = %link.path.display(), "link removed by session, not restored");
+    }
+    if let Some(line) = format_link_restore_summary(diff) {
+        let t = theme::current();
+        eprintln!(
+            "{} {}",
+            theme::fg("nono", t.brand).bold(),
+            theme::fg(&line, t.subtext)
+        );
+    }
+}
 
 /// Print details of each change
 fn print_change_details(changes: &[Change]) {

@@ -9,7 +9,7 @@
 //! The preflight is advisory. The library walk budget (Layer 2) provides the hard
 //! enforcement at walk time.
 
-use nono::undo::ExclusionFilter;
+use nono::undo::{is_link_or_reparse, ExclusionFilter};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -105,19 +105,10 @@ pub(crate) fn run_preflight(
     let mut capped = false;
 
     'outer: for tracked in tracked_paths {
-        if !tracked.exists() || tracked.is_file() {
-            continue;
-        }
-
-        for entry in WalkDir::new(tracked)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| !exclusion.is_excluded(e.path()))
-            .filter_map(|e| e.ok())
-        {
-            if entry.path().is_file() {
-                file_count = file_count.saturating_add(1);
-            }
+        // Same rule as the snapshot walker: a missing or link root counts as
+        // zero, links inside are never counted or descended.
+        for _entry in regular_files(tracked, exclusion) {
+            file_count = file_count.saturating_add(1);
 
             if file_count >= PROBE_ENTRY_CAP || start.elapsed() >= PROBE_TIME_CAP {
                 capped = true;
@@ -145,8 +136,11 @@ fn detect_heavy_dirs(
     let mut size_check_candidates = Vec::new();
 
     for tracked in tracked_paths {
-        if !tracked.exists() || tracked.is_file() {
-            continue;
+        // Root must be a real directory: missing, file and link roots are skipped
+        // (a link root is never read through).
+        match std::fs::symlink_metadata(tracked) {
+            Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
+            _ => continue,
         }
 
         let entries = match std::fs::read_dir(tracked) {
@@ -156,8 +150,10 @@ fn detect_heavy_dirs(
 
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
-            if !path.is_dir() {
-                continue;
+            // lstat-class metadata: a link or reparse candidate is skipped.
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() && !is_link_or_reparse(&meta) => {}
+                _ => continue,
             }
 
             let Some(name_str) = path
@@ -245,21 +241,47 @@ fn count_files(
     let start = Instant::now();
     let mut count: usize = 0;
 
-    for entry in WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !exclusion.is_excluded(e.path()))
-        .filter_map(|e| e.ok())
-    {
-        if entry.path().is_file() {
-            count = count.saturating_add(1);
-        }
+    for _entry in regular_files(path, exclusion) {
+        count = count.saturating_add(1);
         if count > limit || start.elapsed() >= time_cap {
             break;
         }
     }
 
     count
+}
+
+/// True when the entry is a symlink, junction or other reparse point, judged
+/// from lstat-class metadata. Fails closed: unreadable metadata counts as a link.
+fn entry_is_link(entry: &walkdir::DirEntry) -> bool {
+    entry
+        .metadata()
+        .map(|m| is_link_or_reparse(&m))
+        .unwrap_or(true)
+}
+
+/// Iterate the regular files under `root` using the snapshot walker's link
+/// rule (`nono::undo::is_link_or_reparse`): a missing or link root yields
+/// nothing, a regular-file root yields itself, and links inside are neither
+/// yielded nor descended.
+fn regular_files<'a>(
+    root: &std::path::Path,
+    exclusion: &'a ExclusionFilter,
+) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
+    let root_ok = std::fs::symlink_metadata(root)
+        .map(|m| !is_link_or_reparse(&m))
+        .unwrap_or(false);
+    root_ok
+        .then(|| {
+            WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(move |e| !entry_is_link(e) && !exclusion.is_excluded(e.path()))
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+        })
+        .into_iter()
+        .flatten()
 }
 
 /// Print a one-line auto-exclude notice to stderr.
