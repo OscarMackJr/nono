@@ -73,6 +73,7 @@ pub struct ScrubPolicy {
     sensitive_headers: BTreeSet<String>,
     sensitive_query_keys: BTreeSet<String>,
     sensitive_env_vars: BTreeSet<String>,
+    sensitive_env_var_patterns: BTreeSet<String>,
 }
 
 /// Difference between a scrub policy and the secure default policy.
@@ -136,6 +137,7 @@ impl ScrubPolicy {
             sensitive_headers: normalized_set(SENSITIVE_HEADERS),
             sensitive_query_keys: normalized_set(SENSITIVE_QUERY_KEYS),
             sensitive_env_vars: normalized_set(SENSITIVE_ENV_VARS),
+            sensitive_env_var_patterns: BTreeSet::new(),
         }
     }
 
@@ -172,8 +174,15 @@ impl ScrubPolicy {
     }
 
     /// Add an environment variable name glob (`*` wildcards) to redact.
+    ///
+    /// Patterns are matched ASCII case-insensitively, consistent with the
+    /// exact-name list; this only widens redaction. Malformed patterns are
+    /// rejected with an error naming the pattern. Added patterns are reported
+    /// through [`ScrubPolicyDiff::added_env_vars`].
     pub fn add_env_var_pattern(&mut self, pattern: impl AsRef<str>) -> crate::Result<()> {
-        let _ = pattern;
+        let pattern = pattern.as_ref().trim();
+        crate::env_glob::validate_env_var_glob(pattern).map_err(crate::NonoError::ConfigParse)?;
+        insert_normalized(&mut self.sensitive_env_var_patterns, pattern);
         Ok(())
     }
 
@@ -193,7 +202,14 @@ impl ScrubPolicy {
                 &default.sensitive_query_keys,
                 &self.sensitive_query_keys,
             ),
-            added_env_vars: set_difference(&self.sensitive_env_vars, &default.sensitive_env_vars),
+            added_env_vars: {
+                let mut added =
+                    set_difference(&self.sensitive_env_vars, &default.sensitive_env_vars);
+                added.extend(self.sensitive_env_var_patterns.iter().cloned());
+                added.sort();
+                added.dedup();
+                added
+            },
             removed_env_vars: set_difference(&default.sensitive_env_vars, &self.sensitive_env_vars),
         }
     }
@@ -212,6 +228,10 @@ impl ScrubPolicy {
 
     fn is_sensitive_env_var(&self, name: &str) -> bool {
         contains_normalized_ascii(&self.sensitive_env_vars, name)
+            || self
+                .sensitive_env_var_patterns
+                .iter()
+                .any(|pattern| crate::env_glob::env_var_glob_matches(pattern, name.trim(), true))
     }
 }
 
