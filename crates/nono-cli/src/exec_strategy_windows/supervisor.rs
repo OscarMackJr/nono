@@ -1999,6 +1999,13 @@ pub(super) fn handle_windows_supervisor_message(
     )
 }
 
+/// Strict (Result-returning) ledger append used by the audit-before-act path.
+type StrictAppendFn<'a> = dyn FnMut(
+        &AuditEntry,
+        Option<crate::audit_integrity::RejectStage>,
+    ) -> std::result::Result<(), String>
+    + 'a;
+
 /// Dispatcher body with an injectable strict-append seam (Phase 123 D-07).
 #[allow(clippy::too_many_arguments)]
 fn handle_windows_supervisor_message_inner(
@@ -2020,15 +2027,15 @@ fn handle_windows_supervisor_message_inner(
     audit_recorder: Option<
         &std::sync::Arc<std::sync::Mutex<crate::audit_integrity::AuditRecorder>>,
     >,
-    _strict_append: &mut dyn FnMut(
-        &AuditEntry,
-        Option<crate::audit_integrity::RejectStage>,
-    ) -> std::result::Result<(), String>,
+    strict_append: &mut StrictAppendFn<'_>,
 ) -> Result<()> {
-    // Phase 23 D-01 + Discretion #3: ledger emission helper. Recorder errors
-    // (lock-poison or write-failure) MUST NOT abort the supervisor — the
-    // wire response goes out regardless. T-23-03 mitigation: warn-and-continue
-    // shape, not `?` propagation.
+    // Phase 23 D-01 + Discretion #3: ledger emission helper. For DENIALS
+    // (no action follows) recorder errors (lock-poison or write-failure)
+    // MUST NOT abort the supervisor — the wire response goes out
+    // regardless. T-23-03 mitigation: warn-and-continue shape, not `?`
+    // propagation. Phase 123 D-07: APPROVED decisions do NOT use this
+    // helper; they go through `strict_append` BEFORE any broker call and
+    // are denied when the record cannot be written (audit-before-act).
     let emit_to_ledger =
         |entry: &AuditEntry,
          request_id: &str,
@@ -2218,6 +2225,46 @@ fn handle_windows_supervisor_message_inner(
             // Phase 45 Plan 45-02 elevated the (Approved, grant Some) invariant to type level;
             // this dispatcher fold is now defense in depth, not load-bearing.
             let mut reject_stage: Option<crate::audit_integrity::RejectStage> = None;
+
+            // Phase 123 D-07 (INTEG-04): audit-before-act. An approved
+            // decision is appended to the ledger with the STRICT helper
+            // BEFORE any broker_* / open_windows_supervisor_path /
+            // handle_*_request call. If the record cannot be written
+            // (write error OR poisoned recorder lock) the request is
+            // flipped to Denied and the broker never runs.
+            let mut approved_recorded = false;
+            let decision = if decision.is_approved() {
+                let approved_entry = audit_entry_with_redacted_token(
+                    &request,
+                    &decision,
+                    approval_backend.backend_name(),
+                    started_at,
+                );
+                match strict_append(&approved_entry, None) {
+                    Ok(()) => {
+                        approved_recorded = true;
+                        decision
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            request_id = %request.request_id,
+                            kind = ?request.kind,
+                            error = %e,
+                            "audit record could not be written; denying approved capability                              request before brokering",
+                        );
+                        eprintln!(
+                            "nono: audit record could not be written for capability request {}                              (kind {:?}); request denied, no handle transferred",
+                            request.request_id, request.kind
+                        );
+                        nono::ApprovalDecision::Denied {
+                            reason: format!("audit record could not be written: {e}"),
+                        }
+                    }
+                }
+            } else {
+                decision
+            };
+
             let (decision, _grant) = if decision.is_approved() {
                 let result: Result<Option<nono::supervisor::ResourceGrant>> = match request.kind {
                     HandleKind::File => {
@@ -2307,6 +2354,24 @@ fn handle_windows_supervisor_message_inner(
                             reject_stage =
                                 Some(crate::audit_integrity::RejectStage::AfterPrompt);
                         }
+                        // Phase 123 OQ-1 (two events): the ledger already
+                        // holds the pre-act Approved record; append a
+                        // compensating Denied event so the ledger matches
+                        // what the child observed. Best-effort, but a
+                        // failure here is logged loudly.
+                        let denied_entry = audit_entry_with_redacted_token(
+                            &request,
+                            &denied,
+                            approval_backend.backend_name(),
+                            started_at,
+                        );
+                        if let Err(ce) = strict_append(&denied_entry, reject_stage) {
+                            tracing::error!(
+                                request_id = %request.request_id,
+                                error = %ce,
+                                "ledger records Approved but the child saw Denied;                                  no handle was transferred (compensating Denied event                                  could not be written)",
+                            );
+                        }
                         (denied, false)
                     }
                 }
@@ -2321,7 +2386,13 @@ fn handle_windows_supervisor_message_inner(
                 approval_backend.backend_name(),
                 started_at,
             );
-            emit_to_ledger(&entry, &request.request_id, reject_stage);
+            // The pre-act strict event (and, on broker failure, the
+            // compensating event) already cover this request when
+            // `approved_recorded`; otherwise this is a denial and the
+            // best-effort emit applies.
+            if !approved_recorded {
+                emit_to_ledger(&entry, &request.request_id, reject_stage);
+            }
             audit_log.push(entry);
 
             sock.send_response(&nono::supervisor::SupervisorResponse::Decision {
@@ -4901,9 +4972,24 @@ mod capability_handler_tests {
                 .join(crate::audit_integrity::AUDIT_EVENTS_FILENAME),
         )
         .expect("ledger file");
+        // Phase 123 D-07/OQ-1 two-event contract: pre-act Approved first
+        // (no reject_stage), then the compensating Denied last.
+        let records: Vec<&str> = ledger.trim().lines().collect();
+        assert_eq!(records.len(), 2, "two-event contract; ledger: {ledger}");
+        let first_record: serde_json::Value =
+            serde_json::from_str(records[0]).expect("parse first NDJSON record");
+        assert!(
+            first_record["event"]["reject_stage"].is_null(),
+            "pre-act Approved event carries no reject_stage: {first_record}",
+        );
+        assert!(
+            !serde_json::to_string(&first_record["event"])
+                .expect("stringify")
+                .contains("broker failed:"),
+            "first event must be the pre-act Approved: {first_record}",
+        );
         let last_record: serde_json::Value =
-            serde_json::from_str(ledger.trim().lines().last().expect("at least one record"))
-                .expect("parse final NDJSON record");
+            serde_json::from_str(records[1]).expect("parse final NDJSON record");
         let event = &last_record["event"];
         assert_eq!(event["type"], "capability_decision");
         assert_eq!(
@@ -5012,9 +5098,24 @@ mod capability_handler_tests {
                 .join(crate::audit_integrity::AUDIT_EVENTS_FILENAME),
         )
         .expect("ledger file");
+        // Phase 123 D-07/OQ-1 two-event contract: pre-act Approved first
+        // (no reject_stage), then the compensating Denied last.
+        let records: Vec<&str> = ledger.trim().lines().collect();
+        assert_eq!(records.len(), 2, "two-event contract; ledger: {ledger}");
+        let first_record: serde_json::Value =
+            serde_json::from_str(records[0]).expect("parse first NDJSON record");
+        assert!(
+            first_record["event"]["reject_stage"].is_null(),
+            "pre-act Approved event carries no reject_stage: {first_record}",
+        );
+        assert!(
+            !serde_json::to_string(&first_record["event"])
+                .expect("stringify")
+                .contains("broker failed:"),
+            "first event must be the pre-act Approved: {first_record}",
+        );
         let last_record: serde_json::Value =
-            serde_json::from_str(ledger.trim().lines().last().expect("at least one record"))
-                .expect("parse final NDJSON record");
+            serde_json::from_str(records[1]).expect("parse final NDJSON record");
         let event = &last_record["event"];
         assert_eq!(event["type"], "capability_decision");
         assert_eq!(
