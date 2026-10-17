@@ -535,6 +535,7 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
   - nono-py `cargo audit`: 13 pre-existing advisories (pyo3, quinn-proto, rustls, h2, crossbeam-epoch) - not covered by the main-workspace audit gate.
   - WR-01 product call: `--allow-domain https://host:PORT/...` with a non-default port is now fatal (was inert); real support needs port-scoped allow (D-12 deferred).
   - `verify_bundle_keyed` has no production caller (kept fail-closed) - delete or keep; old-binary-reads-0.15-cache untested; CLAUDE.md MSRV text (1.82) stale vs workspace 1.95; dead smart-NO_PROXY host:port code in nono-proxy `server.rs`; review IN-06 (`BypassMatcher` not normalized) / IN-07 (`why_runtime` raw-list fallback) small fail-closed follow-ups.
+  - From `122-SECURITY.md` (threats_open 0): IN-02 decoded chunked token buffer not zeroized on one error path; IN-03 keyed artifact-flip assertion compares digests only; nono-py `tests/fixtures/override_test_key.pem` is a committed private TEST key (phase 91, 61d9811) - confirm it is test-only.
 
 **Blocked-external (now the v3.5 headline target, not merely tracked):** the signed `0.66.1` release was blocked on the open Azure Trusted Signing verify-gate `UnknownError` (quick `260630-trusted-signing-golive`) — signing works, verify fails; v3.5 Phase 101 exists specifically to resolve this before Phase 104 cuts the release.
 
