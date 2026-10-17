@@ -1827,11 +1827,14 @@ mod attestation_marker_path_tests {
 /// Format the loud line printed when audit finalization failed.
 #[must_use]
 pub fn format_session_finalization_failure(
-    _err: &NonoError,
-    _child_exit: i32,
-    _reported: i32,
+    err: &NonoError,
+    child_exit: i32,
+    reported: i32,
 ) -> String {
-    String::new()
+    format!(
+        "nono: audit finalization failed, session unrecorded: {err}          (child exit code {child_exit}, nono exit code {reported})
+"
+    )
 }
 
 /// Write the finalization-failure line to `w`. Never gated on `--silent`.
@@ -1850,7 +1853,12 @@ pub fn print_session_finalization_failure(
 
 /// Write the profile-save failure line to `w`.
 #[cfg(not(target_os = "windows"))]
-pub fn print_profile_save_failure(_w: &mut dyn Write, _err: &NonoError) {}
+pub fn print_profile_save_failure(w: &mut dyn Write, err: &NonoError) {
+    let _ = writeln!(
+        w,
+        "nono: profile save failed: {err} (the command's own exit code is preserved)"
+    );
+}
 
 #[cfg(test)]
 mod tests {

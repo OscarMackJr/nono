@@ -331,6 +331,19 @@ Audit, audit integrity, and rollback are separate layers that share the same ses
 
 When rollback is active, it enriches the audit record with snapshots and restore metadata. When filesystem audit integrity is active, `nono audit show` also includes tracked paths and filesystem Merkle roots.
 
+## Exit codes
+
+If audit finalization fails at the end of a supervised session (the audit event log, session metadata, or attestation could not be written), nono prints a line to stderr that begins `nono: audit finalization failed, session unrecorded`. This line is always printed, including with `--silent`.
+
+The exit code nono reports follows one rule:
+
+| Child exit code | nono exit code |
+|-----------------|----------------|
+| `0` | `74` (`EX_IOERR`): the command succeeded but the session is unrecorded |
+| non-zero | the child's own code, unchanged |
+
+A failing command's code is never masked by an audit failure. Code `74` does not collide with nono's own exit codes (0, 1, 2), `126` (exec failure), `128+N` (signals), or the Windows timeout status. Scripts that require a recorded session should treat `74` as "ran, but not recorded".
+
 ## Limits
 
 The audit trail is intentionally narrow in what it claims to prove.

@@ -22,9 +22,7 @@
 mod env_sanitization;
 
 use crate::pty_proxy;
-use crate::rollback_runtime::{
-    finalize_supervised_exit, AuditState, RollbackExitContext, RollbackRuntimeState,
-};
+use crate::rollback_runtime::{AuditState, RollbackExitContext, RollbackRuntimeState};
 use crate::windows_wfp_contract::{
     WfpRuntimeActivationRequest, WfpRuntimeActivationResponse, WFP_RUNTIME_PROTOCOL_VERSION,
 };
@@ -1223,7 +1221,7 @@ pub fn execute_supervised(
     // Windows SupervisorConfig does not carry redaction_policy yet (Phase 40 D-40-E6:
     // no Windows-specific scrub rules). Use the secure default for session metadata.
     let win_default_redaction_policy = nono::ScrubPolicy::secure_default();
-    finalize_supervised_exit(RollbackExitContext {
+    let exit_code = crate::supervised_runtime::finalize_reporting_exit_code(RollbackExitContext {
         audit_state: audit_state.as_ref(),
         rollback_state,
         rollback_status,
@@ -1242,7 +1240,7 @@ pub fn execute_supervised(
         exit_code,
         silent,
         rollback_prompt_disabled,
-    })?;
+    });
 
     tracing::debug!(
         "Windows supervised execution finished cleanly (session: {}, transport: {}, exit_code: {})",

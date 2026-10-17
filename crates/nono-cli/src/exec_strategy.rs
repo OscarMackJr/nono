@@ -17,9 +17,7 @@ mod supervisor_linux;
 mod supervisor_macos;
 
 use crate::diagnostic::{DiagnosticFormatter, DiagnosticMode};
-use crate::rollback_runtime::{
-    finalize_supervised_exit, AuditState, RollbackExitContext, RollbackRuntimeState,
-};
+use crate::rollback_runtime::{AuditState, RollbackExitContext, RollbackRuntimeState};
 use crate::startup_prompt::{notify_startup_termination_for_child, print_terminal_safe_stderr};
 #[cfg(target_os = "windows")]
 use crate::{DETACHED_LAUNCH_ENV, DETACHED_SESSION_ID_ENV};
@@ -2135,28 +2133,31 @@ pub fn execute_supervised(
                 finalize_default_redaction_policy = nono::ScrubPolicy::secure_default();
                 &finalize_default_redaction_policy
             };
-            finalize_supervised_exit(RollbackExitContext {
-                audit_state: audit_state.as_ref(),
-                rollback_state,
-                rollback_status,
-                audit_recorder: audit_recorder.map(|v| &**v),
-                audit_snapshot_state,
-                audit_tracked_paths: crate::rollback_runtime::derive_audit_tracked_paths(
-                    config.caps,
-                ),
-                supervisor_network_audit_events: None,
-                audit_integrity_enabled: audit_recorder.is_some(),
-                proxy_handle,
-                executable_identity: executable_identity.as_ref(),
-                audit_signer,
-                redaction_policy: finalize_redaction_policy,
-                started,
-                ended: &ended,
-                command,
-                exit_code,
-                silent,
-                rollback_prompt_disabled,
-            })?;
+            // D-09: diagnostics below keep the CHILD's code; only the value
+            // returned to main carries the finalization-failure mapping.
+            let reported_exit_code =
+                crate::supervised_runtime::finalize_reporting_exit_code(RollbackExitContext {
+                    audit_state: audit_state.as_ref(),
+                    rollback_state,
+                    rollback_status,
+                    audit_recorder: audit_recorder.map(|v| &**v),
+                    audit_snapshot_state,
+                    audit_tracked_paths: crate::rollback_runtime::derive_audit_tracked_paths(
+                        config.caps,
+                    ),
+                    supervisor_network_audit_events: None,
+                    audit_integrity_enabled: audit_recorder.is_some(),
+                    proxy_handle,
+                    executable_identity: executable_identity.as_ref(),
+                    audit_signer,
+                    redaction_policy: finalize_redaction_policy,
+                    started,
+                    ended: &ended,
+                    command,
+                    exit_code,
+                    silent,
+                    rollback_prompt_disabled,
+                });
 
             // Analyze PTY screen content for sandbox-related errors.
             let error_observation = pty_proxy
@@ -2311,7 +2312,7 @@ pub fn execute_supervised(
                 // already dead; keeping CHILD_PID set would cause forward_signal
                 // to send Ctrl-C to the dead PID, swallowing it silently.
                 clear_signal_forwarding_target();
-                offer_profile_save_for_child(
+                let save_result = offer_profile_save_for_child(
                     pty_proxy.as_mut(),
                     ProfileSaveOffer {
                         policy_explanations: &prompt_policy_explanations,
@@ -2322,10 +2323,19 @@ pub fn execute_supervised(
                         sandbox_violations: &visible_sandbox_violations,
                         ignored_denial_paths: config.ignored_denial_paths,
                     },
-                )?;
+                );
+                // #1804: a failed profile-save prompt must not replace the
+                // child's own exit code with a generic nono error.
+                return Ok(
+                    crate::supervised_runtime::preserve_child_exit_after_profile_save(
+                        save_result,
+                        reported_exit_code,
+                        &mut std::io::stderr(),
+                    ),
+                );
             }
 
-            Ok(exit_code)
+            Ok(reported_exit_code)
         }
         Err(e) => Err(NonoError::SandboxInit(format!("fork() failed: {}", e))),
     }

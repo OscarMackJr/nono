@@ -8,8 +8,8 @@ use crate::launch_runtime::{
 #[cfg(not(target_os = "windows"))]
 use crate::protected_paths;
 use crate::rollback_runtime::{
-    create_audit_state, initialize_audit_snapshots, initialize_rollback_state,
-    finalize_supervised_exit, warn_if_rollback_flags_ignored, AuditState, RollbackExitContext,
+    create_audit_state, finalize_supervised_exit, initialize_audit_snapshots,
+    initialize_rollback_state, warn_if_rollback_flags_ignored, AuditState, RollbackExitContext,
 };
 use crate::{
     exec_strategy, output, pty_proxy, session, terminal_approval, trust_intercept,
@@ -20,25 +20,47 @@ use std::io::Write;
 use std::sync::Mutex;
 
 /// Exit code reported when audit finalization fails after the child exited 0.
-pub(crate) const FINALIZATION_FAILURE_EXIT_CODE: i32 = 0;
+///
+/// 74 is sysexits `EX_IOERR`. It deliberately avoids nono's own exits
+/// (0/1/2), 126 (exec failure), 128+N (signals), the fork's helper binaries
+/// (1/2/3/4/42), the Windows timeout status 0x102 (258) and negative or large
+/// NTSTATUS-style values.
+pub(crate) const FINALIZATION_FAILURE_EXIT_CODE: i32 = 74;
 
 /// Map the child's exit code to the code nono reports when finalization failed.
+///
+/// The finalization code replaces the reported code ONLY when the child
+/// exited 0; a non-zero child code always wins.
 #[must_use]
 pub(crate) const fn exit_code_after_finalization_failure(child_exit_code: i32) -> i32 {
-    child_exit_code
+    if child_exit_code == 0 {
+        FINALIZATION_FAILURE_EXIT_CODE
+    } else {
+        child_exit_code
+    }
 }
 
-/// Run `finalize` and map a failure to the reported exit code.
+/// Run `finalize`; on failure print the loud "session unrecorded" line to `w`
+/// (never gated on `--silent`) and return the code nono must report.
 pub(crate) fn finalize_with_reported_exit(
     child_exit: i32,
-    _w: &mut dyn Write,
+    w: &mut dyn Write,
     finalize: impl FnOnce() -> Result<()>,
 ) -> i32 {
-    let _ = finalize();
-    child_exit
+    match finalize() {
+        Ok(()) => child_exit,
+        Err(err) => {
+            let reported = exit_code_after_finalization_failure(child_exit);
+            output::print_session_finalization_failure(w, &err, child_exit, reported);
+            reported
+        }
+    }
 }
 
 /// Shared finalization wrapper for the Unix and Windows supervised paths.
+///
+/// Both exec strategies go through this one function so the exit-code rule
+/// cannot drift between platforms.
 pub(crate) fn finalize_reporting_exit_code(ctx: RollbackExitContext<'_>) -> i32 {
     finalize_reporting_exit_code_to(ctx, &mut std::io::stderr())
 }
@@ -51,11 +73,14 @@ fn finalize_reporting_exit_code_to(ctx: RollbackExitContext<'_>, w: &mut dyn Wri
 /// Preserve the child's exit code when the run-time profile save prompt fails.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn preserve_child_exit_after_profile_save(
-    _result: Result<()>,
-    _child_exit: i32,
-    _w: &mut dyn Write,
+    result: Result<()>,
+    child_exit: i32,
+    w: &mut dyn Write,
 ) -> i32 {
-    -1
+    if let Err(err) = result {
+        output::print_profile_save_failure(w, &err);
+    }
+    child_exit
 }
 
 struct SessionRuntimeState {
@@ -589,6 +614,7 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use nono::NonoError;
