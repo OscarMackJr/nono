@@ -3471,9 +3471,16 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
 /// Load a profile from a JSON file, resolving inheritance. The parent
 /// directory is passed as context so `extends` can resolve sibling profiles.
 fn load_from_file(path: &Path) -> Result<Profile> {
-    let profile = parse_profile_file(path)?;
-    let context_dir = path.parent();
-    resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(path))
+    // D-13: the context directory is the CANONICAL parent so a link or
+    // junction at the profile path resolves siblings from the real directory
+    // (#1536 / #1571), and so the allowed-roots check compares canonical paths.
+    let canonical = std::fs::canonicalize(path).map_err(|e| NonoError::ProfileRead {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    let profile = parse_profile_file(&canonical)?;
+    let context_dir = canonical.parent();
+    resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&canonical))
 }
 
 // ============================================================================
@@ -3534,15 +3541,20 @@ fn resolve_extends(
         visited.push(base_name.clone());
 
         let resolved = load_base_profile_raw(base_name, context_dir, source_file)?;
+        // A file-backed base resolves its own nested `extends` from its own
+        // canonical directory (#1571), which the allowed-roots check admits.
         let (base, next_context, next_source) = match resolved {
-            ResolvedBase::Sibling(p, path) => (p, context_dir, Some(path)),
+            ResolvedBase::Sibling(p, path) => {
+                let ctx = path.parent().map(Path::to_path_buf);
+                (p, ctx, Some(path))
+            }
             ResolvedBase::Global(p) => (p, None, None),
         };
         let resolved_base = resolve_extends(
             base,
             visited,
             depth + 1,
-            next_context,
+            next_context.as_deref(),
             next_source.as_deref(),
         )?;
         // Pop to restore the stack to the pre-base state. On the error path
@@ -3569,6 +3581,65 @@ fn resolve_extends(
 enum ResolvedBase {
     Sibling(Profile, PathBuf),
     Global(Profile),
+}
+
+/// True when `path` names a regular file or any link (including a dangling
+/// one), judged WITHOUT following links.
+fn path_entry_is_file_or_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_file() || m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// D-13: confine a file-backed `extends` source to the allowed roots.
+///
+/// `candidate` is canonicalized (on Windows this resolves junctions and yields
+/// a verbatim path, so every root is canonicalized the same way) and must lie,
+/// by `Path::starts_with`, under one of: the canonical user profiles dir, the
+/// canonical pack store, or the extending profile's own canonical directory
+/// (`own_dir`). Roots that do not exist are skipped, which only narrows the
+/// set. Any failure is fatal and names the extends entry, the requesting
+/// profile and the allowed roots; there is no fall back to another source.
+fn extends_target_within_roots(
+    entry: &str,
+    requesting: Option<&Path>,
+    candidate: &Path,
+    own_dir: &Path,
+) -> Result<PathBuf> {
+    let requesting_label =
+        requesting.map_or_else(|| "<builtin>".to_string(), |p| p.display().to_string());
+    let canonical = std::fs::canonicalize(candidate).map_err(|e| {
+        NonoError::ProfileInheritance(format!(
+            "extends entry '{entry}' in profile {requesting_label} cannot be resolved ({}): {e}",
+            candidate.display()
+        ))
+    })?;
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = user_profile_dir() {
+        roots.extend(std::fs::canonicalize(dir).ok());
+    }
+    if let Ok(dir) = crate::package::package_store_dir() {
+        roots.extend(std::fs::canonicalize(dir).ok());
+    }
+    if !own_dir.as_os_str().is_empty() {
+        roots.extend(std::fs::canonicalize(own_dir).ok());
+    }
+
+    if roots.iter().any(|root| canonical.starts_with(root)) {
+        return Ok(canonical);
+    }
+
+    let root_list = roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(NonoError::ProfileInheritance(format!(
+        "extends entry '{entry}' in profile {requesting_label} resolves to {} which is \
+         outside allowed roots [{root_list}]",
+        canonical.display()
+    )))
 }
 
 /// Load a base profile by name WITHOUT applying implicit default-group merging.
@@ -3605,23 +3676,33 @@ fn load_base_profile_raw(
     if let Some(dir) = context_dir {
         let sibling_path = dir.join(format!("{name}.json"));
         let is_self = source_file.is_some_and(|src| sibling_path == src);
-        if !is_self && sibling_path.is_file() {
-            tracing::debug!(
-                "Resolved '{}' from sibling: {}",
-                name,
-                sibling_path.display()
-            );
+        // symlink_metadata (not is_file) so a dangling or redirecting link is
+        // seen and rejected by the roots check instead of being skipped.
+        if !is_self && path_entry_is_file_or_link(&sibling_path) {
+            let canonical = extends_target_within_roots(name, source_file, &sibling_path, dir)?;
+            tracing::debug!("Resolved '{}' from sibling: {}", name, canonical.display());
             return Ok(ResolvedBase::Sibling(
-                parse_profile_file(&sibling_path)?,
-                sibling_path,
+                parse_profile_file(&canonical)?,
+                canonical,
             ));
         }
     }
 
     // 1. User profiles take precedence.
     let profile_path = resolve_user_profile_path(name)?;
-    if profile_path.exists() {
-        return Ok(ResolvedBase::Global(parse_profile_file(&profile_path)?));
+    if path_entry_is_file_or_link(&profile_path) || profile_path.exists() {
+        let own_dir = context_dir.unwrap_or(Path::new(""));
+        let canonical = extends_target_within_roots(name, source_file, &profile_path, own_dir)?;
+        let user_dir = user_profile_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(d).ok());
+        let parsed = parse_profile_file(&canonical)?;
+        // A link-backed user profile (what `nono pull` creates) keeps its own
+        // canonical directory as sibling context for nested extends (#1571).
+        if canonical.parent() != user_dir.as_deref() {
+            return Ok(ResolvedBase::Sibling(parsed, canonical));
+        }
+        return Ok(ResolvedBase::Global(parsed));
     }
 
     // 2. Pack-store: any installed pack with a matching `install_as`.
@@ -3629,6 +3710,8 @@ fn load_base_profile_raw(
     // the merge chain and reaches verification even if the profile JSON
     // doesn't declare its own pack.
     if let Some((profile_path, pack_key)) = find_pack_store_profile(name)? {
+        let own_dir = context_dir.unwrap_or(Path::new(""));
+        let profile_path = extends_target_within_roots(name, source_file, &profile_path, own_dir)?;
         let mut base = parse_profile_file(&profile_path)?;
         resolve_store_pack_session_hooks(&mut base, &pack_key)?;
         if !base.packs.contains(&pack_key) {
