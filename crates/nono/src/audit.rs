@@ -487,6 +487,15 @@ pub struct AuditRecorder {
     previous_chain: Option<ContentHash>,
     leaf_hashes: Vec<ContentHash>,
     redaction_policy: crate::ScrubPolicy,
+    /// Set by the first failed write and never cleared (WR-03).
+    ///
+    /// A failed write can leave a partial, unterminated record in the log.
+    /// Any later record would be concatenated onto it and the whole ledger
+    /// would fail verification, so once a write fails every later append is
+    /// refused: callers that gate an action on the append (audit-before-act)
+    /// then deny for the rest of the session instead of acting on an
+    /// unverifiable ledger.
+    write_failure: Option<String>,
 }
 
 impl AuditRecorder {
@@ -517,6 +526,7 @@ impl AuditRecorder {
             previous_chain: None,
             leaf_hashes: Vec::new(),
             redaction_policy,
+            write_failure: None,
         })
     }
 
@@ -615,6 +625,12 @@ impl AuditRecorder {
     }
 
     fn append_event(&mut self, event: AuditEventPayload) -> Result<()> {
+        if let Some(reason) = &self.write_failure {
+            return Err(NonoError::Snapshot(format!(
+                "Audit log is unwritable after an earlier write failure ({reason}); \
+                 refusing to append"
+            )));
+        }
         let event_bytes = serde_json::to_vec(&event)
             .map_err(|e| NonoError::Snapshot(format!("Failed to serialize audit event: {e}")))?;
         let leaf_hash = hash_event(&event_bytes);
@@ -631,13 +647,17 @@ impl AuditRecorder {
             })?),
             event,
         };
-        let line = serde_json::to_vec(&record)
+        let mut line = serde_json::to_vec(&record)
             .map_err(|e| NonoError::Snapshot(format!("Failed to serialize audit record: {e}")))?;
-        self.file
-            .write_all(&line)
-            .and_then(|_| self.file.write_all(b"\n"))
-            .and_then(|_| self.file.flush())
-            .map_err(|e| NonoError::Snapshot(format!("Failed to append audit record: {e}")))?;
+        // One buffer, one write: the record and its terminator go out together.
+        line.push(b'\n');
+        if let Err(e) = self.file.write_all(&line).and_then(|_| self.file.flush()) {
+            // Latch: a partial record may now be on disk (see `write_failure`).
+            self.write_failure = Some(e.to_string());
+            return Err(NonoError::Snapshot(format!(
+                "Failed to append audit record: {e}"
+            )));
+        }
         self.next_sequence = self.next_sequence.saturating_add(1);
         self.previous_chain = Some(chain_hash);
         self.leaf_hashes.push(leaf_hash);
@@ -2555,6 +2575,7 @@ mod tests {
             previous_chain: Some(ContentHash::from_bytes([7; 32])),
             leaf_hashes: vec![ContentHash::from_bytes([1; 32])],
             redaction_policy: crate::ScrubPolicy::secure_default(),
+            write_failure: None,
         };
         let before_chain = recorder.previous_chain;
 
@@ -2578,6 +2599,66 @@ mod tests {
         assert_eq!(recorder.next_sequence, 3);
         assert_eq!(recorder.previous_chain, before_chain);
         assert_eq!(recorder.leaf_hashes.len(), 1);
+    }
+
+    /// WR-03: after one failed write the recorder stays failed. A partial
+    /// record may be on disk, so a later append would be glued onto it and
+    /// corrupt the ledger; every later append must be refused, even once the
+    /// file is writable again, so audit-before-act callers keep denying.
+    #[test]
+    fn append_failure_latches_and_refuses_later_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUDIT_EVENTS_FILENAME);
+        std::fs::write(&path, "").unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        // First write fails: swap in a read-only handle.
+        let writable = std::mem::replace(&mut recorder.file, File::open(&path).unwrap());
+        let entry = || AuditEntry {
+            timestamp: UNIX_EPOCH + Duration::from_secs(5),
+            request: sample_cap_request(false),
+            decision: ApprovalDecision::Timeout,
+            backend: "terminal".to_string(),
+            duration_ms: 1,
+        };
+        assert!(recorder
+            .record_capability_decision_with_reject_stage(entry(), None)
+            .is_err());
+
+        // The disk recovers; the recorder must still refuse.
+        recorder.file = writable;
+        let res = recorder.record_capability_decision_with_reject_stage(entry(), None);
+        assert!(
+            matches!(&res, Err(NonoError::Snapshot(m)) if m.contains("earlier write failure")),
+            "an append after a failed write must be refused, got: {res:?}"
+        );
+        assert!(
+            recorder
+                .record_session_ended("2026-01-01T00:00:00Z".to_string(), 0)
+                .is_err(),
+            "session end must not be recorded onto a possibly partial ledger"
+        );
+        assert_eq!(recorder.event_count(), 0);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"",
+            "nothing may be appended after the failed write"
+        );
+    }
+
+    /// WR-03: each record is written with its terminator in one buffer.
+    #[test]
+    fn appended_records_are_newline_terminated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-01-01T00:00:00Z".to_string(), vec!["x".into()])
+            .unwrap();
+        recorder
+            .record_session_ended("2026-01-01T00:00:01Z".to_string(), 0)
+            .unwrap();
+        let bytes = std::fs::read(dir.path().join(AUDIT_EVENTS_FILENAME)).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(bytes.iter().filter(|b| **b == b'\n').count(), 2);
     }
 
     #[test]
