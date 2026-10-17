@@ -1039,6 +1039,18 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Non-filesystem sandbox operation names to hide from diagnostic footers, such as forbidden-exec-sugid."
+        },
+        "redaction": {
+          "type": "object",
+          "description": "Additional redaction for persisted command context and audit logs. Can only add redaction, never remove secure defaults.",
+          "additionalProperties": false,
+          "properties": {
+            "extra_env_vars": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Environment variable name patterns ('*' globs, e.g. MYAPP_*_SECRET) whose values are redacted."
+            }
+          }
         }
       }
     },

@@ -1772,6 +1772,19 @@ fn validate_profile_aipc_tokens(profile: &Profile) -> Result<()> {
 /// Uses `nono_proxy::config::no_proxy_entry_overlaps_host_pattern` (Plan
 /// 109-02's proxy-crate validator) so the profile-parse-time overlap
 /// semantics stay identical to the proxy-crate's own runtime overlap check.
+/// D-17/D-02: reject malformed `diagnostics.redaction.extra_env_vars` patterns
+/// at profile load, naming the offending pattern.
+fn validate_profile_redaction(profile: &Profile) -> Result<()> {
+    for pattern in &profile.diagnostics.redaction.extra_env_vars {
+        nono::env_glob::validate_env_var_glob(pattern.trim()).map_err(|e| {
+            NonoError::ProfileParse(format!(
+                "diagnostics.redaction.extra_env_vars entry '{pattern}' is invalid: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
     for no_proxy_entry in &profile.network.no_proxy {
         for allow in &profile.network.allow_domain {
@@ -3415,6 +3428,7 @@ pub(crate) fn parse_profile_bytes(bytes: &[u8]) -> Result<Profile> {
     validate_profile_custom_credentials(&profile)?;
     validate_env_credential_keys(&profile)?;
     validate_profile_aipc_tokens(&profile)?;
+    validate_profile_redaction(&profile)?;
     // D-06: direct (same-file) no_proxy/allow_domain overlap check. The
     // extends-inherited case is caught later, in finalize_profile, once the
     // base chain is merged.
@@ -3482,6 +3496,7 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
     // request. Reuses Profile::resolve_aipc_allowlist's per-type from_token
     // parsers.
     validate_profile_aipc_tokens(&profile)?;
+    validate_profile_redaction(&profile)?;
 
     // D-06: direct (same-file) no_proxy/allow_domain overlap check. The
     // extends-inherited case is caught later, in finalize_profile, once the
@@ -4094,7 +4109,12 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 &base.diagnostics.suppress_system_services,
                 &child.diagnostics.suppress_system_services,
             ),
-            redaction: base.diagnostics.redaction.clone(),
+            redaction: DiagnosticsRedaction {
+                extra_env_vars: dedup_append(
+                    &base.diagnostics.redaction.extra_env_vars,
+                    &child.diagnostics.redaction.extra_env_vars,
+                ),
+            },
         },
         env_credentials: SecretsConfig {
             mappings: {

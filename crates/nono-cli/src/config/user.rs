@@ -91,12 +91,19 @@ impl RedactionSettings {
         for key in &self.extra_query_keys {
             redactions.add_query_key(key);
         }
+        for pattern in &self.extra_env_vars {
+            // D-02: a malformed pattern is fatal and names the pattern.
+            redactions
+                .add_env_var_pattern(pattern)
+                .map_err(|e| NonoError::ConfigParse(format!("[redaction].extra_env_vars: {e}")))?;
+        }
 
         if self.unsafe_redaction_overrides {
             for name in &self.allow_unredacted_defaults {
                 redactions.remove_flag(name);
                 redactions.remove_header(name);
                 redactions.remove_query_key(name);
+                redactions.remove_env_var(name);
             }
         }
 

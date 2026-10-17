@@ -2,7 +2,7 @@ use crate::cli::{RunArgs, SandboxArgs, ShellArgs, WrapArgs};
 use crate::exec_strategy;
 use crate::execution_runtime::execute_sandboxed;
 use crate::launch_runtime::{
-    load_configured_detach_sequence, load_configured_redaction_policy, prepare_run_launch_plan,
+    load_configured_detach_sequence, load_redaction_policy_for_profile, prepare_run_launch_plan,
     resolve_requested_workdir, ExecutionFlags, LaunchPlan, SessionLaunchOptions,
 };
 use crate::output;
@@ -183,7 +183,7 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
                 prepared.secrets.len()
             );
         }
-        let redaction_policy = load_configured_redaction_policy()?;
+        let redaction_policy = load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())?;
         output::print_dry_run(&program, &cmd_args, &redaction_policy, silent);
         return Ok(());
     }
@@ -258,7 +258,7 @@ pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
                 prepared.secrets.len()
             );
         }
-        let redaction_policy = load_configured_redaction_policy()?;
+        let redaction_policy = load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())?;
         output::print_dry_run(shell_path.as_os_str(), &[], &redaction_policy, silent);
         return Ok(());
     }
@@ -287,6 +287,7 @@ pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
         eprintln!();
     }
 
+    let redaction_policy = load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())?;
     execute_sandboxed(LaunchPlan {
         program: shell_path.into_os_string(),
         cmd_args: vec![],
@@ -312,7 +313,7 @@ pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
             denied_env_vars: prepared.denied_env_vars,
             set_vars: prepared.set_vars,
             startup_timeout_secs: args.startup_timeout_secs,
-            redaction_policy: load_configured_redaction_policy()?,
+            redaction_policy,
             session: SessionLaunchOptions {
                 session_name: args.name,
                 detach_sequence: load_configured_detach_sequence()?,
@@ -351,7 +352,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
                 prepared.secrets.len()
             );
         }
-        let redaction_policy = load_configured_redaction_policy()?;
+        let redaction_policy = load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())?;
         output::print_dry_run(&program, &cmd_args, &redaction_policy, silent);
         return Ok(());
     }

@@ -385,6 +385,9 @@ pub(crate) fn prepare_run_launch_plan(
 
     let mut prepared =
         crate::sandbox_prepare::prepare_sandbox_with_context(&args, silent, &resolve_ctx)?;
+    // D-17: profile redaction extras widen the run's scrub policy.
+    let redaction_policy =
+        apply_profile_redaction(redaction_policy, prepared.loaded_profile.as_ref())?;
     validate_block_net_conflicts(&args, &prepared)?;
     // D-04: mandatory second call site alongside command_runtime.rs's
     // dry-run branch — this is the real (non-dry-run) `nono run` launch
@@ -554,12 +557,25 @@ pub(crate) fn load_configured_redaction_policy() -> Result<nono::ScrubPolicy> {
     )
 }
 
+/// User-config redaction policy widened by the prepared profile's extras.
+pub(crate) fn load_redaction_policy_for_profile(
+    profile: Option<&profile::Profile>,
+) -> Result<nono::ScrubPolicy> {
+    apply_profile_redaction(load_configured_redaction_policy()?, profile)
+}
+
 /// Apply profile-level `diagnostics.redaction.extra_env_vars` to a scrub
 /// policy. Profiles can only widen redaction; malformed patterns are fatal.
 pub(crate) fn apply_profile_redaction(
     policy: nono::ScrubPolicy,
-    _profile: Option<&profile::Profile>,
+    profile: Option<&profile::Profile>,
 ) -> Result<nono::ScrubPolicy> {
+    let mut policy = policy;
+    if let Some(profile) = profile {
+        for pattern in &profile.diagnostics.redaction.extra_env_vars {
+            policy.add_env_var_pattern(pattern)?;
+        }
+    }
     Ok(policy)
 }
 
