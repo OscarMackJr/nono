@@ -171,6 +171,12 @@ impl ScrubPolicy {
         remove_normalized(&mut self.sensitive_env_vars, name);
     }
 
+    /// Add an environment variable name glob (`*` wildcards) to redact.
+    pub fn add_env_var_pattern(&mut self, pattern: impl AsRef<str>) -> crate::Result<()> {
+        let _ = pattern;
+        Ok(())
+    }
+
     #[must_use]
     pub fn diff_from_secure_default(&self) -> ScrubPolicyDiff {
         let default = Self::secure_default();
@@ -635,5 +641,63 @@ mod tests {
         let diff = redactions.diff_from_secure_default();
         assert!(diff.added_query_keys.is_empty());
         assert_eq!(diff.removed_query_keys, vec!["state".to_string()]);
+    }
+
+    #[test]
+    fn scrub_policy_env_var_patterns_redact_matching_names() {
+        let mut policy = ScrubPolicy::secure_default();
+        policy.add_env_var_pattern("MYAPP_*_SECRET").unwrap();
+        assert_eq!(
+            scrub_env_value_with_policy("MYAPP_X_SECRET", "v", &policy),
+            REDACTED
+        );
+        assert_eq!(
+            scrub_env_name_with_policy("MYAPP_X_SECRET", &policy),
+            REDACTED
+        );
+        assert_eq!(scrub_env_value_with_policy("MYAPP_X", "v", &policy), "v");
+    }
+
+    #[test]
+    fn scrub_policy_env_var_patterns_appear_in_added_env_vars() {
+        let mut policy = ScrubPolicy::secure_default();
+        policy.add_env_var_pattern("MYAPP_*_SECRET").unwrap();
+        let diff = policy.diff_from_secure_default();
+        assert_eq!(diff.added_env_vars, vec!["myapp_*_secret".to_string()]);
+        assert!(diff.removed_env_vars.is_empty());
+    }
+
+    #[test]
+    fn secure_default_has_no_env_var_patterns() {
+        assert!(ScrubPolicy::secure_default()
+            .diff_from_secure_default()
+            .is_empty());
+    }
+
+    #[test]
+    fn scrub_policy_rejects_malformed_pattern() {
+        let mut policy = ScrubPolicy::secure_default();
+        for bad in ["", "A B"] {
+            let err = policy.add_env_var_pattern(bad);
+            assert!(err.is_err(), "{bad:?} must be rejected");
+            if let Err(e) = err {
+                assert!(e.to_string().contains(&format!("'{bad}'")), "{e}");
+            }
+        }
+        assert!(policy.diff_from_secure_default().is_empty());
+    }
+
+    #[test]
+    fn scrub_policy_diff_wire_shape_unchanged() {
+        let mut policy = ScrubPolicy::secure_default();
+        policy.add_env_var_pattern("MYAPP_*").unwrap();
+        let value = serde_json::to_value(policy.diff_from_secure_default()).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["added_env_vars"]);
     }
 }
