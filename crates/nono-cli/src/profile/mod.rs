@@ -8029,6 +8029,55 @@ mod tests {
     }
 
     #[test]
+    fn extends_roots_include_user_profiles_dir_without_own_dir() {
+        // The user profiles dir is an allowed root on its own: with no own
+        // directory in play, a candidate inside it resolves, one outside does not.
+        crate::test_links::with_pack_env(|_root| {
+            let user_dir = user_profile_dir().expect("user dir");
+            std::fs::create_dir_all(&user_dir).expect("mkdir user dir");
+            let inside = user_dir.join("inside.json");
+            ext_write(&inside, EXT_BASE_JSON);
+            let resolved = extends_target_within_roots("inside", None, &inside, Path::new(""))
+                .expect("user dir is an allowed root");
+            assert!(resolved.ends_with("inside.json"));
+
+            let outside = tempdir().expect("outside");
+            let stray = outside.path().join("stray.json");
+            ext_write(&stray, EXT_BASE_JSON);
+            let text = ext_expect_err(
+                extends_target_within_roots("stray", None, &stray, Path::new(""))
+                    .map(|_| unreachable_profile()),
+                "outside the user dir",
+            );
+            assert!(text.contains("outside allowed roots"), "{text}");
+        });
+    }
+
+    #[test]
+    fn extends_roots_never_include_a_draft_own_dir() {
+        // #1702: even when the draft directory is the extending profile's own
+        // directory, it must not become an allowed root.
+        crate::test_links::with_pack_env(|_root| {
+            let draft_dir = user_profile_draft_dir().expect("draft dir");
+            std::fs::create_dir_all(&draft_dir).expect("mkdir draft dir");
+            let candidate = draft_dir.join("draftbase.json");
+            ext_write(&candidate, EXT_BASE_JSON);
+            let text = ext_expect_err(
+                extends_target_within_roots("draftbase", None, &candidate, &draft_dir)
+                    .map(|_| unreachable_profile()),
+                "draft own dir",
+            );
+            assert!(text.contains("outside allowed roots"), "{text}");
+        });
+    }
+
+    /// Helper so `ext_expect_err` (which takes a `Result<Profile>`) can be used
+    /// for path-returning calls: a resolved path is itself the failure.
+    fn unreachable_profile() -> Profile {
+        panic!("the extends target resolved but was expected to be rejected")
+    }
+
+    #[test]
     fn extends_error_names_entry_and_profile() {
         crate::test_links::with_pack_env(|_root| {
             let outside = tempdir().expect("outside");
