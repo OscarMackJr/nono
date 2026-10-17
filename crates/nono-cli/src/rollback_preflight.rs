@@ -525,6 +525,45 @@ mod tests {
     }
 
     #[test]
+    fn heavy_dirs_ignores_link_root() {
+        let (dir, _tracked, outside) = link_tree();
+        // The link target holds a known heavy dir; the link root must not be read.
+        std::fs::create_dir_all(outside.join("node_modules")).expect("outside nm");
+        std::fs::write(outside.join("node_modules").join("z"), b"z").expect("write");
+        let root_link = dir.path().join("rootlink");
+        make_dir_link(&root_link, &outside);
+        assert_is_link(&root_link);
+
+        let filter = make_filter(vec![]);
+        let heavy = detect_heavy_dirs(&[root_link], &filter, &[]);
+        assert!(
+            heavy.is_empty(),
+            "a link given as the tracked root was read: {:?}",
+            heavy.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn phase2_count_skips_link_root_among_tracked_roots() {
+        // Phase 2 only runs when some root has a heavy dir; a second tracked
+        // root that is a link must still count as zero (not be walked).
+        let (dir, tracked, outside) = link_tree();
+        let filter = make_filter(vec![]);
+        let control = run_preflight(std::slice::from_ref(&tracked), &filter, &[]);
+        assert!(control.probe_file_count > 0, "control must count files");
+
+        let root_link = dir.path().join("rootlink");
+        make_dir_link(&root_link, &outside);
+        assert_is_link(&root_link);
+
+        let result = run_preflight(&[tracked, root_link], &filter, &[]);
+        assert_eq!(
+            result.probe_file_count, control.probe_file_count,
+            "a link root among the tracked roots must add nothing to the count"
+        );
+    }
+
+    #[test]
     fn preflight_count_matches_snapshot_manifest() {
         use nono::undo::{SnapshotManager, WalkBudget};
         let (dir, tracked, outside) = link_tree();
