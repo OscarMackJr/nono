@@ -1350,6 +1350,22 @@ mod tests {
         assert!(super::validate_profile_env_patterns(&ok).is_ok());
     }
 
+    /// Wiring guard (source scan; the prepare path needs a full profile
+    /// resolution to run): malformed env allow/deny patterns are validated,
+    /// fatally, before the prepared profile is built.
+    #[test]
+    fn prepare_validates_profile_env_patterns_fatally() {
+        let source = include_str!("profile_runtime.rs");
+        let prod = source.split("mod tests {").next().unwrap_or(source);
+        let collapsed: String = prod.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            collapsed.contains(
+                "validate_port_ranges(profile)?; validate_profile_env_patterns(profile)?;"
+            ),
+            "prepare must propagate validate_profile_env_patterns with `?`"
+        );
+    }
+
     /// Plan 34-08a Task 5 regression test (v0.52.0 `780965d7`):
     /// an `EnvironmentConfig` with empty `allow_vars` MUST surface as
     /// `Some(vec![])` (strip-all / fail-closed) rather than `None`
