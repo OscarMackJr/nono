@@ -1066,6 +1066,14 @@ pub struct CustomCredentialDef {
     /// checks in `validate_custom_credential()` by reflexive analogy.
     #[serde(default)]
     pub capture: Option<nono_proxy::config::CaptureConfig>,
+
+    /// Optional per-route rate limit (Phase 122 NETH-05, D-14). Bounds are
+    /// enforced at profile load by `validate_profile_custom_credentials`
+    /// using the proxy crate's caps; the value is mapped into
+    /// `ProxyConfig.route_rate_limits` keyed by this credential's route
+    /// prefix. Unknown keys are rejected.
+    #[serde(default)]
+    pub rate_limit: Option<nono_proxy::rate_limit::RouteRateLimitConfig>,
 }
 
 pub(crate) fn default_inject_header() -> String {
@@ -3702,6 +3710,7 @@ fn merge_custom_credential_def(
     child: CustomCredentialDef,
 ) -> CustomCredentialDef {
     CustomCredentialDef {
+        rate_limit: child.rate_limit.or(base.rate_limit),
         upstream: child.upstream,
         inject_mode: child.inject_mode.or(base.inject_mode),
         inject_header: child.inject_header.or(base.inject_header),
@@ -5364,6 +5373,7 @@ mod tests {
 
     fn header_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -5760,6 +5770,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_valid() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.telegram.org".to_string(),
@@ -5782,6 +5793,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_missing_pattern() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.telegram.org".to_string(),
@@ -5806,6 +5818,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_pattern_without_placeholder() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.telegram.org".to_string(),
@@ -5830,6 +5843,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_with_replacement() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.telegram.org".to_string(),
@@ -5852,6 +5866,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_replacement_without_placeholder() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.telegram.org".to_string(),
@@ -5876,6 +5891,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_valid() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://maps.googleapis.com".to_string(),
@@ -5898,6 +5914,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_missing_param_name() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://maps.googleapis.com".to_string(),
@@ -5922,6 +5939,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_empty_param_name() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://maps.googleapis.com".to_string(),
@@ -5946,6 +5964,7 @@ mod tests {
     #[test]
     fn test_validate_basic_auth_mode_valid() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -6353,6 +6372,7 @@ mod tests {
         base.network.custom_credentials.insert(
             "svc_a".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://a.example.com".to_string(),
@@ -6375,6 +6395,7 @@ mod tests {
         child.network.custom_credentials.insert(
             "svc_b".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://b.example.com".to_string(),
@@ -6515,6 +6536,7 @@ mod tests {
         base.network.custom_credentials.insert(
             "svc_shared".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://base.example.com".to_string(),
@@ -6537,6 +6559,7 @@ mod tests {
         child.network.custom_credentials.insert(
             "svc_shared".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://child.example.com".to_string(),
@@ -7917,6 +7940,141 @@ mod tests {
         );
     }
 
+    // ============================================================================
+    // NETH-05 (Phase 122 plan 10, D-14/D-15) - per-route rate limit on profiles
+    // ============================================================================
+
+    fn rate_limit_profile_json(limit: &str) -> String {
+        format!(
+            r#"{{
+                "meta": {{ "name": "rl-test" }},
+                "network": {{
+                    "custom_credentials": {{
+                        "inventory": {{
+                            "upstream": "https://inventory.internal.example",
+                            "credential_key": "env://RATE_LIMIT_NEEDLE_SECRET_VALUE",
+                            "rate_limit": {limit}
+                        }}
+                    }}
+                }}
+            }}"#
+        )
+    }
+
+    fn load_rate_limit_profile(limit: &str) -> Result<Profile> {
+        let dir = tempdir().expect("tmpdir");
+        let path = dir.path().join("rl-test.json");
+        std::fs::write(&path, rate_limit_profile_json(limit)).expect("write profile");
+        load_profile_from_path(&path)
+    }
+
+    #[test]
+    fn neth05_profile_rate_limit_parses_and_defaults_burst() {
+        let profile = load_rate_limit_profile(r#"{ "requests_per_minute": 60, "burst": 10 }"#)
+            .expect("valid rate limit loads");
+        let limit = profile.network.custom_credentials["inventory"]
+            .rate_limit
+            .clone()
+            .expect("rate_limit parsed");
+        assert_eq!(limit.requests_per_minute, 60);
+        assert_eq!(limit.burst, 10);
+
+        let profile =
+            load_rate_limit_profile(r#"{ "requests_per_minute": 60 }"#).expect("burst is optional");
+        let limit = profile.network.custom_credentials["inventory"]
+            .rate_limit
+            .clone()
+            .expect("rate_limit parsed");
+        assert_eq!(limit.burst, 60);
+    }
+
+    #[test]
+    fn neth05_profile_rate_limit_rejects_out_of_range_values() {
+        for (label, limit) in [
+            ("zero rpm", r#"{ "requests_per_minute": 0, "burst": 5 }"#),
+            ("zero burst", r#"{ "requests_per_minute": 5, "burst": 0 }"#),
+            (
+                "rpm over cap",
+                r#"{ "requests_per_minute": 6001, "burst": 5 }"#,
+            ),
+            (
+                "burst over cap",
+                r#"{ "requests_per_minute": 5, "burst": 601 }"#,
+            ),
+        ] {
+            let err = load_rate_limit_profile(limit)
+                .expect_err(&format!("{label} must fail profile load"));
+            let text = err.to_string();
+            assert!(
+                text.contains("inventory"),
+                "{label}: error must name the route id, got: {text}"
+            );
+            assert!(
+                text.contains("requests_per_minute") || text.contains("burst"),
+                "{label}: error must name the field, got: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn neth05_profile_rate_limit_rejects_unknown_and_negative() {
+        assert!(
+            load_rate_limit_profile(r#"{ "requests_per_minute": 5, "bogus": 1 }"#).is_err(),
+            "unknown keys under rate_limit must be rejected"
+        );
+        assert!(
+            load_rate_limit_profile(r#"{ "requests_per_minute": -5 }"#).is_err(),
+            "negative values must be rejected"
+        );
+    }
+
+    #[test]
+    fn neth05_profile_rate_limit_error_never_leaks_credential_text() {
+        let err = load_rate_limit_profile(r#"{ "requests_per_minute": 0, "burst": 5 }"#)
+            .expect_err("zero rpm must fail");
+        let text = err.to_string();
+        assert!(
+            !text.contains("RATE_LIMIT_NEEDLE_SECRET_VALUE"),
+            "rate limit error leaked credential reference: {text}"
+        );
+        assert!(
+            !text.contains("env://"),
+            "rate limit error leaked credential URI: {text}"
+        );
+    }
+
+    #[test]
+    fn neth05_profile_rate_limit_validate_function_rejects_bad_limit() {
+        // The function `nono profile validate` and every load path call.
+        let mut profile = Profile::default();
+        let mut cred = header_cred_builder();
+        cred.rate_limit = Some(nono_proxy::rate_limit::RouteRateLimitConfig {
+            requests_per_minute: 0,
+            burst: 1,
+        });
+        profile
+            .network
+            .custom_credentials
+            .insert("inventory".to_string(), cred);
+        assert!(validate_profile_custom_credentials(&profile).is_err());
+    }
+
+    #[test]
+    fn neth05_schema_accepts_rate_limit_and_rejects_unknown_keys() {
+        let ok = rate_limit_profile_json(r#"{ "requests_per_minute": 60, "burst": 10 }"#);
+        validate_against_schema(&ok).expect("rate_limit with known keys passes the schema");
+        let bad_key = rate_limit_profile_json(r#"{ "requests_per_minute": 60, "bogus": 1 }"#);
+        assert!(
+            validate_against_schema(&bad_key).is_err(),
+            "unknown key under rate_limit must fail the schema"
+        );
+        let zero = rate_limit_profile_json(r#"{ "requests_per_minute": 0 }"#);
+        assert!(
+            validate_against_schema(&zero).is_err(),
+            "requests_per_minute below 1 must fail the schema"
+        );
+    }
+
     #[test]
     fn test_schema_self_is_valid_json() {
         let schema_str = crate::config::embedded::embedded_profile_schema();
@@ -7954,6 +8112,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_accepted() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -7979,6 +8138,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_requires_env_var() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8007,6 +8167,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_invalid_rejected() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8035,6 +8196,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_traversal_rejected() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8095,6 +8257,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_env_uri_accepted() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8117,6 +8280,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_env_uri_dangerous_var_rejected() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8758,6 +8922,7 @@ mod tests {
     #[test]
     fn custom_credential_credential_key_and_auth_mutually_exclusive() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -8788,6 +8953,7 @@ mod tests {
     #[test]
     fn custom_credential_neither_key_nor_auth_rejected() {
         let cred = CustomCredentialDef {
+            rate_limit: None,
             spiffe: None,
             capture: None,
             upstream: "https://api.example.com".to_string(),
@@ -10455,6 +10621,7 @@ mod platform_overrides_tests {
 
         fn pipeline_base_cred(upstream: &str) -> CustomCredentialDef {
             CustomCredentialDef {
+                rate_limit: None,
                 upstream: upstream.to_string(),
                 credential_key: Some("test_credential_key_base".to_string()),
                 auth: None,
@@ -10485,6 +10652,7 @@ mod platform_overrides_tests {
 
         fn pipeline_override_cred(upstream: &str) -> CustomCredentialDef {
             CustomCredentialDef {
+                rate_limit: None,
                 upstream: upstream.to_string(),
                 credential_key: None,
                 auth: None,
@@ -10644,6 +10812,7 @@ mod platform_overrides_tests {
         };
 
         let base_def = CustomCredentialDef {
+            rate_limit: None,
             upstream: "https://token.example.com".to_string(),
             credential_key: Some("exhaustive-credential-key-base".to_string()),
             auth: Some(OAuth2Config {
@@ -10696,6 +10865,7 @@ mod platform_overrides_tests {
         // `None`/empty, mirroring what a `platform_overrides.<os>` block
         // that only wants a different upstream URL would actually write.
         let override_def = CustomCredentialDef {
+            rate_limit: None,
             upstream: "https://token.windows.example.com".to_string(),
             credential_key: None,
             auth: None,

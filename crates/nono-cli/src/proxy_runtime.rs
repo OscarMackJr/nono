@@ -1023,6 +1023,7 @@ mod tests {
         custom_creds.insert(
             "my_api".to_string(),
             crate::profile::CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
@@ -1084,6 +1085,86 @@ mod tests {
             intent.is_proxy_active(),
             "proxy must activate when only custom_credentials is set (#1197/D-07)"
         );
+    }
+
+    fn rate_limited_options(
+        limit: Option<nono_proxy::rate_limit::RouteRateLimitConfig>,
+        active_credentials: &[&str],
+    ) -> crate::launch_runtime::ProxyLaunchOptions {
+        let mut custom_creds = std::collections::HashMap::new();
+        custom_creds.insert(
+            "inventory".to_string(),
+            crate::profile::CustomCredentialDef {
+                rate_limit: limit,
+                spiffe: None,
+                capture: None,
+                upstream: "https://inventory.internal.example".to_string(),
+                credential_key: Some("inventory_key".to_string()),
+                auth: None,
+                inject_mode: Some(crate::profile::InjectMode::Header),
+                inject_header: Some("Authorization".to_string()),
+                credential_format: Some("Bearer {}".to_string()),
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                env_var: None,
+                endpoint_rules: vec![],
+                tls_ca: None,
+                aws_auth: None,
+            },
+        );
+        crate::launch_runtime::ProxyLaunchOptions {
+            active: true,
+            credentials: active_credentials.iter().map(|s| s.to_string()).collect(),
+            custom_credentials: custom_creds,
+            ..crate::launch_runtime::ProxyLaunchOptions::default()
+        }
+    }
+
+    /// NETH-05 (D-14): a profile-declared limit reaches `route_rate_limits`
+    /// keyed by the route prefix and passes the proxy-crate validator.
+    #[test]
+    fn neth05_profile_rate_limit_maps_into_proxy_config() {
+        let opts = rate_limited_options(
+            Some(nono_proxy::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: 60,
+                burst: 10,
+            }),
+            &["inventory"],
+        );
+        let config = build_proxy_config_from_flags(&opts).expect("build config");
+        let limit = config
+            .route_rate_limits
+            .get("inventory")
+            .expect("limit keyed by route prefix");
+        assert_eq!(limit.requests_per_minute, 60);
+        assert_eq!(limit.burst, 10);
+        nono_proxy::config::validate_route_rate_limits(&config)
+            .expect("mapped limits must validate");
+    }
+
+    /// NETH-05: omission leaves the map empty (unlimited).
+    #[test]
+    fn neth05_profile_without_rate_limit_leaves_map_empty() {
+        let opts = rate_limited_options(None, &["inventory"]);
+        let config = build_proxy_config_from_flags(&opts).expect("build config");
+        assert!(config.route_rate_limits.is_empty());
+    }
+
+    /// NETH-05: a limit on a credential that is not an active route must not
+    /// be mapped (validate_route_rate_limits would refuse to start otherwise).
+    #[test]
+    fn neth05_rate_limit_for_inactive_credential_is_not_mapped() {
+        let opts = rate_limited_options(
+            Some(nono_proxy::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: 60,
+                burst: 10,
+            }),
+            &[],
+        );
+        let config = build_proxy_config_from_flags(&opts).expect("build config");
+        assert!(config.route_rate_limits.is_empty());
+        nono_proxy::config::validate_route_rate_limits(&config).expect("validates");
     }
 
     /// ADR-108 Consequence (c) / T-109-17: a config with BOTH deny_domain
@@ -1285,6 +1366,7 @@ mod tests {
         custom_creds.insert(
             "my_api".to_string(),
             crate::profile::CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
@@ -1798,6 +1880,7 @@ mod tests {
         creds.insert(
             "my_api".to_string(),
             crate::profile::CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),

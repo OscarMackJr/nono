@@ -336,3 +336,19 @@ Selector on the restored tree: `cargo test -p nono-sandbox-proxy --lib` runs 471
 ### End state (NETH-05 rate limiting)
 
 `git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo test -p nono-sandbox-proxy` 471 + 4 + 6 passed; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; `cargo build --workspace --all-targets` ok; cross clippy x86_64-unknown-linux-gnu (cross) exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo check` in `../nono-py` exit 0.
+
+## NETH-05 rate limiting CLI plumbing
+
+### nono-py baseline (pre-plan-10)
+
+`cargo check` in `../nono-py` (branch 44-broker-ffi-lockstep, 55c9509): exit 0 (Checking nono-sandbox-proxy, nono-py; Finished). Cargo.lock rewrite reverted; `git status --porcelain` clean. Expected green after plans 08/09 fixed the ProxyConfig literal.
+
+### Pre-change RED proof
+
+Stub: `rate_limit: Option<RouteRateLimitConfig>` field on `CustomCredentialDef` (parsed, not validated, not mapped, not in schema). `cargo test -p nono-sandbox-cli --bin nono neth05` : 4 passed, 5 failed. Red on assertion:
+- profile::tests::neth05_profile_rate_limit_rejects_out_of_range_values
+- profile::tests::neth05_profile_rate_limit_error_never_leaks_credential_text
+- profile::tests::neth05_profile_rate_limit_validate_function_rejects_bad_limit
+- profile::tests::neth05_schema_accepts_rate_limit_and_rejects_unknown_keys
+- proxy_runtime::tests::neth05_profile_rate_limit_maps_into_proxy_config
+Green on the stub (parse/serde behavior already enforced by the proxy type): neth05_profile_rate_limit_parses_and_defaults_burst, neth05_profile_rate_limit_rejects_unknown_and_negative, neth05_profile_without_rate_limit_leaves_map_empty, neth05_rate_limit_for_inactive_credential_is_not_mapped.

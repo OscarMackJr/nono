@@ -659,6 +659,7 @@ mod tests {
         custom.insert(
             "telegram".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.telegram.org".to_string(),
@@ -702,6 +703,7 @@ mod tests {
         custom.insert(
             "oauth_provider".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: Some(nono_proxy::config::CaptureConfig {
                     response_fields: vec![nono_proxy::config::CaptureResponseField {
@@ -751,6 +753,7 @@ mod tests {
         custom.insert(
             "openai".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://my-proxy.example.com/openai".to_string(),
@@ -787,6 +790,7 @@ mod tests {
         custom.insert(
             "telegram".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.telegram.org".to_string(),
@@ -833,6 +837,7 @@ mod tests {
         custom.insert(
             "local".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "http://localhost:8080/api".to_string(),
@@ -951,6 +956,7 @@ mod tests {
         custom.insert(
             "local".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "http://127.1.2.3:8080/api".to_string(),
@@ -984,6 +990,7 @@ mod tests {
         custom.insert(
             "local".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "http://0.0.0.0:3000/api".to_string(),
@@ -1017,6 +1024,7 @@ mod tests {
         custom.insert(
             "test".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
@@ -1055,6 +1063,7 @@ mod tests {
         custom.insert(
             "openai".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.openai.com/v1".to_string(),
@@ -1187,6 +1196,7 @@ mod tests {
         custom.insert(
             "evil".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
@@ -1270,6 +1280,7 @@ mod tests {
         custom.insert(
             "my_api".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
@@ -1325,6 +1336,7 @@ mod tests {
         custom.insert(
             "standard".to_string(),
             CustomCredentialDef {
+                rate_limit: None,
                 spiffe: None,
                 capture: None,
                 upstream: "https://api.example.com".to_string(),
