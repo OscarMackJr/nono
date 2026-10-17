@@ -555,7 +555,10 @@ impl HostFilter {
     ///
     /// 1. Normalize (un-normalizable host is denied)
     /// 2. Cloud metadata hosts, then deny hosts and deny suffixes — deny
-    ///    always wins over allow, in every mode
+    ///    always wins over allow, in every mode. This entry point has no port,
+    ///    so a port-scoped deny that matches the host denies it (fail secure);
+    ///    use [`HostFilter::check_name`] with `Some(port)` for port-precise
+    ///    verdicts
     /// 3. Allowlist / strict default deny
     /// 4. Resolved IPs: link-local (169.254.0.0/16, fe80::/10) and metadata
     #[must_use]
@@ -585,8 +588,9 @@ impl HostFilter {
     /// label only (D-05).
     ///
     /// `port` is the request port when known. Port-scoped deny entries
-    /// (`host:port`) match only a known, equal port; with `None` only bare
-    /// (all-port) denies are evaluated.
+    /// (`host:port`) match a known, equal port. With `None` (port unknown)
+    /// they fail secure: a port-scoped deny matching the host denies it on
+    /// any port, so the port-less entry points can never skip a port deny.
     #[must_use]
     pub fn check_name(&self, host: &str, port: Option<u16>) -> Option<FilterResult> {
         let normalized = match normalize_host(host) {
@@ -619,21 +623,23 @@ impl HostFilter {
             }
         }
 
-        // Port-scoped deny entries apply only when the request port is known
-        // and equal. Evaluated before the allowlist like every deny.
-        if let Some(p) = port {
-            if self
-                .deny_host_ports
-                .iter()
-                .any(|(h, dp)| *dp == p && *h == canonical)
-            {
-                return deny();
-            }
-            if self.deny_suffix_ports.iter().any(|(s, dp)| {
-                *dp == p && canonical.ends_with(s.as_str()) && canonical.len() > s.len()
-            }) {
-                return deny();
-            }
+        // Port-scoped deny entries. With a known port they match only that
+        // port. With an UNKNOWN port (`None`) they fail secure: a port-scoped
+        // deny that matches the host denies it, because the caller cannot
+        // prove the request avoids the denied port (WR-02).
+        // Evaluated before the allowlist like every deny.
+        let port_matches = |dp: u16| port.is_none_or(|p| p == dp);
+        if self
+            .deny_host_ports
+            .iter()
+            .any(|(h, dp)| port_matches(*dp) && *h == canonical)
+        {
+            return deny();
+        }
+        if self.deny_suffix_ports.iter().any(|(s, dp)| {
+            port_matches(*dp) && canonical.ends_with(s.as_str()) && canonical.len() > s.len()
+        }) {
+            return deny();
         }
 
         // 3. Empty allowlist: deny when strict, proceed otherwise.
@@ -1493,7 +1499,19 @@ mod tests {
             .unwrap();
         assert!(denies(&f, "evil.com", Some(443)));
         assert!(!denies(&f, "evil.com", Some(80)));
-        assert!(!denies(&f, "evil.com", None));
+        // WR-02: unknown port fails secure instead of skipping the deny.
+        assert!(denies(&f, "evil.com", None));
+        assert!(!denies(&f, "good.com", None));
+    }
+
+    #[test]
+    fn wr02_port_less_composed_check_does_not_skip_port_scoped_denies() {
+        let f = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["evil.com:443", "*.bad.com:8443"]))
+            .unwrap();
+        assert!(!f.check_host("evil.com", &public_ip()).is_allowed());
+        assert!(!f.check_host("x.bad.com", &public_ip()).is_allowed());
+        assert!(f.check_host("good.com", &public_ip()).is_allowed());
     }
 
     #[test]
@@ -1504,6 +1522,7 @@ mod tests {
         assert!(denies(&f, "a.evil.com", Some(8443)));
         assert!(!denies(&f, "a.evil.com", Some(443)));
         assert!(!denies(&f, "evil.com", Some(8443)));
+        assert!(denies(&f, "a.evil.com", None));
     }
 
     #[test]

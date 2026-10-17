@@ -181,6 +181,10 @@ impl ProxyFilter {
     }
 
     /// Check a host with pre-resolved IPs (no DNS lookup).
+    ///
+    /// No port is supplied, so a port-scoped deny entry that matches the host
+    /// denies it (fail secure, WR-02). Use [`ProxyFilter::check_host`] for
+    /// port-precise verdicts.
     #[must_use]
     pub fn check_host_with_ips(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
         self.inner.check_host(host, resolved_ips)
@@ -310,6 +314,20 @@ mod tests {
         ))];
         let result = filter.check_host_with_ips("allowed.example", &resolved);
         assert!(!result.is_allowed());
+    }
+
+    #[test]
+    fn wr02_check_host_with_ips_does_not_skip_port_scoped_denies() {
+        let filter = ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com:443".to_string()])
+            .unwrap();
+        let public_ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
+        assert!(!filter
+            .check_host_with_ips("evil.com", &public_ip)
+            .is_allowed());
+        assert!(filter
+            .check_host_with_ips("good.com", &public_ip)
+            .is_allowed());
     }
 
     // ========================================================================
