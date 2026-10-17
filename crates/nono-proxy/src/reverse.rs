@@ -5735,6 +5735,44 @@ mod wr02_tests {
         );
     }
 
+    /// A request past burst whose token arrives within the bounded delay is
+    /// held, then forwarded (not denied).
+    #[tokio::test]
+    async fn neth05_delayed_request_waits_then_is_forwarded() {
+        // 120 rpm = one token per 500 ms, inside MAX_RATE_LIMIT_DELAY.
+        let limiter = svc_limiter(120, 1);
+        let path = "/svc/v1/models";
+        let _ = drive_with_limiter(
+            Some(InjectMode::Header),
+            path,
+            false,
+            vec![],
+            DEFAULT_HEADER,
+            &limiter,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let run = drive_with_limiter(
+            Some(InjectMode::Header),
+            path,
+            false,
+            vec![],
+            DEFAULT_HEADER,
+            &limiter,
+        )
+        .await;
+        assert!(
+            !run.response.starts_with("HTTP/1.1 429"),
+            "{}",
+            run.response
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "second request must have waited for its token: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn neth05_unlimited_route_is_unaffected() {
         // A limit keyed to a different route must not touch "svc".
