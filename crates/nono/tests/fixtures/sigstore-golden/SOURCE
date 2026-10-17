@@ -33,3 +33,17 @@ sha256(base64-decoded spki_der_b64) = d1e5398f53ad3d372aaac529cec139a799931c41ca
 Verified under 0.8 in the scratch harness (from_spki + verify_prehashed): PASS.
 The after-bump verification of this vector lives in plan 14 (nono-py).
 Private key discarded.
+
+--- keyless.sigstore.json / keyless.artifact / public-good.json ---
+Copied unmodified from the vendored crates (cargo registry, Apache-2.0):
+  keyless.sigstore.json <- sigstore-verify-0.8.0/test_data/bundles/cosign-v3-blob.sigstore.json
+  keyless.artifact      <- sigstore-verify-0.8.0/test_data/bundles/cosign-v3-blob.txt
+  public-good.json      <- sigstore-trust-root-0.8.0/src/trusted_root.json
+                           (the production trusted root embedded in the crate, as used by
+                            sigstore-verify's own cosign-v3 test; NOT test_data/trusted_roots/
+                            public-good.json, which does not verify this bundle's TSA timestamp)
+Bundle is a real public-good cosign v3 hashedrekord message-signature bundle
+(issuer https://github.com/login/oauth). Verified by the 0.8 entry point
+nono::trust::verify_bundle with VerificationPolicy::default().require_issuer(that issuer).
+License: Apache-2.0 (sigstore-rust crates, Cargo.toml `license = "Apache-2.0"`).
+Public artifacts only; no private key material.
