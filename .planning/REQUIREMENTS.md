@@ -232,13 +232,13 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 
 ### Network Filter + Credential-Route Hardening (NETH) — Phase 122
 
-- [ ] **NETH-01** *(#1675)*: Allowlist/denylist decisions are made before any DNS resolution; a disallowed name never reaches `lookup_host` (proven by a recording resolver).
-- [ ] **NETH-02** *(#1676)*: Hostnames are normalized (trailing dot, punycode via `idna`, control characters) before deny/allow matching, so name variants of a denied host or of the cloud-metadata hostnames are denied.
-- [ ] **NETH-03** *(#1709)*: A `host:port` deny entry is enforced and wins under a wildcard allow.
-- [ ] **NETH-04** *(#1860)*: An inverted or zero-end port range is rejected at build time on every platform, and the Windows `FWP_MATCH_RANGE` emitter in `nono-wfp-service` fails secure rather than emitting an ill-formed range.
-- [ ] **NETH-05**: The proxy hardening set is absorbed or adapted with per-PR disposition: #1497, #1392, #1428, #1789, #1913, #1976, #1682/#1766, #1686, and #1606 only if Windows needs it.
-- [ ] **NETH-06**: Dependency refresh: `cargo audit` is clean (RUSTSEC-2026-0221, aws-lc-rs, rustls, h2, quinn-proto addressed).
-- [ ] **NETH-07**: The sigstore stack moves from 0.8 to 0.14 (or the newest version that keeps the attestation format), after an API-diff read of `crates/nono/src/trust/`; attestation sign/verify tests pass, and `../nono-py` (v3.2 signed-override path) is rebuilt with `maturin build` and its tests pass.
+- [x] **NETH-01** *(#1675)*: Allowlist/denylist decisions are made before any DNS resolution; a disallowed name never reaches `lookup_host` (proven by a recording resolver).
+- [x] **NETH-02** *(#1676)*: Hostnames are normalized (trailing dot, punycode via `idna`, control characters) before deny/allow matching, so name variants of a denied host or of the cloud-metadata hostnames are denied.
+- [x] **NETH-03** *(#1709)*: A `host:port` deny entry is enforced and wins under a wildcard allow.
+- [x] **NETH-04** *(#1860)*: An inverted or zero-end port range is rejected at build time on every platform, and the Windows `FWP_MATCH_RANGE` emitter in `nono-wfp-service` fails secure rather than emitting an ill-formed range.
+- [x] **NETH-05**: The proxy hardening set is absorbed or adapted with per-PR disposition: #1497, #1392, #1428, #1789, #1913, #1976, #1682/#1766, #1686, and #1606 only if Windows needs it.
+- [x] **NETH-06**: Dependency refresh: `cargo audit` is clean (RUSTSEC-2026-0221, aws-lc-rs, rustls, h2, quinn-proto addressed).
+- [x] **NETH-07**: The sigstore stack moves from 0.8 to 0.14 (or the newest version that keeps the attestation format), after an API-diff read of `crates/nono/src/trust/`; attestation sign/verify tests pass, and `../nono-py` (v3.2 signed-override path) is rebuilt with `maturin build` and its tests pass.
 
 ### Pack, Profile, Snapshot, and Audit Integrity (INTEG) — Phase 123
 
@@ -301,13 +301,13 @@ Phase numbering continues from Phase 120 → Phase 121+ (v3.5 owns 101-107, v3.7
 | UPSEC-01 | Phase 121 | Complete (2026-10-15) |
 | UPSEC-02 | Phase 121 | Complete (2026-10-15; review CR-01 tightened: no `/` in url_path credentials) |
 | UPSEC-03 | Phase 121 | Complete (2026-10-15; #983 PROPOSED SKIP awaits operator confirmation) |
-| NETH-01 | Phase 122 | Pending |
-| NETH-02 | Phase 122 | Pending |
-| NETH-03 | Phase 122 | Pending |
-| NETH-04 | Phase 122 | Pending |
-| NETH-05 | Phase 122 | Pending |
-| NETH-06 | Phase 122 | Pending |
-| NETH-07 | Phase 122 | Pending |
+| NETH-01 | Phase 122 | Complete (2026-10-17) |
+| NETH-02 | Phase 122 | Complete (2026-10-17) |
+| NETH-03 | Phase 122 | Complete (2026-10-17) |
+| NETH-04 | Phase 122 | Complete (2026-10-17) |
+| NETH-05 | Phase 122 | Complete (2026-10-17) |
+| NETH-06 | Phase 122 | Complete (2026-10-17) |
+| NETH-07 | Phase 122 | Complete (2026-10-17) |
 | INTEG-01 | Phase 123 | Pending |
 | INTEG-02 | Phase 123 | Pending |
 | INTEG-03 | Phase 123 | Pending |

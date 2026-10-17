@@ -7,11 +7,11 @@ parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 retired 2026-10-15, release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15; Phase 121 complete 2026-10-15; Phase 122 planned 2026-10-16 (14 plans)
+parallel_milestone_2_status: opened 2026-10-15; Phase 121 complete 2026-10-15; Phase 122 complete 2026-10-17 (14/14 plans)
 shipped_milestone: v3.6
 shipped_milestone_name: "UPST12: Upstream Sync v0.66.0 -> v0.69.0"
 shipped_date: 2026-08-08
-updated: 2026-10-15
+updated: 2026-10-17
 ---
 
 # Roadmap: nono
@@ -41,7 +41,7 @@ Absorb `nolabs-ai/nono` `v0.69.0..v0.80.0` security-first, without regressing th
 Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files). 123 and 124 have no hard dependencies (124 can run parallel to 122/123). 125 and 126 depend on 123. 127 is last and owns the version decision.
 
 - [x] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 10/10 plans (completed 2026-10-15)
-- [ ] **Phase 122: Network Filter + Credential-Route Hardening** — 0/14 plans
+- [x] **Phase 122: Network Filter + Credential-Route Hardening** — 14/14 plans (completed 2026-10-17)
 - [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/? plans
 - [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
 - [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
@@ -530,20 +530,20 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
   2. A `host:port` deny wins under a wildcard allow; an inverted port range errors at build time on every platform and never reaches the WFP range emitter.
   3. `cargo audit` is clean; sigstore is at 0.14 (or the documented newest clean version) with attestation tests and the nono-py rebuild green.
 **Plans**: 14 plans, 14 waves (strictly sequential: perturbation runs restore with `git checkout -- crates/`, and all plans share one evidence file)
-- [ ] 122-01-PLAN.md — NETH-06 targeted advisory bumps; drop the unneeded audit ignores (wave 1)
-- [ ] 122-02-PLAN.md — NETH-04 port-range build-time validation + WFP emitter refusal (wave 2)
-- [ ] 122-03-PLAN.md — NETH-01/02 core host normalizer + check_name/check_resolved split (wave 3)
-- [ ] 122-04-PLAN.md — NETH-01/02 proxy pre-DNS ordering, resolver seam, no_proxy agreement, reverse.rs raw-host fallback removed (wave 4)
-- [ ] 122-05-PLAN.md — NETH-03 allow/deny entry grammar, port-scoped deny, fallible constructors (wave 5)
-- [ ] 122-06-PLAN.md — NETH-03 CLI/profile surfaces fatal on host:port allow and malformed entries (wave 6)
-- [ ] 122-07-PLAN.md — NETH-05 #1392 hard error, #1497 characterization, #1789 verify_profile_packs gate (wave 7)
-- [ ] 122-08-PLAN.md — NETH-05 #1976 chunked token responses, #1913 test, #1682 audit toggle (+ nono-py literal) (wave 8)
-- [ ] 122-09-PLAN.md — NETH-05 #1428 per-route rate limiting, proxy side (+ nono-py literal) (wave 9)
-- [ ] 122-10-PLAN.md — NETH-05 #1428 profile plumbing + schema (wave 10)
-- [ ] 122-11-PLAN.md — NETH-05 dispositions, release-notes draft, pre-sigstore phase gate (wave 11)
-- [ ] 122-12-PLAN.md — NETH-07 golden 0.8 fixtures + baselines (wave 12)
-- [ ] 122-13-PLAN.md — NETH-07 sigstore bump (0.15.0, fallback 0.14.0) core/CLI migration (wave 13)
-- [ ] 122-14-PLAN.md — NETH-07 nono-py migration, bar (c), Cargo.lock review checkpoint (wave 14, not autonomous)
+- [x] 122-01-PLAN.md — NETH-06 targeted advisory bumps; drop the unneeded audit ignores (wave 1)
+- [x] 122-02-PLAN.md — NETH-04 port-range build-time validation + WFP emitter refusal (wave 2)
+- [x] 122-03-PLAN.md — NETH-01/02 core host normalizer + check_name/check_resolved split (wave 3)
+- [x] 122-04-PLAN.md — NETH-01/02 proxy pre-DNS ordering, resolver seam, no_proxy agreement, reverse.rs raw-host fallback removed (wave 4)
+- [x] 122-05-PLAN.md — NETH-03 allow/deny entry grammar, port-scoped deny, fallible constructors (wave 5)
+- [x] 122-06-PLAN.md — NETH-03 CLI/profile surfaces fatal on host:port allow and malformed entries (wave 6)
+- [x] 122-07-PLAN.md — NETH-05 #1392 hard error, #1497 characterization, #1789 verify_profile_packs gate (wave 7)
+- [x] 122-08-PLAN.md — NETH-05 #1976 chunked token responses, #1913 test, #1682 audit toggle (+ nono-py literal) (wave 8)
+- [x] 122-09-PLAN.md — NETH-05 #1428 per-route rate limiting, proxy side (+ nono-py literal) (wave 9)
+- [x] 122-10-PLAN.md — NETH-05 #1428 profile plumbing + schema (wave 10)
+- [x] 122-11-PLAN.md — NETH-05 dispositions, release-notes draft, pre-sigstore phase gate (wave 11)
+- [x] 122-12-PLAN.md — NETH-07 golden 0.8 fixtures + baselines (wave 12)
+- [x] 122-13-PLAN.md — NETH-07 sigstore bump (0.15.0, fallback 0.14.0) core/CLI migration (wave 13)
+- [x] 122-14-PLAN.md — NETH-07 nono-py migration, bar (c), Cargo.lock review checkpoint (wave 14, not autonomous)
 
 ### Phase 123: Pack, Profile, Snapshot, and Audit Integrity
 **Goal**: Path-shaped and parse-shaped inputs fail closed, and audit/approval ordering guarantees hold.
@@ -635,7 +635,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
 | 119. Security-Model Boundary Statement + State-of-the-Art Decision Log | v3.7 | 6/6 | Complete — all 3 waves shipped: Wave 1 (119-01 D-15 payload-surface discovery scan; 119-02 D-08 PPL probe — **MEASUREMENT OBTAINED 2026-09-08** after the GLE=203 blocker was root-caused and fixed (`497fc687`): confined child DENIED `PROCESS_VM_WRITE` and `PROCESS_TERMINATE` on its supervisor (`ERROR_ACCESS_DENIED` both), cannot enumerate the process list, `THREAD_SET_CONTEXT` remains UNMEASURED, see §9 of `119-D08-PPL-PROBE-RESULT.md`; 119-03 nono shell render defect root-caused + FIXED, regression-tested; 119-04 D-04 run-banner pointer + subprocess-capture test, both cross-target clippy gates GREEN); Wave 2 (119-05 `proj/ADR-119-windows-technique-decision-log.md`, six §4 techniques ruled in/out); Wave 3 (119-06 published `docs/cli/internals/security-boundary.mdx`, cross-links, `docs.json` nav entry, phase-gate verification — BOUND-01/BOUND-02 flipped Complete in REQUIREMENTS.md, all 4 ROADMAP success criteria confirmed TRUE, commit `afa254b3`) | 2026-09-08 |
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
 | 121. Proxy Path-Policy + Pack-Trust Fail-Closed | v3.8 | 10/10 | Complete | 2026-10-15 |
-| 122. Network Filter + Credential-Route Hardening | v3.8 | 0/? | Not started | - |
+| 122. Network Filter + Credential-Route Hardening | v3.8 | 14/14 | Complete | 2026-10-17 |
 | 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 0/? | Not started | - |
 | 124. Unix-Tier Security Parity | v3.8 | 0/? | Not started | - |
 | 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 0/? | Not started | - |

@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 PLANNED 2026-10-16 (D-01..D-27; research + validation + patterns; 14 plans / 14 sequential waves; checker PASSED iteration 2), ready to execute
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); next: Phase 123 (discuss)
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -529,12 +529,23 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 | Dormant | 6 seeds SEED-001…006 (all consumed/dormant; delivered across prior milestones) | Acknowledged | v3.4 close |
 | Host-gated | 2 todos — `msi-vcredist-prereq` (clean Win11 VM MSI install) + `poc-cert-broker-clean-host` (trusted-signed release + broker spawns out-of-box) — FUT-02/03 Azure Trusted Signing distribution; folded-without-resolve in Plan 100-05; both now IN SCOPE for v3.5 CHOST-03 (Phase 106) | In progress (v3.5 Phase 106) | v3.4 close |
 | Product-decision | `99-HUMAN-UAT` partial (3 open scenarios): WR-01 unused `sigstore-trust-root 0.9.0` direct-dep pin (keep-vs-remove), WR-03 `validate_block_net_conflicts` vs strict-filter semantics (fail-closed today, consistency not vuln), WR-02 `--allow-http2` runtime no-op (`UpstreamPool` absorbed but not yet wired — advertise-or-wire before H2 release notes) | Open (non-blocking) | v3.4 close |
+- **Phase 122 operator follow-ups (2026-10-17, see `122-SIGSTORE-DECISION.md`, `122-REVIEW-FIX.md`):**
+  - **nono-ts Windows build broken:** sigstore 0.15 makes `aws-lc-sys` a normal dep of the core crate; a core-only consumer (nono-ts `cargo check`, bare `-p nono-sandbox`/`-p nono-ffi`) fails without NASM. Decide: enable `prebuilt-nasm` for the core crate on Windows, or document NASM. nono-py builds fine.
+  - Embedded sigstore TUF root v15 **expires 2026-11-20** - refresh before then.
+  - nono-py `cargo audit`: 13 pre-existing advisories (pyo3, quinn-proto, rustls, h2, crossbeam-epoch) - not covered by the main-workspace audit gate.
+  - WR-01 product call: `--allow-domain https://host:PORT/...` with a non-default port is now fatal (was inert); real support needs port-scoped allow (D-12 deferred).
+  - `verify_bundle_keyed` has no production caller (kept fail-closed) - delete or keep; old-binary-reads-0.15-cache untested; CLAUDE.md MSRV text (1.82) stale vs workspace 1.95; dead smart-NO_PROXY host:port code in nono-proxy `server.rs`; review IN-06 (`BypassMatcher` not normalized) / IN-07 (`why_runtime` raw-list fallback) small fail-closed follow-ups.
 
 **Blocked-external (now the v3.5 headline target, not merely tracked):** the signed `0.66.1` release was blocked on the open Azure Trusted Signing verify-gate `UnknownError` (quick `260630-trusted-signing-golive`) — signing works, verify fails; v3.5 Phase 101 exists specifically to resolve this before Phase 104 cuts the release.
 
 ## Session Continuity
 
-Last session: 2026-10-15 (late) — **v3.8 Phase 121 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED; operator APPROVED close. RESUME WITH `/gsd:discuss-phase 122` (or plan-phase).**
+Last session: 2026-10-17 - **v3.8 Phase 122 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (passed). RESUME WITH `/gsd:discuss-phase 123`.**
+- 14/14 plans (122-01..14 SUMMARYs), sequential on the main tree. Operator approved new lockfile crates pkg-config + rand_pcg (122-01) and glob + linux-keyutils (122-14). sigstore 0.8 -> 0.15.0 (bars a/b/c passed). nono-py commits on `44-broker-ffi-lockstep`: 8ba17c8, 55c9509, 88978df (not pushed).
+- Code review `b2e81594` (1 Critical CR-01 IPv4-mapped IPv6 deny bypass, 5 Warning, 7 Info); fixes 46f95749 CR-01, 271f8fd9 WR-01, 2023982e WR-02, e6447678 WR-03, a6434123 WR-04, 5e4f3756 WR-05; REVIEW-FIX 8a861783. Orchestrator fix e4f22321 (raw NUL byte in a test literal).
+- Nothing pushed. See Pending Todos for the Phase 122 follow-ups (nono-ts NASM build break is the most urgent).
+
+Previously: 2026-10-15 (late) — **v3.8 Phase 121 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED; operator APPROVED close. RESUME WITH `/gsd:discuss-phase 122` (or plan-phase).**
 - 10/10 plans done (01..10 SUMMARYs). Code review `008aa839` (1 Critical, 5 Warning, 4 Info); fixes `b696acd1` CR-01 (refuse `/` in url_path credentials), `7f627814` WR-01, `592984b8` WR-04, `d1dc6788` WR-05, `22d92765` WR-02 (verify at installer install paths); WR-03 skipped (architectural, see Pending Todos). Report `44570dcd`; verification `c6d4c987` (4/4 SC, 55/55 must-haves, human_needed). Orchestrator gates on HEAD: fmt 0, workspace clippy 0, proxy lib 418, payload_surface_scan 4, CLI touched modules 172, linux cross clippy 0, darwin zigbuild clippy 0. Info IN-02..IN-04 open. **NOT PUSHED - push hold persists.**
 
 Previously: 2026-10-15 (end of day) — **v3.8 Phase 121 PLANNED + Windows verification wave 1 SPEC written.**
