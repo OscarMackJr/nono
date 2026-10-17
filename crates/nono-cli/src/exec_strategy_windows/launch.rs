@@ -829,12 +829,12 @@ pub(super) fn build_child_env(config: &ExecConfig<'_>) -> Vec<(String, String)> 
             // allow-list; both bypassed by nono-injected credentials
             // (config.env_vars appended unconditionally below).
             if let Some(ref denied) = config.denied_env_vars {
-                if is_env_var_denied(&key, denied) {
+                if is_env_var_denied(&key, denied, cfg!(windows)) {
                     continue;
                 }
             }
             if let Some(ref allowed) = config.allowed_env_vars {
-                if !is_env_var_allowed(&key, allowed) {
+                if !is_env_var_allowed(&key, allowed, cfg!(windows)) {
                     continue;
                 }
             }

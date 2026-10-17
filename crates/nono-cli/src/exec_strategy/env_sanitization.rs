@@ -116,7 +116,7 @@ pub(super) fn should_skip_env_var(
 /// Extracted from `is_env_var_allowed` per upstream v0.52.0 `a022e5c7`
 /// (Plan 34-08a Task 6) so both `is_env_var_allowed` and `is_env_var_denied`
 /// independently delegate to it, avoiding direct coupling.
-fn matches_env_var_patterns(key: &str, patterns: &[String]) -> bool {
+fn matches_env_var_patterns(key: &str, patterns: &[String], _case_insensitive: bool) -> bool {
     for pattern in patterns {
         if let Some(prefix) = pattern.strip_suffix('*') {
             if prefix.contains('*') {
@@ -143,8 +143,12 @@ fn matches_env_var_patterns(key: &str, patterns: &[String]) -> bool {
 /// per upstream v0.52.0 `a022e5c7` (Plan 34-08a Task 6).
 /// Wired into Unix (`exec_strategy.rs:435-457`) AND Windows
 /// (`exec_strategy_windows/launch.rs::build_child_env`) execution paths.
-pub(crate) fn is_env_var_allowed(key: &str, allowed_env_vars: &[String]) -> bool {
-    matches_env_var_patterns(key, allowed_env_vars)
+pub(crate) fn is_env_var_allowed(
+    key: &str,
+    allowed_env_vars: &[String],
+    case_insensitive: bool,
+) -> bool {
+    matches_env_var_patterns(key, allowed_env_vars, case_insensitive)
 }
 
 /// Validates that all env var patterns use `*` only as a trailing suffix.
@@ -184,8 +188,12 @@ pub(crate) fn validate_env_var_patterns(patterns: &[String], field_name: &str) -
 /// per upstream v0.52.0 `a022e5c7` (Plan 34-08a Task 6).
 /// Wired into Unix (`exec_strategy.rs:435-457`) AND Windows
 /// (`exec_strategy_windows/launch.rs::build_child_env`) execution paths.
-pub(crate) fn is_env_var_denied(key: &str, denied_env_vars: &[String]) -> bool {
-    matches_env_var_patterns(key, denied_env_vars)
+pub(crate) fn is_env_var_denied(
+    key: &str,
+    denied_env_vars: &[String],
+    case_insensitive: bool,
+) -> bool {
+    matches_env_var_patterns(key, denied_env_vars, case_insensitive)
 }
 
 /// Returns true if `name` is a valid POSIX environment variable name:
@@ -392,67 +400,67 @@ mod tests {
     #[test]
     fn test_env_var_allowed_exact_match() {
         let allowed: Vec<String> = vec!["PATH".into(), "HOME".into()];
-        assert!(is_env_var_allowed("PATH", &allowed));
-        assert!(is_env_var_allowed("HOME", &allowed));
+        assert!(is_env_var_allowed("PATH", &allowed, false));
+        assert!(is_env_var_allowed("HOME", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_exact_no_match() {
         let allowed: Vec<String> = vec!["PATH".into(), "HOME".into()];
-        assert!(!is_env_var_allowed("SECRET", &allowed));
+        assert!(!is_env_var_allowed("SECRET", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_prefix_match() {
         let allowed: Vec<String> = vec!["AWS_*".into()];
-        assert!(is_env_var_allowed("AWS_REGION", &allowed));
-        assert!(is_env_var_allowed("AWS_SECRET_ACCESS_KEY", &allowed));
+        assert!(is_env_var_allowed("AWS_REGION", &allowed, false));
+        assert!(is_env_var_allowed("AWS_SECRET_ACCESS_KEY", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_prefix_no_match() {
         let allowed: Vec<String> = vec!["AWS_*".into()];
-        assert!(!is_env_var_allowed("GCP_REGION", &allowed));
+        assert!(!is_env_var_allowed("GCP_REGION", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_empty_list() {
         let allowed: Vec<String> = vec![];
-        assert!(!is_env_var_allowed("PATH", &allowed));
+        assert!(!is_env_var_allowed("PATH", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_bare_star() {
         let allowed: Vec<String> = vec!["*".into()];
-        assert!(is_env_var_allowed("ANYTHING", &allowed));
-        assert!(is_env_var_allowed("PATH", &allowed));
+        assert!(is_env_var_allowed("ANYTHING", &allowed, false));
+        assert!(is_env_var_allowed("PATH", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_prefix_does_not_match_partial() {
         let allowed: Vec<String> = vec!["AWS_*".into()];
-        assert!(!is_env_var_allowed("AWS", &allowed));
+        assert!(!is_env_var_allowed("AWS", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_prefix_matches_empty_suffix() {
         let allowed: Vec<String> = vec!["AWS_*".into()];
-        assert!(is_env_var_allowed("AWS_", &allowed));
+        assert!(is_env_var_allowed("AWS_", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_mixed_patterns() {
         let allowed: Vec<String> = vec!["PATH".into(), "AWS_*".into()];
-        assert!(is_env_var_allowed("PATH", &allowed));
-        assert!(is_env_var_allowed("AWS_REGION", &allowed));
-        assert!(!is_env_var_allowed("HOME", &allowed));
+        assert!(is_env_var_allowed("PATH", &allowed, false));
+        assert!(is_env_var_allowed("AWS_REGION", &allowed, false));
+        assert!(!is_env_var_allowed("HOME", &allowed, false));
     }
 
     #[test]
     fn test_env_var_allowed_mid_star_ignored() {
         let allowed: Vec<String> = vec!["A*B".into()];
-        assert!(!is_env_var_allowed("AXB", &allowed));
-        assert!(!is_env_var_allowed("A*B", &allowed));
+        assert!(!is_env_var_allowed("AXB", &allowed, false));
+        assert!(!is_env_var_allowed("A*B", &allowed, false));
     }
 
     // ============================================================================
@@ -509,29 +517,29 @@ mod tests {
     #[test]
     fn test_env_var_denied_exact_match() {
         let denied: Vec<String> = vec!["GH_TOKEN".into(), "ANTHROPIC_API_KEY".into()];
-        assert!(is_env_var_denied("GH_TOKEN", &denied));
-        assert!(is_env_var_denied("ANTHROPIC_API_KEY", &denied));
+        assert!(is_env_var_denied("GH_TOKEN", &denied, false));
+        assert!(is_env_var_denied("ANTHROPIC_API_KEY", &denied, false));
     }
 
     #[test]
     fn test_env_var_denied_prefix_match() {
         let denied: Vec<String> = vec!["GITHUB_*".into()];
-        assert!(is_env_var_denied("GITHUB_TOKEN", &denied));
-        assert!(is_env_var_denied("GITHUB_ACTIONS", &denied));
-        assert!(!is_env_var_denied("GH_TOKEN", &denied));
+        assert!(is_env_var_denied("GITHUB_TOKEN", &denied, false));
+        assert!(is_env_var_denied("GITHUB_ACTIONS", &denied, false));
+        assert!(!is_env_var_denied("GH_TOKEN", &denied, false));
     }
 
     #[test]
     fn test_env_var_denied_no_match() {
         let denied: Vec<String> = vec!["GH_TOKEN".into()];
-        assert!(!is_env_var_denied("PATH", &denied));
-        assert!(!is_env_var_denied("HOME", &denied));
+        assert!(!is_env_var_denied("PATH", &denied, false));
+        assert!(!is_env_var_denied("HOME", &denied, false));
     }
 
     #[test]
     fn test_env_var_denied_empty_list() {
         let denied: Vec<String> = vec![];
-        assert!(!is_env_var_denied("GH_TOKEN", &denied));
+        assert!(!is_env_var_denied("GH_TOKEN", &denied, false));
     }
 
     #[test]
@@ -540,8 +548,8 @@ mod tests {
         // deny wins: denied should return true regardless of allowed
         let denied: Vec<String> = vec!["GH_TOKEN".into()];
         let allowed: Vec<String> = vec!["GH_TOKEN".into()];
-        assert!(is_env_var_denied("GH_TOKEN", &denied));
-        assert!(is_env_var_allowed("GH_TOKEN", &allowed));
+        assert!(is_env_var_denied("GH_TOKEN", &denied, false));
+        assert!(is_env_var_allowed("GH_TOKEN", &allowed, false));
         // In exec path, deny is checked before allow, so GH_TOKEN is stripped
     }
 
@@ -603,5 +611,52 @@ mod tests {
     fn test_set_vars_empty_is_ok() {
         let set_vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         assert_eq!(validate_set_vars(&set_vars), None);
+    }
+
+    // ============================================================================
+    // Phase 123 INTEG-06 #1692: multi-wildcard + case-insensitive grammar
+    // ============================================================================
+
+    #[test]
+    fn multi_wildcard_allows_infix_and_leading() {
+        let patterns: Vec<String> = vec!["*_TOKEN".into(), "A*B*C".into(), "AWS_*_KEY".into()];
+        assert!(validate_env_var_patterns(&patterns, "allow_vars").is_none());
+        assert!(is_env_var_allowed("GH_TOKEN", &patterns, false));
+        assert!(is_env_var_allowed("AXXBYYC", &patterns, false));
+        assert!(is_env_var_allowed("AWS_SECRET_KEY", &patterns, false));
+        assert!(!is_env_var_allowed("AWS_SECRET", &patterns, false));
+        assert!(!is_env_var_allowed("TOKEN_X", &patterns, false));
+        let all: Vec<String> = vec!["*".into()];
+        assert!(is_env_var_allowed("ANYTHING", &all, false));
+    }
+
+    #[test]
+    fn case_insensitive_deny_blocks_differently_cased_name() {
+        let denied: Vec<String> = vec!["GH_TOKEN".into()];
+        assert!(is_env_var_denied("gh_token", &denied, true));
+        assert!(!is_env_var_denied("gh_token", &denied, false));
+        let globbed: Vec<String> = vec!["*_token".into()];
+        assert!(is_env_var_denied("GH_TOKEN", &globbed, true));
+        assert!(!is_env_var_denied("GH_TOKEN", &globbed, false));
+    }
+
+    #[test]
+    fn case_insensitive_allow_is_exact_case_when_flag_false() {
+        let allowed: Vec<String> = vec!["PATH".into()];
+        assert!(!is_env_var_allowed("path", &allowed, false));
+        assert!(is_env_var_allowed("Path", &allowed, true));
+    }
+
+    #[test]
+    fn malformed_pattern_is_fatal() {
+        for bad in ["", "A B", "A=B", "A\0B"] {
+            let patterns: Vec<String> = vec![bad.into()];
+            let err = validate_env_var_patterns(&patterns, "deny_vars");
+            assert!(err.is_some(), "{bad:?} must be rejected");
+            assert!(
+                err.as_ref().is_some_and(|e| e.contains("deny_vars")),
+                "{err:?}"
+            );
+        }
     }
 }

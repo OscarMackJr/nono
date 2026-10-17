@@ -4385,6 +4385,28 @@ mod parser_tests {
     }
 
     #[test]
+    fn parse_env_filter_pattern_accepts_infix_and_leading_wildcards() {
+        assert_eq!(parse_env_filter_pattern("A*B"), Ok("A*B".to_string()));
+        assert_eq!(
+            parse_env_filter_pattern("*_TOKEN"),
+            Ok("*_TOKEN".to_string())
+        );
+        assert_eq!(
+            parse_env_filter_pattern("AWS_*_KEY"),
+            Ok("AWS_*_KEY".to_string())
+        );
+        assert_eq!(parse_env_filter_pattern("A*B*C"), Ok("A*B*C".to_string()));
+    }
+
+    #[test]
+    fn parse_env_filter_pattern_rejects_whitespace_and_equals() {
+        assert!(parse_env_filter_pattern("A B").is_err());
+        assert!(parse_env_filter_pattern("A=B").is_err());
+        let err = parse_env_filter_pattern("A=B*").expect_err("equals must fail closed");
+        assert!(err.contains("A=B*"), "got: {err}");
+    }
+
+    #[test]
     fn parse_env_filter_pattern_rejects_empty() {
         assert!(parse_env_filter_pattern("").is_err());
         assert!(parse_env_filter_pattern("   ").is_err());

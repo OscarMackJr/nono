@@ -588,7 +588,7 @@ pub fn execute_direct(
         // > deny_vars > allow_vars. Nono-injected credentials bypass both
         // (unconditionally added below).
         if let Some(ref denied) = config.denied_env_vars {
-            if env_sanitization::is_env_var_denied(&key, denied) {
+            if env_sanitization::is_env_var_denied(&key, denied, cfg!(windows)) {
                 continue;
             }
         }
@@ -597,7 +597,7 @@ pub fn execute_direct(
         // injected env_vars are unconditionally added below (after this
         // loop) — they always bypass the allow-list.
         if let Some(ref allowed) = config.allowed_env_vars {
-            if !env_sanitization::is_env_var_allowed(&key, allowed) {
+            if !env_sanitization::is_env_var_allowed(&key, allowed, cfg!(windows)) {
                 continue;
             }
         }
@@ -806,14 +806,14 @@ pub fn execute_supervised(
             // Plan 34-08a Task 4 (D-20 replay of v0.52.0 `3657c935`):
             // deny-list filter (precedes the allow-list filter).
             if let Some(ref denied) = config.denied_env_vars {
-                if env_sanitization::is_env_var_denied(k, denied) {
+                if env_sanitization::is_env_var_denied(k, denied, cfg!(windows)) {
                     continue;
                 }
             }
             // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): allow-list
             // filter. Same semantics as execute_direct.
             if let Some(ref allowed) = config.allowed_env_vars {
-                if !env_sanitization::is_env_var_allowed(k, allowed) {
+                if !env_sanitization::is_env_var_allowed(k, allowed, cfg!(windows)) {
                     continue;
                 }
             }

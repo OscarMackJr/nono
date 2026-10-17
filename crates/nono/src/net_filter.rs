@@ -1622,6 +1622,21 @@ mod tests {
         assert!(HostFilter::try_new(&s(&["[::1]:443"])).is_err());
     }
 
+    /// Characterization (Phase 123 D-14 / D-03): the hostname half of #1692 is
+    /// declined. The Phase 122 grammar only accepts a leading `*.` label, so
+    /// mid-label and multi-wildcard hostname globs must stay fatal.
+    #[test]
+    fn hostname_midlabel_and_multi_wildcard_globs_stay_fatal() {
+        for bad in ["a*b.example.com", "*.*.example.com", "api.*.example.com"] {
+            assert!(HostFilter::try_new(&s(&[bad])).is_err(), "allow {bad:?}");
+            assert!(
+                HostFilter::try_new_strict(&s(&[bad])).is_err(),
+                "allow {bad:?}"
+            );
+            assert!(parse_deny_entry(bad).is_err(), "deny {bad:?}");
+        }
+    }
+
     #[test]
     fn neth03_malformed_allow_entries_are_fatal() {
         for bad in ["*evil.com", "a..b", "bad\0host", "", ".leading.com"] {
