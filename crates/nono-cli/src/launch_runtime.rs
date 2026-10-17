@@ -773,4 +773,42 @@ mod redaction_tests {
             .expect("policy builds");
         assert!(none.diff_from_secure_default().is_empty());
     }
+
+    /// Class test over the wiring (a source scan, since the launch functions
+    /// need a full sandbox to run): the real run path applies the prepared
+    /// profile's extras, and every command_runtime site that builds a
+    /// redaction policy goes through the profile-aware loader.
+    #[test]
+    fn profile_redaction_is_wired_at_every_policy_construction_site() {
+        let launch = include_str!("launch_runtime.rs");
+        let prod = launch.split("mod redaction_tests").next().unwrap_or(launch);
+        let collapsed: String = prod.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            collapsed.contains(
+                "apply_profile_redaction( redaction_policy, prepared.loaded_profile.as_ref())?;"
+            ) || collapsed.contains(
+                "apply_profile_redaction(redaction_policy, prepared.loaded_profile.as_ref())?;"
+            ),
+            "prepare_run_launch_plan must apply the prepared profile's redaction extras"
+        );
+
+        let command = include_str!("command_runtime.rs");
+        assert!(
+            !command.contains("load_configured_redaction_policy("),
+            "command_runtime must not bypass the profile-aware loader"
+        );
+        let sites: Vec<&str> = command
+            .lines()
+            .filter(|l| l.trim_start().starts_with("let redaction_policy = "))
+            .collect();
+        assert_eq!(sites.len(), 4, "expected the four dry-run/launch sites");
+        for site in sites {
+            assert!(
+                site.contains(
+                    "load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())"
+                ),
+                "site must pass the prepared profile: {site}"
+            );
+        }
+    }
 }
