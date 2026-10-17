@@ -644,4 +644,44 @@ mod tests {
             );
         }
     }
+
+    /// Class test: every production caller of the env allow/deny matchers
+    /// must pass `cfg!(windows)` as the case-folding argument, so the Unix
+    /// paths stay exact-case and the Windows path folds case. A source scan
+    /// (not a Unix build) so it also covers the cfg(unix) call sites.
+    #[test]
+    fn every_env_filter_call_site_passes_cfg_windows() {
+        let sources = [
+            ("exec_strategy.rs", include_str!("../exec_strategy.rs")),
+            (
+                "exec_strategy_windows/launch.rs",
+                include_str!("../exec_strategy_windows/launch.rs"),
+            ),
+        ];
+        let mut call_sites = 0usize;
+        for (name, text) in sources {
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim_start();
+                let is_call = (line.contains("is_env_var_allowed(")
+                    || line.contains("is_env_var_denied("))
+                    && !trimmed.starts_with("//")
+                    && !trimmed.starts_with("fn ")
+                    && !trimmed.starts_with("pub")
+                    && !trimmed.starts_with("use ")
+                    && !trimmed.contains("assert");
+                if is_call {
+                    call_sites += 1;
+                    assert!(
+                        line.contains("cfg!(windows)"),
+                        "{name}:{} must pass cfg!(windows): {trimmed}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            call_sites, 6,
+            "expected exactly the six production call sites"
+        );
+    }
 }
