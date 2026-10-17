@@ -1617,6 +1617,18 @@ mod tests {
         assert!(prepare_proxy_launch_options(&args, &prepared, true).is_err());
     }
 
+    /// Defense in depth: even if a caller skipped `validate_user_domain_lists`,
+    /// `build_proxy_config_from_flags` itself must refuse a malformed deny entry.
+    #[test]
+    fn build_proxy_config_rejects_malformed_deny_entry_on_its_own() {
+        let bad = ProxyLaunchOptions {
+            allow_domain: vec![AllowDomainEntry::Plain("x.com".to_string())],
+            deny_domain: vec!["bad host".to_string()],
+            ..ProxyLaunchOptions::default()
+        };
+        assert!(build_proxy_config_from_flags(&bad).is_err());
+    }
+
     #[test]
     fn build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port() {
         let ok = ProxyLaunchOptions {
