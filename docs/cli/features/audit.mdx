@@ -333,16 +333,16 @@ When rollback is active, it enriches the audit record with snapshots and restore
 
 ## Exit codes
 
-If audit finalization fails at the end of a supervised session (the audit event log, session metadata, or attestation could not be written), nono prints a line to stderr that begins `nono: audit finalization failed, session unrecorded`. This line is always printed, including with `--silent`.
+If audit finalization fails at the end of a supervised session (the audit event log, session metadata, or attestation could not be written), nono prints a line to stderr that begins `nono: audit finalization failed, session unrecorded`. If the final rollback snapshot could not be taken, nono instead prints a line that begins `nono: rollback snapshot failed, changes from this session cannot be rolled back`; the audit record is still written in that case, and marks rollback as unavailable. If rollback session metadata could not be saved while audit recording is off, the line begins `nono: rollback session metadata not saved`. These lines are always printed, including with `--silent`.
 
 The exit code nono reports follows one rule:
 
 | Child exit code | nono exit code |
 |-----------------|----------------|
-| `0` | `74` (`EX_IOERR`): the command succeeded but the session is unrecorded |
+| `0` | `74` (`EX_IOERR`): the command succeeded but finalization failed (the session is unrecorded, or its rollback snapshot was not taken) |
 | non-zero | the child's own code, unchanged |
 
-A failing command's code is never masked by an audit failure. Code `74` does not collide with nono's own exit codes (0, 1, 2), `126` (exec failure), `128+N` (signals), or the Windows timeout status. Scripts that require a recorded session should treat `74` as "ran, but not recorded".
+A failing command's code is never masked by an audit failure. Code `74` does not collide with nono's own exit codes (0, 1, 2), `126` (exec failure), `128+N` (signals), or the Windows timeout status. Scripts that require a recorded session should treat `74` as "ran, but not fully finalized" and read the stderr line to see which step failed.
 
 ## Limits
 

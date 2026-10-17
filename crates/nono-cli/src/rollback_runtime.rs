@@ -640,7 +640,59 @@ impl From<PartialRestoreError> for NonoError {
     }
 }
 
-pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<()> {
+/// Which part of supervised-session finalization failed (WR-02).
+///
+/// The stage selects the user-facing line, so a rollback snapshot failure is
+/// never reported as "audit finalization failed", and a rollback failure no
+/// longer stops the audit session record from being written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalizeStage {
+    /// The audit ledger, the audit attestation, or the audit session metadata
+    /// could not be written: the session is unrecorded.
+    Audit,
+    /// The final rollback snapshot could not be taken: this session's changes
+    /// cannot be rolled back.
+    RollbackSnapshot,
+    /// The rollback session metadata could not be saved (no audit recording
+    /// is active for this session).
+    RollbackMetadata,
+}
+
+impl FinalizeStage {
+    /// The label printed after `nono: ` on the finalization-failure line.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Audit => "audit finalization failed, session unrecorded",
+            Self::RollbackSnapshot => {
+                "rollback snapshot failed, changes from this session cannot be rolled back"
+            }
+            Self::RollbackMetadata => {
+                "rollback session metadata not saved, this session cannot be rolled back"
+            }
+        }
+    }
+}
+
+/// One failed finalization step.
+#[derive(Debug)]
+pub(crate) struct FinalizeError {
+    pub(crate) stage: FinalizeStage,
+    pub(crate) error: NonoError,
+}
+
+impl FinalizeError {
+    pub(crate) fn new(stage: FinalizeStage, error: NonoError) -> Self {
+        Self { stage, error }
+    }
+}
+
+/// Every failed finalization step, in the order they happened. Never empty.
+pub(crate) type FinalizeFailures = Vec<FinalizeError>;
+
+pub(crate) fn finalize_supervised_exit(
+    ctx: RollbackExitContext<'_>,
+) -> std::result::Result<(), FinalizeFailures> {
     let RollbackExitContext {
         audit_state,
         rollback_state,
@@ -662,22 +714,38 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<(
         rollback_prompt_disabled,
     } = ctx;
 
+    let audit = |e: NonoError| vec![FinalizeError::new(FinalizeStage::Audit, e)];
+    // Session metadata carries the audit summary whenever audit recording is
+    // active; without it, it is rollback bookkeeping only.
+    let metadata_stage = if audit_state.is_some() || audit_recorder.is_some() {
+        FinalizeStage::Audit
+    } else {
+        FinalizeStage::RollbackMetadata
+    };
+    let metadata = |e: NonoError| vec![FinalizeError::new(metadata_stage, e)];
+
     let mut network_events = proxy_handle.map_or_else(
         Vec::new,
         nono_proxy::server::ProxyHandle::drain_audit_events,
     );
     if let Some(events_mutex) = supervisor_network_audit_events {
         let mut supervisor_events = events_mutex.lock().map_err(|_| {
-            nono::NonoError::Snapshot("Network audit event lock poisoned".to_string())
+            metadata(NonoError::Snapshot(
+                "Network audit event lock poisoned".to_string(),
+            ))
         })?;
         network_events.extend(supervisor_events.drain(..));
     }
     let (audit_event_count, audit_integrity_summary) = if let Some(recorder_mutex) = audit_recorder
     {
-        let mut recorder = recorder_mutex
-            .lock()
-            .map_err(|_| NonoError::Snapshot("Audit recorder lock poisoned".to_string()))?;
-        recorder.record_session_ended(ended.to_string(), exit_code)?;
+        let mut recorder = recorder_mutex.lock().map_err(|_| {
+            audit(NonoError::Snapshot(
+                "Audit recorder lock poisoned".to_string(),
+            ))
+        })?;
+        recorder
+            .record_session_ended(ended.to_string(), exit_code)
+            .map_err(audit)?;
         let integrity = if audit_integrity_enabled {
             recorder.finalize()
         } else {
@@ -691,108 +759,142 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<(
     // Scrub command argv before persisting to session metadata (upstream 6472011).
     let scrubbed_command = nono::scrub_argv_with_policy(command, redaction_policy);
     let mut audit_saved = false;
+    // A failed final rollback snapshot must not stop the audit record from
+    // being written: it is reported on its own line, and the audit-only path
+    // below records the session with rollback marked unavailable.
+    let mut rollback_failure: Option<FinalizeError> = None;
+    let mut rollback_status = rollback_status;
 
     if let Some((mut manager, baseline, tracked_paths, atomic_temp_before)) = rollback_state {
-        let (final_manifest, changes) = manager.create_incremental(&baseline)?;
-        let merkle_roots = vec![baseline.merkle_root, final_manifest.merkle_root];
+        match manager.create_incremental(&baseline) {
+            Ok((final_manifest, changes)) => {
+                let merkle_roots = vec![baseline.merkle_root, final_manifest.merkle_root];
 
-        let mut meta = nono::undo::SessionMetadata {
-            session_id: audit_state
-                .map(|state| state.session_id.clone())
-                .unwrap_or_default(),
-            started: started.to_string(),
-            ended: Some(ended.to_string()),
-            command: scrubbed_command.clone(),
-            executable_identity: executable_identity.cloned(),
-            tracked_paths,
-            snapshot_count: manager.snapshot_count(),
-            exit_code: Some(exit_code),
-            merkle_roots,
-            network_events: std::mem::take(&mut network_events),
-            audit_event_count,
-            audit_integrity: audit_integrity_summary.clone(),
-            audit_attestation: None,
-            rollback_status: RollbackStatus::Available,
-        };
-        // Upstream 6ecade2e (AUD-02): sign after metadata is built so the
-        // bundle covers the full session context via write_audit_attestation.
-        if let (Some(signer), Some(state)) = (audit_signer, audit_state) {
-            meta.audit_attestation = Some(write_audit_attestation(
-                &state.session_dir,
-                &meta,
-                signer,
-                redaction_policy,
-            )?);
-        }
-        manager.save_session_metadata(&meta)?;
-        audit_saved = true;
+                let mut meta = nono::undo::SessionMetadata {
+                    session_id: audit_state
+                        .map(|state| state.session_id.clone())
+                        .unwrap_or_default(),
+                    started: started.to_string(),
+                    ended: Some(ended.to_string()),
+                    command: scrubbed_command.clone(),
+                    executable_identity: executable_identity.cloned(),
+                    tracked_paths,
+                    snapshot_count: manager.snapshot_count(),
+                    exit_code: Some(exit_code),
+                    merkle_roots,
+                    network_events: std::mem::take(&mut network_events),
+                    audit_event_count,
+                    audit_integrity: audit_integrity_summary.clone(),
+                    audit_attestation: None,
+                    rollback_status: RollbackStatus::Available,
+                };
+                // Upstream 6ecade2e (AUD-02): sign after metadata is built so the
+                // bundle covers the full session context via write_audit_attestation.
+                if let (Some(signer), Some(state)) = (audit_signer, audit_state) {
+                    meta.audit_attestation = Some(
+                        write_audit_attestation(
+                            &state.session_dir,
+                            &meta,
+                            signer,
+                            redaction_policy,
+                        )
+                        .map_err(audit)?,
+                    );
+                }
+                manager.save_session_metadata(&meta).map_err(metadata)?;
+                audit_saved = true;
 
-        // BL-01 fix (27.2-REVIEW): when rollback snapshots live at a
-        // different dir from audit-attestation bundles, mirror session.json
-        // to the audit dir so `audit_session::load_session` finds combo
-        // sessions by their audit-side ID. The audit-only branch below
-        // already writes to `audit_state.session_dir` directly; this branch
-        // covers the `--rollback --audit-integrity` combo case.
-        if let Some(state) = audit_state {
-            if state.rollback_dir.is_some() {
-                nono::undo::SnapshotManager::write_session_metadata(&state.session_dir, &meta)?;
+                // BL-01 fix (27.2-REVIEW): when rollback snapshots live at a
+                // different dir from audit-attestation bundles, mirror session.json
+                // to the audit dir so `audit_session::load_session` finds combo
+                // sessions by their audit-side ID. The audit-only branch below
+                // already writes to `audit_state.session_dir` directly; this branch
+                // covers the `--rollback --audit-integrity` combo case.
+                if let Some(state) = audit_state {
+                    if state.rollback_dir.is_some() {
+                        nono::undo::SnapshotManager::write_session_metadata(
+                            &state.session_dir,
+                            &meta,
+                        )
+                        .map_err(audit)?;
+                    }
+                }
+
+                if !changes.is_empty() {
+                    output::print_rollback_session_summary(&changes, silent);
+
+                    if !rollback_prompt_disabled && !silent {
+                        let _ = rollback_ui::review_and_restore(&manager, &baseline, &changes);
+                    }
+                }
+
+                let _ = manager.cleanup_new_atomic_temp_files(&atomic_temp_before);
+            }
+            Err(e) => {
+                rollback_status = RollbackStatus::FailedWarningOnly {
+                    reason: format!("final rollback snapshot failed: {e}"),
+                };
+                rollback_failure = Some(FinalizeError::new(FinalizeStage::RollbackSnapshot, e));
             }
         }
-
-        if !changes.is_empty() {
-            output::print_rollback_session_summary(&changes, silent);
-
-            if !rollback_prompt_disabled && !silent {
-                let _ = rollback_ui::review_and_restore(&manager, &baseline, &changes);
-            }
-        }
-
-        let _ = manager.cleanup_new_atomic_temp_files(&atomic_temp_before);
     }
 
     // Audit-only path: no rollback snapshots, but still compute pre/post
     // merkle roots for tamper-evidence when audit snapshot state is
     // available (upstream 4ec61c29). The audit-integrity ledger summary is
     // populated alongside via `audit_event_count` / `audit_integrity_summary`.
+    // Also taken when the final rollback snapshot failed, so the audit record
+    // survives a rollback failure.
+    let mut audit_failure: Option<FinalizeError> = None;
     if !audit_saved {
         if let Some(audit_state) = audit_state {
-            let (merkle_roots, tracked_paths) = match audit_snapshot_state {
-                Some(snap) => {
-                    let final_root = snap.manager.compute_merkle_root()?;
-                    (vec![snap.baseline_root, final_root], snap.tracked_paths)
+            let written = (|| -> Result<()> {
+                let (merkle_roots, tracked_paths) = match audit_snapshot_state {
+                    Some(snap) => {
+                        let final_root = snap.manager.compute_merkle_root()?;
+                        (vec![snap.baseline_root, final_root], snap.tracked_paths)
+                    }
+                    None => (Vec::new(), audit_tracked_paths),
+                };
+                let mut meta = nono::undo::SessionMetadata {
+                    session_id: audit_state.session_id.clone(),
+                    started: started.to_string(),
+                    ended: Some(ended.to_string()),
+                    command: scrubbed_command,
+                    executable_identity: executable_identity.cloned(),
+                    tracked_paths,
+                    snapshot_count: 0,
+                    exit_code: Some(exit_code),
+                    merkle_roots,
+                    network_events,
+                    audit_event_count,
+                    audit_integrity: audit_integrity_summary,
+                    audit_attestation: None,
+                    rollback_status,
+                };
+                // Upstream 6ecade2e (AUD-02): sign after metadata is built.
+                if let Some(signer) = audit_signer {
+                    meta.audit_attestation = Some(write_audit_attestation(
+                        &audit_state.session_dir,
+                        &meta,
+                        signer,
+                        redaction_policy,
+                    )?);
                 }
-                None => (Vec::new(), audit_tracked_paths),
-            };
-            let mut meta = nono::undo::SessionMetadata {
-                session_id: audit_state.session_id.clone(),
-                started: started.to_string(),
-                ended: Some(ended.to_string()),
-                command: scrubbed_command,
-                executable_identity: executable_identity.cloned(),
-                tracked_paths,
-                snapshot_count: 0,
-                exit_code: Some(exit_code),
-                merkle_roots,
-                network_events,
-                audit_event_count,
-                audit_integrity: audit_integrity_summary,
-                audit_attestation: None,
-                rollback_status,
-            };
-            // Upstream 6ecade2e (AUD-02): sign after metadata is built.
-            if let Some(signer) = audit_signer {
-                meta.audit_attestation = Some(write_audit_attestation(
-                    &audit_state.session_dir,
-                    &meta,
-                    signer,
-                    redaction_policy,
-                )?);
+                nono::undo::SnapshotManager::write_session_metadata(&audit_state.session_dir, &meta)
+            })();
+            if let Err(e) = written {
+                audit_failure = Some(FinalizeError::new(FinalizeStage::Audit, e));
             }
-            nono::undo::SnapshotManager::write_session_metadata(&audit_state.session_dir, &meta)?;
         }
     }
 
-    Ok(())
+    let failures: FinalizeFailures = rollback_failure.into_iter().chain(audit_failure).collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
 }
 
 #[cfg(test)]

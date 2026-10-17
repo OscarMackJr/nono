@@ -9,7 +9,8 @@ use crate::launch_runtime::{
 use crate::protected_paths;
 use crate::rollback_runtime::{
     create_audit_state, finalize_supervised_exit, initialize_audit_snapshots,
-    initialize_rollback_state, warn_if_rollback_flags_ignored, AuditState, RollbackExitContext,
+    initialize_rollback_state, warn_if_rollback_flags_ignored, AuditState, FinalizeFailures,
+    RollbackExitContext,
 };
 use crate::{
     exec_strategy, output, pty_proxy, session, terminal_approval, trust_intercept,
@@ -19,7 +20,8 @@ use nono::{CapabilitySet, Result};
 use std::io::Write;
 use std::sync::Mutex;
 
-/// Exit code reported when audit finalization fails after the child exited 0.
+/// Exit code reported when session finalization (audit record or rollback
+/// snapshot) fails after the child exited 0.
 ///
 /// 74 is sysexits `EX_IOERR`. It deliberately avoids nono's own exits
 /// (0/1/2), 126 (exec failure), 128+N (signals), the fork's helper binaries
@@ -40,18 +42,31 @@ pub(crate) const fn exit_code_after_finalization_failure(child_exit_code: i32) -
     }
 }
 
-/// Run `finalize`; on failure print the loud "session unrecorded" line to `w`
+/// Run `finalize`; on failure print one loud line per failed step to `w`
 /// (never gated on `--silent`) and return the code nono must report.
+///
+/// Each line is labelled by its [`FinalizeStage`], so only audit failures say
+/// "session unrecorded" and a rollback snapshot failure says so explicitly
+/// (WR-02). The exit-code rule is the same for every stage: a failed
+/// finalization never lets a child exit of 0 be reported as success.
 pub(crate) fn finalize_with_reported_exit(
     child_exit: i32,
     w: &mut dyn Write,
-    finalize: impl FnOnce() -> Result<()>,
+    finalize: impl FnOnce() -> std::result::Result<(), FinalizeFailures>,
 ) -> i32 {
     match finalize() {
         Ok(()) => child_exit,
-        Err(err) => {
+        Err(failures) => {
             let reported = exit_code_after_finalization_failure(child_exit);
-            output::print_session_finalization_failure(w, &err, child_exit, reported);
+            for failure in &failures {
+                output::print_session_finalization_failure(
+                    w,
+                    failure.stage.label(),
+                    &failure.error,
+                    child_exit,
+                    reported,
+                );
+            }
             reported
         }
     }
@@ -617,7 +632,15 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::rollback_runtime::{FinalizeError, FinalizeStage};
     use nono::NonoError;
+
+    fn audit_failure(msg: &str) -> FinalizeFailures {
+        vec![FinalizeError::new(
+            FinalizeStage::Audit,
+            NonoError::Snapshot(msg.into()),
+        )]
+    }
 
     fn make_session(detached: bool, interactive: bool) -> SessionLaunchOptions {
         SessionLaunchOptions {
@@ -700,8 +723,7 @@ mod tests {
     #[test]
     fn finalization_failure_child_zero_returns_74_and_prints_line() {
         let mut buf: Vec<u8> = Vec::new();
-        let code =
-            finalize_with_reported_exit(0, &mut buf, || Err(NonoError::Snapshot("x".into())));
+        let code = finalize_with_reported_exit(0, &mut buf, || Err(audit_failure("x")));
         assert_eq!(code, 74);
         let out = String::from_utf8_lossy(&buf).to_string();
         assert!(out.contains("session unrecorded"), "got: {out}");
@@ -711,8 +733,7 @@ mod tests {
     #[test]
     fn finalization_failure_child_three_returns_3_and_prints_line() {
         let mut buf: Vec<u8> = Vec::new();
-        let code =
-            finalize_with_reported_exit(3, &mut buf, || Err(NonoError::Snapshot("x".into())));
+        let code = finalize_with_reported_exit(3, &mut buf, || Err(audit_failure("x")));
         assert_eq!(code, 3);
         let out = String::from_utf8_lossy(&buf).to_string();
         assert!(out.contains("session unrecorded"), "got: {out}");
@@ -731,8 +752,12 @@ mod tests {
     fn finalization_line_is_printed_even_when_silent() {
         // The formatter has no `silent` parameter by construction; the line
         // content is therefore independent of --silent.
-        let line =
-            output::format_session_finalization_failure(&NonoError::Snapshot("boom".into()), 0, 74);
+        let line = output::format_session_finalization_failure(
+            FinalizeStage::Audit.label(),
+            &NonoError::Snapshot("boom".into()),
+            0,
+            74,
+        );
         assert!(line.contains("session unrecorded"), "got: {line}");
         assert!(line.contains("boom"), "got: {line}");
     }
@@ -813,6 +838,145 @@ mod tests {
             finalize_reporting_exit_code_to(ctx_with(&recorder, &policy, &command, 3), &mut buf);
         assert_eq!(code, 3);
         assert!(String::from_utf8_lossy(&buf).contains("session unrecorded"));
+    }
+
+    /// Rollback state whose final incremental snapshot fails: the baseline
+    /// fits the byte budget, then a file written "during the session" pushes
+    /// the walk over it.
+    fn failing_rollback_state(
+        dir: &std::path::Path,
+    ) -> crate::rollback_runtime::RollbackRuntimeState {
+        let tracked = dir.join("tracked");
+        std::fs::create_dir_all(&tracked).unwrap();
+        std::fs::write(tracked.join("small.txt"), b"x").unwrap();
+        let snap_dir = dir.join("snap");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let filter = nono::undo::ExclusionFilter::new(
+            nono::undo::ExclusionConfig {
+                use_gitignore: false,
+                exclude_patterns: Vec::new(),
+                exclude_globs: Vec::new(),
+                force_include: Vec::new(),
+            },
+            &tracked,
+        )
+        .unwrap();
+        let mut manager = nono::undo::SnapshotManager::new(
+            snap_dir,
+            vec![tracked.clone()],
+            filter,
+            nono::undo::WalkBudget {
+                max_entries: 0,
+                max_bytes: 64,
+            },
+        )
+        .unwrap();
+        let baseline = manager.create_baseline().unwrap();
+        std::fs::write(tracked.join("big.bin"), vec![0u8; 4096]).unwrap();
+        (
+            manager,
+            baseline,
+            vec![tracked],
+            std::collections::HashSet::new(),
+        )
+    }
+
+    fn rollback_ctx<'a>(
+        audit_state: Option<&'a AuditState>,
+        rollback_state: crate::rollback_runtime::RollbackRuntimeState,
+        policy: &'a nono::ScrubPolicy,
+        command: &'a [String],
+    ) -> RollbackExitContext<'a> {
+        RollbackExitContext {
+            audit_state,
+            rollback_state: Some(rollback_state),
+            rollback_status: nono::undo::RollbackStatus::Available,
+            audit_recorder: None,
+            audit_snapshot_state: None,
+            audit_tracked_paths: vec![],
+            supervisor_network_audit_events: None,
+            audit_integrity_enabled: false,
+            proxy_handle: None,
+            executable_identity: None,
+            audit_signer: None,
+            redaction_policy: policy,
+            started: "2026-01-01T00:00:00Z",
+            ended: "2026-01-01T00:00:01Z",
+            command,
+            exit_code: 0,
+            silent: true,
+            rollback_prompt_disabled: true,
+        }
+    }
+
+    /// WR-02: a rollback snapshot failure with audit disabled must say so,
+    /// not claim "audit finalization failed, session unrecorded".
+    #[test]
+    fn rollback_snapshot_failure_is_not_reported_as_audit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = nono::ScrubPolicy::secure_default();
+        let command = vec!["true".to_string()];
+        let ctx = rollback_ctx(None, failing_rollback_state(dir.path()), &policy, &command);
+        let mut buf: Vec<u8> = Vec::new();
+        let code = finalize_reporting_exit_code_to(ctx, &mut buf);
+        let out = String::from_utf8_lossy(&buf).to_string();
+        assert_eq!(code, 74, "a failed finalization never reports success");
+        assert!(
+            out.contains("rollback snapshot failed"),
+            "rollback failure not named: {out}"
+        );
+        assert!(
+            out.contains("Rollback budget exceeded"),
+            "underlying error dropped: {out}"
+        );
+        assert!(
+            !out.contains("audit finalization failed") && !out.contains("session unrecorded"),
+            "rollback failure mislabelled as an audit failure: {out}"
+        );
+    }
+
+    /// WR-02: with audit active, a rollback snapshot failure must not stop the
+    /// audit session record from being written, and the record must say that
+    /// rollback is unavailable.
+    #[test]
+    fn rollback_snapshot_failure_still_writes_audit_session_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_dir = dir.path().join("audit");
+        std::fs::create_dir_all(&audit_dir).unwrap();
+        let audit_state = AuditState {
+            session_id: "wr02-session".to_string(),
+            session_dir: audit_dir.clone(),
+            rollback_dir: None,
+        };
+        let policy = nono::ScrubPolicy::secure_default();
+        let command = vec!["true".to_string()];
+        let ctx = rollback_ctx(
+            Some(&audit_state),
+            failing_rollback_state(dir.path()),
+            &policy,
+            &command,
+        );
+        let mut buf: Vec<u8> = Vec::new();
+        let code = finalize_reporting_exit_code_to(ctx, &mut buf);
+        let out = String::from_utf8_lossy(&buf).to_string();
+        assert_eq!(code, 74);
+        assert!(out.contains("rollback snapshot failed"), "got: {out}");
+        assert!(
+            !out.contains("session unrecorded"),
+            "the audit record was written, so the session is not unrecorded: {out}"
+        );
+        let meta = nono::undo::SnapshotManager::load_session_metadata(&audit_dir);
+        assert!(
+            meta.is_ok(),
+            "audit session.json was not written after a rollback failure: {meta:?}"
+        );
+        let meta = meta.unwrap();
+        assert_eq!(meta.session_id, "wr02-session");
+        assert!(
+            !meta.rollback_status.is_available(),
+            "rollback must be recorded as unavailable: {:?}",
+            meta.rollback_status
+        );
     }
 
     fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

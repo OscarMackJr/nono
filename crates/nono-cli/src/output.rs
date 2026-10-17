@@ -1824,22 +1824,25 @@ mod attestation_marker_path_tests {
     }
 }
 
-/// Format the loud line printed when audit finalization failed.
+/// Format the loud line printed when a session finalization step failed.
+///
+/// `label` names the failed step (for example
+/// `audit finalization failed, session unrecorded`), so a rollback snapshot
+/// failure is never reported as an audit failure (WR-02).
 #[must_use]
 pub fn format_session_finalization_failure(
+    label: &str,
     err: &NonoError,
     child_exit: i32,
     reported: i32,
 ) -> String {
-    format!(
-        "nono: audit finalization failed, session unrecorded: {err}          (child exit code {child_exit}, nono exit code {reported})
-"
-    )
+    format!("nono: {label}: {err} (child exit code {child_exit}, nono exit code {reported})\n")
 }
 
 /// Write the finalization-failure line to `w`. Never gated on `--silent`.
 pub fn print_session_finalization_failure(
     w: &mut dyn Write,
+    label: &str,
     err: &NonoError,
     child_exit: i32,
     reported: i32,
@@ -1847,7 +1850,7 @@ pub fn print_session_finalization_failure(
     let _ = write!(
         w,
         "{}",
-        format_session_finalization_failure(err, child_exit, reported)
+        format_session_finalization_failure(label, err, child_exit, reported)
     );
 }
 
