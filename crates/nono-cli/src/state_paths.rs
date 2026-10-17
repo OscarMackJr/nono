@@ -259,12 +259,128 @@ impl LegacyRootSet {
     }
 }
 
+/// Result of measuring a directory tree: the bytes that could be counted and
+/// the number of entries that could not be examined (fail-closed marker: a
+/// non-zero `unreadable` means `bytes` is a lower bound, not an exact size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DirSize {
+    pub bytes: u64,
+    pub unreadable: u64,
+}
+
+pub(crate) fn calculate_dir_size_with(
+    _dir: &Path,
+    _metadata_fn: &dyn Fn(&walkdir::DirEntry) -> std::io::Result<std::fs::Metadata>,
+) -> DirSize {
+    DirSize {
+        bytes: 0,
+        unreadable: 0,
+    }
+}
+
+pub(crate) fn calculate_dir_size(dir: &Path) -> DirSize {
+    calculate_dir_size_with(dir, &|e| e.metadata().map_err(std::io::Error::from))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::test_env::{EnvVarGuard, ENV_LOCK};
     use std::fs;
+
+    #[test]
+    fn dir_size_sums_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        fs::write(dir.path().join("b.txt"), b"world!").unwrap();
+        let size = calculate_dir_size(dir.path());
+        assert_eq!(
+            size,
+            DirSize {
+                bytes: 11,
+                unreadable: 0
+            }
+        );
+    }
+
+    #[test]
+    fn dir_size_counts_unreadable_via_injected_metadata_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ok.txt"), b"hello").unwrap();
+        fs::write(dir.path().join("bad.txt"), b"world!").unwrap();
+        let size = calculate_dir_size_with(dir.path(), &|e| {
+            if e.file_name() == "bad.txt" {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected",
+                ))
+            } else {
+                e.metadata().map_err(std::io::Error::from)
+            }
+        });
+        assert_eq!(size.unreadable, 1);
+        assert_eq!(size.bytes, 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_counts_unreadable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("f"), b"x").unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or a permissive ACL) can still read a 000 directory; detect that
+        // empirically instead of via euid.
+        if fs::read_dir(&sub).is_ok() {
+            eprintln!(
+                "process can read a mode-000 directory (root): cannot deny access;                  injected-error test covers this"
+            );
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let size = calculate_dir_size(dir.path());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(size.unreadable >= 1, "got {size:?}");
+    }
+
+    #[test]
+    fn dir_size_does_not_follow_link_or_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("real.bin"), b"12345").unwrap();
+        let link = dir.path().join("loop");
+        crate::test_links::make_dir_link(&link, dir.path());
+        crate::test_links::assert_is_link(&link);
+        let size = calculate_dir_size(dir.path());
+        assert_eq!(
+            size,
+            DirSize {
+                bytes: 5,
+                unreadable: 0
+            }
+        );
+    }
+
+    #[test]
+    fn dir_size_ignores_file_link_target() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("big.bin");
+        fs::write(&target, vec![0u8; 100]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("flink");
+        crate::test_links::make_file_link(&link, &target);
+        crate::test_links::assert_is_link(&link);
+        let size = calculate_dir_size(dir.path());
+        assert_eq!(
+            size,
+            DirSize {
+                bytes: 0,
+                unreadable: 0
+            }
+        );
+    }
 
     fn isolated_env(base: &Path) -> (EnvVarGuard, PathBuf) {
         let home = base.join("home");
