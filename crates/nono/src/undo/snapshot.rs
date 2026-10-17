@@ -2153,6 +2153,41 @@ mod tests {
     }
 
     #[test]
+    fn tracked_root_link_is_recorded_in_manifest_links() {
+        let (dir, _tracked, outside, session_dir) = link_layout();
+        let root = dir.path().join("rootlink");
+        make_dir_link(&root, &outside);
+        assert_is_link(&root);
+
+        let mut manager = make_manager(&session_dir, &root);
+        let manifest = manager.create_baseline().expect("baseline");
+        assert!(
+            manifest.links.iter().any(|l| l.path == root),
+            "a link given as tracked root must be recorded, not silently dropped: {:?}",
+            manifest.links
+        );
+    }
+
+    #[test]
+    fn file_state_from_metadata_refuses_a_link() {
+        let (_dir, tracked, outside, _session_dir) = link_layout();
+        let real = tracked.join("real.txt");
+        fs::write(&real, b"real content").expect("real file");
+        assert!(
+            file_state_from_metadata(&real).is_ok(),
+            "control: regular file"
+        );
+
+        let link = tracked.join("evil-link.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+        assert_is_link(&link);
+        assert!(
+            file_state_from_metadata(&link).is_err(),
+            "file_state_from_metadata read through a link"
+        );
+    }
+
+    #[test]
     fn junction_as_tracked_root_is_skipped_current() {
         let (dir, _tracked, outside, session_dir) = link_layout();
         let root = dir.path().join("rootlink");
