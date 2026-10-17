@@ -3479,7 +3479,10 @@ fn load_from_file(path: &Path) -> Result<Profile> {
         source: e,
     })?;
     let profile = parse_profile_file(&canonical)?;
-    let context_dir = canonical.parent();
+    // #1702: a draft profile never supplies or receives sibling context.
+    let context_dir = canonical
+        .parent()
+        .filter(|dir| !is_under_user_profile_draft_dir(dir));
     resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&canonical))
 }
 
@@ -3623,7 +3626,12 @@ fn extends_target_within_roots(
         roots.extend(std::fs::canonicalize(dir).ok());
     }
     if !own_dir.as_os_str().is_empty() {
-        roots.extend(std::fs::canonicalize(own_dir).ok());
+        // #1702: a draft directory is never an allowed root.
+        roots.extend(
+            std::fs::canonicalize(own_dir)
+                .ok()
+                .filter(|dir| !is_under_user_profile_draft_dir(dir)),
+        );
     }
 
     if roots.iter().any(|root| canonical.starts_with(root)) {
@@ -4273,6 +4281,20 @@ pub fn display_trust_policy_path() -> String {
 
 pub(crate) fn user_profile_draft_dir() -> Result<PathBuf> {
     Ok(crate::package::nono_config_dir()?.join("profile-drafts"))
+}
+
+/// True when `path` lies under the user profile draft directory (#1702).
+///
+/// Both sides are canonicalized and compared with `Path::starts_with`
+/// (component comparison, never a string prefix), so a sibling directory such
+/// as `profile-drafts-evil` does not match. If the draft dir cannot be
+/// resolved the answer is `true` (fail closed: treat the path as a draft so it
+/// gains no sibling context and widens no root).
+fn is_under_user_profile_draft_dir(path: &Path) -> bool {
+    match user_profile_draft_dir() {
+        Ok(draft) => nono::try_canonicalize(path).starts_with(nono::try_canonicalize(&draft)),
+        Err(_) => true,
+    }
 }
 
 /// Returns the path to a user profile draft (under `profile-drafts/` sibling
@@ -7711,6 +7733,25 @@ mod tests {
             let text = ext_expect_err(load_profile_from_path(&child), "draft sibling");
             assert!(text.contains("draftbase"), "{text}");
             assert!(text.contains("not found"), "{text}");
+        });
+    }
+
+    #[test]
+    fn draft_dir_prefix_sibling_is_not_under_draft_dir() {
+        crate::test_links::with_pack_env(|_root| {
+            let draft_dir = user_profile_draft_dir().expect("draft dir");
+            std::fs::create_dir_all(&draft_dir).expect("mkdir draft dir");
+            let evil = draft_dir
+                .parent()
+                .expect("parent")
+                .join("profile-drafts-evil");
+            std::fs::create_dir_all(&evil).expect("mkdir evil");
+            assert!(is_under_user_profile_draft_dir(&draft_dir));
+            assert!(is_under_user_profile_draft_dir(&draft_dir.join("x.json")));
+            assert!(
+                !is_under_user_profile_draft_dir(&evil),
+                "lexical prefix must not match"
+            );
         });
     }
 
