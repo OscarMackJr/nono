@@ -10,7 +10,6 @@ use nono::{NonoError, Result};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 /// Information about a discovered rollback session
 #[derive(Debug)]
@@ -21,6 +20,8 @@ pub struct SessionInfo {
     pub dir: PathBuf,
     /// Total disk usage in bytes
     pub disk_size: u64,
+    /// Entries that could not be measured; non-zero means `disk_size` is a lower bound
+    pub disk_size_unreadable: u64,
     /// Whether the session's process is still running
     pub is_alive: bool,
     /// Whether the session appears stale (ended is None and PID is dead)
@@ -125,14 +126,16 @@ pub fn load_session(session_id: &str) -> Result<SessionInfo> {
 }
 
 /// Calculate the total disk usage of all sessions across rollback roots.
-pub fn total_storage_bytes() -> Result<u64> {
-    let mut total: u64 = 0;
+pub fn total_storage_bytes() -> Result<state_paths::DirSize> {
+    let mut total = state_paths::DirSize::default();
     let mut seen_roots = BTreeSet::new();
     for root in state_paths::rollback_discovery_roots()? {
         if !seen_roots.insert(root.clone()) || !root.exists() {
             continue;
         }
-        total = total.saturating_add(calculate_dir_size(&root));
+        let part = state_paths::calculate_dir_size(&root);
+        total.bytes = total.bytes.saturating_add(part.bytes);
+        total.unreadable = total.unreadable.saturating_add(part.unreadable);
     }
     Ok(total)
 }
@@ -151,12 +154,13 @@ fn build_session_info(dir: PathBuf, metadata: SessionMetadata) -> SessionInfo {
     let pid = parse_pid_from_session_id(&metadata.session_id);
     let is_alive = pid.map(is_process_alive).unwrap_or(false);
     let is_stale = metadata.ended.is_none() && !is_alive;
-    let disk_size = calculate_dir_size(&dir);
+    let dir_size = state_paths::calculate_dir_size(&dir);
 
     SessionInfo {
         metadata,
         dir,
-        disk_size,
+        disk_size: dir_size.bytes,
+        disk_size_unreadable: dir_size.unreadable,
         is_alive,
         is_stale,
     }
@@ -235,17 +239,6 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-/// Calculate the total size of all files in a directory tree.
-fn calculate_dir_size(dir: &Path) -> u64 {
-    WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
-}
-
 /// Format a byte count as a human-readable string.
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -317,8 +310,9 @@ mod tests {
     #[test]
     fn discover_sessions_empty_dir() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let size = calculate_dir_size(dir.path());
-        assert_eq!(size, 0);
+        let size = state_paths::calculate_dir_size(dir.path());
+        assert_eq!(size.bytes, 0);
+        assert_eq!(size.unreadable, 0);
     }
 
     #[test]
@@ -326,8 +320,8 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         fs::write(dir.path().join("a.txt"), b"hello").expect("write");
         fs::write(dir.path().join("b.txt"), b"world!").expect("write");
-        let size = calculate_dir_size(dir.path());
-        assert_eq!(size, 11); // 5 + 6
+        let size = state_paths::calculate_dir_size(dir.path());
+        assert_eq!(size.bytes, 11); // 5 + 6
     }
 
     #[cfg(target_os = "windows")]

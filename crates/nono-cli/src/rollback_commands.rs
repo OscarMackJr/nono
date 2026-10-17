@@ -1437,6 +1437,7 @@ mod tests {
             metadata,
             dir: std::path::PathBuf::from("/tmp/test"),
             disk_size: 0,
+            disk_size_unreadable: 0,
             is_alive: false,
             is_stale: false,
         };
@@ -1489,6 +1490,7 @@ mod tests {
             metadata: meta1,
             dir: std::path::PathBuf::from("/tmp/test1"),
             disk_size: 0,
+            disk_size_unreadable: 0,
             is_alive: false,
             is_stale: false,
         };
@@ -1496,6 +1498,7 @@ mod tests {
             metadata: meta2,
             dir: std::path::PathBuf::from("/tmp/test2"),
             disk_size: 0,
+            disk_size_unreadable: 0,
             is_alive: false,
             is_stale: false,
         };

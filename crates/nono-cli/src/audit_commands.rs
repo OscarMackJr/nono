@@ -364,6 +364,7 @@ fn cmd_show(args: AuditShowArgs) -> Result<()> {
         metadata: audit_session_info.metadata,
         dir: audit_session_info.dir,
         disk_size: audit_session_info.disk_size,
+        disk_size_unreadable: audit_session_info.disk_size_unreadable,
         is_alive: audit_session_info.is_alive,
         is_stale: audit_session_info.is_stale,
     };

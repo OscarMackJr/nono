@@ -269,13 +269,50 @@ pub(crate) struct DirSize {
 }
 
 pub(crate) fn calculate_dir_size_with(
-    _dir: &Path,
-    _metadata_fn: &dyn Fn(&walkdir::DirEntry) -> std::io::Result<std::fs::Metadata>,
+    dir: &Path,
+    metadata_fn: &dyn Fn(&walkdir::DirEntry) -> std::io::Result<std::fs::Metadata>,
 ) -> DirSize {
-    DirSize {
-        bytes: 0,
-        unreadable: 0,
+    let mut size = DirSize::default();
+    let mut walker = walkdir::WalkDir::new(dir).follow_links(false).into_iter();
+    loop {
+        let entry = match walker.next() {
+            None => break,
+            Some(Ok(entry)) => entry,
+            Some(Err(e)) => {
+                // A missing root is a genuinely empty size; anything else is unknown.
+                let root_missing = e.depth() == 0
+                    && e.io_error()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound);
+                if !root_missing {
+                    tracing::debug!("unreadable entry during size walk: {e}");
+                    size.unreadable = size.unreadable.saturating_add(1);
+                }
+                continue;
+            }
+        };
+        let meta = match metadata_fn(&entry) {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::debug!(
+                    "unreadable metadata for {} during size walk: {e}",
+                    entry.path().display()
+                );
+                size.unreadable = size.unreadable.saturating_add(1);
+                continue;
+            }
+        };
+        if nono::undo::is_link_or_reparse(&meta) {
+            // Links contribute nothing and are never descended into.
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        if meta.is_file() {
+            size.bytes = size.bytes.saturating_add(meta.len());
+        }
     }
+    size
 }
 
 pub(crate) fn calculate_dir_size(dir: &Path) -> DirSize {

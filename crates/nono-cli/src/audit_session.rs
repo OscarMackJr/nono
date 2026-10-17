@@ -12,7 +12,6 @@ use nono::{NonoError, Result};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 /// Information about a discovered audit session
 // Plan 22-05a Decision 5 minimal scope: SessionInfo discovery is wired into
@@ -27,6 +26,8 @@ pub struct SessionInfo {
     pub dir: PathBuf,
     /// Total disk usage in bytes
     pub disk_size: u64,
+    /// Entries that could not be measured; non-zero means `disk_size` is a lower bound
+    pub disk_size_unreadable: u64,
     /// Whether the session's process is still running
     pub is_alive: bool,
     /// Whether the session appears stale (ended is None and PID is dead)
@@ -275,12 +276,13 @@ fn build_session_info(dir: PathBuf, metadata: SessionMetadata) -> SessionInfo {
     let pid = parse_pid_from_session_id(&metadata.session_id);
     let is_alive = pid.map(is_process_alive).unwrap_or(false);
     let is_stale = metadata.ended.is_none() && !is_alive;
-    let disk_size = calculate_dir_size(&dir);
+    let dir_size = state_paths::calculate_dir_size(&dir);
 
     SessionInfo {
         metadata,
         dir,
-        disk_size,
+        disk_size: dir_size.bytes,
+        disk_size_unreadable: dir_size.unreadable,
         is_alive,
         is_stale,
     }
@@ -337,16 +339,6 @@ fn is_process_alive(pid: u32) -> bool {
         }
         true
     }
-}
-
-fn calculate_dir_size(dir: &Path) -> u64 {
-    WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
 }
 
 #[cfg(test)]

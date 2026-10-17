@@ -127,7 +127,8 @@ fn enforce_rollback_limits(silent: bool) {
     }
 
     let total = match rollback_session::total_storage_bytes() {
-        Ok(total) => total,
+        // Bridge only: the unreadable count is deliberately ignored here (plan 10).
+        Ok(total) => total.bytes,
         Err(_) => return,
     };
 
