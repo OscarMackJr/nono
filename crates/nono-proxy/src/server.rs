@@ -1583,6 +1583,74 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 mod tests {
     use super::*;
 
+    /// NETH-05 (D-14): `ProxyConfig::route_rate_limits` reaches the reverse
+    /// handler through `start` (config -> state limiter -> handler ctx): the
+    /// second request on a 1-per-minute route is answered 429.
+    #[tokio::test]
+    async fn route_rate_limits_reach_the_reverse_handler_through_start() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let mut config = ProxyConfig {
+            routes: vec![crate::config::RouteConfig {
+                spiffe: None,
+                prefix: "svc".to_string(),
+                upstream: "http://127.0.0.1:1".to_string(),
+                credential_key: None,
+                inject_mode: Default::default(),
+                inject_header: "Authorization".to_string(),
+                credential_format: None,
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                env_var: None,
+                endpoint_rules: vec![],
+                capture: None,
+                endpoint_policy: None,
+                tls_ca: None,
+                oauth2: None,
+                aws_auth: None,
+            }],
+            ..Default::default()
+        };
+        config.route_rate_limits.insert(
+            "svc".to_string(),
+            crate::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: 1,
+                burst: 1,
+            },
+        );
+        let handle = start(config).await.unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("nono:{}", handle.token.as_str()))
+        };
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET /svc/x HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            let text = String::from_utf8_lossy(&response).to_string();
+            statuses.push(text.lines().next().unwrap_or("").to_string());
+        }
+        assert!(
+            !statuses[0].contains(" 429"),
+            "first within burst: {statuses:?}"
+        );
+        assert!(
+            statuses[1].contains(" 429"),
+            "second must be limited: {statuses:?}"
+        );
+        handle.shutdown();
+    }
+
     /// NETH-05 (D-14): a bad `route_rate_limits` entry fails `start` closed.
     #[tokio::test]
     async fn start_rejects_bad_route_rate_limits() {
