@@ -16,9 +16,10 @@
 //! cargo run --release -p sign-fixture -- artifact.tar.gz -o artifact.tar.gz.sigstore.json
 //! ```
 
-use sigstore_oidc::{get_identity_token, IdentityToken};
+use sigstore_oidc::IdentityToken;
 use sigstore_rekor::RekorApiVersion;
-use sigstore_sign::{SigningConfig, SigningContext};
+use sigstore_sign::trust_root::SigningConfig as TufSigningConfig;
+use sigstore_sign::{SigningContext, SigningServices, SigstoreInstance};
 
 use std::env;
 use std::fs;
@@ -97,8 +98,16 @@ async fn main() {
     println!("Signing artifact: {}", artifact_path);
     println!("  Size: {} bytes", artifact.len());
 
+    let instance = if staging {
+        println!("  Using: staging infrastructure");
+        SigstoreInstance::Staging
+    } else {
+        println!("  Using: production infrastructure");
+        SigstoreInstance::PublicGood
+    };
+
     // Get identity token
-    let identity_token = match get_token(token).await {
+    let identity_token = match get_token(token, instance).await {
         Ok(t) => t,
         Err(e) => {
             eprintln!("Error obtaining identity token: {}", e);
@@ -113,30 +122,39 @@ async fn main() {
     }
     println!("  Issuer: {}", identity_token.issuer());
 
-    // Create signing context with appropriate API version
-    let base_config = if staging {
-        println!("  Using: staging infrastructure");
-        SigningConfig::staging()
-    } else {
-        println!("  Using: production infrastructure");
-        SigningConfig::production()
+    // Create signing context with appropriate API version. The signing config
+    // is fetched and verified through TUF for the chosen Sigstore instance.
+    let tuf_config = match TufSigningConfig::from_tuf(instance.tuf_config()).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error fetching signing config: {}", e);
+            process::exit(1);
+        }
+    };
+    let services = match SigningServices::from_signing_config_with_rekor_version(
+        &tuf_config,
+        if use_v2 {
+            Some(RekorApiVersion::V2)
+        } else {
+            None
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error selecting signing services: {}", e);
+            process::exit(1);
+        }
     };
 
-    let config = if use_v2 {
-        base_config.with_rekor_version(RekorApiVersion::V2)
-    } else {
-        base_config
-    };
-
-    println!("  Rekor API: {:?}", config.rekor_api_version);
-    println!("  Rekor URL: {}", config.rekor_url);
-    if let Some(ref tsa_url) = config.tsa_url {
+    println!("  Rekor API: {:?}", services.rekor_api_version());
+    println!("  Rekor URL: {}", services.rekor_url());
+    if let Some(tsa_url) = services.tsa_url() {
         println!("  TSA URL: {}", tsa_url);
     } else {
         println!("  TSA URL: (none)");
     }
 
-    let context = SigningContext::with_config(config);
+    let context = SigningContext::new(services);
 
     // Create signer and sign
     let signer = context.signer(identity_token);
@@ -172,18 +190,14 @@ async fn main() {
     if let Some(entry) = bundle.verification_material.tlog_entries.first() {
         println!(
             "  Entry Kind: {} v{}",
-            entry.kind_version.kind, entry.kind_version.version
+            entry.kind_version.kind(),
+            entry.kind_version.version()
         );
         println!("  Log Index: {}", entry.log_index);
-        // For V2, integrated_time is always 0 - RFC3161 timestamps are used instead
-        let ts = entry.integrated_time;
-        if ts == 0 && entry.kind_version.version == "0.0.2" {
-            println!("  Integrated Time: (V2 uses RFC3161 timestamps)");
-        } else {
-            use chrono::{DateTime, Utc};
-            if let Some(dt) = DateTime::<Utc>::from_timestamp(ts, 0) {
-                println!("  Integrated Time: {}", dt);
-            }
+        // For V2, there is no integrated time - RFC3161 timestamps are used instead
+        match entry.integrated_time {
+            Some(ts) => println!("  Integrated Time: {}", ts),
+            None => println!("  Integrated Time: (V2 uses RFC3161 timestamps)"),
         }
         // Show if we have inclusion proof (V2) vs just promise (V1)
         if entry.inclusion_proof.is_some() {
@@ -212,7 +226,10 @@ async fn main() {
     );
 }
 
-async fn get_token(explicit_token: Option<String>) -> Result<IdentityToken, String> {
+async fn get_token(
+    explicit_token: Option<String>,
+    instance: SigstoreInstance,
+) -> Result<IdentityToken, String> {
     // 1. Use explicit token if provided
     if let Some(token_str) = explicit_token {
         return IdentityToken::from_jwt(&token_str).map_err(|e| format!("Invalid token: {}", e));
@@ -232,7 +249,14 @@ async fn get_token(explicit_token: Option<String>) -> Result<IdentityToken, Stri
     println!("  Starting interactive authentication...");
     println!();
 
-    get_identity_token()
+    let signing_config = TufSigningConfig::from_tuf(instance.tuf_config())
+        .await
+        .map_err(|e| format!("signing config fetch failed: {}", e))?;
+    let oidc_url = signing_config
+        .oidc_url()
+        .map(|e| e.url.clone())
+        .ok_or_else(|| "signing config has no OIDC provider".to_string())?;
+    sigstore_oidc::authenticate(&oidc_url)
         .await
         .map_err(|e| format!("OAuth failed: {}", e))
 }

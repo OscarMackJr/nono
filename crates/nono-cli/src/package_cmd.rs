@@ -745,7 +745,7 @@ fn download_and_verify_artifacts(
 ) -> Result<VerifiedDownloads> {
     // Phase 32 D-32-01: load_production_trusted_root is now sync (reads from cache).
     let trusted_root = nono::trust::load_production_trusted_root()?;
-    let policy = nono::trust::VerificationPolicy::default();
+    let policy = nono::trust::VerificationPolicy::any_identity();
     let bundle_path = Path::new(".nono-trust.bundle");
 
     // Per-pull TempDir for streamed artifact bytes. Drop runs on success,

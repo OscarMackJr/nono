@@ -190,7 +190,7 @@ fn verify_path_uses_no_async_network_io() {
         )
         .map_err(|e| format!("load_bundle: {e}"))?;
 
-        let policy = nono::trust::VerificationPolicy::default();
+        let policy = nono::trust::VerificationPolicy::any_identity();
         // Result is expected to be Err (stub bundle); we only care it doesn't panic.
         let _result = nono::trust::bundle::verify_bundle_with_digest(
             "aabbcc",

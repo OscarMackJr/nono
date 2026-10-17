@@ -574,7 +574,7 @@ pub fn verify_policy_signature(policy_path: &Path) -> Result<()> {
                 }
             })?;
 
-            let sigstore_policy = trust::VerificationPolicy::default();
+            let sigstore_policy = trust::VerificationPolicy::any_identity();
 
             trust::verify_bundle_with_digest(
                 &file_digest,
@@ -1072,7 +1072,7 @@ fn verify_keyless_crypto(
         }
     })?;
 
-    let policy = trust::VerificationPolicy::default();
+    let policy = trust::VerificationPolicy::any_identity();
 
     trust::verify_bundle_with_digest(file_digest, bundle, &trusted_root, &policy, file_path)
         .map_err(|e| VerificationOutcome::InvalidSignature {

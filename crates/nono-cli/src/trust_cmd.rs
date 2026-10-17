@@ -420,17 +420,19 @@ fn run_sign_keyless(args: TrustSignArgs) -> Result<()> {
             .unwrap_or_else(|_| "https://rekor.sigstore.dev".to_string());
         // SigningScheme is from sigstore-crypto (re-exported via sigstore-verify).
         // Use EcdsaP256Sha256 — the default for Fulcio-issued certificates.
-        let config = sigstore_sign::SigningConfig {
-            fulcio_url,
-            rekor_url,
-            tsa_url: None,
-            signing_scheme: trust::SigningScheme::EcdsaP256Sha256,
-            rekor_api_version: sigstore_sign::rekor::RekorApiVersion::default(),
-        };
-        sigstore_sign::SigningContext::with_config(config)
+        // `SigningServices::new` defaults to ECDSA P-256/SHA-256, Rekor v1, no TSA.
+        let services = sigstore_sign::SigningServices::new(fulcio_url, rekor_url);
+        sigstore_sign::SigningContext::new(services)
     };
     #[cfg(not(feature = "test-trust-overrides"))]
-    let context = sigstore_sign::SigningContext::production();
+    // sigstore-sign 0.15: the production signing config is fetched (and
+    // verified) through TUF, so context construction is async and fallible.
+    let context = rt
+        .block_on(sigstore_sign::SigningContext::production())
+        .map_err(|e| nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: format!("failed to load Sigstore signing configuration: {e}"),
+        })?;
 
     let signer = context.signer(token);
 
@@ -1056,8 +1058,9 @@ fn verify_multi_subject_file(
 
             // sigstore-verify does exact-equality on issuer; identity stays
             // unset here because sigstore-verify cannot regex-match (Pitfall 1).
-            // with_issuer is a constructor (not a method chain) per sigstore-verify 0.6.5.
-            let sigstore_policy = trust::VerificationPolicy::with_issuer(req_issuer.to_string());
+            // any_identity().require_issuer(..) keeps cert-chain, SCT and tlog checks ON (sigstore-verify 0.15).
+            let sigstore_policy =
+                trust::VerificationPolicy::any_identity().require_issuer(req_issuer);
 
             // For keyless, verify using the first subject's digest
             let subjects = trust::extract_all_subjects(&bundle, bundle_path)
@@ -1251,8 +1254,9 @@ fn verify_single_file(
 
             // sigstore-verify does exact-equality on issuer; identity stays
             // unset here because sigstore-verify cannot regex-match (Pitfall 1).
-            // with_issuer is a constructor (not a method chain) per sigstore-verify 0.6.5.
-            let sigstore_policy = trust::VerificationPolicy::with_issuer(req_issuer.to_string());
+            // any_identity().require_issuer(..) keeps cert-chain, SCT and tlog checks ON (sigstore-verify 0.15).
+            let sigstore_policy =
+                trust::VerificationPolicy::any_identity().require_issuer(req_issuer);
             trust::verify_bundle_with_digest(
                 &file_digest_hex,
                 &bundle,
@@ -1557,16 +1561,20 @@ fn pub_key_path_for_file(private_key_path: &Path) -> PathBuf {
 }
 
 pub(crate) fn reconstruct_key_pair(pkcs8_bytes: &[u8]) -> Result<trust::KeyPair> {
-    let ecdsa_kp =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_bytes).map_err(|e| {
-            nono::NonoError::TrustSigning {
-                path: String::new(),
-                reason: format!("invalid PKCS#8 key data: {e}"),
-            }
-        })?;
+    // Fail closed on anything that is not a valid ECDSA P-256 PKCS#8 key.
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_bytes).map_err(|e| {
+        nono::NonoError::TrustSigning {
+            path: String::new(),
+            reason: format!("invalid PKCS#8 key data: {e}"),
+        }
+    })?;
 
-    // KeyPair::EcdsaP256 has a public unnamed field, construct directly
-    Ok(trust::KeyPair::EcdsaP256(ecdsa_kp))
+    // sigstore-crypto 0.15 `KeyPair` is opaque: rebuild it from the PKCS#8 DER.
+    // Only ECDSA P-256 keys are accepted (same as the aws-lc-rs parse above).
+    trust::KeyPair::from_pkcs8_der(pkcs8_bytes).map_err(|e| nono::NonoError::TrustSigning {
+        path: String::new(),
+        reason: format!("invalid PKCS#8 key data: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------

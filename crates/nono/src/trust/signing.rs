@@ -155,7 +155,8 @@ pub use sigstore_verify::types::{DerPublicKey, PayloadBytes, SignatureBytes};
 // Internal imports from sigstore
 use sigstore_verify::crypto::hash::sha256;
 use sigstore_verify::types::bundle::{
-    Bundle, MediaType, SignatureContent, VerificationMaterial, VerificationMaterialContent,
+    Bundle, MediaType, PublicKeyIdentifier, SignatureContent, VerificationMaterial,
+    VerificationMaterialContent,
 };
 use sigstore_verify::types::dsse::{DsseEnvelope as SigstoreDsseEnvelope, DsseSignature};
 use sigstore_verify::types::encoding::KeyId;
@@ -242,25 +243,20 @@ pub fn sign_statement_bundle(
     let envelope = SigstoreDsseEnvelope::new(
         dsse::IN_TOTO_PAYLOAD_TYPE.to_string(),
         payload,
-        vec![DsseSignature {
-            sig: signature,
-            keyid: KeyId::default(),
-        }],
+        DsseSignature::new(signature, KeyId::default()),
     );
 
     // Build the key hint from the public key hash
     let hint = key_id_hex(key_pair)?;
 
     // Construct the Sigstore bundle (keyed — no tlog_entries).
-    let bundle = Bundle {
-        media_type: MediaType::Bundle0_3.as_str().to_string(),
-        verification_material: VerificationMaterial {
-            content: VerificationMaterialContent::PublicKey { hint },
-            tlog_entries: Vec::new(),
-            timestamp_verification_data: Default::default(),
-        },
-        content: SignatureContent::DsseEnvelope(envelope),
-    };
+    let bundle = Bundle::new(
+        MediaType::Bundle0_3,
+        VerificationMaterial::new(VerificationMaterialContent::PublicKey(
+            PublicKeyIdentifier::new(hint),
+        )),
+        SignatureContent::DsseEnvelope(envelope),
+    );
 
     // Serialize to pretty JSON
     bundle
@@ -522,10 +518,7 @@ fn sign_statement(statement: &dsse::InTotoStatement, key_pair: &KeyPair) -> Resu
     let envelope = SigstoreDsseEnvelope::new(
         dsse::IN_TOTO_PAYLOAD_TYPE.to_string(),
         payload,
-        vec![DsseSignature {
-            sig: signature,
-            keyid: KeyId::default(),
-        }],
+        DsseSignature::new(signature, KeyId::default()),
     );
 
     // Build the key hint from the public key hash
@@ -537,15 +530,13 @@ fn sign_statement(statement: &dsse::InTotoStatement, key_pair: &KeyPair) -> Resu
     // is short-lived and the Rekor entry provides a signed timestamp proving the
     // signature was created during the certificate's validity window. For keyed
     // bundles, the long-lived key provides its own trust anchor.
-    let bundle = Bundle {
-        media_type: MediaType::Bundle0_3.as_str().to_string(),
-        verification_material: VerificationMaterial {
-            content: VerificationMaterialContent::PublicKey { hint },
-            tlog_entries: Vec::new(),
-            timestamp_verification_data: Default::default(),
-        },
-        content: SignatureContent::DsseEnvelope(envelope),
-    };
+    let bundle = Bundle::new(
+        MediaType::Bundle0_3,
+        VerificationMaterial::new(VerificationMaterialContent::PublicKey(
+            PublicKeyIdentifier::new(hint),
+        )),
+        SignatureContent::DsseEnvelope(envelope),
+    );
 
     // Serialize to pretty JSON
     bundle
@@ -713,7 +704,7 @@ mod tests {
 
         // Verify the signature with the public key
         let pub_key = kp.public_key_der().unwrap();
-        let vk = VerificationKey::from_spki(&pub_key, kp.default_scheme()).unwrap();
+        let vk = VerificationKey::from_spki_with_scheme(&pub_key, kp.default_scheme()).unwrap();
         vk.verify(&pae_bytes, &sig_bytes).unwrap();
     }
 
@@ -726,7 +717,7 @@ mod tests {
         // Should parse as a sigstore Bundle
         let bundle = Bundle::from_json(&json).unwrap();
         assert_eq!(
-            bundle.media_type,
+            bundle.media_type.as_str(),
             "application/vnd.dev.sigstore.bundle.v0.3+json"
         );
         assert!(matches!(
@@ -878,7 +869,7 @@ mod tests {
         let pae_bytes = sigstore_verify::types::dsse::pae(IN_TOTO_PAYLOAD_TYPE, &payload_bytes);
 
         let pub_key = kp.public_key_der().unwrap();
-        let vk = VerificationKey::from_spki(&pub_key, kp.default_scheme()).unwrap();
+        let vk = VerificationKey::from_spki_with_scheme(&pub_key, kp.default_scheme()).unwrap();
         vk.verify(&pae_bytes, &sig_bytes).unwrap();
     }
 
@@ -985,7 +976,7 @@ mod tests {
         let pae_bytes = sigstore_verify::types::dsse::pae(IN_TOTO_PAYLOAD_TYPE, &payload_bytes);
 
         let pub_key = kp.public_key_der().unwrap();
-        let vk = VerificationKey::from_spki(&pub_key, kp.default_scheme()).unwrap();
+        let vk = VerificationKey::from_spki_with_scheme(&pub_key, kp.default_scheme()).unwrap();
         vk.verify(&pae_bytes, &sig_bytes).unwrap();
     }
 
@@ -1000,7 +991,7 @@ mod tests {
 
         let bundle = Bundle::from_json(&json).unwrap();
         assert_eq!(
-            bundle.media_type,
+            bundle.media_type.as_str(),
             "application/vnd.dev.sigstore.bundle.v0.3+json"
         );
         assert!(matches!(bundle.content, SignatureContent::DsseEnvelope(_)));

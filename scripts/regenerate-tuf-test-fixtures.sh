@@ -185,7 +185,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-sigstore-verify = "0.7.0"
+sigstore-verify = "0.15.0"
 serde_json = "1"
 TOML
 cat > baseline-gen/src/main.rs <<'RUST'

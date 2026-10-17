@@ -8,8 +8,7 @@
         "rawBytes": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwrkBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==",
         "keyDetails": "PKIX_ECDSA_P256_SHA_256",
         "validFor": {
-          "start": "2021-01-12T11:53:27Z",
-          "end": null
+          "start": "2021-01-12T11:53:27Z"
         }
       },
       "logId": {
@@ -23,8 +22,7 @@
         "rawBytes": "MCowBQYDK2VwAyEAt8rlp1knGwjfbcXAYPYAkn0XiLz1x8O4t0YkEhie244=",
         "keyDetails": "PKIX_ED25519",
         "validFor": {
-          "start": "2025-09-23T00:00:00Z",
-          "end": null
+          "start": "2025-09-23T00:00:00Z"
         }
       },
       "logId": {
@@ -68,8 +66,7 @@
         ]
       },
       "validFor": {
-        "start": "2022-04-13T20:06:15Z",
-        "end": null
+        "start": "2022-04-13T20:06:15Z"
       }
     }
   ],
@@ -96,8 +93,7 @@
         "rawBytes": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPSlFi0CmFTfEjCUqF9HuCEcYXNKAaYalIJmBZ8yyezPjTqhxrKBpMnaocVtLJBI1eM3uXnQzQGAJdJ4gs9Fyw==",
         "keyDetails": "PKIX_ECDSA_P256_SHA_256",
         "validFor": {
-          "start": "2022-10-20T00:00:00Z",
-          "end": null
+          "start": "2022-10-20T00:00:00Z"
         }
       },
       "logId": {
@@ -123,8 +119,7 @@
         ]
       },
       "validFor": {
-        "start": "2025-07-04T00:00:00Z",
-        "end": null
+        "start": "2025-07-04T00:00:00Z"
       }
     }
   ]

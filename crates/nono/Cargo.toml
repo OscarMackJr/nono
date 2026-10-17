@@ -60,21 +60,10 @@ libc = "0.2"
 keyring = { version = "3", optional = true }
 
 # Sigstore bundle verification
-# Phase 37 Plan 37-06: bumped 0.6.5 → 0.7.0 to pick up upstream sigstore-rust PR #85
-# (merged 2026-04-29, released 2026-05-13). Breaking API: `VerificationPolicy::verify_sct: bool`
-# field added — `::default()` and builder methods (`with_issuer`, `skip_sct`) are unaffected,
-# and nono uses only those constructors (no struct-literal `VerificationPolicy { ... }` sites
-# in-tree, verified via `grep -rnE "VerificationPolicy\s*\{" crates/`).
-sigstore-verify = { version = "0.8.0", default-features = false, features = ["tuf"] }
-# Phase 99 Plan 99-05: replay upstream 2e64798d (#1229) as a deferred-cascade marker.
-# IMPORTANT: this direct pin has NO runtime effect today. Attestation verification still
-# runs entirely on trust-root 0.8.0, pulled in transitively by sigstore-verify 0.8.0 above —
-# the effective TUF root in use is 0.8.0, NOT 0.9.0. Cargo resolves both versions side by
-# side (dual-version). The 0.9.0 pin only records the upstream-coherent target version and
-# is unreferenced by any code in crates/nono/src/ until sigstore-verify is bumped to 0.9.0
-# (upstream 9e084cbb), which RESEARCH cascade assumption A1 intentionally deferred to a
-# future sync phase. Removal-vs-keep is tracked in 99-HUMAN-UAT.md (WR-01).
-sigstore-trust-root = "=0.9.0"
+# Phase 122 Plan 13 (NETH-07): bumped 0.8.0 -> 0.15.0. The crypto backend is now an explicit
+# feature (`aws-lc-rs`). The former direct `sigstore-trust-root = "=0.9.0"` side pin is removed:
+# a single trust-root version now comes through sigstore-verify.
+sigstore-verify = { version = "0.15.0", default-features = false, features = ["tuf", "aws-lc-rs"] }
 x509-cert = { version = "0.2", default-features = false }
 der = { version = "0.7", default-features = false }
 

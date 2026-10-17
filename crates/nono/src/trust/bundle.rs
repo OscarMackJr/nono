@@ -30,7 +30,9 @@ use std::path::Path;
 // Re-export key sigstore types for downstream consumers
 pub use sigstore_verify::crypto::CertificateInfo;
 pub use sigstore_verify::trust_root::TrustedRoot;
+use sigstore_verify::types::DerCertificate;
 pub use sigstore_verify::types::{Bundle, DerPublicKey, Sha256Hash};
+use sigstore_verify::PublicKeyVerificationPolicy;
 pub use sigstore_verify::{VerificationPolicy, VerificationResult as SigstoreVerificationResult};
 
 // Internal-only imports from sigstore
@@ -273,7 +275,12 @@ pub fn check_trusted_root_freshness(
             .as_ref()
             .and_then(|v| v.end.as_ref())
             .map(|end| {
-                let end_date = &end[..end.len().min(10)];
+                // sigstore-trust-root 0.15 parses `validFor.end` into a
+                // `jiff::Timestamp`; its Display is RFC 3339 UTC, so the first
+                // ten bytes are the `YYYY-MM-DD` UTC date. Day granularity is
+                // kept identical to the pre-0.15 comparison.
+                let end_string = end.to_string();
+                let end_date = &end_string[..end_string.len().min(10)];
                 // WR-05 fail-closed format guard: lexicographic `<` on ISO-8601
                 // dates is equivalent to chronological order ONLY when the
                 // string is shaped `YYYY-MM-DD`. If the upstream TUF root ever
@@ -299,7 +306,7 @@ pub fn check_trusted_root_freshness(
         .filter_map(|tlog| tlog.public_key.valid_for.as_ref())
         .filter_map(|v| v.end.as_ref())
         .max()
-        .cloned()
+        .map(|end| end.to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
     Err(NonoError::TrustVerification {
@@ -434,12 +441,19 @@ pub fn verify_bundle_keyed(
     trusted_root: &TrustedRoot,
     artifact_path: &Path,
 ) -> Result<SigstoreVerificationResult> {
-    sigstore_verify::verify_with_key(artifact_bytes, bundle, public_key, trusted_root).map_err(
-        |e| NonoError::TrustVerification {
+    // 0.15 `PublicKeyVerificationPolicy::new` verifies the transparency log by
+    // default and this call deliberately does NOT add `skip_tlog_unsafe()`:
+    // the pre-0.15 `verify_with_key` also required an inclusion proof, so a
+    // keyed bundle without tlog entries (as minted by `sign_bytes`) is rejected
+    // fail-closed, exactly as before the bump. Production keyed verification
+    // goes through `verify_keyed_signature`. See 122-SIGSTORE-DECISION.md.
+    let policy = PublicKeyVerificationPolicy::new(public_key.clone());
+    sigstore_verify::verify(artifact_bytes, bundle, &policy, trusted_root).map_err(|e| {
+        NonoError::TrustVerification {
             path: artifact_path.display().to_string(),
             reason: format!("{e}"),
-        },
-    )
+        }
+    })
 }
 
 /// Verify a keyed bundle's ECDSA signature directly without a Sigstore TrustedRoot.
@@ -487,12 +501,11 @@ pub fn verify_keyed_signature(
 
     // Verify ECDSA P-256 signature over the PAE
     let pub_key = DerPublicKey::from(public_key_der.to_vec());
-    let vk = VerificationKey::from_spki(&pub_key, SigningScheme::EcdsaP256Sha256).map_err(|e| {
-        NonoError::TrustVerification {
+    let vk = VerificationKey::from_spki_with_scheme(&pub_key, SigningScheme::EcdsaP256Sha256)
+        .map_err(|e| NonoError::TrustVerification {
             path: artifact_path.display().to_string(),
             reason: format!("invalid public key: {e}"),
-        }
-    })?;
+        })?;
 
     vk.verify(&pae_bytes, &sig_bytes)
         .map_err(|e| NonoError::TrustVerification {
@@ -699,20 +712,20 @@ pub fn extract_predicate_type(bundle: &Bundle, bundle_path: &Path) -> Result<Str
 /// parsed or lacks required identity fields.
 pub fn extract_signer_identity(bundle: &Bundle, bundle_path: &Path) -> Result<SignerIdentity> {
     match &bundle.verification_material.content {
-        VerificationMaterialContent::PublicKey { hint } => {
+        VerificationMaterialContent::PublicKey(identifier) => {
             // Try to read the human key_id from the DSSE predicate
             match extract_keyed_identity_from_dsse(bundle, bundle_path) {
                 Ok(identity) => Ok(identity),
                 Err(_) => {
                     // Fall back to the public key hint (fingerprint)
                     Ok(SignerIdentity::Keyed {
-                        key_id: hint.clone(),
+                        key_id: identifier.hint.clone(),
                     })
                 }
             }
         }
         VerificationMaterialContent::Certificate(cert_content) => {
-            extract_identity_from_cert(cert_content.raw_bytes.as_bytes(), bundle_path)
+            extract_identity_from_cert(&cert_content.raw_bytes, bundle_path)
         }
         VerificationMaterialContent::X509CertificateChain { certificates } => {
             let leaf = certificates
@@ -721,8 +734,14 @@ pub fn extract_signer_identity(bundle: &Bundle, bundle_path: &Path) -> Result<Si
                     path: bundle_path.display().to_string(),
                     reason: "empty certificate chain".to_string(),
                 })?;
-            extract_identity_from_cert(leaf.raw_bytes.as_bytes(), bundle_path)
+            extract_identity_from_cert(&leaf.raw_bytes, bundle_path)
         }
+        // `VerificationMaterialContent` is `#[non_exhaustive]` in sigstore 0.15:
+        // an unknown material kind must never yield an identity (fail closed).
+        _ => Err(NonoError::TrustVerification {
+            path: bundle_path.display().to_string(),
+            reason: "unsupported bundle verification material".to_string(),
+        }),
     }
 }
 
@@ -743,8 +762,9 @@ fn extract_keyed_identity_from_dsse(bundle: &Bundle, bundle_path: &Path) -> Resu
 }
 
 /// Extract signer identity fields from a DER-encoded Fulcio certificate.
-fn extract_identity_from_cert(cert_der: &[u8], bundle_path: &Path) -> Result<SignerIdentity> {
-    let cert_info = parse_certificate_info(cert_der).map_err(|e| NonoError::TrustVerification {
+fn extract_identity_from_cert(cert: &DerCertificate, bundle_path: &Path) -> Result<SignerIdentity> {
+    let cert_der = cert.as_bytes();
+    let cert_info = parse_certificate_info(cert).map_err(|e| NonoError::TrustVerification {
         path: bundle_path.display().to_string(),
         reason: format!("failed to parse signing certificate: {e}"),
     })?;
@@ -1007,7 +1027,8 @@ pub fn extract_all_subjects(bundle: &Bundle, bundle_path: &Path) -> Result<Vec<(
 ///
 /// Returns `NonoError::TrustVerification` if the certificate cannot be parsed.
 pub fn parse_cert_info(cert_der: &[u8], bundle_path: &Path) -> Result<CertificateInfo> {
-    parse_certificate_info(cert_der).map_err(|e| NonoError::TrustVerification {
+    let cert = DerCertificate::from_bytes(cert_der);
+    parse_certificate_info(&cert).map_err(|e| NonoError::TrustVerification {
         path: bundle_path.display().to_string(),
         reason: format!("failed to parse certificate: {e}"),
     })
@@ -1144,7 +1165,7 @@ mod tests {
         let bundle = Bundle::from_json(&json).expect("bundle parses (test fixture)");
         let root = crate::trust::load_test_trusted_root()
             .expect("frozen fixture loads (Plan 01 wave 0 dependency)");
-        let policy = VerificationPolicy::default();
+        let policy = VerificationPolicy::any_identity();
         let result =
             verify_bundle_with_digest("not-hex!", &bundle, &root, &policy, Path::new("test"));
         assert!(result.is_err());
@@ -1158,12 +1179,20 @@ mod tests {
     /// trust posture documented in `crates/nono/Cargo.toml`.
     #[test]
     fn verification_policy_default_enables_sct_verification() {
-        let policy = VerificationPolicy::default();
+        let policy = VerificationPolicy::any_identity();
         assert!(
-            policy.verify_sct,
-            "VerificationPolicy::default().verify_sct must remain true; \
-             sigstore-verify default flipped — audit the security posture \
-             before bumping further (Phase 44 WR-05 P37)."
+            matches!(
+                policy.certificate(),
+                sigstore_verify::CertificatePolicy::Verify {
+                    verify_sct: true,
+                    ..
+                }
+            ),
+            "VerificationPolicy::any_identity() must verify the cert chain and SCT;              sigstore-verify default flipped - audit the security posture              before bumping further (Phase 44 WR-05 P37)."
+        );
+        assert!(
+            policy.verifies_tlog(),
+            "VerificationPolicy::any_identity() must verify the transparency log"
         );
     }
 
@@ -1479,8 +1508,11 @@ mod tests {
     fn extract_identity_from_real_fulcio_cert() {
         let cert_der = crate::trust::base64::base64_decode(REAL_FULCIO_CERT_B64).unwrap();
 
-        let identity =
-            extract_identity_from_cert(&cert_der, Path::new("SKILLS.md.bundle")).unwrap();
+        let identity = extract_identity_from_cert(
+            &DerCertificate::from_bytes(&cert_der),
+            Path::new("SKILLS.md.bundle"),
+        )
+        .unwrap();
 
         match identity {
             SignerIdentity::Keyless {
@@ -1511,8 +1543,11 @@ mod tests {
     fn real_fulcio_cert_matches_trust_policy() {
         let cert_der = crate::trust::base64::base64_decode(REAL_FULCIO_CERT_B64).unwrap();
 
-        let identity =
-            extract_identity_from_cert(&cert_der, Path::new("SKILLS.md.bundle")).unwrap();
+        let identity = extract_identity_from_cert(
+            &DerCertificate::from_bytes(&cert_der),
+            Path::new("SKILLS.md.bundle"),
+        )
+        .unwrap();
 
         // Simulate a trust-policy.json publisher entry
         let publisher = crate::trust::types::Publisher {

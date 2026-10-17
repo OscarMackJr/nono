@@ -55,7 +55,7 @@ use bytes::Bytes;
 use futures::stream;
 use nono::trust::TrustedRoot;
 use nono::{NonoError, Result};
-use sigstore_trust_root::{DEFAULT_TUF_URL, PRODUCTION_TUF_ROOT, TRUSTED_ROOT_TARGET};
+use sigstore_trust_root::{SigstoreInstance, TRUSTED_ROOT_TARGET};
 use std::path::PathBuf;
 use std::time::Duration;
 use tough::{
@@ -304,7 +304,7 @@ pub(crate) async fn refresh_trusted_root_with_transport(
 }
 
 /// Refresh the Sigstore production trusted root by walking the TUF chain
-/// from the embedded v14 anchor (`sigstore_trust_root::PRODUCTION_TUF_ROOT`)
+/// from the embedded v14 anchor (`sigstore_trust_root::SigstoreInstance::PublicGood.tuf_root()`)
 /// to the current head at `https://tuf-repo-cdn.sigstore.dev/`, using an
 /// HTTP transport that consults the OS certificate store.
 ///
@@ -339,7 +339,7 @@ pub async fn refresh_production_trusted_root() -> Result<TrustedRoot> {
     }
 
     // 1. URL setup (mirror sigstore-trust-root tuf.rs:350-354).
-    let base_url = Url::parse(DEFAULT_TUF_URL)
+    let base_url = Url::parse(SigstoreInstance::PublicGood.tuf_url())
         .map_err(|e| NonoError::Setup(format!("invalid Sigstore TUF URL: {e}")))?;
     let metadata_url = base_url.clone();
     let targets_url = base_url
@@ -366,7 +366,7 @@ pub async fn refresh_production_trusted_root() -> Result<TrustedRoot> {
         metadata_url,
         targets_url,
         datastore_dir,
-        PRODUCTION_TUF_ROOT,
+        SigstoreInstance::PublicGood.tuf_root(),
     )
     .await
 }

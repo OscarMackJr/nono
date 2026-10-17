@@ -46,7 +46,7 @@ fn keyless_bundle() -> Bundle {
 }
 
 fn keyless_policy() -> VerificationPolicy {
-    VerificationPolicy::default().require_issuer("https://github.com/login/oauth")
+    VerificationPolicy::any_identity().require_issuer("https://github.com/login/oauth")
 }
 
 #[test]
@@ -163,6 +163,6 @@ fn keyless_golden_negative_controls_fail() {
     assert!(verify_bundle(&artifact, &tampered, &root, &keyless_policy(), &path).is_err());
 
     // Wrong issuer pin must fail closed.
-    let wrong = VerificationPolicy::default().require_issuer("https://issuer.invalid");
+    let wrong = VerificationPolicy::any_identity().require_issuer("https://issuer.invalid");
     assert!(verify_bundle(&artifact, &bundle, &root, &wrong, &path).is_err());
 }
