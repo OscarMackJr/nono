@@ -57,13 +57,38 @@ Tasks 1 and 1b. Sources: `crates/nono-cli/src/package.rs`, `package_cmd.rs`, `co
 
 Final restored-tree counts: `package::tests::` 13 passed, `package_cmd::tests::` 14 passed.
 
+## INTEG-02
+
+Task 2. Sources: `crates/nono-cli/src/state_paths.rs`, `rollback_runtime.rs`, `audit_commands.rs`, `rollback_commands.rs`. Selectors: `cargo test -p nono-sandbox-cli --bin nono state_paths::tests::dir_size` (4 tests, 5 after the Windows gap test), `rollback_runtime::tests::` (9 tests, 10 after the boundary gap test), `audit_commands::tests::` (15), `rollback_commands::tests::` (21).
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `calculate_dir_size_with`: walk-error branch no longer increments `unreadable` (the `filter_map(ok)` behaviour). First run (4 tests): 0 red = SUITE GAP (the only walk-error test is `cfg(unix)`). After the Windows gap test (5 tests): | 5 run, 1 red: state_paths::tests::dir_size_counts_unreadable_directory_windows | restored |
+| 2 | `calculate_dir_size_with`: metadata-closure error branch no longer increments `unreadable` | 4 run, 1 red: state_paths::tests::dir_size_counts_unreadable_via_injected_metadata_error | restored |
+| 3 | `calculate_dir_size_with`: `is_link_or_reparse` skip replaced by `if false` (run with `--test-threads=1`, bounded by `timeout 200`; it terminated normally) | 4 run, 0 red: SURVIVED. On this host walkdir (follow_links false) already treats symlinks and junctions as links and does not descend, and a link's lstat `is_file()` is false, so the explicit skip only matters for a reparse point that is neither (cloud placeholder, dedup), which cannot be created on this host and cannot be forged as a `Metadata` for the injected closure. Left open, recorded as a residual | restored |
+| 4 | `saturating_add` replaced by a wrapping add | arithmetic: reviewed, no test (not testable by a small fixture; a fake row would prove nothing) | n/a |
+| 5 | `plan_size_pruning`: `total.unreadable` ignored | 9 run, 1 red: rollback_runtime::tests::auto_prune_skips_size_pruning_when_size_unknown | restored |
+| 5b | `plan_size_pruning`: `total.bytes <= max_bytes` made `<`. First run (9 tests): 0 red = SUITE GAP. After gap test (10 tests): | 10 run, 1 red: rollback_runtime::tests::auto_prune_limit_is_inclusive | restored |
+| 5c | `plan_size_pruning`: loop stop `current <= max_bytes` made `<`. First run (9 tests): 0 red = SUITE GAP. After gap test (10 tests): | 10 run, 1 red: rollback_runtime::tests::auto_prune_limit_is_inclusive | restored |
+| 6 | `plan_size_pruning`: per-candidate `unreadable` ignored (total only) | 9 run, 1 red: rollback_runtime::tests::auto_prune_never_selects_a_session_with_unreadable_entries_to_satisfy_size | restored |
+| 6b | `plan_size_pruning`: candidate fold returns 0 (same intent, different edit) | 9 run, 1 red: rollback_runtime::tests::auto_prune_never_selects_a_session_with_unreadable_entries_to_satisfy_size | restored |
+| 7 | `select_by_max_total_size`: `unreadable > 0` guard replaced by `if false` | 15 run, 1 red: audit_commands::tests::max_total_size_refuses_on_unknown_size | restored |
+| 8 | `max_total_size_split_at`: `cumulative > budget_bytes` made `>=` | 15 run, 1 red: audit_commands::tests::max_total_size_split_at_counts_sessions_already_kept_by_other_filters | restored |
+| 9 | `format_size_with_unreadable`: label dropped (returns plain `format_bytes`) | 21 run, 1 red: rollback_commands::tests::size_label_marks_unreadable | restored |
+
+Final restored-tree counts: `rollback_runtime::tests::auto_prune` 4 tests passed, `state_paths::tests::dir_size` 5 passed.
+
 ## Suite gaps found and closed (blocker rule)
 
 - Row 12a (`remove_external_artifacts` relative-path half): 0 red initially. Closed in commit 1e5eb177 (alone) with `remove_external_artifact_rejects_relative_path`, then the row was redone and turned red.
 - Row 18 (`run_outdated` lockfile key grammar): no test existed and the function hit the network, so there was no seam. Closed in commit 25e11a4e (alone) by extracting `outdated_pack_ref` and adding `outdated_pack_ref_rejects_unsafe_lockfile_keys`; the row was then perturbed on the extracted function and turned red.
+
+- Row 1 (dir size walk-error branch): 0 red initially. Closed in commit 57b757d3 (alone) with `dir_size_counts_unreadable_directory_windows` (icacls deny of list access; the test prints and returns early only if the ACL cannot be applied or is not effective, and ran for real here: no skip message appeared).
+- Rows 5b/5c (retention boundary `<=`): 0 red initially. Closed in commit 7f85f448 (alone) with `auto_prune_limit_is_inclusive`.
 
 ## Residuals (SURVIVED, not closed)
 
 - Row 14b-ii and 15a: single-layer survivals where a second fail-closed layer (strict `parse_package_ref`, the pack-store scan) masks the swallowed/raw-joined path. The combined edit (15a2) and the scan-layer edit (15f) are red.
 - Row 16a: equivalent mutant (order unobservable).
 - Row 20: the install-time `final_root` / profile-link target join is not unit-reachable (needs a registry download). The containment proof there is exercised through `package_install_dir` by rows 7/8 but the call site itself has no behavioural test.
+- INTEG-02 row 3: the `is_link_or_reparse` skip in the dir-size walk is unobservable on this host (see row). INTEG-02 wiring of `enforce_rollback_limits` (Unknown branch deletes nothing and prints one line) and `cmd_cleanup` (size selection skipped on Unknown, dry-run marker, JSON key) has no behavioural test, only the pure planners are perturbed; not perturbed here because no test could go red.
