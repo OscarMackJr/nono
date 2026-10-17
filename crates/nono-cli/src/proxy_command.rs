@@ -740,4 +740,123 @@ mod tests {
         let opts = build_launch_options(&args).unwrap();
         assert_eq!(opts.deny_domain, vec!["evil.com:443".to_string()]);
     }
+
+    // ── Phase 122 plan 07 (NETH-05): #1789 pack-trust gate ──────────────────
+
+    /// Write a profile file that declares `packs` (and optional network JSON).
+    fn write_pack_profile(dir: &std::path::Path, packs: &[&str], network_json: &str) -> String {
+        let path = dir.join("proxy-cmd-pack-test.json");
+        let packs_json = serde_json::to_string(packs).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{
+                    "meta": {{ "name": "proxy-cmd-pack-test" }},
+                    "packs": {packs_json},
+                    "network": {network_json}
+                }}"#
+            ),
+        )
+        .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// #1789 / D-26: `nono proxy --profile` must run pack trust verification
+    /// before it reads any profile-declared credential route. An installed
+    /// pack with no lockfile entry is refused.
+    #[test]
+    fn proxy_profile_with_unverified_pack_is_refused() {
+        let _guard = crate::test_env::lock_env();
+        let cfg = tempfile::tempdir().unwrap();
+        let cfg_dir = cfg.path().canonicalize().unwrap();
+        let cfg_str = cfg_dir.to_str().unwrap().to_string();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("XDG_CONFIG_HOME", cfg_str.as_str()),
+            ("APPDATA", cfg_str.as_str()),
+        ]);
+        std::fs::create_dir_all(
+            cfg_dir
+                .join("nono")
+                .join("packages")
+                .join("acme")
+                .join("widget"),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = write_pack_profile(
+            dir.path(),
+            &["acme/widget"],
+            r#"{
+                "allow_domain": ["api.example.com"],
+                "custom_credentials": {
+                    "my_api": {
+                        "upstream": "https://api.example.com",
+                        "credential_key": "my_api_key",
+                        "inject_mode": "header",
+                        "inject_header": "Authorization",
+                        "credential_format": "Bearer {}"
+                    }
+                }
+            }"#,
+        );
+        let mut args = base_args();
+        args.profile = Some(profile_path);
+
+        let err = build_launch_options(&args)
+            .expect_err("unverified pack must not contribute credential routes");
+        assert!(err.to_string().contains("no lockfile entry"), "{err}");
+    }
+
+    /// #1789 control: a profile that declares no packs is unaffected by the
+    /// gate and its credential routes still flow through.
+    #[test]
+    fn proxy_profile_without_packs_keeps_credential_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = write_pack_profile(
+            dir.path(),
+            &[],
+            r#"{
+                "allow_domain": ["api.example.com"],
+                "custom_credentials": {
+                    "my_api": {
+                        "upstream": "https://api.example.com",
+                        "credential_key": "my_api_key",
+                        "inject_mode": "header",
+                        "inject_header": "Authorization",
+                        "credential_format": "Bearer {}"
+                    }
+                }
+            }"#,
+        );
+        let mut args = base_args();
+        args.profile = Some(profile_path);
+        let opts = build_launch_options(&args).expect("no-pack profile loads");
+        assert!(opts.custom_credentials.contains_key("my_api"));
+    }
+
+    /// D-15: profile-declared routes pass the same load-time validators as
+    /// CLI routes: a `url_path` route without `path_pattern` is refused.
+    #[test]
+    fn proxy_profile_route_is_load_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_path = write_pack_profile(
+            dir.path(),
+            &[],
+            r#"{
+                "allow_domain": ["api.example.com"],
+                "custom_credentials": {
+                    "my_api": {
+                        "upstream": "https://api.example.com",
+                        "credential_key": "my_api_key",
+                        "inject_mode": "url_path"
+                    }
+                }
+            }"#,
+        );
+        let mut args = base_args();
+        args.profile = Some(profile_path);
+        let err = build_launch_options(&args).expect_err("invalid url_path route must be refused");
+        assert!(err.to_string().contains("path_pattern"), "{err}");
+    }
 }

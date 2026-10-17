@@ -1647,4 +1647,175 @@ mod tests {
         };
         assert!(build_proxy_config_from_flags(&bad).is_err());
     }
+
+    // ── Phase 122 plan 07 (NETH-05): #1392 / #1497 ──────────────────────────
+
+    /// #1392 / D-16: `--block-net` combined with `--upstream-proxy` is a hard
+    /// error naming both flags and the fix.
+    #[test]
+    fn block_net_with_upstream_proxy_flag_is_hard_error() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            block_net: true,
+            external_proxy: Some("http://corp:3128".to_string()),
+            ..SandboxArgs::default()
+        };
+        let err = prepare_proxy_launch_options(&args, &prepared_default(), true)
+            .expect_err("--block-net with --upstream-proxy must be a hard error");
+        let msg = err.to_string();
+        assert!(msg.contains("--block-net"), "{msg}");
+        assert!(msg.contains("--upstream-proxy"), "{msg}");
+        assert!(msg.contains("remove"), "error must state the fix: {msg}");
+    }
+
+    /// #1392 / D-16: `--block-net` with a profile-declared `upstream_proxy`.
+    #[test]
+    fn block_net_with_profile_upstream_proxy_is_hard_error() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            block_net: true,
+            ..SandboxArgs::default()
+        };
+        let mut prepared = prepared_default();
+        prepared.upstream_proxy = Some("http://corp:3128".to_string());
+        let err = prepare_proxy_launch_options(&args, &prepared, true)
+            .expect_err("--block-net with profile upstream_proxy must be a hard error");
+        let msg = err.to_string();
+        assert!(msg.contains("--block-net"), "{msg}");
+        assert!(msg.contains("upstream_proxy"), "{msg}");
+    }
+
+    /// #1392 / D-16: profile `network.block` with profile `upstream_proxy`
+    /// names both profile keys.
+    #[test]
+    fn profile_network_block_with_profile_upstream_proxy_is_hard_error() {
+        use crate::cli::SandboxArgs;
+        let mut prepared = prepared_default();
+        prepared.profile_network_block = true;
+        prepared.upstream_proxy = Some("http://corp:3128".to_string());
+        let err = prepare_proxy_launch_options(&SandboxArgs::default(), &prepared, true)
+            .expect_err("network.block with upstream_proxy must be a hard error");
+        let msg = err.to_string();
+        assert!(msg.contains("network.block"), "{msg}");
+        assert!(msg.contains("upstream_proxy"), "{msg}");
+    }
+
+    /// #1392 / D-16: profile `network.block` with `--upstream-proxy` flag.
+    #[test]
+    fn profile_network_block_with_upstream_proxy_flag_is_hard_error() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            external_proxy: Some("http://corp:3128".to_string()),
+            ..SandboxArgs::default()
+        };
+        let mut prepared = prepared_default();
+        prepared.profile_network_block = true;
+        let err = prepare_proxy_launch_options(&args, &prepared, true)
+            .expect_err("network.block with --upstream-proxy must be a hard error");
+        assert!(err.to_string().contains("--upstream-proxy"), "{err}");
+    }
+
+    /// D-16 control: the existing warn path (block-net + allow_domain, no
+    /// upstream proxy) is unchanged and still resolves to BlockAll.
+    #[test]
+    fn block_net_with_allow_domain_still_warns_and_blocks_all() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            block_net: true,
+            allow_proxy: vec!["x.com".to_string()],
+            ..SandboxArgs::default()
+        };
+        let intent = prepare_proxy_launch_options(&args, &prepared_default(), true)
+            .expect("block-net with allow_domain only is not an error");
+        assert!(matches!(intent, NetworkIntent::BlockAll));
+    }
+
+    /// D-16 control: `--block-net` alone is BlockAll.
+    #[test]
+    fn block_net_alone_is_block_all() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            block_net: true,
+            ..SandboxArgs::default()
+        };
+        let intent = prepare_proxy_launch_options(&args, &prepared_default(), true)
+            .expect("block-net alone");
+        assert!(matches!(intent, NetworkIntent::BlockAll));
+    }
+
+    fn credential_only_custom_creds(
+    ) -> std::collections::HashMap<String, crate::profile::CustomCredentialDef> {
+        let mut creds = std::collections::HashMap::new();
+        creds.insert(
+            "my_api".to_string(),
+            crate::profile::CustomCredentialDef {
+                spiffe: None,
+                capture: None,
+                upstream: "https://api.example.com".to_string(),
+                credential_key: Some("my_api_key".to_string()),
+                auth: None,
+                inject_mode: Some(crate::profile::InjectMode::Header),
+                inject_header: Some("Authorization".to_string()),
+                credential_format: Some("Bearer {}".to_string()),
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                env_var: None,
+                endpoint_rules: vec![],
+                tls_ca: None,
+                aws_auth: None,
+            },
+        );
+        creds
+    }
+
+    /// D-23 characterization: green on the pre-change fork by design (already
+    /// safe); excepted from RED-first. #1497: a credential-only config keeps
+    /// an EMPTY allowlist (allow-all filter) - routes do not create one.
+    #[test]
+    fn credential_only_config_keeps_allow_all_filter() {
+        let proxy = ProxyLaunchOptions {
+            active: true,
+            custom_credentials: credential_only_custom_creds(),
+            ..ProxyLaunchOptions::default()
+        };
+        let config = build_proxy_config_from_flags(&proxy).expect("build");
+        assert!(
+            config.allowed_hosts.is_empty(),
+            "credential-only config must not synthesize an allowlist: {:?}",
+            config.allowed_hosts
+        );
+        let filter = nono_proxy::filter::ProxyFilter::try_new(&config.allowed_hosts)
+            .expect("empty allowlist builds");
+        let verdict = filter
+            .check_name_only("anything.example", 443)
+            .expect("name check");
+        assert!(
+            matches!(verdict.result, nono::net_filter::FilterResult::Allow),
+            "empty allowlist must remain an allow-all filter"
+        );
+    }
+
+    /// D-23 characterization: green on the pre-change fork by design (already
+    /// safe); excepted from RED-first. #1497: a credential route upstream is
+    /// NOT auto-added to an active allowlist (upstream's widening not ported).
+    #[test]
+    fn credential_route_upstream_is_not_added_to_active_allowlist() {
+        let proxy = ProxyLaunchOptions {
+            active: true,
+            allow_domain: vec![AllowDomainEntry::Plain("good.com".to_string())],
+            custom_credentials: credential_only_custom_creds(),
+            ..ProxyLaunchOptions::default()
+        };
+        let config = build_proxy_config_from_flags(&proxy).expect("build");
+        assert!(config.allowed_hosts.contains(&"good.com".to_string()));
+        assert!(
+            config
+                .allowed_hosts
+                .iter()
+                .all(|h| !h.contains("api.example.com")),
+            "credential upstream must not widen the allowlist: {:?}",
+            config.allowed_hosts
+        );
+    }
 }

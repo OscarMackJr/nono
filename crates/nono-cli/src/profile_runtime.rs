@@ -94,7 +94,10 @@ fn install_profile_hooks(profile_name: Option<&str>, profile: &profile::Profile,
 /// 2. Verify artifact SHA-256 digests against the lockfile
 /// 3. Re-verify Sigstore bundles from the stored `.nono-trust.bundle` file
 ///    and check signer identity against the lockfile pin.
-fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::Result<()> {
+pub(crate) fn verify_profile_packs(
+    packs: &[String],
+    profile: &profile::Profile,
+) -> crate::Result<()> {
     if let Some(hook) = [&profile.session_hooks.before, &profile.session_hooks.after]
         .into_iter()
         .flatten()

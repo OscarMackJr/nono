@@ -197,3 +197,22 @@ One gap found and closed during this pass: row 12 (deny Err swallowed in `build_
 ### End state (NETH-03 CLI surfaces)
 
 `git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok on the Windows host; cross clippy results recorded in 122-06-SUMMARY.md.
+
+## NETH-05 CLI (proxy_runtime.rs, proxy_command.rs)
+
+### Pre-change RED proof
+
+Run on the pre-change fork (plus the mechanical `pub(crate)` on `verify_profile_packs`): `cargo test -p nono-sandbox-cli --bin nono proxy_runtime::` ran 46 tests, 42 passed, 4 failed; `proxy_command::` ran 15, 14 passed, 1 failed.
+
+RED on assertion (impl-absent):
+- proxy_runtime::tests::block_net_with_upstream_proxy_flag_is_hard_error (got BlockAll)
+- proxy_runtime::tests::block_net_with_profile_upstream_proxy_is_hard_error (got BlockAll)
+- proxy_runtime::tests::profile_network_block_with_profile_upstream_proxy_is_hard_error (got ProxyFiltered)
+- proxy_runtime::tests::profile_network_block_with_upstream_proxy_flag_is_hard_error (got ProxyFiltered)
+- proxy_command::tests::proxy_profile_with_unverified_pack_is_refused (profile loaded, routes read)
+
+Green controls on the pre-change tree (expected): block_net_with_allow_domain_still_warns_and_blocks_all, block_net_alone_is_block_all, proxy_profile_without_packs_keeps_credential_routes, proxy_profile_route_is_load_validated.
+
+### D-04 exceptions
+
+D-23 (#1497 ALREADY SAFE): `credential_only_config_keeps_allow_all_filter` and `credential_route_upstream_is_not_added_to_active_allowlist` are green on the pre-change fork by design and excepted from RED-first; row 8 below is their control.
