@@ -8086,6 +8086,21 @@ mod tests {
         assert!(validate_profile_custom_credentials(&profile).is_err());
     }
 
+    /// A misspelled key beside `rate_limit` must be a load error, not a
+    /// silently dropped (unlimited) route.
+    #[test]
+    fn neth05_misspelled_rate_limit_key_is_a_load_error() {
+        let json = rate_limit_profile_json(r#"{ "requests_per_minute": 5 }"#)
+            .replace("\"rate_limit\"", "\"rate_limt\"");
+        let dir = tempdir().expect("tmpdir");
+        let path = dir.path().join("rl-typo.json");
+        std::fs::write(&path, json).expect("write");
+        assert!(
+            load_profile_from_path(&path).is_err(),
+            "unknown key on a custom credential must fail load"
+        );
+    }
+
     const NETH05_BAD_LIMIT: &str = r#"{ "requests_per_minute": 0, "burst": 5 }"#;
 
     /// D-15: the bytes (pack-sourced) loader runs the same gate.
