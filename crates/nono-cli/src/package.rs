@@ -37,7 +37,7 @@ use nono::{NonoError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const LOCKFILE_VERSION: u32 = 1;
 
@@ -268,7 +268,25 @@ pub struct PullArtifact {
     pub download_url: String,
 }
 
+/// Parse a strict `<namespace>/<name>[@<version>]` reference (install path).
+///
+/// Both components must satisfy [`validate_package_component`].
+#[must_use = "the parsed reference or error must be handled"]
 pub fn parse_package_ref(input: &str) -> Result<PackageRef> {
+    parse_package_ref_with(input, validate_package_component)
+}
+
+/// Parse a reference for REMOVAL (D-06): applies only the structural rules so a
+/// pack installed under a name that is no longer valid can still be removed.
+#[must_use = "the parsed reference or error must be handled"]
+pub fn parse_package_ref_for_removal(input: &str) -> Result<PackageRef> {
+    parse_package_ref_with(input, validate_package_component_for_removal)
+}
+
+fn parse_package_ref_with(
+    input: &str,
+    validate: fn(&str, &str) -> Result<()>,
+) -> Result<PackageRef> {
     let (path_part, version) = match input.split_once('@') {
         Some((path, version)) if !version.is_empty() => (path, Some(version.to_string())),
         Some((_path, _)) => {
@@ -289,8 +307,8 @@ pub fn parse_package_ref(input: &str) -> Result<PackageRef> {
         )));
     }
 
-    validate_package_component("namespace", namespace)?;
-    validate_package_component("name", name)?;
+    validate("namespace", namespace)?;
+    validate("name", name)?;
 
     Ok(PackageRef {
         namespace: namespace.to_string(),
@@ -299,17 +317,100 @@ pub fn parse_package_ref(input: &str) -> Result<PackageRef> {
     })
 }
 
-fn validate_package_component(label: &str, value: &str) -> Result<()> {
-    if value
+fn component_error(label: &str, value: &str, rule: &str) -> NonoError {
+    NonoError::PackageInstall(format!("invalid package {label} '{value}': {rule}"))
+}
+
+/// Structural rules shared by the strict and the removal grammar: a component
+/// must be a single, relative, non-dot path element.
+fn validate_component_structure(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(component_error(label, value, "must not be empty"));
+    }
+    if value.contains('/') || value.contains('\\') {
+        return Err(component_error(
+            label,
+            value,
+            "path separators ('/' and '\\') are not allowed",
+        ));
+    }
+    if value == "." || value == ".." {
+        return Err(component_error(
+            label,
+            value,
+            "'.' and '..' are not allowed",
+        ));
+    }
+    if Path::new(value).is_absolute() || value.contains(':') {
+        return Err(component_error(
+            label,
+            value,
+            "absolute or drive-qualified paths are not allowed",
+        ));
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(value: &str) -> bool {
+    let stem = value.split('.').next().unwrap_or_default();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(rest) = upper.strip_prefix(prefix) {
+            if matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strict pack component grammar (D-04), enforced identically on every
+/// platform so a pack installed on Unix is also valid on Windows.
+pub(crate) fn validate_package_component(label: &str, value: &str) -> Result<()> {
+    validate_component_structure(label, value)?;
+    if !value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
-        Ok(())
-    } else {
-        Err(NonoError::PackageInstall(format!(
-            "invalid package {label} '{value}': only alphanumeric, '-', '_' and '.' are allowed"
-        )))
+        return Err(component_error(
+            label,
+            value,
+            "only alphanumeric, '-', '_' and '.' are allowed",
+        ));
     }
+    if value.starts_with('.') {
+        return Err(component_error(label, value, "must not start with '.'"));
+    }
+    if value.ends_with('.') || value.ends_with(' ') {
+        return Err(component_error(
+            label,
+            value,
+            "must not end with '.' or a space",
+        ));
+    }
+    if is_windows_reserved_device_name(value) {
+        return Err(component_error(
+            label,
+            value,
+            "Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) are not allowed",
+        ));
+    }
+    if value.eq_ignore_ascii_case("lockfile.json") {
+        return Err(component_error(
+            label,
+            value,
+            "'lockfile.json' is reserved by the package store",
+        ));
+    }
+    Ok(())
+}
+
+/// Relaxed component grammar used only for removal (D-06).
+pub(crate) fn validate_package_component_for_removal(label: &str, value: &str) -> Result<()> {
+    validate_component_structure(label, value)
 }
 
 pub fn nono_config_dir() -> Result<PathBuf> {
@@ -320,12 +421,52 @@ pub fn package_store_dir() -> Result<PathBuf> {
     Ok(nono_config_dir()?.join("packages"))
 }
 
+/// Install directory for a pack, proven to sit inside the package store.
+///
+/// This is the choke point (D-05): the strict grammar runs on both components
+/// and the result is proven contained structurally and canonically.
+#[must_use = "the install dir or containment error must be handled"]
 pub fn package_install_dir(namespace: &str, name: &str) -> Result<PathBuf> {
-    Ok(package_store_dir()?.join(namespace).join(name))
+    validate_package_component("namespace", namespace)?;
+    validate_package_component("name", name)?;
+    contained_install_dir(&package_store_dir()?, namespace, name)
 }
 
+/// Install directory for REMOVAL (D-06): structural rules plus the same
+/// containment proof, without the Windows-name rules, so a pack whose name is
+/// now invalid can still be removed.
+#[must_use = "the install dir or containment error must be handled"]
+pub fn package_install_dir_for_removal(namespace: &str, name: &str) -> Result<PathBuf> {
+    validate_package_component_for_removal("namespace", namespace)?;
+    validate_package_component_for_removal("name", name)?;
+    contained_install_dir(&package_store_dir()?, namespace, name)
+}
+
+/// Prove `store/<namespace>/<name>` is exactly two normal components below
+/// `store` (structural) and that its canonical form stays under the canonical
+/// store root (component-wise `Path::starts_with`, never a string prefix).
 fn contained_install_dir(store: &Path, namespace: &str, name: &str) -> Result<PathBuf> {
-    Ok(store.join(namespace).join(name))
+    let dir = store.join(namespace).join(name);
+    let escape = |why: &str| {
+        NonoError::PackageInstall(format!(
+            "package path '{namespace}/{name}' escapes the package store: {why}"
+        ))
+    };
+    let rel = dir
+        .strip_prefix(store)
+        .map_err(|_| escape("path is not under the store root"))?;
+    let components: Vec<Component<'_>> = rel.components().collect();
+    if components.len() != 2 || !components.iter().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(escape(
+            "expected exactly <namespace>/<name> below the store root",
+        ));
+    }
+    let canonical_store = nono::try_canonicalize(store);
+    let canonical_dir = nono::try_canonicalize(&dir);
+    if !canonical_dir.starts_with(&canonical_store) {
+        return Err(escape("resolved location is outside the store root"));
+    }
+    Ok(dir)
 }
 
 pub fn package_groups_path(namespace: &str, name: &str) -> Result<PathBuf> {
@@ -394,11 +535,25 @@ pub fn remove_package_from_lockfile(package_ref: &PackageRef) -> Result<bool> {
     Ok(removed)
 }
 
+/// Profile link path for INSTALL (`install_as`). The name must be a valid
+/// profile name so it cannot traverse out of the profiles directory.
+#[must_use = "the link path or validation error must be handled"]
 pub fn profile_link_path(profile_name: &str) -> Result<PathBuf> {
+    if !profile::is_valid_profile_name(profile_name) {
+        return Err(NonoError::PackageInstall(format!(
+            "invalid profile name '{profile_name}': only alphanumeric characters and '-' are \
+             allowed (no leading or trailing '-')"
+        )));
+    }
     Ok(profiles_dir()?.join(format!("{profile_name}.json")))
 }
 
+/// Lenient profile link path for REMOVAL, keyed by PACK name (which may
+/// legitimately contain `_` and `.`). Returns `None` ("no link to remove") for
+/// structurally unsafe names; never fatal.
+#[must_use = "None means there is no safe link path to remove"]
 pub fn profile_link_path_for_removal(pack_name: &str) -> Option<PathBuf> {
+    validate_component_structure("name", pack_name).ok()?;
     Some(profiles_dir().ok()?.join(format!("{pack_name}.json")))
 }
 
