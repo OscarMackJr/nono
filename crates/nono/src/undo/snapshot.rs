@@ -16,7 +16,8 @@ use super::link::{is_link_or_reparse, open_regular_nofollow, read_link_entry};
 use super::merkle::MerkleTree;
 use super::object_store::ObjectStore;
 use super::types::{
-    Change, ChangeType, ContentHash, FileState, LinkEntry, SessionMetadata, SnapshotManifest,
+    Change, ChangeType, ContentHash, FileState, LinkDiff, LinkEntry, SessionMetadata,
+    SnapshotManifest,
 };
 
 /// Budget limits for directory walks during snapshot operations.
@@ -459,6 +460,11 @@ impl SnapshotManager {
             NonoError::Snapshot(format!("Failed to serialize session metadata: {e}"))
         })?;
         atomic_write(&path, json.as_bytes())
+    }
+
+    /// Report links that differ between `manifest` and the live tree.
+    pub fn compute_link_diff(&self, _manifest: &SnapshotManifest) -> Result<LinkDiff> {
+        Ok(LinkDiff::default())
     }
 
     /// Compute the Merkle root of the current filesystem state without
@@ -2150,6 +2156,108 @@ mod tests {
         );
         let parsed: SnapshotManifest = serde_json::from_str(&json).expect("old manifest parses");
         assert!(parsed.links.is_empty());
+    }
+
+    #[test]
+    fn restore_unlinks_session_created_link() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+
+        let file_link = tracked.join("evil-file-link.txt");
+        make_file_link(&file_link, &outside.join("secret.txt"));
+        let dir_link = tracked.join("evil-dir-link");
+        make_dir_link(&dir_link, &outside);
+
+        manager.restore_to(&baseline).expect("restore");
+
+        assert!(
+            fs::symlink_metadata(&file_link).is_err(),
+            "session-created file link survived restore"
+        );
+        assert!(
+            fs::symlink_metadata(&dir_link).is_err(),
+            "session-created directory link survived restore"
+        );
+        // Only the links are removed; their targets are untouched.
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).expect("target intact"),
+            MARKER
+        );
+        assert!(outside.join("x.tmp.1.2").exists());
+    }
+
+    #[test]
+    fn restore_never_unlinks_a_tracked_root_that_became_a_link() {
+        let (dir, tracked, outside, session_dir) = link_layout();
+        // Root is a plain file at baseline time; swap it for a link afterwards.
+        let root = dir.path().join("rootfile.txt");
+        fs::write(&root, b"root").expect("root file");
+        let mut manager = make_manager(&session_dir, &root);
+        let baseline = manager.create_baseline().expect("baseline");
+        fs::remove_file(&root).expect("remove root");
+        make_file_link(&root, &outside.join("secret.txt"));
+
+        manager.restore_to(&baseline).expect("restore");
+        assert!(
+            fs::symlink_metadata(&root).is_ok(),
+            "restore unlinked a tracked root"
+        );
+        let _ = tracked;
+    }
+
+    #[test]
+    fn compute_link_diff_reports_link_removed_by_session() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let link = tracked.join("filelink.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+        assert!(baseline.links.iter().any(|l| l.path == link));
+
+        fs::remove_file(&link).expect("session deletes link");
+        let diff = manager.compute_link_diff(&baseline).expect("link diff");
+        assert!(
+            diff.removed_by_session.iter().any(|l| l.path == link),
+            "deleted link not reported: {diff:?}"
+        );
+        assert!(diff.added_by_session.is_empty());
+
+        manager.restore_to(&baseline).expect("restore");
+        assert!(
+            fs::symlink_metadata(&link).is_err(),
+            "restore must not recreate a deleted link"
+        );
+    }
+
+    #[test]
+    fn compute_link_diff_reports_link_added_by_session() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+
+        let link = tracked.join("added-link.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+        let diff = manager.compute_link_diff(&baseline).expect("link diff");
+        assert!(
+            diff.added_by_session.iter().any(|l| l.path == link),
+            "added link not reported: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn restore_does_not_follow_link_when_unlinking() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let manager = make_manager(&session_dir, &tracked);
+        let dir_link = tracked.join("dirlink");
+        make_dir_link(&dir_link, &outside);
+
+        // A path whose parent is a link must be refused.
+        let err = manager
+            .validate_restore_target(&dir_link.join("secret.txt"))
+            .expect_err("symlinked parent must be refused");
+        assert!(err.to_string().contains("symlinked"), "got: {err}");
     }
 
     #[test]

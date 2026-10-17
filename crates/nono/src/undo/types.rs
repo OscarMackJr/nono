@@ -645,6 +645,19 @@ pub struct SnapshotManifest {
     pub links: Vec<LinkEntry>,
 }
 
+/// Difference in links between a manifest and the live tree.
+///
+/// Kept separate from [`Change`] on purpose: adding a `ChangeType` variant
+/// would break exhaustive matches in the FFI and CLI crates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkDiff {
+    /// Links present now that the manifest does not have (created by the session).
+    pub added_by_session: Vec<LinkEntry>,
+    /// Links the manifest has that are gone now (deleted by the session).
+    /// Restore never recreates these.
+    pub removed_by_session: Vec<LinkEntry>,
+}
+
 /// A symlink, junction or other reparse point found inside a tracked root.
 ///
 /// The walker records the link itself, never the content behind it.
