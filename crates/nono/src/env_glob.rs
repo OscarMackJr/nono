@@ -13,8 +13,42 @@
 /// with no recursion.
 #[must_use]
 pub fn env_var_glob_matches(pattern: &str, name: &str, case_insensitive: bool) -> bool {
-    let _ = (pattern, name, case_insensitive);
-    false
+    let fold = |c: char| {
+        if case_insensitive {
+            c.to_ascii_lowercase()
+        } else {
+            c
+        }
+    };
+    let pat: Vec<char> = pattern.chars().map(fold).collect();
+    let txt: Vec<char> = name.chars().map(fold).collect();
+
+    let (mut p, mut t) = (0usize, 0usize);
+    // Position of the most recent '*' in the pattern and the text index it is
+    // currently assumed to cover up to.
+    let mut star: Option<(usize, usize)> = None;
+
+    while t < txt.len() {
+        if p < pat.len() && pat[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pat.len() && pat[p] == txt[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            // Backtrack: let the last '*' absorb one more character.
+            let next_t = star_t.saturating_add(1);
+            star = Some((star_p, next_t));
+            p = star_p.saturating_add(1);
+            t = next_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 /// Validate an environment variable glob pattern.
@@ -22,8 +56,23 @@ pub fn env_var_glob_matches(pattern: &str, name: &str, case_insensitive: bool) -
 /// Rejects empty patterns and patterns containing `=`, NUL or whitespace.
 /// The error message names the offending pattern.
 pub fn validate_env_var_glob(pattern: &str) -> std::result::Result<(), String> {
-    let _ = pattern;
-    Ok(())
+    let rule = if pattern.is_empty() {
+        Some("pattern must not be empty")
+    } else if pattern.contains('=') {
+        Some("pattern must not contain '='")
+    } else if pattern.contains('\0') {
+        Some("pattern must not contain NUL")
+    } else if pattern.chars().any(char::is_whitespace) {
+        Some("pattern must not contain whitespace")
+    } else {
+        None
+    };
+    match rule {
+        Some(rule) => Err(format!(
+            "invalid environment variable pattern '{pattern}': {rule}"
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
