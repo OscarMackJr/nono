@@ -1110,6 +1110,7 @@ fn is_http_token_char(c: char) -> bool {
 /// - An Apple Passwords `apple-password://` URI
 /// - A `file://` URI pointing to an absolute path (validated by `nono::keystore::validate_file_uri`)
 /// - An `env://` URI referencing a host environment variable (validated by `nono::keystore::validate_env_uri`)
+/// - A `keyring://` URI (validated by `nono::keystore::validate_keyring_uri`)
 fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
     if key.is_empty() {
         return Err(NonoError::ProfileParse(format!(
@@ -1146,11 +1147,18 @@ fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
                 context_name, e
             ))
         })
+    } else if nono::keystore::is_keyring_uri(key) {
+        nono::keystore::validate_keyring_uri(key).map_err(|e| {
+            NonoError::ProfileParse(format!(
+                "invalid keyring:// URI for custom credential '{}': {}",
+                context_name, e
+            ))
+        })
     } else {
         if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(NonoError::ProfileParse(format!(
                 "credential_key '{}' for custom credential '{}' must contain only \
-                 alphanumeric characters and underscores (or use op:// / apple-password:// / file:// / env:// URI)",
+                 alphanumeric characters and underscores (or use op:// / apple-password:// / file:// / env:// / keyring:// URI)",
                 key, context_name
             )));
         }
@@ -1265,12 +1273,13 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
         // env:// is exempt: the var name is derived from the URI itself.
         if (nono::keystore::is_op_uri(key)
             || nono::keystore::is_apple_password_uri(key)
-            || nono::keystore::is_file_uri(key))
+            || nono::keystore::is_file_uri(key)
+            || nono::keystore::is_keyring_uri(key))
             && cred.env_var.is_none()
         {
             return Err(NonoError::ProfileParse(format!(
                 "env_var is required for custom credential '{}' when credential_key is a URI \
-                 manager reference (op://, apple-password://, or file://); \
+                 manager reference (op://, apple-password://, file://, or keyring://); \
                  set it to the SDK API key env var name (e.g., \"OPENAI_API_KEY\")",
                 name
             )));
@@ -1362,6 +1371,14 @@ fn validate_oauth2_auth(name: &str, auth: &OAuth2Config) -> Result<()> {
                     )));
                 }
             }
+        }
+        // #1607: an assertion is mutually exclusive with a plain
+        // client_id/client_secret pair; co-set values are an ambiguous auth path.
+        if !auth.client_id.is_empty() || !auth.client_secret.is_empty() {
+            return Err(NonoError::ProfileParse(format!(
+                "auth for custom credential '{}' sets 'client_assertion' together with                  'client_id' or 'client_secret'; these are mutually exclusive — use either                  client_assertion or the client_id/client_secret pair",
+                name
+            )));
         }
         return Ok(());
     }
@@ -1705,6 +1722,10 @@ fn validate_env_credential_keys(profile: &Profile) -> Result<()> {
         } else if nono::keystore::is_file_uri(key) {
             nono::keystore::validate_file_uri(key).map_err(|e| {
                 NonoError::ProfileParse(format!("invalid file:// URI in env_credentials: {}", e))
+            })?;
+        } else if nono::keystore::is_keyring_uri(key) {
+            nono::keystore::validate_keyring_uri(key).map_err(|e| {
+                NonoError::ProfileParse(format!("invalid keyring:// URI in env_credentials: {}", e))
             })?;
         }
         // Validate destination env var name against dangerous blocklist
@@ -4064,8 +4085,18 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         },
         env_credentials: SecretsConfig {
             mappings: {
-                let mut merged = base.env_credentials.mappings;
-                merged.extend(child.env_credentials.mappings);
+                // #1533: child wins by DESTINATION env var, not just by key.
+                // Drop base entries whose destination a child entry also
+                // targets so two credential keys never race for one variable.
+                let child_destinations: std::collections::HashSet<&String> =
+                    child.env_credentials.mappings.values().collect();
+                let mut merged: std::collections::HashMap<String, String> = base
+                    .env_credentials
+                    .mappings
+                    .into_iter()
+                    .filter(|(_, dest)| !child_destinations.contains(dest))
+                    .collect();
+                merged.extend(child.env_credentials.mappings.clone());
                 merged
             },
         },
