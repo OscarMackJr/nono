@@ -293,6 +293,7 @@ fn print_list_json(sessions: &[SessionInfo]) -> Result<()> {
                 "exit_code": s.metadata.exit_code,
                 "network_event_count": s.metadata.network_events.len(),
                 "disk_size": s.disk_size,
+                "disk_size_unreadable": s.disk_size_unreadable,
                 "is_alive": s.is_alive,
                 "is_stale": s.is_stale,
             })

@@ -349,6 +349,7 @@ fn print_sessions_json(sessions: &[&SessionInfo]) -> Result<()> {
                 "snapshot_count": s.metadata.snapshot_count,
                 "exit_code": s.metadata.exit_code,
                 "disk_size": s.disk_size,
+                "disk_size_unreadable": s.disk_size_unreadable,
                 "is_alive": s.is_alive,
                 "is_stale": s.is_stale,
                 "rollback_available": s.metadata.rollback_status.is_available(),
@@ -692,6 +693,7 @@ fn print_show_json(session: &SessionInfo) -> Result<()> {
         "tracked_paths": session.metadata.tracked_paths,
         "exit_code": session.metadata.exit_code,
         "disk_size": session.disk_size,
+        "disk_size_unreadable": session.disk_size_unreadable,
         "is_alive": session.is_alive,
         "is_stale": session.is_stale,
         "snapshots": snapshots,
@@ -972,13 +974,14 @@ fn cmd_cleanup(args: RollbackCleanupArgs) -> Result<()> {
     }
 
     let total_size: u64 = to_remove.iter().map(|s| s.disk_size).sum();
+    let total_unreadable: u64 = to_remove.iter().map(|s| s.disk_size_unreadable).sum();
 
     if args.dry_run {
         eprintln!(
             "{} Dry run: would remove {} session(s) ({})\n",
             prefix(),
             to_remove.len(),
-            format_bytes(total_size)
+            format_size_with_unreadable(total_size, total_unreadable)
         );
         for s in &to_remove {
             eprintln!(
@@ -989,7 +992,7 @@ fn cmd_cleanup(args: RollbackCleanupArgs) -> Result<()> {
                     theme::current().subtext.1,
                     theme::current().subtext.2
                 ),
-                format_bytes(s.disk_size).truecolor(
+                format_size_with_unreadable(s.disk_size, s.disk_size_unreadable).truecolor(
                     theme::current().subtext.0,
                     theme::current().subtext.1,
                     theme::current().subtext.2
@@ -1016,7 +1019,7 @@ fn cmd_cleanup(args: RollbackCleanupArgs) -> Result<()> {
         "{} Removed {} session(s), freed {}.",
         prefix(),
         removed,
-        format_bytes(total_size)
+        format_size_with_unreadable(total_size, total_unreadable)
     );
 
     Ok(())
@@ -1041,6 +1044,7 @@ fn cleanup_all(dry_run: bool) -> Result<()> {
 
     let removable: Vec<&SessionInfo> = sessions.iter().filter(|s| !s.is_alive).collect();
     let total_size: u64 = removable.iter().map(|s| s.disk_size).sum();
+    let total_unreadable: u64 = removable.iter().map(|s| s.disk_size_unreadable).sum();
 
     if removable.is_empty() {
         eprintln!("{} No sessions to remove.", prefix());
@@ -1052,7 +1056,7 @@ fn cleanup_all(dry_run: bool) -> Result<()> {
             "{} Dry run: would remove {} session(s) ({})",
             prefix(),
             removable.len(),
-            format_bytes(total_size)
+            format_size_with_unreadable(total_size, total_unreadable)
         );
         return Ok(());
     }
@@ -1074,7 +1078,7 @@ fn cleanup_all(dry_run: bool) -> Result<()> {
         "{} Removed {} session(s), freed {}.",
         prefix(),
         removed,
-        format_bytes(total_size)
+        format_size_with_unreadable(total_size, total_unreadable)
     );
 
     Ok(())
@@ -1181,12 +1185,17 @@ fn print_changes(changes: &[nono::undo::Change]) {
 
 /// Format a size, marking it as a lower bound when entries were unreadable.
 fn format_size_with_unreadable(bytes: u64, unreadable: u64) -> String {
-    let _ = (bytes, unreadable);
-    String::new()
+    if unreadable == 0 {
+        format_bytes(bytes)
+    } else {
+        format!("{} ({unreadable} unreadable)", format_bytes(bytes))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn size_label_marks_unreadable() {
         assert_eq!(format_size_with_unreadable(1024, 0), "1.0 KB");
