@@ -173,4 +173,22 @@ Removed crate names: async-recursion, cmpv2, crmf, dbus, dbus-secret-service, fu
 
 ## Decision and reason
 
-(filled by plan 14)
+**Chosen: sigstore 0.15.0** (D-27 first choice; no fallback attempted, no step-down needed).
+
+Acceptance bars (D-20):
+- (a) 0.8-minted golden fixtures verify unchanged on 0.15.0: `sigstore_golden` 5 passed (baseline 5), fixture bytes untouched.
+- (b) sign-then-verify round trips: `trust::` lib 194 passed (baseline 194); CLI trust binaries match baseline (`setup_trust_root` 9+1 ignored, `offline_verify_extended_trust_bundle` 3, `keyless_verify` 5, `keyless_offline_invariant` 1; `audit_attestation` 2 failed on `/bin/pwd`, identical host baseline).
+- (c) nono-py: `maturin build` exit 0; pytest 163 passed / 4 failed / 2 skipped, identical to the plan-12 baseline (override apply 15, wiring 11, live_arm 16); 3 new golden-vector Rust tests pass.
+
+Reason: 0.15.0 is the newest release, meets all three bars with no weakening of verification (`any_identity()` keeps cert chain, SCT and tlog on; no `skip_*` anywhere), and collapses the 0.8/0.9 trust-root split into one version. Lockfile new crate names reviewed and approved by the operator on 2026-10-17: glob 0.3.4 (approved by operator 2026-10-17) and linux-keyutils 0.2.5 (approved by operator 2026-10-17). Final `cargo audit` on the main workspace: exit 0, no vulnerabilities, 5 unmaintained warnings (none sigstore). Fallback attempts: none.
+
+Dispositions and user-visible changes:
+- `verify_bundle_keyed`: kept fail-closed (default tlog verification, no `skip_tlog_unsafe`). It has no production caller; deleting it with its characterization test is an OPERATOR FOLLOW-UP.
+- Embedded TUF root changed: v14 (expired 2026-06-22) -> v15, same keys and thresholds. v15 expires 2026-11-20, so a trust-root refresh is needed before then (OPERATOR FOLLOW-UP).
+- Keyless signing (`SigningContext::production()`) is now async and fetches the signing config over TUF, so it needs network access.
+- Multi-signature DSSE envelopes from third parties no longer parse (single-signature type). Verification strength is unchanged.
+- Windows: `aws-lc-sys` is now a normal dependency of the core crate; a bare `cargo build -p nono-sandbox` / `-p nono-ffi` fails without NASM (workspace and CLI builds are fine). Consider `prebuilt-nasm` on the core crate (OPERATOR FOLLOW-UP).
+- Whether an older nono binary can read a trusted-root cache written by 0.15 (null `validFor.end` omitted) is untested.
+- MSRV: sigstore 0.15 needs 1.86; the workspace `rust-version` is already 1.95, so no change. CLAUDE.md still says 1.82 (stale; OPERATOR FOLLOW-UP).
+- Suite gap: the fail-closed wildcard arm on the `#[non_exhaustive]` material enum cannot be driven red by any test (evidence row 6).
+- OPERATOR FOLLOW-UP (nono-py audit): `cargo audit` on `../nono-py` reports 13 vulnerability advisories (pyo3 x2, quinn-proto x5, rustls x4, h2, crossbeam-epoch), identical before and after this bump; none come from sigstore. Not fixed here (out of D-02 scope); that lock is not covered by the main-repo audit gate.

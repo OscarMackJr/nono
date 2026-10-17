@@ -426,3 +426,11 @@ Exception (D-04): the three `golden_vector` tests in `../nono-py/src/override.rs
 |---|---|---|---|
 | 7 | (nono-py) `verify_ecdsa_digest` made to discard the `verify_prehashed` result and return `Ok(())` | 2 red of 3: golden_vector_flipped_signature_byte_is_bad_signature, golden_vector_flipped_digest_byte_is_bad_signature (the positive test stays green, as expected) | restored via `git checkout -- src/override.rs`; nono-py tree clean |
 | 8 | the flipped-signature and flipped-digest tests ARE the byte-flip rows requested by the plan: each flips one byte of the committed vector and requires `BadSignature` | n/a (negative controls) | n/a |
+
+## End state (final, plan 14)
+
+- `git status --porcelain crates/`: empty. No `crates/` change after plan 13's bump commit c5b4e56e, so the plan-11 full-suite run plus plan 13's gate counts stand; no re-run needed.
+- NETH-07 perturbation rows: 8 (rows 1-6 core golden fixtures, rows 7-8 nono-py override vector).
+- D-04 exceptions (tests green by design, each with perturbation rows): `credential_only_config_keeps_allow_all_filter`, `credential_route_upstream_is_not_added_to_active_allowlist`, `jwt_bearer_token_url_query_reaches_the_wire`, the golden characterization tests in `crates/nono/tests/sigstore_golden.rs` (5), and the nono-py `golden_vector` tests (3).
+- No revert commits in `387abf07..HEAD` (`git log --oneline | grep -i revert` empty). The sigstore bump landed on its first-choice version, so no step-down was needed.
+- `cargo audit` (main workspace): exit 0, no vulnerabilities, 5 unmaintained warnings.

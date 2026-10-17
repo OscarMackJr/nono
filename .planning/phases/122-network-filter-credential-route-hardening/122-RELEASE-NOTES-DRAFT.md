@@ -32,6 +32,10 @@ Collected from the 122-02 .. 122-10 SUMMARY files. Fork behaviour only.
 - Smart-NO_PROXY `host:port` parsing for allowed hosts in `crates/nono-proxy/src/server.rs` is now effectively dead code; cleanup is a follow-up.
 - Windows: the capability state file is readable by the Low-IL arm but an AppContainer child would need a package-SID read ACE (`nono why --self` availability only); routed to the Windows verification SPEC.
 
-## sigstore (filled by plan 14)
+## sigstore
 
-Placeholder for the NETH-07 result.
+- The Sigstore verification and signing stack moved from 0.8 to 0.15.0. Signatures and bundles produced earlier still verify; verification strength is unchanged (certificate chain, SCT and transparency log checks stay on).
+- Keyless signing (`nono trust sign --keyless`) now fetches the Sigstore signing configuration over the network at signing time.
+- Third-party bundles whose DSSE envelope carries more than one signature are no longer accepted by the parser.
+- The embedded public-good trust root is now v15 (valid until 2026-11-20); refresh it before then.
+- Windows: building the core library crate on its own requires NASM on PATH; workspace and CLI builds are unaffected.
