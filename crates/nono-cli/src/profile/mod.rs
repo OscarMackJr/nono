@@ -6262,6 +6262,138 @@ mod tests {
     }
 
     #[test]
+    fn custom_credential_keyring_uri_valid_accepted() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://nono/openai_account".to_string());
+        cred.env_var = Some("OPENAI_API_KEY".to_string());
+        validate_custom_credential("openai", &cred).expect("valid keyring:// URI is accepted");
+    }
+
+    #[test]
+    fn custom_credential_keyring_uri_malformed_rejected_naming_credential() {
+        let mut cred = header_cred_builder();
+        // Missing account segment.
+        cred.credential_key = Some("keyring://nono".to_string());
+        cred.env_var = Some("OPENAI_API_KEY".to_string());
+        let err = validate_custom_credential("openai", &cred)
+            .expect_err("malformed keyring:// URI must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid keyring:// URI") && msg.contains("'openai'"),
+            "error must be the keyring structural error naming the credential: {msg}"
+        );
+    }
+
+    #[test]
+    fn custom_credential_keyring_uri_requires_env_var() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://nono/openai_account".to_string());
+        cred.env_var = None;
+        let err = validate_custom_credential("openai", &cred)
+            .expect_err("keyring:// URI without env_var must be rejected");
+        assert!(err.to_string().contains("env_var is required"));
+    }
+
+    #[test]
+    fn custom_credential_keyring_uri_with_env_var_accepted() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://nono/openai_account?decode=go-keyring".to_string());
+        cred.env_var = Some("OPENAI_API_KEY".to_string());
+        validate_custom_credential("openai", &cred).expect("keyring:// URI with env_var is ok");
+    }
+
+    fn assertion_oauth2(client_id: &str, client_secret: &str) -> OAuth2Config {
+        OAuth2Config {
+            token_url: "https://auth.example.com/oauth/token".to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.to_string(),
+            scope: String::new(),
+            client_assertion: Some(nono_proxy::config::ClientAssertionConfig::SpiffeJwt {
+                workload_api_socket: "/run/spire/sockets/agent.sock".to_string(),
+                audience: vec!["auth.example.com".to_string()],
+                svid_hint: None,
+            }),
+            extra_params: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn oauth2_client_assertion_and_client_id_mutually_exclusive() {
+        let auth = assertion_oauth2("some-client", "");
+        let err = validate_oauth2_auth("vendor", &auth)
+            .expect_err("client_assertion + client_id must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("vendor") && msg.contains("mutually exclusive"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn oauth2_client_assertion_and_client_secret_mutually_exclusive() {
+        let auth = assertion_oauth2("", "s3cret");
+        let err = validate_oauth2_auth("vendor", &auth)
+            .expect_err("client_assertion + client_secret must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("vendor") && msg.contains("mutually exclusive"),
+            "{msg}"
+        );
+        assert!(!msg.contains("s3cret"), "secret value must not be echoed");
+    }
+
+    #[test]
+    fn oauth2_client_assertion_alone_is_accepted() {
+        let auth = assertion_oauth2("", "");
+        validate_oauth2_auth("vendor", &auth).expect("assertion alone is valid");
+    }
+
+    #[test]
+    fn env_credentials_child_overrides_base_by_destination_env_var() {
+        let mut base = base_profile();
+        base.env_credentials
+            .mappings
+            .insert("key_a".to_string(), "FOO".to_string());
+        let mut child = child_profile();
+        child
+            .env_credentials
+            .mappings
+            .insert("key_b".to_string(), "FOO".to_string());
+        let merged = merge_profiles(base, child);
+        let foo: Vec<_> = merged
+            .env_credentials
+            .mappings
+            .iter()
+            .filter(|(_, v)| v.as_str() == "FOO")
+            .collect();
+        assert_eq!(foo.len(), 1, "exactly one key may target FOO: {foo:?}");
+        assert_eq!(foo[0].0, "key_b");
+        assert!(!merged.env_credentials.mappings.contains_key("key_a"));
+    }
+
+    #[test]
+    fn env_credentials_distinct_destinations_are_both_kept() {
+        let mut base = base_profile();
+        base.env_credentials
+            .mappings
+            .insert("key_a".to_string(), "FOO".to_string());
+        let mut child = child_profile();
+        child
+            .env_credentials
+            .mappings
+            .insert("key_b".to_string(), "BAR".to_string());
+        let merged = merge_profiles(base, child);
+        assert_eq!(
+            merged.env_credentials.mappings.get("key_a"),
+            Some(&"FOO".to_string())
+        );
+        assert_eq!(
+            merged.env_credentials.mappings.get("key_b"),
+            Some(&"BAR".to_string())
+        );
+    }
+
+    #[test]
     fn test_security_config_allowed_commands_deserializes() {
         let json = r#"{
             "meta": { "name": "rm-test" },
