@@ -8389,6 +8389,27 @@ mod tests {
     }
 
     #[test]
+    fn redaction_extra_env_vars_malformed_fatal_at_file_load() {
+        // The file-backed loader (`parse_profile_file`) validates independently
+        // of the byte loader; both must reject a malformed pattern.
+        let dir = tempfile::tempdir().expect("tmpdir");
+        for (idx, bad) in ["", "A B", "A=B"].into_iter().enumerate() {
+            let path = dir.path().join(format!("bad{idx}.json"));
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"meta":{{"name":"redact-file"}},"diagnostics":{{"redaction":{{"extra_env_vars":["{bad}"]}}}}}}"#
+                ),
+            )
+            .expect("write");
+            let err = parse_profile_file(&path)
+                .expect_err("malformed pattern must be fatal")
+                .to_string();
+            assert!(err.contains("extra_env_vars"), "error: {err}");
+        }
+    }
+
+    #[test]
     fn redaction_extra_env_vars_load() {
         let profile = parse_redaction_profile(r#"{"extra_env_vars":["MYAPP_*_SECRET"]}"#)
             .expect("profile loads");
