@@ -385,3 +385,20 @@ Selectors per row: `cargo test -p nono-sandbox-cli --bin nono profile::` (345 te
 ### End state (NETH-05 rate limiting CLI plumbing)
 
 `git status --porcelain crates/` empty. Gates: `cargo fmt --all -- --check` ok; `profile::` 345 passed, `proxy_runtime::` 50 passed, `network_policy::` 55 passed; `cargo build --workspace --all-targets` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo check` in `../nono-py` exit 0, `git -C ../nono-py status --porcelain` empty (Cargo.lock reverted).
+
+## End state (phase gate before the sigstore bump, plan 11)
+
+Tree as of plan 10 (sigstore still 0.8), no edits to `crates/` during the gate. `git status --porcelain crates/` empty. No revert commits in `387abf07..HEAD`.
+
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used`: exit 0.
+- `cargo audit`: exit 0, no vulnerabilities, only the five known unmaintained warnings (async-std, fxhash, paste, rustls-pemfile, unsafe-libyaml). No audit ignore added (D-21, D-25).
+- `cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used`: exit 0. `cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used` (SDKROOT unset): exit 0.
+- `cargo test --workspace --all-targets` (fail-fast stops at the first failing binary, so the sweep was re-run with `--no-fail-fast`; the sweep stalls in `env_vars` and was killed by the 55 minute timeout, then the remaining binaries were run one at a time with a 240 s timeout each):
+  - nono-ffi lib 51 passed; nono lib 892 passed; `capability_manifest_schema` 40; `manifest_types` 18.
+  - nono-sandbox-proxy (`--all-targets`): lib 471 + `payload_surface_scan` 4 + `spiffe_integration` 6, all passed, run 5 times in a row with no failure (no flake reproduced).
+  - nono-sandbox-cli `--bin nono`: 1814 passed / 10 failed in run 1, 1815 passed / 9 failed in run 2. All failures are the known Windows baseline set: 6 `config::`, `audit_session::...discover_sessions_does_not_warn_when_legacy_audit_root_is_empty`, `profile_cmd::...test_init_allowed_when_pack_has_same_short_name`, `exec_strategy::labels_guard::...non_owned_path_with_a_foreign_label_is_exempt_not_a_coverage_gap`; the tenth, `output::...attestation_downgrade_banner_cold_vs_warm_dedup_marker_latency`, is timing-flaky (failed in run 1, passed in run 2).
+  - nono-sandbox-cli integration binaries: all passed except `audit_attestation` (2 failed: both invoke `/bin/pwd`, "cannot find binary path" on Windows) and `env_vars` (the `windows_run_*` live-run tests hang then fail; with `--skip windows_run_` the binary passes 29, 4 ignored). Both were reproduced at the phase base `387abf07` in a scratch worktree (same two `audit_attestation` failures; `windows_run_smoke_validates_stdout_stderr_and_exit_code` fails after ~290 s). Not regressions.
+  - Doc tests: 10 passed, 0 failed.
+- D-04 exceptions (tests green by design before the change, with perturbation rows proving them): `credential_only_config_keeps_allow_all_filter` and `credential_route_upstream_is_not_added_to_active_allowlist` (#1497), and `jwt_bearer_token_url_query_reaches_the_wire` (#1913).
+- Cross-container note: the cross container has no python, so python-dependent tests (e.g. `socket_access_run`) silently skip there.
