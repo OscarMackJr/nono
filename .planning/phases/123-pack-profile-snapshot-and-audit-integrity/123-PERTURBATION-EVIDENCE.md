@@ -78,6 +78,53 @@ Task 2. Sources: `crates/nono-cli/src/state_paths.rs`, `rollback_runtime.rs`, `a
 
 Final restored-tree counts: `rollback_runtime::tests::auto_prune` 4 tests passed, `state_paths::tests::dir_size` 5 passed.
 
+## INTEG-03
+
+Tasks 3 and 3b. Selectors: `cargo test -p nono-sandbox --lib undo::` (85 tests before the gap tests, 87 after the second gap commit, 88 after the third) and `cargo test -p nono-sandbox-cli --bin nono rollback_preflight::tests::` (11 tests, 13 after the preflight gap commit) or the `rollback_` filter (69 tests) for the restore-site rows. Sources: `crates/nono/src/undo/{snapshot,link,object_store}.rs`, `crates/nono-cli/src/{rollback_preflight,rollback_commands,rollback_ui}.rs`.
+
+Structure finding (changes the plan's row list): the plan assumed four separate walk sites with three separate root vets. In the shipped code `walk_tracked` is the ONE traversal behind `walk_and_store`, `walk_current` and `collect_atomic_temp_files` (cleanup goes through the last), so there is one root vet and one per-entry link branch, plus three per-site visitor type tests. Rows below follow the real structure. Because enforcement is layered (visitor type test, then `hash_and_store_file` / `open_regular_nofollow`, then the object-store copy guard), a single-layer edit often survives; those are recorded as SURVIVED single-layer and followed by a paired edit that removes the downstream layers and does turn the site's own test red.
+
+Layer legend: "N3" = three downstream layers disabled together: the `open_regular_nofollow` Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag removed (link.rs), the `clone_or_write_object` link guard set to `if false` (object_store.rs), and the `hash_and_store_file` lstat link refusal set to `if false` (snapshot.rs). "N1" = the flag removal only.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `walk_and_store` visitor: `is_link \|\| !meta.is_file()` reverted to `!path.is_file()` (link-following) | 85 run, 0 red: SURVIVED single-layer. `hash_and_store_file` -> `store_file` -> `open_regular_nofollow` still refuses the link | restored |
+| 1b | row 1 plus N3 | 85 run, 6 red: link::tests::open_regular_nofollow_refuses_link_on_handle and object_store::tests::store_file_refuses_a_link (both from N3 alone, row 9d), plus the site's own snapshot::tests::walk_does_not_read_through_file_symlink_baseline, compute_link_diff_reports_link_removed_by_session, merkle_root_ignores_links, walk_does_not_read_through_file_symlink_current | restored |
+| 2 | `walk_current` visitor: same revert to `!path.is_file()` | 85 run, 0 red: SURVIVED single-layer (`file_state_from_metadata` -> `open_regular_nofollow` refuses) | restored |
+| 2b | row 2 plus N1 | 85 run, 3 red: link::tests::open_regular_nofollow_refuses_link_on_handle (N1 alone, row 9a), plus the site's own snapshot::tests::walk_does_not_read_through_file_symlink_current and restore_unlinks_session_created_link | restored |
+| 3 | `collect_atomic_temp_files` visitor: `!is_link && meta.is_file()` reverted to `path.is_file()` (no downstream layer on this site) | 85 run, 1 red: snapshot::tests::walk_does_not_read_through_file_symlink_atomic_temp | restored |
+| 4 | `walk_tracked` ROOT vet (one shared site for all three walks): `fs::symlink_metadata(tracked)` reverted to the link-following `fs::metadata(tracked)` | 85 run, 3 red: snapshot::tests::junction_as_tracked_root_is_skipped_baseline, junction_as_tracked_root_is_skipped_current, junction_as_tracked_root_is_skipped_atomic_temp (one test per walk, all three red from the single edit; per-site root edits are impossible because the vet is shared) | restored |
+| 5 | `walk_tracked` root `is_link_or_reparse(&root_meta)` branch only, set to `if false` | 85 run, 0 red: SURVIVED, equivalent here: the next arm `!root_meta.is_dir()` also routes a symlink/junction root to the not-walked path because lstat `is_dir()` is false for a link. Differs only for a reparse directory that reports `is_dir()`, not creatable on this host | restored |
+| 6 | `walk_tracked` ENTRY link branch (`is_link_or_reparse(&meta)` before `Not following link`) set to `if false` | 85 run, 7 red: compute_link_diff_reports_link_added_by_session, compute_link_diff_reports_link_removed_by_session, junction_inside_root_not_traversed_current, junction_inside_root_not_traversed_baseline, merkle_root_ignores_links, manifest_records_link_entry, restore_unlinks_session_created_link | restored |
+| 7 | `is_reparse_attributes`: always false | 85 run, 1 red: link::tests::reparse_attribute_without_symlink_tag_is_a_link | restored |
+| 8 | `is_link_or_reparse`: `is_symlink()` arm dropped | 85 run, 0 red: SURVIVED on this host and NOT LOCALLY REACHABLE: on Windows a symlink also carries the reparse attribute bit so the attribute arm alone still reports it; observable only on Unix where `attributes()` is 0. Needs a Unix host | restored |
+| 9a | `open_regular_nofollow`: Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag removed (N1 alone) | 85 run, 1 red: link::tests::open_regular_nofollow_refuses_link_on_handle. The plan expected `store_file_refuses_a_link` red; it is NOT, because `clone_or_write_object` has its own link guard | restored |
+| 9b | `clone_or_write_object`: link guard (`is_link_or_reparse(&source_meta)`) set to `if false`, alone | 85 run, 0 red: SURVIVED single-layer (the no-follow open refuses first) | restored |
+| 9c | rows 9a and 9b together | 85 run, 2 red: link::tests::open_regular_nofollow_refuses_link_on_handle, object_store::tests::store_file_refuses_a_link | restored |
+| 9d | N3 alone (flag + object-store guard + `hash_and_store_file` lstat refusal) | 85 run, 2 red: link::tests::open_regular_nofollow_refuses_link_on_handle, object_store::tests::store_file_refuses_a_link (baseline for row 1b) | restored |
+| 10 | `file_state_from_metadata`: `open_regular_nofollow` reverted to `fs::File::open`. First run (85 tests): 0 red = SUITE GAP (the walks never hand it a link). After gap test (87 tests): | 87 run, 1 red: snapshot::tests::file_state_from_metadata_refuses_a_link | restored |
+| 11a | `walk_tracked`: root link no longer pushed to `links`. First run (85 tests): 0 red = SUITE GAP. After gap test (87 tests): | 87 run, 1 red: snapshot::tests::tracked_root_link_is_recorded_in_manifest_links | restored |
+| 11b | `walk_tracked`: entry link no longer pushed to `links` | 85 run, 7 red (same set as row 6, led by manifest_records_link_entry) | restored |
+| 12 | `restore_to`: the unlink of a session-created link skipped (`result` forced Ok) | 87 run, 1 red: snapshot::tests::restore_unlinks_session_created_link | restored |
+| 12b | `restore_to`: tracked-root-became-a-link guard set to `if false` | 87 run, 1 red: snapshot::tests::restore_never_unlinks_a_tracked_root_that_became_a_link | restored |
+| 13 | `compute_link_diff`: returns an empty `LinkDiff` | 87 run, 2 red: snapshot::tests::compute_link_diff_reports_link_removed_by_session, compute_link_diff_reports_link_added_by_session | restored |
+| 14 | `create_baseline`: link entries added to the Merkle input | 87 run, 1 red: snapshot::tests::merkle_root_ignores_links | restored |
+| 14x | `validate_restore_target`: parent-directory link refusal (`Refusing to restore through symlinked directory`) set to `if false` | 87 run, 1 red: snapshot::tests::restore_does_not_follow_link_when_unlinking | restored |
+| 14y | `validate_restore_target`: tracked-root link refusal (`Refusing to restore through symlinked tracked path`) set to `if false`. First run (87 tests): 0 red = SUITE GAP. After gap test (88 tests): | 88 run, 1 red: snapshot::tests::restore_target_refuses_a_tracked_root_swapped_for_a_link | restored |
+| 15 | preflight `regular_files` ROOT vet (`!is_link_or_reparse(&m)`) forced true. First run (11 tests): 0 red = SUITE GAP (`tracked_root_link_counts_zero` returns early from phase 1 and never reaches the phase 2 vet). After gap test (13 tests): | 13 run, 1 red: rollback_preflight::tests::phase2_count_skips_link_root_among_tracked_roots | restored |
+| 15b | rows 15 and 16 together | 13 run, 1 red: rollback_preflight::tests::phase2_count_skips_link_root_among_tracked_roots | restored |
+| 16 | preflight `regular_files` per-entry `filter_entry(!entry_is_link(e))` dropped | 13 run, 0 red: SURVIVED, equivalent for creatable fixtures: walkdir with `follow_links(false)` does not descend symlinks/junctions and `file_type().is_file()` is false for them, so the filter matters only for non-symlink reparse points (not creatable here) | restored |
+| 17 | `detect_heavy_dirs` ROOT vet reverted to link-following `fs::metadata`. First run (11 tests): 0 red = SUITE GAP. After gap test (13 tests): | 13 run, 1 red: rollback_preflight::tests::heavy_dirs_ignores_link_root | restored |
+| 17b | `detect_heavy_dirs` root: only the `!is_link_or_reparse(&meta)` conjunct dropped (still `symlink_metadata`) | 13 run, 0 red: SURVIVED, equivalent (lstat `is_dir()` is already false for a link) | restored |
+| 18 | `detect_heavy_dirs` candidate test reverted to link-following `std::fs::metadata(entry.path())` | 11 run, 1 red: rollback_preflight::tests::heavy_dirs_ignores_linked_child | restored |
+| 18b | `detect_heavy_dirs` candidate: only the `!is_link_or_reparse(&meta)` conjunct dropped | 11 run, 0 red: SURVIVED, equivalent (same reason as 17b) | restored |
+| 19 | `count_files` (behind `exceeds_file_threshold`): walk reverted to `WalkDir::new(path).follow_links(true)` | 11 run, 1 red: rollback_preflight::tests::file_threshold_ignores_links | restored |
+| 20 | `preflight_count_matches_snapshot_manifest` (mirror agreement) | No single preflight edit above turned it red (it stayed green under rows 15-19); it is a cross-check, not the detector for any one site. Recorded honestly; not separately perturbed | n/a |
+| 21a | restore site `rollback_commands.rs`: `compute_link_diff` call replaced by `Default::default()` | `rollback_` filter, 69 run, 1 red: rollback_commands::tests::restore_sites_report_links | restored |
+| 21b | restore site `rollback_ui.rs`: `compute_link_diff` call replaced by `Default::default()` | 69 run, 1 red: rollback_commands::tests::restore_sites_report_links | restored |
+
+Final restored-tree counts: `cargo test -p nono-sandbox --lib undo::` 88 passed (>= 40); `cargo test -p nono-sandbox-cli --bin nono rollback_preflight::tests::` 13 passed (>= 11).
+
 ## Suite gaps found and closed (blocker rule)
 
 - Row 12a (`remove_external_artifacts` relative-path half): 0 red initially. Closed in commit 1e5eb177 (alone) with `remove_external_artifact_rejects_relative_path`, then the row was redone and turned red.
@@ -85,6 +132,9 @@ Final restored-tree counts: `rollback_runtime::tests::auto_prune` 4 tests passed
 
 - Row 1 (dir size walk-error branch): 0 red initially. Closed in commit 57b757d3 (alone) with `dir_size_counts_unreadable_directory_windows` (icacls deny of list access; the test prints and returns early only if the ACL cannot be applied or is not effective, and ran for real here: no skip message appeared).
 - Rows 5b/5c (retention boundary `<=`): 0 red initially. Closed in commit 7f85f448 (alone) with `auto_prune_limit_is_inclusive`.
+- INTEG-03 rows 10 and 11a (`file_state_from_metadata` link refusal; root link recorded in `manifest.links`): 0 red initially. Closed in commit 1251c2ba (alone) with `file_state_from_metadata_refuses_a_link` and `tracked_root_link_is_recorded_in_manifest_links`.
+- INTEG-03 row 14y (`validate_restore_target` tracked-root link refusal): 0 red initially. Closed in commit 4dc6c7c5 (alone) with `restore_target_refuses_a_tracked_root_swapped_for_a_link`.
+- INTEG-03 rows 15 and 17 (preflight root vets): 0 red initially (`tracked_root_link_counts_zero` exits in phase 1 and never exercises the phase 2 root vet; nothing passed a link root to `detect_heavy_dirs` alone). Closed in commit 94809f4e (alone) with `phase2_count_skips_link_root_among_tracked_roots` and `heavy_dirs_ignores_link_root`.
 
 ## Residuals (SURVIVED, not closed)
 
@@ -92,3 +142,11 @@ Final restored-tree counts: `rollback_runtime::tests::auto_prune` 4 tests passed
 - Row 16a: equivalent mutant (order unobservable).
 - Row 20: the install-time `final_root` / profile-link target join is not unit-reachable (needs a registry download). The containment proof there is exercised through `package_install_dir` by rows 7/8 but the call site itself has no behavioural test.
 - INTEG-02 row 3: the `is_link_or_reparse` skip in the dir-size walk is unobservable on this host (see row). INTEG-02 wiring of `enforce_rollback_limits` (Unknown branch deletes nothing and prints one line) and `cmd_cleanup` (size selection skipped on Unknown, dry-run marker, JSON key) has no behavioural test, only the pure planners are perturbed; not perturbed here because no test could go red.
+- INTEG-03 layered enforcement: rows 1, 2, 9b and 16 survive as single edits because a second layer enforces the same rule. The paired rows (1b, 2b, 9c, 15b) prove each site's own test goes red once the downstream layer is neutralised. The visitor-level type tests in `walk_and_store` / `walk_current` are therefore defense-in-depth with no single-edit detector.
+- INTEG-03 rows 5, 16, 17b, 18b: equivalent mutants for every link kind this host can create (symlink, junction); they differ only for a non-symlink reparse point (cloud placeholder, dedup), which cannot be fixtured. Only the pure `is_reparse_attributes` unit test covers that class.
+- INTEG-03 row 8 (`is_link_or_reparse` `is_symlink()` arm) needs a Unix host and was not run. All `cfg(unix)` tests (O_NOFOLLOW/ELOOP path, chmod-000 dir size) were not executed locally.
+- Restore-site rows 21a/21b are proven only through the source-scan test `restore_sites_report_links` (structure, not runtime behaviour), as noted in the plan 09 summary.
+
+## End state
+
+`git status --porcelain crates/` printed nothing after the last row (empty) and `git diff --quiet -- crates/` is clean. No perturbation was committed; the only commits under `crates/` in this plan are the seven gap-test commits listed above (1e5eb177, 25e11a4e, 57b757d3, 7f85f448, 1251c2ba, 4dc6c7c5, 94809f4e), each committed alone.
