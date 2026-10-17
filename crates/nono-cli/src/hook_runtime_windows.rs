@@ -97,7 +97,8 @@ pub(crate) fn execute_before_hook(
     session_id: &str,
     workdir: &Path,
 ) -> Result<Vec<(String, String)>> {
-    let script_path = validate_hook_script_windows(&hook.script)?;
+    let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
+    let script_path = validate_hook_script_windows(&expanded)?;
     let env_file = WindowsEnvFileGuard::create(session_id)?;
 
     let mut cmd = build_windows_hook_command(&script_path)?;
@@ -164,7 +165,8 @@ pub(crate) fn execute_after_hook(
     workdir: &Path,
     child_exit_code: i32,
 ) -> Result<()> {
-    let script_path = validate_hook_script_windows(&hook.script)?;
+    let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
+    let script_path = validate_hook_script_windows(&expanded)?;
 
     let mut cmd = build_windows_hook_command(&script_path)?;
     // Set hook environment variables

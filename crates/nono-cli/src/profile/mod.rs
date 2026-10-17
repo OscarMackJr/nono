@@ -4549,19 +4549,81 @@ pub fn expand_vars(path: &str, workdir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(expanded))
 }
 
+/// Split a leading `$VAR` component off `text`. The token must end at a path
+/// separator or the end of the string, so `$HOMEevil` never matches.
+fn strip_leading_var<'a>(text: &'a str, var: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(var)?;
+    match rest.chars().next() {
+        None => Some(rest),
+        Some('/') | Some('\\') => Some(rest.trim_start_matches(['/', '\\'])),
+        Some(_) => None,
+    }
+}
+
 /// Expand the portable `$WORKDIR` / `$HOME` leading component of a session-hook
 /// script path (D-15). Pure inner function: `home` is injected.
+///
+/// Only a LEADING component is replaced. Everything else (`%VAR%`, `~`,
+/// `$TMPDIR`, mid-path `$HOME`) is returned unchanged so the later
+/// absolute-path validation rejects it (fail closed). `$HOME` with no
+/// resolvable home is a fatal error naming the script (D-02).
 pub(crate) fn expand_hook_script_with_home(
     script: &Path,
-    _workdir: &Path,
-    _home: Option<&Path>,
+    workdir: &Path,
+    home: Option<&Path>,
 ) -> Result<PathBuf> {
+    let text = script.to_string_lossy();
+    if let Some(rest) = strip_leading_var(&text, "$WORKDIR") {
+        return Ok(if rest.is_empty() {
+            workdir.to_path_buf()
+        } else {
+            workdir.join(rest)
+        });
+    }
+    if let Some(rest) = strip_leading_var(&text, "$HOME") {
+        let home = home.ok_or_else(|| {
+            NonoError::ConfigParse(format!(
+                "Cannot resolve $HOME for hook script (refusing to fall through): {}",
+                script.display()
+            ))
+        })?;
+        return Ok(if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        });
+    }
     Ok(script.to_path_buf())
 }
 
+/// Hook-scoped home directory.
+///
+/// Windows: the known-folder home (`dirs::home_dir()`), never the raw
+/// `HOME` / `USERPROFILE` values. `NONO_TEST_HOME` is honoured ONLY in test
+/// builds, so a production hook home can never be redirected through it.
+/// Unix: unchanged `config::validated_home()` semantics.
+#[cfg(windows)]
+fn hook_home_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        crate::config::nono_home_dir()
+    }
+    #[cfg(not(test))]
+    {
+        dirs::home_dir().ok_or(NonoError::HomeNotFound)
+    }
+}
+
+#[cfg(not(windows))]
+fn hook_home_dir() -> Result<PathBuf> {
+    crate::config::validated_home().map(PathBuf::from)
+}
+
 /// Expand a session-hook script path using the hook-scoped home directory.
+/// Must run BEFORE `validate_hook_script*` at every hook call site.
 pub(crate) fn expand_hook_script_path(script: &Path, workdir: &Path) -> Result<PathBuf> {
-    expand_hook_script_with_home(script, workdir, None)
+    let home = hook_home_dir().ok();
+    expand_hook_script_with_home(script, workdir, home.as_deref())
 }
 
 #[cfg(unix)]
