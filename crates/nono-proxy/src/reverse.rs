@@ -1783,12 +1783,7 @@ async fn enforce_route_rate_limit(
                 .max(1);
             let body = "{\"error\":\"Too Many Requests\"}";
             let response = format!(
-                "HTTP/1.1 429 Too Many Requests
-Content-Type: application/json
-Retry-After: {secs}
-Content-Length: {}
-
-{body}",
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: {secs}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).await?;
@@ -5718,10 +5713,7 @@ mod wr02_tests {
             second.response
         );
         assert!(
-            second
-                .response
-                .to_ascii_lowercase()
-                .contains("retry-after: "),
+            second.response.contains("\r\nRetry-After: "),
             "{}",
             second.response
         );
@@ -6396,11 +6388,7 @@ mod spiffe_gate_tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("reverse.rs");
-        let text = std::fs::read_to_string(path).unwrap().replace(
-            "
-", "
-",
-        );
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let prod = text.split("#[cfg(test)]").next().unwrap();
         for (handler, gate_helper) in [
             (
@@ -6418,13 +6406,7 @@ mod spiffe_gate_tests {
         ] {
             let start = prod.find(handler).unwrap();
             let body = &prod[start..];
-            let end = body[1..]
-                .find(
-                    "
-}
-",
-                )
-                .unwrap();
+            let end = body[1..].find("\n\x7d\n").unwrap();
             let body = &body[..end];
             assert_eq!(
                 body.matches("enforce_route_rate_limit(").count(),
