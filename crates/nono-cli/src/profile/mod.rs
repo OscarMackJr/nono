@@ -2380,6 +2380,18 @@ pub struct DiagnosticsConfig {
     /// `forbidden-exec-sugid`, from post-run output.
     #[serde(default)]
     pub suppress_system_services: Vec<String>,
+    /// Additional redaction applied to persisted command context and audit logs.
+    #[serde(default)]
+    pub redaction: DiagnosticsRedaction,
+}
+
+/// Profile-level redaction additions. Can only widen the run's scrub policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticsRedaction {
+    /// Environment variable name patterns (`*` globs) whose values are redacted.
+    #[serde(default)]
+    pub extra_env_vars: Vec<String>,
 }
 
 /// Linux-specific profile controls.
@@ -4082,6 +4094,7 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 &base.diagnostics.suppress_system_services,
                 &child.diagnostics.suppress_system_services,
             ),
+            redaction: base.diagnostics.redaction.clone(),
         },
         env_credentials: SecretsConfig {
             mappings: {
@@ -8298,6 +8311,66 @@ mod tests {
             profile.security.ipc_mode,
             Some(ProfileIpcMode::SharedMemoryOnly)
         );
+    }
+
+    fn parse_redaction_profile(extra: &str) -> Result<Profile> {
+        let json =
+            format!(r#"{{"meta":{{"name":"redact-test"}},"diagnostics":{{"redaction":{extra}}}}}"#);
+        parse_profile_bytes(json.as_bytes())
+    }
+
+    #[test]
+    fn redaction_extra_env_vars_load() {
+        let profile = parse_redaction_profile(r#"{"extra_env_vars":["MYAPP_*_SECRET"]}"#)
+            .expect("profile loads");
+        assert_eq!(
+            profile.diagnostics.redaction.extra_env_vars,
+            vec!["MYAPP_*_SECRET".to_string()]
+        );
+    }
+
+    #[test]
+    fn redaction_extra_env_vars_merge_unions_and_dedups() {
+        let mut base = base_profile();
+        base.diagnostics.redaction.extra_env_vars = vec!["A_*".to_string(), "B_*".to_string()];
+        let mut child = child_profile();
+        child.diagnostics.redaction.extra_env_vars = vec!["B_*".to_string(), "C_*".to_string()];
+        let merged = merge_profiles(base, child);
+        assert_eq!(
+            merged.diagnostics.redaction.extra_env_vars,
+            vec!["A_*".to_string(), "B_*".to_string(), "C_*".to_string()]
+        );
+    }
+
+    #[test]
+    fn redaction_extra_env_vars_malformed_fatal_at_load() {
+        for bad in ["", "A B"] {
+            let err = parse_redaction_profile(&format!(r#"{{"extra_env_vars":["{bad}"]}}"#))
+                .expect_err("malformed pattern must be fatal")
+                .to_string();
+            assert!(err.contains("extra_env_vars"), "error: {err}");
+        }
+    }
+
+    #[test]
+    fn redaction_rejects_unknown_keys() {
+        assert!(parse_redaction_profile(r#"{"extra_env_vars":[],"bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn schema_documents_diagnostics_redaction() {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_profile_schema())
+                .expect("schema is valid JSON");
+        let prop = &schema["definitions"]["DiagnosticsConfig"]["properties"]["redaction"]
+            ["properties"]["extra_env_vars"];
+        let prop = if prop.is_null() {
+            &schema["$defs"]["DiagnosticsConfig"]["properties"]["redaction"]["properties"]
+                ["extra_env_vars"]
+        } else {
+            prop
+        };
+        assert_eq!(prop["type"], "array");
     }
 
     // --- JSON Schema validation tests ---

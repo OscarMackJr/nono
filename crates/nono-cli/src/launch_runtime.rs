@@ -554,6 +554,15 @@ pub(crate) fn load_configured_redaction_policy() -> Result<nono::ScrubPolicy> {
     )
 }
 
+/// Apply profile-level `diagnostics.redaction.extra_env_vars` to a scrub
+/// policy. Profiles can only widen redaction; malformed patterns are fatal.
+pub(crate) fn apply_profile_redaction(
+    policy: nono::ScrubPolicy,
+    _profile: Option<&profile::Profile>,
+) -> Result<nono::ScrubPolicy> {
+    Ok(policy)
+}
+
 fn prepare_trust_launch_options(
     prepared: &mut PreparedSandbox,
     scan_root: PathBuf,
@@ -727,5 +736,25 @@ pub(crate) fn select_threading_context(
         exec_strategy::ThreadingContext::KeyringExpected
     } else {
         exec_strategy::ThreadingContext::Strict
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn profile_redaction_patterns_reach_run_policy() {
+        let mut profile = profile::Profile::default();
+        profile.diagnostics.redaction.extra_env_vars = vec!["MYAPP_*_SECRET".to_string()];
+        let policy = apply_profile_redaction(nono::ScrubPolicy::secure_default(), Some(&profile))
+            .expect("policy builds");
+        assert_eq!(
+            policy.diff_from_secure_default().added_env_vars,
+            vec!["myapp_*_secret".to_string()]
+        );
+        let none = apply_profile_redaction(nono::ScrubPolicy::secure_default(), None)
+            .expect("policy builds");
+        assert!(none.diff_from_secure_default().is_empty());
     }
 }

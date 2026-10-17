@@ -59,6 +59,10 @@ pub struct RedactionSettings {
     /// Additional URL query parameter names whose value should be redacted.
     #[serde(default)]
     pub extra_query_keys: Vec<String>,
+    /// Additional environment variable name patterns (`*` globs) whose values
+    /// should be redacted.
+    #[serde(default)]
+    pub extra_env_vars: Vec<String>,
     /// Required before any secure default redaction names can be removed.
     #[serde(default)]
     pub unsafe_redaction_overrides: bool,
@@ -416,6 +420,40 @@ alice = { name = "Alice", fingerprint = "abc123" }
         assert!(config.overrides.commands.is_empty());
         assert!(config.ui.detach_sequence.is_none());
         assert!(config.redaction.extra_flags.is_empty());
+    }
+
+    #[test]
+    fn redaction_extra_env_vars_become_scrub_patterns() {
+        let toml = r#"
+[redaction]
+extra_env_vars = ["MYAPP_*_SECRET"]
+"#;
+        let config: UserConfig = toml::from_str(toml).expect("Failed to parse");
+        let policy = config
+            .redaction
+            .to_scrub_policy()
+            .expect("Failed to build policy");
+        assert_eq!(
+            nono::scrub::scrub_env_value_with_policy("MYAPP_X_SECRET", "v", &policy),
+            "[REDACTED]"
+        );
+        let diff = policy.diff_from_secure_default();
+        assert_eq!(diff.added_env_vars, vec!["myapp_*_secret".to_string()]);
+    }
+
+    #[test]
+    fn redaction_extra_env_vars_malformed_is_fatal() {
+        for bad in ["", "A B"] {
+            let settings = RedactionSettings {
+                extra_env_vars: vec![bad.to_string()],
+                ..RedactionSettings::default()
+            };
+            let err = settings
+                .to_scrub_policy()
+                .expect_err("malformed pattern must be fatal")
+                .to_string();
+            assert!(err.contains(bad) || bad.is_empty(), "error: {err}");
+        }
     }
 
     #[test]
