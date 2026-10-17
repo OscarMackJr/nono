@@ -165,6 +165,8 @@ mod wiring;
 
 #[cfg(test)]
 mod test_env;
+#[cfg(test)]
+mod test_links;
 
 // Quick task 260815-gfd: the single Windows fixture-ownership normalisation
 // shared by every ownership-gated test in this crate. Test-only. It exists

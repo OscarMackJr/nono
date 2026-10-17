@@ -324,6 +324,10 @@ pub fn package_install_dir(namespace: &str, name: &str) -> Result<PathBuf> {
     Ok(package_store_dir()?.join(namespace).join(name))
 }
 
+fn contained_install_dir(store: &Path, namespace: &str, name: &str) -> Result<PathBuf> {
+    Ok(store.join(namespace).join(name))
+}
+
 pub fn package_groups_path(namespace: &str, name: &str) -> Result<PathBuf> {
     Ok(package_install_dir(namespace, name)?.join("groups.json"))
 }
@@ -392,6 +396,10 @@ pub fn remove_package_from_lockfile(package_ref: &PackageRef) -> Result<bool> {
 
 pub fn profile_link_path(profile_name: &str) -> Result<PathBuf> {
     Ok(profiles_dir()?.join(format!("{profile_name}.json")))
+}
+
+pub fn profile_link_path_for_removal(pack_name: &str) -> Option<PathBuf> {
+    Some(profiles_dir().ok()?.join(format!("{pack_name}.json")))
 }
 
 pub fn is_profile_symlink_into_package_store(profile_name: &str) -> Option<PathBuf> {
@@ -578,5 +586,138 @@ mod tests {
         assert_eq!(parsed.name, "y");
         assert!(parsed.installed_status.is_none());
         assert!(parsed.advisory.is_none());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Phase 123 INTEG-01: name grammar + install-dir containment
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn rejects_traversal_and_windows_unsafe_components() {
+        let bad = [
+            "../..",
+            r"..\..",
+            ".",
+            "..",
+            "./.",
+            "",
+            ".hidden",
+            "foo.",
+            "foo ",
+            "nul",
+            "NUL.txt",
+            "con",
+            "COM1",
+            "lpt9.log",
+            "a/b/c",
+            "lockfile.json",
+        ];
+        for b in bad {
+            assert!(
+                validate_package_component("namespace", b).is_err(),
+                "component {b:?} must be rejected"
+            );
+            assert!(
+                parse_package_ref(&format!("{b}/ok")).is_err(),
+                "namespace {b:?} must be rejected by parse_package_ref"
+            );
+            assert!(
+                parse_package_ref(&format!("ok/{b}")).is_err(),
+                "name {b:?} must be rejected by parse_package_ref"
+            );
+        }
+        for good in ["acme", "my-pack_1.2", "console", "com10", "nullable", "a.b"] {
+            assert!(
+                validate_package_component("name", good).is_ok(),
+                "component {good:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn install_dir_containment_is_structural() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = tmp.path().join("packages");
+        std::fs::create_dir_all(&store).expect("mkdir store");
+
+        assert!(contained_install_dir(&store, "acme", "pack").is_ok());
+        assert!(contained_install_dir(&store, "..", "pack").is_err());
+        assert!(contained_install_dir(&store, "acme", "..").is_err());
+        assert!(contained_install_dir(&store, "a/../..", "x").is_err());
+        #[cfg(windows)]
+        let abs = r"C:\x";
+        #[cfg(not(windows))]
+        let abs = "/x";
+        assert!(
+            contained_install_dir(&store, abs, "pack").is_err(),
+            "absolute namespace must be rejected"
+        );
+        assert!(
+            contained_install_dir(&store, "acme", abs).is_err(),
+            "absolute name must be rejected"
+        );
+    }
+
+    #[test]
+    fn install_dir_inside_linked_store_root() {
+        use crate::test_links::make_dir_link;
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("acme").join("pack")).expect("mkdir real");
+        let linked_store = tmp.path().join("linked");
+        make_dir_link(&linked_store, &real);
+        assert!(
+            contained_install_dir(&linked_store, "acme", "pack").is_ok(),
+            "a valid pack under a linked store root must be accepted"
+        );
+
+        // store/<ns> is itself a link pointing OUTSIDE the store.
+        let store = tmp.path().join("packages");
+        std::fs::create_dir_all(&store).expect("mkdir store");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(outside.join("pack")).expect("mkdir outside");
+        make_dir_link(&store.join("evilns"), &outside);
+        assert!(
+            contained_install_dir(&store, "evilns", "pack").is_err(),
+            "a namespace link escaping the store must be rejected"
+        );
+    }
+
+    #[test]
+    fn profile_link_path_rejects_traversal_name() {
+        use crate::test_env::{lock_env, EnvVarGuard};
+        let _lock = lock_env();
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        #[cfg(windows)]
+        let _guard = EnvVarGuard::set_all(&[("APPDATA", tmp.path().to_str().expect("utf8"))]);
+        #[cfg(not(windows))]
+        let _guard =
+            EnvVarGuard::set_all(&[("XDG_CONFIG_HOME", tmp.path().to_str().expect("utf8"))]);
+        assert!(profile_link_path("../x").is_err());
+        assert!(profile_link_path("").is_err());
+    }
+
+    #[test]
+    fn profile_link_path_for_removal_is_lenient() {
+        use crate::test_env::{lock_env, EnvVarGuard};
+        let _lock = lock_env();
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        #[cfg(windows)]
+        let _guard = EnvVarGuard::set_all(&[("APPDATA", tmp.path().to_str().expect("utf8"))]);
+        #[cfg(not(windows))]
+        let _guard =
+            EnvVarGuard::set_all(&[("XDG_CONFIG_HOME", tmp.path().to_str().expect("utf8"))]);
+        assert!(profile_link_path_for_removal("a_b.c").is_some());
+        assert!(profile_link_path_for_removal(".hidden").is_some());
+        for bad in ["../x", "a/b", r"a\b", "", "..", "."] {
+            assert!(
+                profile_link_path_for_removal(bad).is_none(),
+                "{bad:?} must yield None"
+            );
+        }
+        #[cfg(windows)]
+        assert!(profile_link_path_for_removal(r"C:\x").is_none());
+        #[cfg(not(windows))]
+        assert!(profile_link_path_for_removal("/x").is_none());
     }
 }
