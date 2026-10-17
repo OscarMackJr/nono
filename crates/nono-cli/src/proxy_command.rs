@@ -153,6 +153,7 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
     // `prepare_proxy_launch_options`.
     deny_domain.extend(args.deny_proxy.iter().cloned());
     credentials.extend(args.proxy_credential.iter().cloned());
+    proxy_runtime::validate_user_domain_lists(&allow_domain, &deny_domain)?;
 
     // D-04/D-05 parity with `nono run`'s
     // `sandbox_prepare::validate_deny_domain_requires_allow_domain`: a
@@ -716,5 +717,26 @@ mod tests {
         assert!(opts.deny_domain.is_empty());
         assert!(opts.no_proxy.is_empty());
         assert!(!opts.strict_filter);
+    }
+
+    // ── Phase 122 plan 06 (NETH-03): nono proxy flags are fatal ─────────────
+
+    #[test]
+    fn allow_domain_host_port_flag_is_fatal() {
+        let mut args = base_args();
+        args.allow_proxy = vec!["x.com:443".to_string()];
+        let err = build_launch_options(&args).unwrap_err();
+        assert!(err.to_string().contains("x.com:443"), "{err}");
+    }
+
+    #[test]
+    fn deny_domain_malformed_flag_is_fatal_and_port_deny_is_kept() {
+        let mut args = base_args();
+        args.allow_proxy = vec!["x.com".to_string()];
+        args.deny_proxy = vec!["bad\0host".to_string()];
+        assert!(build_launch_options(&args).is_err());
+        args.deny_proxy = vec!["evil.com:443".to_string()];
+        let opts = build_launch_options(&args).unwrap();
+        assert_eq!(opts.deny_domain, vec!["evil.com:443".to_string()]);
     }
 }

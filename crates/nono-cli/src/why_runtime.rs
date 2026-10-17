@@ -12,17 +12,17 @@ struct WhyContext {
 }
 
 /// Resolve the proxy domain allowlist from a profile's network config.
-fn resolve_allowed_domains(profile: &profile::Profile) -> Vec<String> {
+fn resolve_allowed_domains(profile: &profile::Profile) -> Result<Vec<String>> {
     let policy_json = crate::config::embedded::embedded_network_policy_json();
     let net_policy = match network_policy::load_network_policy(policy_json) {
         Ok(p) => p,
         Err(_) => {
-            return profile
+            return Ok(profile
                 .network
                 .allow_domain
                 .iter()
                 .map(|e| e.domain().to_string())
-                .collect()
+                .collect())
         }
     };
 
@@ -52,9 +52,9 @@ fn resolve_allowed_domains(profile: &profile::Profile) -> Vec<String> {
     domains.extend(network_policy::expand_proxy_allow(
         &net_policy,
         &plain_allow,
-    ));
+    )?);
 
-    domains
+    Ok(domains)
 }
 
 /// Extract domain endpoint restrictions from a profile's allow_domain entries.
@@ -148,7 +148,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             }
         }
 
-        let allowed_domains = resolve_allowed_domains(&profile);
+        let allowed_domains = resolve_allowed_domains(&profile)?;
         let domain_endpoints = resolve_domain_endpoints(&profile);
 
         let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args)?;

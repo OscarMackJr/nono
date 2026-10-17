@@ -1733,6 +1733,12 @@ fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+/// NETH-03 (D-06, D-12): reject malformed `allow_domain` / `deny_domain` /
+/// `no_proxy` / `upstream_bypass` entries at profile load time.
+fn validate_profile_network_entries(_profile: &Profile) -> Result<()> {
+    Ok(())
+}
+
 impl Profile {
     /// Resolve the per-handle-type AIPC allowlist by UNIONing the hard-coded
     /// supervisor defaults (D-05) with the profile widening tokens (D-06).
@@ -3189,6 +3195,7 @@ pub(crate) fn finalize_profile(mut profile: Profile) -> Result<Profile> {
     // has already happened by the time finalize_profile receives `profile`
     // (see `load_from_file`).
     validate_profile_no_proxy(&profile)?;
+    validate_profile_network_entries(&profile)?;
     Ok(profile)
 }
 
@@ -3294,6 +3301,7 @@ pub(crate) fn parse_profile_bytes(bytes: &[u8]) -> Result<Profile> {
     // extends-inherited case is caught later, in finalize_profile, once the
     // base chain is merged.
     validate_profile_no_proxy(&profile)?;
+    validate_profile_network_entries(&profile)?;
     // Validate environment.set_vars keys (reserved/invalid keys are fatal)
     if let Some(env_config) = profile.environment.as_ref() {
         if !env_config.set_vars.is_empty() {
@@ -3361,6 +3369,7 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
     // extends-inherited case is caught later, in finalize_profile, once the
     // base chain is merged.
     validate_profile_no_proxy(&profile)?;
+    validate_profile_network_entries(&profile)?;
 
     // Validate environment.set_vars keys (reserved/invalid keys are fatal)
     if let Some(env_config) = profile.environment.as_ref() {
@@ -10811,5 +10820,76 @@ mod platform_overrides_tests {
             merged.network.listen_port_range,
             vec![[8000, 8010], [9000, 9010]]
         );
+    }
+
+    // ── Phase 122 plan 06 (NETH-03): fatal network entries at profile load ──
+
+    #[test]
+    fn neth03_profile_rejects_allow_domain_host_port() {
+        let json = r#"{"network":{"allow_domain":["x.com:443"]}}"#;
+        let err = parse_profile_bytes(json.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("x.com:443"), "{err}");
+    }
+
+    #[test]
+    fn neth03_profile_accepts_deny_domain_host_port() {
+        let json = r#"{"network":{"allow_domain":["x.com"],"deny_domain":["x.com:443"]}}"#;
+        assert!(parse_profile_bytes(json.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass() {
+        let json = r#"{"network":{"no_proxy":["has space"]}}"#;
+        assert!(parse_profile_bytes(json.as_bytes()).is_err());
+        let json = r#"{"network":{"upstream_bypass":["bad host"]}}"#;
+        assert!(parse_profile_bytes(json.as_bytes()).is_err());
+        let json = r#"{"network":{"upstream_bypass":["internal.corp:80"]}}"#;
+        assert!(parse_profile_bytes(json.as_bytes()).is_err());
+        let json =
+            r#"{"network":{"no_proxy":["internal.corp"],"upstream_bypass":["*.private.net"]}}"#;
+        assert!(parse_profile_bytes(json.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn neth03_finalize_rejects_inherited_allow_host_port() {
+        let p = Profile {
+            network: NetworkConfig {
+                allow_domain: vec![AllowDomainEntry::Plain("x.com:443".to_string())],
+                ..NetworkConfig::default()
+            },
+            ..Profile::default()
+        };
+        assert!(finalize_profile(p).is_err());
+    }
+
+    /// Every built-in profile still loads and resolves its network policy under
+    /// the fatal NETH-03 grammar.
+    #[test]
+    fn neth03_all_builtin_profiles_load_and_resolve_network_policy() {
+        let names = builtin::list_builtin();
+        assert!(!names.is_empty());
+        let policy = crate::network_policy::load_network_policy(
+            crate::config::embedded::embedded_network_policy_json(),
+        )
+        .unwrap();
+        for name in names {
+            let profile = load_profile(&name)
+                .unwrap_or_else(|e| panic!("built-in profile {name} failed to load: {e}"));
+            crate::network_policy::validate_allow_domain_entries(
+                &policy,
+                &profile.network.allow_domain,
+            )
+            .unwrap_or_else(|e| panic!("built-in profile {name} allow_domain: {e}"));
+            crate::network_policy::validate_deny_domain_entries(
+                &policy,
+                &profile.network.deny_domain,
+            )
+            .unwrap_or_else(|e| panic!("built-in profile {name} deny_domain: {e}"));
+            if let Some(np) = profile.network.resolved_network_profile() {
+                crate::network_policy::resolve_network_profile(&policy, np).unwrap_or_else(|e| {
+                    panic!("built-in profile {name} network profile {np}: {e}")
+                });
+            }
+        }
     }
 }

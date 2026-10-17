@@ -117,6 +117,15 @@ pub(crate) fn parse_allow_endpoint_arg(
     ))
 }
 
+/// Validate the user-supplied allow/deny domain lists (profile + CLI flags)
+/// against the core entry grammar before any further work.
+pub(crate) fn validate_user_domain_lists(
+    _allow_domain: &[AllowDomainEntry],
+    _deny_domain: &[String],
+) -> Result<()> {
+    Ok(())
+}
+
 /// Prepare the network intent for the sandbox run.
 ///
 /// Returns a `NetworkIntent` describing the resolved network mode:
@@ -135,6 +144,7 @@ pub(crate) fn prepare_proxy_launch_options(
     validate_external_proxy_bypass(args, prepared)?;
 
     let effective_proxy = resolve_effective_proxy_settings(args, prepared);
+    validate_user_domain_lists(&effective_proxy.allow_domain, &effective_proxy.deny_domain)?;
     let network_profile = effective_proxy.network_profile;
     let allow_domain = effective_proxy.allow_domain;
     let deny_domain = effective_proxy.deny_domain;
@@ -419,7 +429,7 @@ pub(crate) fn build_proxy_config_from_flags(
 
     // Expand deny_domain entries (group-name expansion, else literal
     // hostname) the same way allow_domain is expanded above.
-    let denied_hosts = network_policy::expand_proxy_deny(&net_policy, &proxy.deny_domain);
+    let denied_hosts = network_policy::expand_proxy_deny(&net_policy, &proxy.deny_domain)?;
 
     let mut proxy_config =
         network_policy::build_proxy_config(&resolved, &plain_hosts, &denied_hosts);
@@ -1521,5 +1531,101 @@ mod tests {
         );
         nono_proxy::filter::ProxyFilter::try_new(&config.allowed_hosts)
             .expect("CLI-generated entries must pass the fatal grammar");
+    }
+
+    // ── Phase 122 plan 06 (NETH-03): fatal user domain lists ────────────────
+
+    #[test]
+    fn validate_user_domain_lists_rejects_allow_host_port() {
+        let allow = vec![AllowDomainEntry::Plain("x.com:443".to_string())];
+        let err = validate_user_domain_lists(&allow, &[]).unwrap_err();
+        assert!(err.to_string().contains("x.com:443"), "{err}");
+    }
+
+    #[test]
+    fn validate_user_domain_lists_rejects_malformed_deny() {
+        let allow = vec![AllowDomainEntry::Plain("x.com".to_string())];
+        assert!(validate_user_domain_lists(&allow, &["bad\0host".to_string()]).is_err());
+        assert!(validate_user_domain_lists(&allow, &["evil.com:443".to_string()]).is_ok());
+    }
+
+    fn prepared_default() -> crate::sandbox_prepare::PreparedSandbox {
+        crate::sandbox_prepare::PreparedSandbox {
+            caps: CapabilitySet::new(),
+            secrets: Vec::new(),
+            rollback_exclude_patterns: Vec::new(),
+            rollback_exclude_globs: Vec::new(),
+            network_profile: None,
+            allow_domain: Vec::new(),
+            deny_domain: Vec::new(),
+            no_proxy: Vec::new(),
+            credentials: Vec::new(),
+            custom_credentials: std::collections::HashMap::new(),
+            upstream_proxy: None,
+            upstream_bypass: Vec::new(),
+            listen_ports: Vec::new(),
+            capability_elevation: false,
+            #[cfg(target_os = "linux")]
+            wsl2_proxy_policy: crate::profile::Wsl2ProxyPolicy::default(),
+            #[cfg(target_os = "linux")]
+            af_unix_mediation: crate::profile::LinuxAfUnixMediation::default(),
+            #[cfg(target_os = "linux")]
+            proc_comm_notify: false,
+            allow_launch_services_active: false,
+            open_url_origins: Vec::new(),
+            open_url_allow_localhost: false,
+            bypass_protection_paths: Vec::new(),
+            ignored_denial_paths: Vec::new(),
+            suppressed_system_service_operations: Vec::new(),
+            allowed_env_vars: None,
+            denied_env_vars: None,
+            set_vars: None,
+            profile_network_block: false,
+            loaded_profile: None,
+            session_hooks: crate::profile::SessionHooks::default(),
+            allow_http2_requested: false,
+        }
+    }
+
+    #[test]
+    fn prepare_proxy_launch_options_rejects_allow_domain_host_port_flag() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            allow_proxy: vec!["x.com:443".to_string()],
+            ..SandboxArgs::default()
+        };
+        let prepared = prepared_default();
+        assert!(prepare_proxy_launch_options(&args, &prepared, true).is_err());
+    }
+
+    #[test]
+    fn prepare_proxy_launch_options_rejects_malformed_deny_domain_flag() {
+        use crate::cli::SandboxArgs;
+        let args = SandboxArgs {
+            allow_proxy: vec!["x.com".to_string()],
+            deny_proxy: vec!["bad\0host".to_string()],
+            ..SandboxArgs::default()
+        };
+        let prepared = prepared_default();
+        assert!(prepare_proxy_launch_options(&args, &prepared, true).is_err());
+    }
+
+    #[test]
+    fn build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port() {
+        let ok = ProxyLaunchOptions {
+            allow_domain: vec![AllowDomainEntry::Plain("x.com".to_string())],
+            deny_domain: vec!["evil.com:443".to_string(), "[::1]:8080".to_string()],
+            ..ProxyLaunchOptions::default()
+        };
+        let config = build_proxy_config_from_flags(&ok).unwrap();
+        assert_eq!(
+            config.denied_hosts,
+            vec!["evil.com:443".to_string(), "[::1]:8080".to_string()]
+        );
+        let bad = ProxyLaunchOptions {
+            allow_domain: vec![AllowDomainEntry::Plain("x.com:443".to_string())],
+            ..ProxyLaunchOptions::default()
+        };
+        assert!(build_proxy_config_from_flags(&bad).is_err());
     }
 }

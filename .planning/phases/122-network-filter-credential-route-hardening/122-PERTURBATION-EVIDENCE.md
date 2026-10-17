@@ -156,3 +156,14 @@ None. Every row turned at least one test red. Note: rows 12 and 15 share one tes
 ## End state (NETH-03)
 
 `git status --porcelain crates/` printed nothing after the last row (empty). Gates: `cargo fmt --all -- --check` ok; `cargo build --workspace --all-targets` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0. The 36-binary `--bin nono` sweep is deferred to plan 11.
+
+## NETH-03 CLI surfaces
+
+### Pre-change RED proof
+
+Stubbed signatures keep the pre-change semantics (`expand_proxy_allow`/`expand_proxy_deny` return `Ok` of the old port-stripped list; `validate_*` helpers are no-ops), so the new tests fail on assertion. Selector counts at RED: `network_policy::` (new tests listed), `proxy_runtime::` 37 run, `proxy_command::` 12 run, `profile::` 334 run.
+
+- network_policy:: red: expand_proxy_allow_rejects_host_port_with_actionable_error, expand_proxy_deny_preserves_ports, expand_proxy_deny_rejects_malformed, allow_entry_verdict_is_identical_across_surfaces, deny_entry_verdict_is_identical_across_surfaces, validate_allow_domain_entries_rejects_host_port_plain_and_endpoint_less, validate_deny_domain_entries_rejects_control_char. The embedded sweep (embedded_network_policy_entries_all_parse_under_core_grammar) is GREEN pre-change: the shipped data already satisfies the grammar.
+- proxy_runtime:: red (5): validate_user_domain_lists_rejects_allow_host_port, validate_user_domain_lists_rejects_malformed_deny, prepare_proxy_launch_options_rejects_allow_domain_host_port_flag, prepare_proxy_launch_options_rejects_malformed_deny_domain_flag, build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port.
+- proxy_command:: red (2): allow_domain_host_port_flag_is_fatal, deny_domain_malformed_flag_is_fatal_and_port_deny_is_kept.
+- profile:: red (3): neth03_profile_rejects_allow_domain_host_port, neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass, neth03_finalize_rejects_inherited_allow_host_port.

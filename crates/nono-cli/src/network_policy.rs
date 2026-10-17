@@ -355,7 +355,7 @@ pub fn build_proxy_config(
 /// Expand `--allow-domain` entries: if an entry matches a group name in the
 /// network policy, expand it to the group's hosts and suffixes. Otherwise
 /// treat it as a literal hostname.
-pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Vec<String> {
+pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for entry in entries {
         if let Some(group) = policy.groups.get(entry.as_str()) {
@@ -378,13 +378,13 @@ pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Vec<Str
             result.push(host.to_string());
         }
     }
-    result
+    Ok(result)
 }
 
 /// Expand `--deny-domain` entries: if an entry matches a group name in the
 /// network policy, expand it to the group's hosts and suffixes. Otherwise
 /// treat it as a literal hostname. Mirrors `expand_proxy_allow` exactly.
-pub fn expand_proxy_deny(policy: &NetworkPolicy, entries: &[String]) -> Vec<String> {
+pub fn expand_proxy_deny(policy: &NetworkPolicy, entries: &[String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for entry in entries {
         if let Some(group) = policy.groups.get(entry.as_str()) {
@@ -407,7 +407,7 @@ pub fn expand_proxy_deny(policy: &NetworkPolicy, entries: &[String]) -> Vec<Stri
             result.push(host.to_string());
         }
     }
-    result
+    Ok(result)
 }
 
 /// Returns `true` if `domain` is a loopback or unspecified address.
@@ -446,12 +446,12 @@ pub fn partition_allow_domain(
     for entry in entries {
         match entry {
             AllowDomainEntry::Plain(host) => {
-                let expanded = expand_proxy_allow(policy, std::slice::from_ref(host));
+                let expanded = expand_proxy_allow(policy, std::slice::from_ref(host))?;
                 plain_hosts.extend(expanded);
             }
             AllowDomainEntry::WithEndpoints { domain, endpoints } => {
                 if endpoints.is_empty() {
-                    let expanded = expand_proxy_allow(policy, std::slice::from_ref(domain));
+                    let expanded = expand_proxy_allow(policy, std::slice::from_ref(domain))?;
                     plain_hosts.extend(expanded);
                 } else {
                     if domain.is_empty() {
@@ -493,6 +493,21 @@ pub fn partition_allow_domain(
         }
     }
     Ok((plain_hosts, endpoint_routes))
+}
+
+/// Validate every `allow_domain` entry (CLI flag or profile) against the core
+/// grammar. Group names are accepted; everything else must parse as an allow
+/// entry (no `host:port`).
+pub fn validate_allow_domain_entries(
+    _policy: &NetworkPolicy,
+    _entries: &[AllowDomainEntry],
+) -> Result<()> {
+    Ok(())
+}
+
+/// Validate every `deny_domain` entry against the core grammar.
+pub fn validate_deny_domain_entries(_policy: &NetworkPolicy, _entries: &[String]) -> Result<()> {
+    Ok(())
 }
 
 pub fn collect_allow_domain_port_warnings(entries: &[String], source: &str) -> Vec<String> {
@@ -1317,30 +1332,183 @@ mod tests {
         assert_eq!(routes[0].credential_key, Some("my_key".to_string()));
     }
 
-    #[test]
-    fn test_collect_allow_domain_port_warnings_detects_host_port_entries() {
-        let warnings = collect_allow_domain_port_warnings(
-            &[
-                "api.example.com".to_string(),
-                "nats.example.com:4222".to_string(),
-                "*.corp.internal:8443".to_string(),
-            ],
-            "allow_domain",
-        );
+    // =========================================================================
+    // Phase 122 plan 06 (NETH-03): fatal entry grammar on every CLI surface
+    // =========================================================================
 
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].contains("nats.example.com:4222"));
-        assert!(warnings[1].contains("*.corp.internal:8443"));
+    fn embedded_policy() -> NetworkPolicy {
+        load_network_policy(embedded_network_policy_json()).unwrap()
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
-    fn test_collect_allow_domain_port_warnings_ignores_plain_hosts_and_groups() {
-        let warnings = collect_allow_domain_port_warnings(
-            &["developer".to_string(), "api.example.com".to_string()],
-            "allow_domain",
-        );
+    fn expand_proxy_allow_rejects_host_port_with_actionable_error() {
+        let policy = embedded_policy();
+        let err = expand_proxy_allow(&policy, &strings(&["api.good.com:443"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("api.good.com:443"), "names the entry: {msg}");
+        assert!(msg.contains("bare host"), "says how to fix: {msg}");
+    }
 
-        assert!(warnings.is_empty());
+    #[test]
+    fn expand_proxy_allow_accepts_bare_wildcard_and_groups() {
+        let policy = embedded_policy();
+        let out = expand_proxy_allow(
+            &policy,
+            &strings(&["api.good.com", "*.good.com", "llm_apis"]),
+        )
+        .unwrap();
+        assert!(out.contains(&"api.good.com".to_string()));
+        assert!(out.contains(&"*.good.com".to_string()));
+        assert!(out.len() > 2, "group must expand");
+    }
+
+    #[test]
+    fn expand_proxy_deny_preserves_ports() {
+        let policy = embedded_policy();
+        let out = expand_proxy_deny(
+            &policy,
+            &strings(&["evil.com:443", "*.evil.com:8443", "[::1]:8080", "plain.com"]),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            strings(&["evil.com:443", "*.evil.com:8443", "[::1]:8080", "plain.com"])
+        );
+    }
+
+    #[test]
+    fn expand_proxy_deny_rejects_malformed() {
+        let policy = embedded_policy();
+        for bad in ["evil.com:80-90", "evil.com:0", "*", "*evil.com", "a..b"] {
+            assert!(
+                expand_proxy_deny(&policy, &strings(&[bad])).is_err(),
+                "deny entry {bad:?} must be fatal"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_allow_domain_entries_rejects_host_port_plain_and_endpoint_less() {
+        let policy = embedded_policy();
+        let plain = vec![AllowDomainEntry::Plain("x.com:443".to_string())];
+        assert!(validate_allow_domain_entries(&policy, &plain).is_err());
+        let no_endpoints = vec![AllowDomainEntry::WithEndpoints {
+            domain: "x.com:443".to_string(),
+            endpoints: vec![],
+        }];
+        assert!(validate_allow_domain_entries(&policy, &no_endpoints).is_err());
+        let ok = vec![AllowDomainEntry::Plain("x.com".to_string())];
+        assert!(validate_allow_domain_entries(&policy, &ok).is_ok());
+    }
+
+    #[test]
+    fn validate_deny_domain_entries_rejects_control_char() {
+        let policy = embedded_policy();
+        assert!(validate_deny_domain_entries(&policy, &strings(&["bad\0host"])).is_err());
+        assert!(validate_deny_domain_entries(&policy, &strings(&["x.com:443"])).is_ok());
+    }
+
+    /// D-06: every embedded group and network profile parses through the core
+    /// grammar, and no allow entry is host:port.
+    #[test]
+    fn embedded_network_policy_entries_all_parse_under_core_grammar() {
+        let policy = embedded_policy();
+        assert!(!policy.groups.is_empty());
+        for (name, group) in &policy.groups {
+            for host in &group.hosts {
+                assert!(
+                    !host.contains(':'),
+                    "group {name} host {host:?} must not carry a port"
+                );
+                nono::net_filter::parse_allow_entry(host)
+                    .unwrap_or_else(|e| panic!("group {name} host {host:?}: {e}"));
+            }
+            for suffix in &group.suffixes {
+                let wildcard = if suffix.starts_with('.') {
+                    format!("*{suffix}")
+                } else {
+                    format!("*.{suffix}")
+                };
+                nono::net_filter::parse_allow_entry(&wildcard)
+                    .unwrap_or_else(|e| panic!("group {name} suffix {suffix:?}: {e}"));
+            }
+        }
+        assert!(!policy.profiles.is_empty());
+        for profile_name in policy.profiles.keys() {
+            let resolved = resolve_network_profile(&policy, profile_name).unwrap();
+            for host in &resolved.hosts {
+                nono::net_filter::parse_allow_entry(host).unwrap_or_else(|e| {
+                    panic!("network profile {profile_name} host {host:?}: {e}")
+                });
+            }
+        }
+    }
+
+    /// Mirror rule: the same corpus reaches the same verdict on the core
+    /// grammar, `expand_proxy_allow`, the CLI-flag validator and profile load.
+    #[test]
+    fn allow_entry_verdict_is_identical_across_surfaces() {
+        let policy = embedded_policy();
+        let corpus: &[(&str, bool)] = &[
+            ("api.good.com", true),
+            ("*.good.com", true),
+            ("[::1]", true),
+            ("good.com.", true),
+            ("api.good.com:443", false),
+            ("*.good.com:8443", false),
+            ("*good.com", false),
+            ("a..b", false),
+            ("evil.com:80-90", false),
+            ("bad host", false),
+            ("", false),
+        ];
+        for (entry, ok) in corpus {
+            let core = nono::net_filter::parse_allow_entry(entry).is_ok();
+            let expand = expand_proxy_allow(&policy, &strings(&[entry])).is_ok();
+            let flag = validate_allow_domain_entries(
+                &policy,
+                &[crate::proxy_runtime::parse_allow_domain_arg(entry)],
+            )
+            .is_ok();
+            let json = serde_json::json!({"network": {"allow_domain": [entry]}}).to_string();
+            let profile = crate::profile::parse_profile_bytes(json.as_bytes()).is_ok();
+            assert_eq!(core, *ok, "core verdict for {entry:?}");
+            assert_eq!(expand, *ok, "expand_proxy_allow verdict for {entry:?}");
+            assert_eq!(flag, *ok, "flag validator verdict for {entry:?}");
+            assert_eq!(profile, *ok, "profile load verdict for {entry:?}");
+        }
+    }
+
+    #[test]
+    fn deny_entry_verdict_is_identical_across_surfaces() {
+        let policy = embedded_policy();
+        let corpus: &[(&str, bool)] = &[
+            ("evil.com", true),
+            ("evil.com:443", true),
+            ("*.evil.com:8443", true),
+            ("[::1]:8080", true),
+            ("*", false),
+            ("*evil.com", false),
+            ("evil.com:0", false),
+            ("evil.com:80-90", false),
+            ("evil.com:99999", false),
+            ("a..b", false),
+        ];
+        for (entry, ok) in corpus {
+            let core = nono::net_filter::parse_deny_entry(entry).is_ok();
+            let expand = expand_proxy_deny(&policy, &strings(&[entry])).is_ok();
+            let flag = validate_deny_domain_entries(&policy, &strings(&[entry])).is_ok();
+            let json = serde_json::json!({"network": {"deny_domain": [entry]}}).to_string();
+            let profile = crate::profile::parse_profile_bytes(json.as_bytes()).is_ok();
+            assert_eq!(core, *ok, "core verdict for {entry:?}");
+            assert_eq!(expand, *ok, "expand_proxy_deny verdict for {entry:?}");
+            assert_eq!(flag, *ok, "flag validator verdict for {entry:?}");
+            assert_eq!(profile, *ok, "profile load verdict for {entry:?}");
+        }
     }
 
     // =========================================================================
