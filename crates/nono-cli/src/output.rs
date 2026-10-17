@@ -1824,6 +1824,34 @@ mod attestation_marker_path_tests {
     }
 }
 
+/// Format the loud line printed when audit finalization failed.
+#[must_use]
+pub fn format_session_finalization_failure(
+    _err: &NonoError,
+    _child_exit: i32,
+    _reported: i32,
+) -> String {
+    String::new()
+}
+
+/// Write the finalization-failure line to `w`. Never gated on `--silent`.
+pub fn print_session_finalization_failure(
+    w: &mut dyn Write,
+    err: &NonoError,
+    child_exit: i32,
+    reported: i32,
+) {
+    let _ = write!(
+        w,
+        "{}",
+        format_session_finalization_failure(err, child_exit, reported)
+    );
+}
+
+/// Write the profile-save failure line to `w`.
+#[cfg(not(target_os = "windows"))]
+pub fn print_profile_save_failure(_w: &mut dyn Write, _err: &NonoError) {}
+
 #[cfg(test)]
 mod tests {
     use super::theme;

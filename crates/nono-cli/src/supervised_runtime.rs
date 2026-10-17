@@ -9,14 +9,54 @@ use crate::launch_runtime::{
 use crate::protected_paths;
 use crate::rollback_runtime::{
     create_audit_state, initialize_audit_snapshots, initialize_rollback_state,
-    warn_if_rollback_flags_ignored, AuditState,
+    finalize_supervised_exit, warn_if_rollback_flags_ignored, AuditState, RollbackExitContext,
 };
 use crate::{
     exec_strategy, output, pty_proxy, session, terminal_approval, trust_intercept,
     DETACHED_SESSION_ID_ENV,
 };
 use nono::{CapabilitySet, Result};
+use std::io::Write;
 use std::sync::Mutex;
+
+/// Exit code reported when audit finalization fails after the child exited 0.
+pub(crate) const FINALIZATION_FAILURE_EXIT_CODE: i32 = 0;
+
+/// Map the child's exit code to the code nono reports when finalization failed.
+#[must_use]
+pub(crate) const fn exit_code_after_finalization_failure(child_exit_code: i32) -> i32 {
+    child_exit_code
+}
+
+/// Run `finalize` and map a failure to the reported exit code.
+pub(crate) fn finalize_with_reported_exit(
+    child_exit: i32,
+    _w: &mut dyn Write,
+    finalize: impl FnOnce() -> Result<()>,
+) -> i32 {
+    let _ = finalize();
+    child_exit
+}
+
+/// Shared finalization wrapper for the Unix and Windows supervised paths.
+pub(crate) fn finalize_reporting_exit_code(ctx: RollbackExitContext<'_>) -> i32 {
+    finalize_reporting_exit_code_to(ctx, &mut std::io::stderr())
+}
+
+fn finalize_reporting_exit_code_to(ctx: RollbackExitContext<'_>, w: &mut dyn Write) -> i32 {
+    let child = ctx.exit_code;
+    finalize_with_reported_exit(child, w, || finalize_supervised_exit(ctx))
+}
+
+/// Preserve the child's exit code when the run-time profile save prompt fails.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn preserve_child_exit_after_profile_save(
+    _result: Result<()>,
+    _child_exit: i32,
+    _w: &mut dyn Write,
+) -> i32 {
+    -1
+}
 
 struct SessionRuntimeState {
     started: String,
@@ -551,6 +591,7 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nono::NonoError;
 
     fn make_session(detached: bool, interactive: bool) -> SessionLaunchOptions {
         SessionLaunchOptions {
@@ -615,5 +656,185 @@ mod tests {
         // decision is unchanged regardless of its value.
         assert!(should_allocate_pty(&make_session(false, true), true));
         assert!(should_allocate_pty(&make_session(true, false), true));
+    }
+
+    #[test]
+    fn finalization_failure_downgrades_only_a_clean_exit() {
+        assert_eq!(exit_code_after_finalization_failure(0), 74);
+        assert_eq!(exit_code_after_finalization_failure(1), 1);
+        assert_eq!(exit_code_after_finalization_failure(7), 7);
+        assert_eq!(exit_code_after_finalization_failure(137), 137);
+        assert_eq!(
+            exit_code_after_finalization_failure(-1073741819),
+            -1073741819
+        );
+        assert_eq!(exit_code_after_finalization_failure(258), 258);
+    }
+
+    #[test]
+    fn finalization_failure_child_zero_returns_74_and_prints_line() {
+        let mut buf: Vec<u8> = Vec::new();
+        let code =
+            finalize_with_reported_exit(0, &mut buf, || Err(NonoError::Snapshot("x".into())));
+        assert_eq!(code, 74);
+        let out = String::from_utf8_lossy(&buf).to_string();
+        assert!(out.contains("session unrecorded"), "got: {out}");
+        assert!(out.contains("74"), "got: {out}");
+    }
+
+    #[test]
+    fn finalization_failure_child_three_returns_3_and_prints_line() {
+        let mut buf: Vec<u8> = Vec::new();
+        let code =
+            finalize_with_reported_exit(3, &mut buf, || Err(NonoError::Snapshot("x".into())));
+        assert_eq!(code, 3);
+        let out = String::from_utf8_lossy(&buf).to_string();
+        assert!(out.contains("session unrecorded"), "got: {out}");
+        assert!(out.contains('3'), "got: {out}");
+    }
+
+    #[test]
+    fn finalization_success_returns_child_code_and_prints_nothing() {
+        let mut buf: Vec<u8> = Vec::new();
+        assert_eq!(finalize_with_reported_exit(0, &mut buf, || Ok(())), 0);
+        assert_eq!(finalize_with_reported_exit(9, &mut buf, || Ok(())), 9);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn finalization_line_is_printed_even_when_silent() {
+        // The formatter has no `silent` parameter by construction; the line
+        // content is therefore independent of --silent.
+        let line =
+            output::format_session_finalization_failure(&NonoError::Snapshot("boom".into()), 0, 74);
+        assert!(line.contains("session unrecorded"), "got: {line}");
+        assert!(line.contains("boom"), "got: {line}");
+    }
+
+    fn poisoned_recorder(dir: &std::path::Path) -> Mutex<AuditRecorder> {
+        let recorder = Mutex::new(AuditRecorder::new(dir.to_path_buf()).unwrap());
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _guard = recorder.lock().unwrap();
+                    panic!("poison the audit recorder");
+                })
+                .join();
+        });
+        assert!(recorder.is_poisoned());
+        recorder
+    }
+
+    fn ctx_with<'a>(
+        recorder: &'a Mutex<AuditRecorder>,
+        policy: &'a nono::ScrubPolicy,
+        command: &'a [String],
+        exit_code: i32,
+    ) -> RollbackExitContext<'a> {
+        RollbackExitContext {
+            audit_state: None,
+            rollback_state: None,
+            rollback_status: nono::undo::RollbackStatus::Skipped,
+            audit_recorder: Some(recorder),
+            audit_snapshot_state: None,
+            audit_tracked_paths: vec![],
+            supervisor_network_audit_events: None,
+            audit_integrity_enabled: true,
+            proxy_handle: None,
+            executable_identity: None,
+            audit_signer: None,
+            redaction_policy: policy,
+            started: "2026-01-01T00:00:00Z",
+            ended: "2026-01-01T00:00:01Z",
+            command,
+            exit_code,
+            silent: true,
+            rollback_prompt_disabled: true,
+        }
+    }
+
+    #[test]
+    fn poisoned_recorder_makes_real_finalize_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = poisoned_recorder(dir.path());
+        let policy = nono::ScrubPolicy::secure_default();
+        let command = vec!["true".to_string()];
+        let res = finalize_supervised_exit(ctx_with(&recorder, &policy, &command, 0));
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn real_wrapper_child_zero_with_poisoned_recorder_returns_74() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = poisoned_recorder(dir.path());
+        let policy = nono::ScrubPolicy::secure_default();
+        let command = vec!["true".to_string()];
+        let mut buf: Vec<u8> = Vec::new();
+        let code =
+            finalize_reporting_exit_code_to(ctx_with(&recorder, &policy, &command, 0), &mut buf);
+        assert_eq!(code, 74);
+        assert!(String::from_utf8_lossy(&buf).contains("session unrecorded"));
+    }
+
+    #[test]
+    fn real_wrapper_child_three_with_poisoned_recorder_returns_3_and_prints_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = poisoned_recorder(dir.path());
+        let policy = nono::ScrubPolicy::secure_default();
+        let command = vec!["true".to_string()];
+        let mut buf: Vec<u8> = Vec::new();
+        let code =
+            finalize_reporting_exit_code_to(ctx_with(&recorder, &policy, &command, 3), &mut buf);
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&buf).contains("session unrecorded"));
+    }
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_raw_finalize_call_outside_wrapper() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src, &mut files);
+        let mut offenders = Vec::new();
+        for f in files {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "rollback_runtime.rs" || name == "supervised_runtime.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            if text.contains("finalize_supervised_exit(") {
+                offenders.push(f.display().to_string());
+            }
+        }
+        assert!(offenders.is_empty(), "raw finalize calls in: {offenders:?}");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn profile_save_failure_preserves_child_exit_code() {
+        let mut buf: Vec<u8> = Vec::new();
+        let code = preserve_child_exit_after_profile_save(
+            Err(NonoError::Snapshot("save failed".into())),
+            5,
+            &mut buf,
+        );
+        assert_eq!(code, 5);
+        assert!(String::from_utf8_lossy(&buf).contains("save failed"));
+        let mut buf2: Vec<u8> = Vec::new();
+        assert_eq!(
+            preserve_child_exit_after_profile_save(Ok(()), 0, &mut buf2),
+            0
+        );
+        assert!(buf2.is_empty());
     }
 }
