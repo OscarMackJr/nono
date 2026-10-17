@@ -289,6 +289,65 @@ impl SnapshotManager {
             }
         }
 
+        // Unlink links the session created BEFORE any file is restored (CR-01).
+        //
+        // A tracked regular file that the session replaced with a link (or that
+        // Windows turned into a cloud placeholder) is absent from
+        // `current_files` but present in `current_links`. Removing the link
+        // first frees the path, so the restore loop below writes a fresh regular
+        // file into it. Doing this AFTER the restore deleted the file that had
+        // just been restored. Links the session deleted are NOT recreated;
+        // `compute_link_diff` reports them to the caller.
+        let known: HashSet<&Path> = manifest.links.iter().map(|l| l.path.as_path()).collect();
+        for link in &current_links {
+            if known.contains(link.path.as_path()) {
+                continue;
+            }
+            // A tracked root that became a link is the user's own path, not a
+            // session artifact: never unlink it.
+            if self.tracked_paths.iter().any(|t| t == &link.path) {
+                tracing::warn!(
+                    "Tracked root {} is now a link; leaving it in place",
+                    link.path.display()
+                );
+                continue;
+            }
+            if let Err(e) = self.validate_restore_target(&link.path) {
+                restore_failures.push((link.path.clone(), e.to_string()));
+                continue;
+            }
+            // Re-check, immediately before removal, that the entry is STILL a
+            // link. The walk result is a snapshot; never remove a path that has
+            // since become a regular file or directory.
+            match fs::symlink_metadata(&link.path) {
+                Ok(meta) if is_link_or_reparse(&meta) => {
+                    // Remove only the link itself: `remove_file` for file links
+                    // and Unix symlinks, `remove_dir` (empty-only, never
+                    // recursive) for Windows directory junctions/symlinks.
+                    // Never `remove_dir_all`.
+                    let result =
+                        fs::remove_file(&link.path).or_else(|_| fs::remove_dir(&link.path));
+                    if let Err(e) = result {
+                        restore_failures
+                            .push((link.path.clone(), format!("Failed to unlink: {e}")));
+                    }
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        "{} is no longer a link; not unlinking it",
+                        link.path.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    restore_failures.push((
+                        link.path.clone(),
+                        format!("Failed to inspect link before unlinking: {e}"),
+                    ));
+                }
+            }
+        }
+
         // Restore files from manifest
         for (path, state) in &manifest.files {
             let needs_restore = match current_files.get(path) {
@@ -355,35 +414,6 @@ impl SnapshotManager {
                         new_hash: None,
                     });
                 }
-            }
-        }
-
-        // Unlink links the session created. Links the session deleted are NOT
-        // recreated; `compute_link_diff` reports them to the caller.
-        let known: HashSet<&Path> = manifest.links.iter().map(|l| l.path.as_path()).collect();
-        for link in &current_links {
-            if known.contains(link.path.as_path()) {
-                continue;
-            }
-            // A tracked root that became a link is the user's own path, not a
-            // session artifact: never unlink it.
-            if self.tracked_paths.iter().any(|t| t == &link.path) {
-                tracing::warn!(
-                    "Tracked root {} is now a link; leaving it in place",
-                    link.path.display()
-                );
-                continue;
-            }
-            if let Err(e) = self.validate_restore_target(&link.path) {
-                restore_failures.push((link.path.clone(), e.to_string()));
-                continue;
-            }
-            // Remove only the link itself: `remove_file` for file links and
-            // Unix symlinks, `remove_dir` (empty-only, never recursive) for
-            // Windows directory junctions/symlinks. Never `remove_dir_all`.
-            let result = fs::remove_file(&link.path).or_else(|_| fs::remove_dir(&link.path));
-            if let Err(e) = result {
-                restore_failures.push((link.path.clone(), format!("Failed to unlink: {e}")));
             }
         }
 
@@ -2273,6 +2303,51 @@ mod tests {
             "session-created directory link survived restore"
         );
         // Only the links are removed; their targets are untouched.
+        assert_eq!(
+            fs::read(outside.join("secret.txt")).expect("target intact"),
+            MARKER
+        );
+        assert!(outside.join("x.tmp.1.2").exists());
+    }
+
+    #[test]
+    fn restore_recreates_a_tracked_file_the_session_replaced_with_a_link() {
+        // CR-01: a baseline regular file replaced by a link during the session
+        // must come back as a regular file with its baseline content. Before the
+        // fix the restore wrote the file and the later unlink step deleted it.
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+
+        let file1 = tracked.join("file1.txt");
+        fs::remove_file(&file1).expect("remove file1");
+        make_file_link(&file1, &outside.join("secret.txt"));
+        let file2 = tracked.join("file2.txt");
+        fs::remove_file(&file2).expect("remove file2");
+        make_dir_link(&file2, &outside);
+
+        let result = manager.restore_to(&baseline);
+
+        for (path, expected) in [
+            (&file1, b"hello world".as_slice()),
+            (&file2, b"goodbye world".as_slice()),
+        ] {
+            let meta = fs::symlink_metadata(path);
+            assert!(
+                meta.is_ok(),
+                "{} is missing after restore (restore result: {result:?})",
+                path.display()
+            );
+            let meta = meta.expect("checked above");
+            assert!(
+                !is_link_or_reparse(&meta) && meta.is_file(),
+                "{} is not a regular file after restore (restore result: {result:?})",
+                path.display()
+            );
+            assert_eq!(fs::read(path).expect("read restored"), expected);
+        }
+        assert!(result.is_ok(), "restore reported failure: {result:?}");
+        // The link targets outside the tracked tree are untouched.
         assert_eq!(
             fs::read(outside.join("secret.txt")).expect("target intact"),
             MARKER
