@@ -8417,6 +8417,65 @@ mod tests {
         );
     }
 
+    /// Property names of a `$defs` entry in the embedded profile schema.
+    fn schema_def_properties(def: &str) -> std::collections::BTreeSet<String> {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_profile_schema())
+                .expect("schema is valid JSON");
+        schema["$defs"][def]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("schema $defs.{def}.properties missing"))
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn schema_covers_custom_credential_fields() {
+        // Serialized keys track the Rust model (every field serializes, `None`
+        // as null), so a field added to the model without a schema entry fails.
+        let cred_json = serde_json::to_value(header_cred_builder()).expect("serialize cred");
+        let cred_fields: Vec<String> = cred_json
+            .as_object()
+            .expect("cred is an object")
+            .keys()
+            .cloned()
+            .collect();
+        let schema_cred = schema_def_properties("CustomCredentialDef");
+        for f in &cred_fields {
+            assert!(
+                schema_cred.contains(f),
+                "schema $defs.CustomCredentialDef is missing model field '{f}'"
+            );
+        }
+
+        let oauth_json = serde_json::to_value(assertion_oauth2("", "")).expect("serialize oauth2");
+        let schema_oauth = schema_def_properties("OAuth2Config");
+        for f in oauth_json.as_object().expect("oauth2 is an object").keys() {
+            assert!(
+                schema_oauth.contains(f),
+                "schema $defs.OAuth2Config is missing model field '{f}'"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_keyring_uri_documented() {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_profile_schema())
+                .expect("schema is valid JSON");
+        let desc = schema["$defs"]["CustomCredentialDef"]["properties"]["credential_key"]
+            ["description"]
+            .as_str()
+            .expect("credential_key description");
+        assert!(desc.contains("keyring://"), "{desc}");
+        let env_desc = schema["$defs"]["CustomCredentialDef"]["properties"]["env_var"]
+            ["description"]
+            .as_str()
+            .expect("env_var description");
+        assert!(env_desc.contains("keyring://"), "{env_desc}");
+    }
+
     #[test]
     fn test_schema_validates_oauth2_client_assertion() {
         let json = r#"{
