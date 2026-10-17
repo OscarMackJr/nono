@@ -1179,9 +1179,22 @@ fn print_changes(changes: &[nono::undo::Change]) {
     }
 }
 
+/// Format a size, marking it as a lower bound when entries were unreadable.
+fn format_size_with_unreadable(bytes: u64, unreadable: u64) -> String {
+    let _ = (bytes, unreadable);
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[test]
+    fn size_label_marks_unreadable() {
+        assert_eq!(format_size_with_unreadable(1024, 0), "1.0 KB");
+        assert_eq!(
+            format_size_with_unreadable(1024, 3),
+            "1.0 KB (3 unreadable)"
+        );
+    }
 
     #[test]
     fn count_change_types_empty() {
