@@ -271,7 +271,10 @@ impl SnapshotManager {
     /// rollback success.
     pub fn restore_to(&self, manifest: &SnapshotManifest) -> Result<Vec<Change>> {
         self.validate_manifest_paths(manifest)?;
-        let current_files = self.walk_current()?.files;
+        let WalkResult {
+            files: current_files,
+            links: current_links,
+        } = self.walk_current()?;
         let mut applied_changes = Vec::new();
         let mut restore_failures: Vec<(std::path::PathBuf, String)> = Vec::new();
 
@@ -352,6 +355,35 @@ impl SnapshotManager {
                         new_hash: None,
                     });
                 }
+            }
+        }
+
+        // Unlink links the session created. Links the session deleted are NOT
+        // recreated; `compute_link_diff` reports them to the caller.
+        let known: HashSet<&Path> = manifest.links.iter().map(|l| l.path.as_path()).collect();
+        for link in &current_links {
+            if known.contains(link.path.as_path()) {
+                continue;
+            }
+            // A tracked root that became a link is the user's own path, not a
+            // session artifact: never unlink it.
+            if self.tracked_paths.iter().any(|t| t == &link.path) {
+                tracing::warn!(
+                    "Tracked root {} is now a link; leaving it in place",
+                    link.path.display()
+                );
+                continue;
+            }
+            if let Err(e) = self.validate_restore_target(&link.path) {
+                restore_failures.push((link.path.clone(), e.to_string()));
+                continue;
+            }
+            // Remove only the link itself: `remove_file` for file links and
+            // Unix symlinks, `remove_dir` (empty-only, never recursive) for
+            // Windows directory junctions/symlinks. Never `remove_dir_all`.
+            let result = fs::remove_file(&link.path).or_else(|_| fs::remove_dir(&link.path));
+            if let Err(e) = result {
+                restore_failures.push((link.path.clone(), format!("Failed to unlink: {e}")));
             }
         }
 
@@ -463,8 +495,34 @@ impl SnapshotManager {
     }
 
     /// Report links that differ between `manifest` and the live tree.
-    pub fn compute_link_diff(&self, _manifest: &SnapshotManifest) -> Result<LinkDiff> {
-        Ok(LinkDiff::default())
+    ///
+    /// Uses the same link-aware walk as the snapshot. `removed_by_session`
+    /// lists links the manifest recorded that are gone now; restore never
+    /// recreates them (Windows symlink creation needs a privilege and reparse
+    /// placeholders cannot be recreated), so the caller must surface them.
+    pub fn compute_link_diff(&self, manifest: &SnapshotManifest) -> Result<LinkDiff> {
+        let current = self.walk_current()?.links;
+        let before: HashSet<&Path> = manifest.links.iter().map(|l| l.path.as_path()).collect();
+        let now: HashSet<&Path> = current.iter().map(|l| l.path.as_path()).collect();
+
+        let mut added_by_session: Vec<LinkEntry> = current
+            .iter()
+            .filter(|l| !before.contains(l.path.as_path()))
+            .cloned()
+            .collect();
+        let mut removed_by_session: Vec<LinkEntry> = manifest
+            .links
+            .iter()
+            .filter(|l| !now.contains(l.path.as_path()))
+            .cloned()
+            .collect();
+        added_by_session.sort_by(|a, b| a.path.cmp(&b.path));
+        removed_by_session.sort_by(|a, b| a.path.cmp(&b.path));
+
+        Ok(LinkDiff {
+            added_by_session,
+            removed_by_session,
+        })
     }
 
     /// Compute the Merkle root of the current filesystem state without
@@ -631,7 +689,7 @@ impl SnapshotManager {
 
         match fs::symlink_metadata(tracked) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_link_or_reparse(&meta) {
                     return Err(NonoError::Snapshot(format!(
                         "Refusing to restore through symlinked tracked path: {}",
                         tracked.display()
@@ -676,7 +734,7 @@ impl SnapshotManager {
 
             match fs::symlink_metadata(&current) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
+                    if is_link_or_reparse(&meta) {
                         return Err(NonoError::Snapshot(format!(
                             "Refusing to restore through symlinked directory: {}",
                             current.display()
