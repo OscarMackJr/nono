@@ -216,3 +216,30 @@ Green controls on the pre-change tree (expected): block_net_with_allow_domain_st
 ### D-04 exceptions
 
 D-23 (#1497 ALREADY SAFE): `credential_only_config_keeps_allow_all_filter` and `credential_route_upstream_is_not_added_to_active_allowlist` are green on the pre-change fork by design and excepted from RED-first; row 8 below is their control.
+
+### Perturbation rows (NETH-05 CLI, impl commit c908534b)
+
+Selectors on the restored tree: `proxy_runtime::` 46 tests, `proxy_command::` 15 (`cargo test -p nono-sandbox-cli --bin nono -- proxy_runtime:: proxy_command::`, 61 total). Each row edited one symbol, ran both selectors, then `git checkout -- <file>`; `git status --porcelain crates/` was empty after every row.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | prepare_proxy_launch_options: condition drops the `--block-net` arm | 2 red: block_net_with_profile_upstream_proxy_is_hard_error, block_net_with_upstream_proxy_flag_is_hard_error | restored |
+| 1b | condition drops the profile `network.block` arm | 2 red: profile_network_block_with_profile_upstream_proxy_is_hard_error, profile_network_block_with_upstream_proxy_flag_is_hard_error | restored |
+| 2 | drops the profile `upstream_proxy` source arm | 2 red: block_net_with_profile_upstream_proxy_is_hard_error, profile_network_block_with_profile_upstream_proxy_is_hard_error | restored |
+| 2b | drops the `--upstream-proxy` flag arm | 2 red: block_net_with_upstream_proxy_flag_is_hard_error, profile_network_block_with_upstream_proxy_flag_is_hard_error | restored |
+| 3 | hard error downgraded (Err never returned, falls to old BlockAll/ProxyFiltered) | 4 red: all four `*_is_hard_error` tests | restored |
+| 4 | error text loses `--upstream-proxy` | 2 red: block_net_with_upstream_proxy_flag_is_hard_error, profile_network_block_with_upstream_proxy_flag_is_hard_error | restored |
+| 4b | error text loses `--block-net` | 2 red: block_net_with_profile_upstream_proxy_is_hard_error, block_net_with_upstream_proxy_flag_is_hard_error | restored |
+| 5 | build_launch_options: verify_profile_packs call removed | 1 red: proxy_command::proxy_profile_with_unverified_pack_is_refused | restored |
+| 6 | verify call relocated after the custom_credentials read | 1 red: proxy_profile_with_unverified_pack_is_refused (see gap: this row is invalid as an ordering proof) | restored |
+| 7 | control: block-net + allow_domain warn path turned into an error | 1 red: block_net_with_allow_domain_still_warns_and_blocks_all | restored |
+| 8 | D-23 control: credential route upstream hosts added to allowed_hosts (the widening upstream would do) | 2 red: credential_only_config_keeps_allow_all_filter, credential_route_upstream_is_not_added_to_active_allowlist | restored |
+
+### Suite gaps (NETH-05 CLI)
+
+- Row 6: ordering of the gate relative to the credential read is not observable by any test, because both orderings return the same Err. The scratch edit had to neuter the call (the profile is partially moved by `let net = loaded.network`, so a real post-read call does not compile), so it only re-proves row 5. Ordering is a structural property: the call sits immediately after `profile::load_profile` and the compiler enforces that `loaded.packs`/`&loaded` are used before `loaded.network` is moved out. Accepted.
+- The `/`-in-credential (CR-01) rule is enforced by nono-proxy at credential load (needs the secret), not at profile load; D-15 test `proxy_profile_route_is_load_validated` covers the profile-load validator (url_path without path_pattern) and the proxy-side rules are covered by existing nono-proxy tests.
+
+### End state (NETH-05 CLI)
+
+`git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0.
