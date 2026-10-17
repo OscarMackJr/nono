@@ -402,3 +402,12 @@ Tree as of plan 10 (sigstore still 0.8), no edits to `crates/` during the gate. 
   - Doc tests: 10 passed, 0 failed.
 - D-04 exceptions (tests green by design before the change, with perturbation rows proving them): `credential_only_config_keeps_allow_all_filter` and `credential_route_upstream_is_not_added_to_active_allowlist` (#1497), and `jwt_bearer_token_url_query_reaches_the_wire` (#1913).
 - Cross-container note: the cross container has no python, so python-dependent tests (e.g. `socket_access_run`) silently skip there.
+
+## NETH-07 golden fixtures (sigstore_golden.rs)
+
+Exception (D-04): `crates/nono/tests/sigstore_golden.rs` is a characterization test, green on the 0.8 stack by design (D-20(a)); the rows below prove it is not vacuous. Fixture-byte perturbations, sequential, restored with `git checkout --` (no source edits; `git status --porcelain crates/` empty afterwards).
+
+| # | Scratch edit (fixture) | Red tests | Restore |
+|---|---|---|---|
+| 1 | one byte flipped inside the DSSE signature of `keyed.bundle.json` | 2 red of 5: keyed_golden_bundle_verifies_with_spki, keyed_golden_negative_controls_fail | restored (5 green again) |
+| 2 | one byte flipped in `keyless.artifact` | 2 red of 5: keyless_golden_bundle_verifies_against_public_good_root, keyless_golden_negative_controls_fail | restored (5 green again) |
