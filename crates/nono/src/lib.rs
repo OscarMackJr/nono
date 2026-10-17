@@ -50,6 +50,7 @@ pub mod attestation;
 pub mod audit;
 pub mod capability;
 pub mod diagnostic;
+pub mod env_glob;
 pub mod error;
 pub mod keystore;
 pub mod machine_policy;
