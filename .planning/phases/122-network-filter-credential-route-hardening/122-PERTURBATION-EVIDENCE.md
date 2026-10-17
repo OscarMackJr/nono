@@ -167,3 +167,33 @@ Stubbed signatures keep the pre-change semantics (`expand_proxy_allow`/`expand_p
 - proxy_runtime:: red (5): validate_user_domain_lists_rejects_allow_host_port, validate_user_domain_lists_rejects_malformed_deny, prepare_proxy_launch_options_rejects_allow_domain_host_port_flag, prepare_proxy_launch_options_rejects_malformed_deny_domain_flag, build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port.
 - proxy_command:: red (2): allow_domain_host_port_flag_is_fatal, deny_domain_malformed_flag_is_fatal_and_port_deny_is_kept.
 - profile:: red (3): neth03_profile_rejects_allow_domain_host_port, neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass, neth03_finalize_rejects_inherited_allow_host_port.
+
+### Perturbation rows (post-implementation, impl commit e222445a)
+
+Selectors (counts on the restored tree): `network_policy::` 55 tests, `proxy_runtime::` 38, `proxy_command::` 12, `profile::` 334 (all `cargo test -p nono-sandbox-cli --bin nono <selector>`). The perturbation driver ran the four selectors in one invocation (`-- network_policy:: proxy_runtime:: proxy_command:: profile::`) per row, then `git checkout -- <file>`; `git status --porcelain crates/` was empty after every row and nothing else edited crates/ meanwhile.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | expand_proxy_allow validates the port-stripped host (host:port accepted) | 9 red: allow_entry_verdict_is_identical_across_surfaces, expand_proxy_allow_rejects_host_port_with_actionable_error, validate_allow_domain_entries_rejects_host_port_plain_and_endpoint_less, profile::neth03_finalize_rejects_inherited_allow_host_port, profile::neth03_profile_rejects_allow_domain_host_port, proxy_command::allow_domain_host_port_flag_is_fatal, proxy_runtime::build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port, proxy_runtime::prepare_proxy_launch_options_rejects_allow_domain_host_port_flag, proxy_runtime::validate_user_domain_lists_rejects_allow_host_port | restored |
+| 2 | expand_proxy_deny strips the port again | 2 red: expand_proxy_deny_preserves_ports, proxy_runtime::build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port | restored |
+| 3 | expand_proxy_deny drops the [v6]:port entries | 2 red: expand_proxy_deny_preserves_ports, proxy_runtime::build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port | restored |
+| 4 | validate_user_domain_lists: allow validation removed | 3 red: proxy_command::allow_domain_host_port_flag_is_fatal, proxy_runtime::prepare_proxy_launch_options_rejects_allow_domain_host_port_flag, proxy_runtime::validate_user_domain_lists_rejects_allow_host_port | restored |
+| 5 | validate_user_domain_lists: deny validation removed | 3 red: proxy_command::deny_domain_malformed_flag_is_fatal_and_port_deny_is_kept, proxy_runtime::prepare_proxy_launch_options_rejects_malformed_deny_domain_flag, proxy_runtime::validate_user_domain_lists_rejects_malformed_deny | restored |
+| 6 | nono proxy: user domain list validation call removed | 2 red: proxy_command::allow_domain_host_port_flag_is_fatal, proxy_command::deny_domain_malformed_flag_is_fatal_and_port_deny_is_kept | restored |
+| 7 | profile load: allow_domain validation removed | 3 red: allow_entry_verdict_is_identical_across_surfaces, profile::neth03_finalize_rejects_inherited_allow_host_port, profile::neth03_profile_rejects_allow_domain_host_port | restored |
+| 8 | profile load: deny_domain validation removed | 1 red: deny_entry_verdict_is_identical_across_surfaces | restored |
+| 9 | profile load: no_proxy validation reverted to none | 1 red: profile::neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass | restored |
+| 10 | profile load: upstream_bypass validation removed | 1 red: profile::neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass | restored |
+| 11 | upstream_bypass port check disabled | 1 red: profile::neth03_profile_rejects_malformed_no_proxy_and_upstream_bypass | restored |
+| 12 | build_proxy_config_from_flags swallows the deny Err (fail-open class) | 1 red: proxy_runtime::build_proxy_config_rejects_malformed_deny_entry_on_its_own | restored |
+| 13 | partition_allow_domain swallows the allow Err (fail-open class) | 1 red: proxy_runtime::build_proxy_config_preserves_deny_ports_and_rejects_allow_host_port | restored |
+| 14 | prepare_proxy_launch_options: validation call removed | 2 red: proxy_runtime::prepare_proxy_launch_options_rejects_allow_domain_host_port_flag, proxy_runtime::prepare_proxy_launch_options_rejects_malformed_deny_domain_flag | restored |
+| 15 | embedded network-policy.json: host:port allow entry injected | 3 red: embedded_network_policy_entries_all_parse_under_core_grammar, test_resolve_developer_profile, test_resolve_minimal_profile | restored |
+
+### Suite gaps (NETH-03 CLI surfaces)
+
+One gap found and closed during this pass: row 12 (deny Err swallowed in `build_proxy_config_from_flags`) was initially masked by the earlier `validate_user_domain_lists` call; test `build_proxy_config_rejects_malformed_deny_entry_on_its_own` (commit after e222445a) was added and row 12 is red on it. Known untested seam: the `sandbox_prepare.rs` early validation call and the manifest `allow_domains` call have no direct unit test (preparing a full sandbox is not unit-testable here); both delegate to the shared `validate_user_domain_lists`, which rows 4, 5 and 14 cover, and the same lists are re-validated by `prepare_proxy_launch_options` (row 14) and `build_proxy_config_from_flags` (rows 12, 13).
+
+### End state (NETH-03 CLI surfaces)
+
+`git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok on the Windows host; cross clippy results recorded in 122-06-SUMMARY.md.
