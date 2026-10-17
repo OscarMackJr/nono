@@ -199,10 +199,16 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         .iter()
         .map(|e| e.domain().to_string())
         .collect();
+    let denied_domains: &[String] = flags
+        .network
+        .proxy_options()
+        .map(|opts| opts.deny_domain.as_slice())
+        .unwrap_or(&[]);
     let cap_file = write_capability_state_file(
         &caps,
         &flags.bypass_protection_paths,
         &plain_allowed_domains,
+        denied_domains,
         &domain_endpoints,
         flags.silent,
     );
@@ -777,6 +783,7 @@ fn write_capability_state_file(
     caps: &CapabilitySet,
     bypass_protection_paths: &[std::path::PathBuf],
     allowed_domains: &[String],
+    denied_domains: &[String],
     domain_endpoints: &[DomainEndpointState],
     silent: bool,
 ) -> Option<std::path::PathBuf> {
@@ -785,7 +792,8 @@ fn write_capability_state_file(
         bypass_protection_paths,
         allowed_domains,
         domain_endpoints,
-    );
+    )
+    .with_denied_domains(denied_domains);
 
     for _ in 0..8 {
         let cap_file = next_capability_state_file_path();

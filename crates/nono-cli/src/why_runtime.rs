@@ -8,7 +8,21 @@ struct WhyContext {
     caps: CapabilitySet,
     overridden_paths: Vec<std::path::PathBuf>,
     allowed_domains: Vec<String>,
+    /// Expanded `deny_domain` entries (group names resolved).
+    denied_domains: Vec<String>,
     domain_endpoints: Vec<sandbox_state::DomainEndpointState>,
+}
+
+/// Expand raw `deny_domain` entries (group names, bare and port-scoped hosts)
+/// exactly as the proxy launch does. A load or grammar failure is fatal: a
+/// diagnostic must never silently ignore the deny list (WR-03).
+fn resolve_denied_domains(raw: &[String]) -> Result<Vec<String>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let policy_json = crate::config::embedded::embedded_network_policy_json();
+    let net_policy = network_policy::load_network_policy(policy_json)?;
+    network_policy::expand_proxy_deny(&net_policy, raw)
 }
 
 /// Resolve the proxy domain allowlist from a profile's network config.
@@ -98,6 +112,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                     // f72ea31: populate from persisted sandbox state so --self
                     // --host correctly reports ProxyOnly filtering.
                     allowed_domains: state.allowed_domains.clone(),
+                    denied_domains: resolve_denied_domains(&state.denied_domains)?,
                     domain_endpoints,
                 }
             }
@@ -149,6 +164,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         }
 
         let allowed_domains = resolve_allowed_domains(&profile)?;
+        let denied_domains = resolve_denied_domains(&profile.network.deny_domain)?;
         let domain_endpoints = resolve_domain_endpoints(&profile);
 
         let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args)?;
@@ -160,6 +176,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             caps,
             overridden_paths: override_paths,
             allowed_domains,
+            denied_domains,
             domain_endpoints,
         }
     } else {
@@ -184,6 +201,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             caps,
             overridden_paths: vec![],
             allowed_domains: vec![],
+            denied_domains: vec![],
             domain_endpoints: vec![],
         }
     };
@@ -206,6 +224,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             args.port,
             &ctx.caps,
             &ctx.allowed_domains,
+            &ctx.denied_domains,
             &ctx.domain_endpoints,
         )
     } else if let Some(ref scope) = args.scope {

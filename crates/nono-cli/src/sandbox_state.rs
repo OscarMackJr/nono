@@ -39,6 +39,11 @@ pub struct SandboxState {
     /// Backward compatible: absent in old NONO_CAP_FILE JSON deserializes as empty Vec.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_endpoints: Vec<DomainEndpointState>,
+    /// Raw `deny_domain` entries (group names unexpanded) at sandbox creation
+    /// time, so `nono why --self --host` agrees with proxy enforcement.
+    /// Backward compatible: absent in old NONO_CAP_FILE JSON is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_domains: Vec<String>,
 }
 
 /// Serializable endpoint rule state for a single domain's fine-grained restrictions.
@@ -113,7 +118,15 @@ impl SandboxState {
                 .collect(),
             allowed_domains: allowed_domains.to_vec(),
             domain_endpoints: domain_endpoints.to_vec(),
+            denied_domains: Vec::new(),
         }
+    }
+
+    /// Record the raw `deny_domain` entries enforced by the proxy.
+    #[must_use]
+    pub fn with_denied_domains(mut self, denied_domains: &[String]) -> Self {
+        self.denied_domains = denied_domains.to_vec();
+        self
     }
 
     /// Get bypass_protection paths as PathBufs for query use
@@ -678,6 +691,7 @@ mod tests {
             bypass_protection_paths: vec![],
             allowed_domains: vec![],
             domain_endpoints: vec![],
+            denied_domains: vec![],
         };
 
         let err = state

@@ -238,6 +238,9 @@ pub fn query_path(
 ///
 /// `allowed_domains` contains the resolved proxy allowlist (from profile
 /// `allow_domain`, network profile hosts, and CLI `--allow-domain`).
+/// `denied_domains` contains the expanded `deny_domain` entries (bare and
+/// port-scoped); the deny list always wins over the allowlist, exactly as in
+/// the proxy (Phase 122 D-13).
 /// `domain_endpoints` contains per-domain endpoint restrictions for the
 /// `nono why --host` SC3 display path.
 /// When the network mode is `ProxyOnly`, delegates to `HostFilter` for
@@ -247,6 +250,7 @@ pub fn query_network(
     port: u16,
     caps: &CapabilitySet,
     allowed_domains: &[String],
+    denied_domains: &[String],
     domain_endpoints: &[crate::sandbox_state::DomainEndpointState],
 ) -> QueryResult {
     let (domain, url_path) = parse_host_input(host);
@@ -285,12 +289,34 @@ pub fn query_network(
                     }
                 }
             };
-            // Port-aware name verdict first (D-11/D-13), so port-scoped denies are
-            // honoured whenever a deny list is present on the filter. Pass empty
-            // IPs: DNS resolution happens at proxy time, not query time.
+            // Apply the deny list so `nono why` agrees with enforcement
+            // (WR-03). Fail secure (D-06): an unparseable deny list is
+            // reported as a denial, never ignored.
+            let filter = match filter.try_with_denied_hosts(denied_domains) {
+                Ok(f) => f,
+                Err(e) => {
+                    return QueryResult::Denied {
+                        reason: "invalid_denylist".to_string(),
+                        details: Some(format!(
+                            "The domain deny list is invalid and the proxy would refuse to start: {e}"
+                        )),
+                        policy_source: Some("domain deny list".to_string()),
+                        matching_capability: None,
+                        suggested_flag: None,
+                        endpoint_rules: None,
+                    };
+                }
+            };
+            // Port-aware name verdict first (D-11/D-13): the deny list,
+            // including port-scoped entries, was applied to the filter above.
+            // Pass empty IPs: DNS resolution happens at proxy time, not query
+            // time.
+            // With no resolved IPs the post-DNS check cannot deny, so a name
+            // that passes the port-aware gate is Allow. (The port-less
+            // composed `check_host` would fail secure on port-scoped denies.)
             let verdict = filter
                 .check_name(&domain, Some(port))
-                .unwrap_or_else(|| filter.check_host(&domain, &[]));
+                .unwrap_or(nono::net_filter::FilterResult::Allow);
             match verdict {
                 nono::net_filter::FilterResult::Allow => {
                     let matching_endpoints = domain_endpoints
@@ -1000,14 +1026,14 @@ mod tests {
     #[test]
     fn test_query_network_allowed() {
         let caps = CapabilitySet::new();
-        let result = query_network("example.com", 443, &caps, &[], &[]);
+        let result = query_network("example.com", 443, &caps, &[], &[], &[]);
         assert!(matches!(result, QueryResult::Allowed { .. }));
     }
 
     #[test]
     fn test_query_network_blocked() {
         let caps = CapabilitySet::new().block_network();
-        let result = query_network("example.com", 443, &caps, &[], &[]);
+        let result = query_network("example.com", 443, &caps, &[], &[], &[]);
         assert!(matches!(result, QueryResult::Denied { .. }));
     }
 
@@ -1039,10 +1065,10 @@ mod tests {
         });
         let allowed = vec!["api.example.com".to_string()];
 
-        let result = query_network("api.example.com", 443, &caps, &allowed, &[]);
+        let result = query_network("api.example.com", 443, &caps, &allowed, &[], &[]);
         assert!(matches!(result, QueryResult::Allowed { .. }));
 
-        match query_network("evil.com", 443, &caps, &allowed, &[]) {
+        match query_network("evil.com", 443, &caps, &allowed, &[], &[]) {
             QueryResult::Denied {
                 reason,
                 suggested_flag,
@@ -1064,12 +1090,12 @@ mod tests {
         let allowed = vec!["*.example.com".to_string()];
 
         assert!(matches!(
-            query_network("sub.example.com", 443, &caps, &allowed, &[]),
+            query_network("sub.example.com", 443, &caps, &allowed, &[], &[]),
             QueryResult::Allowed { .. }
         ));
         // *.example.com must NOT match bare example.com (mirrors HostFilter)
         assert!(matches!(
-            query_network("example.com", 443, &caps, &allowed, &[]),
+            query_network("example.com", 443, &caps, &allowed, &[], &[]),
             QueryResult::Denied { .. }
         ));
     }
@@ -1081,7 +1107,7 @@ mod tests {
             bind_ports: vec![],
         });
         assert!(matches!(
-            query_network("anything.com", 443, &caps, &[], &[]),
+            query_network("anything.com", 443, &caps, &[], &[], &[]),
             QueryResult::Allowed { .. }
         ));
     }
@@ -1094,13 +1120,13 @@ mod tests {
         });
         // Cloud metadata endpoints are denied even with an empty allowlist
         assert!(matches!(
-            query_network("169.254.169.254", 80, &caps, &[], &[]),
+            query_network("169.254.169.254", 80, &caps, &[], &[], &[]),
             QueryResult::Denied { .. }
         ));
         // Also denied even if explicitly in the allowlist
         let allowed = vec!["169.254.169.254".to_string()];
         assert!(matches!(
-            query_network("169.254.169.254", 80, &caps, &allowed, &[]),
+            query_network("169.254.169.254", 80, &caps, &allowed, &[], &[]),
             QueryResult::Denied { .. }
         ));
     }
@@ -1115,10 +1141,61 @@ mod tests {
         });
         for bad in ["api.good.com:443", "*evil.com"] {
             let allowed = vec![bad.to_string()];
-            match query_network("anything.example.org", 443, &caps, &allowed, &[]) {
+            match query_network("anything.example.org", 443, &caps, &allowed, &[], &[]) {
                 QueryResult::Denied { reason, .. } => assert_eq!(reason, "invalid_allowlist"),
                 other => panic!("expected invalid_allowlist denial for {bad:?}, got {other:?}"),
             }
+        }
+    }
+
+    /// Phase 122 WR-03: `nono why --host` honours the deny list (bare and
+    /// port-scoped, wildcard, IPv4-mapped spelling) and never reports Allow
+    /// for a denied host.
+    #[test]
+    fn test_query_network_applies_deny_list() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let denied = vec![
+            "evil.com".to_string(),
+            "api.good.com:443".to_string(),
+            "*.ads.example.com".to_string(),
+            "10.0.0.5".to_string(),
+        ];
+        for allowed in [vec![], vec!["*".to_string()]] {
+            for (host, port, want_denied) in [
+                ("evil.com", 443, true),
+                ("EVIL.com.", 80, true),
+                ("api.good.com", 443, true),
+                ("api.good.com", 80, false),
+                ("t.ads.example.com", 443, true),
+                ("[::ffff:10.0.0.5]", 443, true),
+                ("other.example.org", 443, false),
+            ] {
+                let result = query_network(host, port, &caps, &allowed, &denied, &[]);
+                let is_denied = matches!(result, QueryResult::Denied { .. });
+                assert_eq!(is_denied, want_denied, "{host}:{port} -> {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_query_network_invalid_denylist_is_denied() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        match query_network(
+            "anything.example.org",
+            443,
+            &caps,
+            &[],
+            &["*evil.com".to_string()],
+            &[],
+        ) {
+            QueryResult::Denied { reason, .. } => assert_eq!(reason, "invalid_denylist"),
+            other => panic!("expected invalid_denylist, got {other:?}"),
         }
     }
 
@@ -1131,7 +1208,14 @@ mod tests {
         let allowed = vec!["github.com".to_string()];
         // Full URL should extract domain and match
         assert!(matches!(
-            query_network("https://github.com/some/repo", 443, &caps, &allowed, &[]),
+            query_network(
+                "https://github.com/some/repo",
+                443,
+                &caps,
+                &allowed,
+                &[],
+                &[]
+            ),
             QueryResult::Allowed { .. }
         ));
     }
@@ -1162,6 +1246,7 @@ mod tests {
             443,
             &caps,
             &allowed,
+            &[],
             &endpoints,
         );
         assert!(matches!(result, QueryResult::Allowed { .. }));
@@ -1187,6 +1272,7 @@ mod tests {
             443,
             &caps,
             &allowed,
+            &[],
             &endpoints,
         );
         match result {
@@ -1223,7 +1309,7 @@ mod tests {
             }],
         }];
         // Bare domain (no path) shows allowed with endpoint rules
-        let result = query_network("github.com", 443, &caps, &allowed, &endpoints);
+        let result = query_network("github.com", 443, &caps, &allowed, &[], &endpoints);
         match result {
             QueryResult::Allowed {
                 endpoint_rules,
