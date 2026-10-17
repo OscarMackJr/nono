@@ -6385,6 +6385,61 @@ mod spiffe_gate_tests {
             );
         }
     }
+
+    /// NETH-05: every reverse handler must call the rate-limit gate after its
+    /// forward-path gate and BEFORE `check_host(` (and therefore before any
+    /// credential mint), and must be the only caller shape (one call each).
+    /// Source-level pin: no behavioural test drives the SPIFFE handlers
+    /// without a live SPIRE agent.
+    #[test]
+    fn reverse_handlers_rate_limit_after_gate_before_check_host() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("reverse.rs");
+        let text = std::fs::read_to_string(path).unwrap().replace(
+            "
+", "
+",
+        );
+        let prod = text.split("#[cfg(test)]").next().unwrap();
+        for (handler, gate_helper) in [
+            (
+                "pub async fn handle_reverse_proxy(",
+                "resolve_upstream_target(",
+            ),
+            (
+                "async fn handle_spiffe_route(",
+                "spiffe_route_forward_gate(",
+            ),
+            (
+                "async fn handle_spiffe_assertion_credential(",
+                "spiffe_assertion_forward_gate(",
+            ),
+        ] {
+            let start = prod.find(handler).unwrap();
+            let body = &prod[start..];
+            let end = body[1..]
+                .find(
+                    "
+}
+",
+                )
+                .unwrap();
+            let body = &body[..end];
+            assert_eq!(
+                body.matches("enforce_route_rate_limit(").count(),
+                1,
+                "{handler}: expected exactly one rate-limit gate call"
+            );
+            let limit = body.find("enforce_route_rate_limit(").unwrap();
+            let gate = body.find(gate_helper).unwrap();
+            let check = body.find("check_host(").unwrap();
+            assert!(
+                gate < limit && limit < check,
+                "{handler}: order must be forward-path gate < rate limit < check_host"
+            );
+        }
+    }
 }
 
 // ============================================================================
