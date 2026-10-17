@@ -223,6 +223,26 @@ fn detect_heavy_dirs(
 /// the count reflects the effective snapshot scope.
 fn exceeds_file_threshold(path: &std::path::Path, exclusion: &ExclusionFilter) -> bool {
     let start = Instant::now();
+    let count = count_files(path, exclusion, SIZE_THRESHOLD, SIZE_CHECK_TIME_CAP);
+    if count > SIZE_THRESHOLD {
+        return true;
+    }
+    if start.elapsed() >= SIZE_CHECK_TIME_CAP {
+        // Time cap hit before we finished counting — treat as large
+        return count > SIZE_THRESHOLD / 2;
+    }
+    false
+}
+
+/// Count regular files under `path`, stopping once the count exceeds `limit`
+/// or `time_cap` elapses.
+fn count_files(
+    path: &std::path::Path,
+    exclusion: &ExclusionFilter,
+    limit: usize,
+    time_cap: Duration,
+) -> usize {
+    let start = Instant::now();
     let mut count: usize = 0;
 
     for entry in WalkDir::new(path)
@@ -234,16 +254,12 @@ fn exceeds_file_threshold(path: &std::path::Path, exclusion: &ExclusionFilter) -
         if entry.path().is_file() {
             count = count.saturating_add(1);
         }
-        if count > SIZE_THRESHOLD {
-            return true;
-        }
-        if start.elapsed() >= SIZE_CHECK_TIME_CAP {
-            // Time cap hit before we finished counting — treat as large
-            return count > SIZE_THRESHOLD / 2;
+        if count > limit || start.elapsed() >= time_cap {
+            break;
         }
     }
 
-    false
+    count
 }
 
 /// Print a one-line auto-exclude notice to stderr.
@@ -402,5 +418,125 @@ mod tests {
 
         assert!(!result.needs_warning());
         assert_eq!(result.probe_file_count, 0);
+    }
+
+    // ---- Phase 123 INTEG-03 (D-10): preflight agrees with the snapshot link rule ----
+
+    use crate::test_links::{assert_is_link, make_dir_link, make_file_link};
+
+    /// Build `<root>/project` with `node_modules/{a,b,c}.txt` (3 regular files;
+    /// the heavy-name sentinel also makes `run_preflight` reach its file-count
+    /// path) plus an outside dir holding 4 files.
+    fn link_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tracked = dir.path().join("project");
+        std::fs::create_dir_all(tracked.join("node_modules")).expect("node_modules");
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(tracked.join("node_modules").join(n), b"x").expect("write");
+        }
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        for n in ["o1", "o2", "o3", "o4"] {
+            std::fs::write(outside.join(n), b"secret").expect("write outside");
+        }
+        (dir, tracked, outside)
+    }
+
+    #[test]
+    fn heavy_dirs_ignores_linked_child() {
+        let (_dir, tracked, outside) = link_tree();
+        // `dist` is a known heavy name but is a link to an outside directory.
+        let linked = tracked.join("dist");
+        make_dir_link(&linked, &outside);
+        assert_is_link(&linked);
+
+        let filter = make_filter(vec![]);
+        let heavy = detect_heavy_dirs(&[tracked], &filter, &[]);
+        let names: Vec<&str> = heavy.iter().map(|d| d.name.as_str()).collect();
+        assert!(names.contains(&"node_modules"), "control: real heavy dir");
+        assert!(
+            !names.contains(&"dist"),
+            "a linked child must not be reported as a heavy dir: {names:?}"
+        );
+    }
+
+    #[test]
+    fn file_threshold_ignores_links() {
+        let (_dir, tracked, outside) = link_tree();
+        let file_link = tracked.join("filelink.txt");
+        make_file_link(&file_link, &outside.join("o1"));
+        let dir_link = tracked.join("dirlink");
+        make_dir_link(&dir_link, &outside);
+        // A link back to the root: a cycle if followed.
+        let cycle = tracked.join("cycle");
+        make_dir_link(&cycle, &tracked);
+        for l in [&file_link, &dir_link, &cycle] {
+            assert_is_link(l);
+        }
+
+        let filter = make_filter(vec![]);
+        let n = count_files(&tracked, &filter, usize::MAX, Duration::from_secs(10));
+        assert_eq!(n, 3, "only the 3 regular files may be counted");
+    }
+
+    #[test]
+    fn tracked_root_link_counts_zero() {
+        let (dir, tracked, outside) = link_tree();
+        let filter = make_filter(vec![]);
+
+        // Control: the real root counts its files.
+        let control = run_preflight(std::slice::from_ref(&tracked), &filter, &[]);
+        assert!(control.probe_file_count > 0, "control must count files");
+
+        // A link whose target holds a heavy dir with files.
+        std::fs::create_dir_all(outside.join("node_modules")).expect("outside nm");
+        std::fs::write(outside.join("node_modules").join("z"), b"z").expect("write");
+        let root_link = dir.path().join("rootlink");
+        make_dir_link(&root_link, &outside);
+        assert_is_link(&root_link);
+
+        let result = run_preflight(&[root_link], &filter, &[]);
+        assert_eq!(
+            result.probe_file_count, 0,
+            "a link given as the tracked root counts as zero"
+        );
+    }
+
+    #[test]
+    fn preflight_count_matches_snapshot_manifest() {
+        use nono::undo::{SnapshotManager, WalkBudget};
+        let (dir, tracked, outside) = link_tree();
+        let file_link = tracked.join("filelink.txt");
+        make_file_link(&file_link, &outside.join("o1"));
+        let dir_link = tracked.join("dirlink");
+        make_dir_link(&dir_link, &outside);
+        assert_is_link(&file_link);
+        assert_is_link(&dir_link);
+
+        let filter = make_filter(vec![]);
+        let result = run_preflight(std::slice::from_ref(&tracked), &filter, &[]);
+        assert!(result.needs_warning(), "node_modules triggers the probe");
+
+        let session_dir = dir.path().join("session");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        let mut manager = SnapshotManager::new(
+            session_dir,
+            vec![tracked.clone()],
+            make_filter(vec![]),
+            WalkBudget::default(),
+        )
+        .expect("manager");
+        let manifest = manager.create_baseline().expect("baseline");
+
+        assert_eq!(
+            manifest.files.len(),
+            3,
+            "snapshot captures regular files only"
+        );
+        assert_eq!(
+            result.probe_file_count,
+            manifest.files.len(),
+            "preflight and snapshot walker must apply the same link rule"
+        );
     }
 }

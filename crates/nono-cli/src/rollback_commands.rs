@@ -1196,6 +1196,30 @@ fn format_size_with_unreadable(bytes: u64, unreadable: u64) -> String {
 mod tests {
     use super::*;
 
+    /// D-11 class test: every restore call site computes the link diff first
+    /// and prints the aggregate summary after it.
+    #[test]
+    fn restore_sites_report_links() {
+        for (name, src) in [
+            ("rollback_commands.rs", include_str!("rollback_commands.rs")),
+            ("rollback_ui.rs", include_str!("rollback_ui.rs")),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().expect("split");
+            let find =
+                |pat: &str| -> Vec<usize> { prod.match_indices(pat).map(|(i, _)| i).collect() };
+            let restores = find(".restore_to(");
+            let diffs = find("compute_link_diff(&");
+            let prints = find("print_link_restore_summary(&");
+            assert!(!restores.is_empty(), "{name}: no restore_to call found");
+            assert_eq!(restores.len(), diffs.len(), "{name}: diff per restore");
+            assert_eq!(restores.len(), prints.len(), "{name}: print per restore");
+            for k in 0..restores.len() {
+                assert!(diffs[k] < restores[k], "{name}: diff before restore {k}");
+                assert!(restores[k] < prints[k], "{name}: print after restore {k}");
+            }
+        }
+    }
+
     #[test]
     fn size_label_marks_unreadable() {
         assert_eq!(format_size_with_unreadable(1024, 0), "1.0 KB");

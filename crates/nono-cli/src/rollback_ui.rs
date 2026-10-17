@@ -5,7 +5,7 @@
 
 use crate::theme;
 use colored::Colorize;
-use nono::undo::{Change, ChangeType, SnapshotManager, SnapshotManifest};
+use nono::undo::{Change, ChangeType, LinkDiff, SnapshotManager, SnapshotManifest};
 use nono::Result;
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -65,6 +65,15 @@ pub fn review_and_restore(
     }
 }
 
+/// Build the single aggregate line for links the session removed that restore
+/// does not recreate. `None` when there is nothing to report.
+pub(crate) fn format_link_restore_summary(_diff: &LinkDiff) -> Option<String> {
+    None
+}
+
+/// Print the aggregate link summary (one stderr line, no per-link warning).
+pub(crate) fn print_link_restore_summary(_diff: &LinkDiff) {}
+
 /// Print details of each change
 fn print_change_details(changes: &[Change]) {
     let t = theme::current();
@@ -107,4 +116,33 @@ fn print_change_details(changes: &[Change]) {
         );
     }
     eprintln!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_entry(name: &str) -> nono::undo::LinkEntry {
+        nono::undo::LinkEntry {
+            path: std::path::PathBuf::from(name),
+            target: Some("t".to_string()),
+        }
+    }
+
+    #[test]
+    fn format_link_restore_summary() {
+        assert_eq!(
+            super::format_link_restore_summary(&LinkDiff::default()),
+            None
+        );
+
+        let diff = LinkDiff {
+            added_by_session: vec![link_entry("added")],
+            removed_by_session: vec![link_entry("a"), link_entry("b")],
+        };
+        let line = super::format_link_restore_summary(&diff).expect("summary line");
+        assert!(line.contains('2'), "line must carry the count: {line}");
+        assert!(line.contains("not restored"), "line: {line}");
+        assert!(!line.contains('\n'), "single line: {line}");
+    }
 }
