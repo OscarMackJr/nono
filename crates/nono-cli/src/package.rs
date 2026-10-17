@@ -437,9 +437,61 @@ pub fn package_install_dir(namespace: &str, name: &str) -> Result<PathBuf> {
 /// now invalid can still be removed.
 #[must_use = "the install dir or containment error must be handled"]
 pub fn package_install_dir_for_removal(namespace: &str, name: &str) -> Result<PathBuf> {
+    contained_install_dir_for_removal(&package_store_dir()?, namespace, name)
+}
+
+/// Removal containment plus an exact on-disk name proof (WR-01).
+///
+/// Win32 path normalization (trailing '.' and space stripping, 8.3 short
+/// names, case folding) lets a literal name that differs from an installed
+/// pack's name resolve to that pack's directory: `acme/foo.` opens
+/// `acme\foo`. Removal must never delete a pack other than the one named, so
+/// whenever the target exists, the namespace and name must each match a
+/// directory entry byte-for-byte. Any read error fails closed.
+fn contained_install_dir_for_removal(store: &Path, namespace: &str, name: &str) -> Result<PathBuf> {
     validate_package_component_for_removal("namespace", namespace)?;
     validate_package_component_for_removal("name", name)?;
-    contained_install_dir(&package_store_dir()?, namespace, name)
+    let dir = contained_install_dir(store, namespace, name)?;
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => {
+            require_exact_dir_entry(store, namespace)?;
+            require_exact_dir_entry(&store.join(namespace), name)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(NonoError::PackageInstall(format!(
+                "failed to inspect package path '{namespace}/{name}': {e}"
+            )));
+        }
+    }
+    Ok(dir)
+}
+
+/// Fail unless `parent` holds an entry whose name is exactly `name`.
+fn require_exact_dir_entry(parent: &Path, name: &str) -> Result<()> {
+    let wanted = std::ffi::OsStr::new(name);
+    let entries = fs::read_dir(parent).map_err(|e| {
+        NonoError::PackageInstall(format!(
+            "failed to list {} while checking '{name}': {e}",
+            parent.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            NonoError::PackageInstall(format!(
+                "failed to list {} while checking '{name}': {e}",
+                parent.display()
+            ))
+        })?;
+        if entry.file_name() == wanted {
+            return Ok(());
+        }
+    }
+    Err(NonoError::PackageInstall(format!(
+        "'{name}' resolves to a different on-disk entry in {} (the platform normalized the name); \
+         remove the pack by its exact installed name",
+        parent.display()
+    )))
 }
 
 /// Prove `store/<namespace>/<name>` is exactly two normal components below
@@ -817,6 +869,61 @@ mod tests {
         assert!(
             contained_install_dir(&store, "acme", abs).is_err(),
             "absolute name must be rejected"
+        );
+    }
+
+    #[test]
+    fn removal_dir_requires_exact_on_disk_name() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = tmp.path().join("packages");
+        std::fs::create_dir_all(store.join("acme").join("foo")).expect("mkdir pack");
+
+        assert!(
+            contained_install_dir_for_removal(&store, "acme", "foo").is_ok(),
+            "control: the exact installed name must be removable"
+        );
+        assert!(
+            contained_install_dir_for_removal(&store, "acme", "not-installed").is_ok(),
+            "a name with no directory has nothing to delete and stays removable"
+        );
+
+        // A name that differs only in case resolves to `acme/foo` on a
+        // case-insensitive filesystem; it must never be accepted as that pack.
+        let upper = store.join("acme").join("FOO");
+        if std::fs::symlink_metadata(&upper).is_ok() {
+            assert!(
+                contained_install_dir_for_removal(&store, "acme", "FOO").is_err(),
+                "case-folded alias of another pack must be refused"
+            );
+            assert!(
+                contained_install_dir_for_removal(&store, "ACME", "foo").is_err(),
+                "case-folded namespace alias must be refused"
+            );
+        }
+    }
+
+    /// WR-01: Win32 strips trailing '.' and ' ', so `acme/foo.` opens
+    /// `acme\foo`. Removing `acme/foo.` must not resolve to `acme/foo`.
+    #[cfg(windows)]
+    #[test]
+    fn removal_dir_refuses_win32_trailing_dot_or_space_alias() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = tmp.path().join("packages");
+        std::fs::create_dir_all(store.join("acme").join("foo")).expect("mkdir pack");
+
+        for alias in ["foo.", "foo ", "foo. ."] {
+            assert!(
+                std::fs::symlink_metadata(store.join("acme").join(alias)).is_ok(),
+                "precondition: Win32 resolves '{alias}' to the real pack"
+            );
+            assert!(
+                contained_install_dir_for_removal(&store, "acme", alias).is_err(),
+                "'acme/{alias}' aliases 'acme/foo' and must be refused"
+            );
+        }
+        assert!(
+            contained_install_dir_for_removal(&store, "acme.", "foo").is_err(),
+            "a trailing-dot namespace alias must be refused"
         );
     }
 
