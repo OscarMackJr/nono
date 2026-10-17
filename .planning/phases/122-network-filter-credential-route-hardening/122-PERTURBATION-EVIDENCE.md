@@ -352,3 +352,36 @@ Stub: `rate_limit: Option<RouteRateLimitConfig>` field on `CustomCredentialDef` 
 - profile::tests::neth05_schema_accepts_rate_limit_and_rejects_unknown_keys
 - proxy_runtime::tests::neth05_profile_rate_limit_maps_into_proxy_config
 Green on the stub (parse/serde behavior already enforced by the proxy type): neth05_profile_rate_limit_parses_and_defaults_burst, neth05_profile_rate_limit_rejects_unknown_and_negative, neth05_profile_without_rate_limit_leaves_map_empty, neth05_rate_limit_for_inactive_credential_is_not_mapped.
+
+### Perturbation rows (NETH-05 rate limiting CLI plumbing)
+
+Selectors per row: `cargo test -p nono-sandbox-cli --bin nono profile::` (345 tests at end state) and `proxy_runtime::` (50). Each row applied one edit, ran both, then `git checkout -- <file>`; `git status --porcelain crates/` was empty after every row.
+
+| Row | Perturbation (symbol) | Result | State |
+|-----|-----------------------|--------|-------|
+| 1 | validate_custom_credential_rate_limit skips zero-rpm check | 5 red: neth05_profile_rate_limit_rejects_out_of_range_values, ..._error_never_leaks_credential_text, ..._validate_function_rejects_bad_limit, ..._rejected_on_bytes_loader, ..._rejected_on_raw_file_loader | restored |
+| 1b | skips zero-burst check | 1 red: neth05_profile_rate_limit_rejects_out_of_range_values | restored |
+| 1c | skips over-cap rpm check | 2 red: neth05_profile_rate_limit_rejected_by_finalize, neth05_profile_rate_limit_rejects_out_of_range_values | restored |
+| 1c2 | skips over-cap burst check | 1 red: neth05_profile_rate_limit_rejects_out_of_range_values | restored |
+| 2 | validation removed from parse_profile_bytes (pack/bytes loader) | 1 red: neth05_profile_rate_limit_rejected_on_bytes_loader | restored |
+| 2b | validation removed from parse_profile_file | 1 red: neth05_profile_rate_limit_rejected_on_raw_file_loader | restored |
+| 2c | validation removed from finalize_profile (platform_overrides/extends path) | 1 red: neth05_profile_rate_limit_rejected_by_finalize | restored |
+| 3 | mapping into route_rate_limits dropped in build_proxy_config_from_flags | 1 red: proxy_runtime::tests::neth05_profile_rate_limit_maps_into_proxy_config | restored |
+| 4 | map key derived from wrong prefix (`{name}-x`) | 1 red: proxy_runtime::tests::neth05_profile_rate_limit_maps_into_proxy_config | restored |
+| 5 | error text appends credential_key (no-leak control) | 1 red: neth05_profile_rate_limit_error_never_leaks_credential_text | restored |
+| 6 | deny_unknown_fields removed from nono-proxy RawRouteRateLimit | 1 red: neth05_profile_rate_limit_rejects_unknown_and_negative | restored |
+| 6b | deny_unknown_fields removed from CustomCredentialDef | 1 red: neth05_misspelled_rate_limit_key_is_a_load_error (see gaps) | restored |
+| 7 | schema RouteRateLimitConfig additionalProperties loosened | 1 red: neth05_schema_accepts_rate_limit_and_rejects_unknown_keys | restored |
+| 7b | schema requests_per_minute minimum lowered to 0 | 1 red: neth05_schema_accepts_rate_limit_and_rejects_unknown_keys | restored |
+| 8 | merge_custom_credential_def drops base rate_limit | 1 red: neth05_merge_inherits_base_rate_limit | restored |
+
+### Suite gaps (NETH-05 rate limiting CLI plumbing)
+
+- Row 2/2b/2c: each load path is individually pinned by a direct-call test; the redundancy between loaders hid single-site removal behind `load_profile_from_path` until tests called each loader directly.
+- Row 6b was first GREEN (no test for an unknown/misspelled key beside `rate_limit`, which would silently leave the route unlimited). Closed by `neth05_misspelled_rate_limit_key_is_a_load_error` (commit 2b8e353b) and the row re-run red.
+- Row 1c2 (burst over-cap) is pinned only by the combined loop test, which reports one name.
+- Not covered by a row: the inactive-credential skip (test exists, `neth05_rate_limit_for_inactive_credential_is_not_mapped`).
+
+### End state (NETH-05 rate limiting CLI plumbing)
+
+`git status --porcelain crates/` empty. Gates: `cargo fmt --all -- --check` ok; `profile::` 345 passed, `proxy_runtime::` 50 passed, `network_policy::` 55 passed; `cargo build --workspace --all-targets` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo check` in `../nono-py` exit 0, `git -C ../nono-py status --porcelain` empty (Cargo.lock reverted).
