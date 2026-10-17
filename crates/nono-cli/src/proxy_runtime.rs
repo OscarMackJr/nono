@@ -1770,7 +1770,7 @@ mod tests {
     fn build_proxy_config_rejects_malformed_deny_entry_on_its_own() {
         let bad = ProxyLaunchOptions {
             allow_domain: vec![AllowDomainEntry::Plain("x.com".to_string())],
-            deny_domain: vec!["bad host".to_string()],
+            deny_domain: vec!["bad\0host".to_string()],
             ..ProxyLaunchOptions::default()
         };
         assert!(build_proxy_config_from_flags(&bad).is_err());
