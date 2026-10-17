@@ -1963,6 +1963,55 @@ pub(super) fn handle_windows_supervisor_message(
     user_session_id: &str,
     runtime_containment_job: HANDLE,
     resolved_allowlist: &AipcResolvedAllowlist,
+    audit_recorder: Option<
+        &std::sync::Arc<std::sync::Mutex<crate::audit_integrity::AuditRecorder>>,
+    >,
+) -> Result<()> {
+    // Phase 123 D-07: the strict (Result-returning) pre-act append. A missing
+    // recorder means no audit was requested (zero-overhead path); a poisoned
+    // lock or a failed write is an Err so the caller fails closed.
+    let mut strict_append = |entry: &AuditEntry,
+                             reject_stage: Option<crate::audit_integrity::RejectStage>|
+     -> std::result::Result<(), String> {
+        match audit_recorder {
+            None => Ok(()),
+            Some(recorder_mutex) => match recorder_mutex.lock() {
+                Ok(mut recorder) => recorder
+                    .record_capability_decision_with_reject_stage(entry.clone(), reject_stage)
+                    .map_err(|e| e.to_string()),
+                Err(_) => Err("audit recorder lock poisoned".to_string()),
+            },
+        }
+    };
+    handle_windows_supervisor_message_inner(
+        sock,
+        msg,
+        approval_backend,
+        target_process,
+        seen_request_ids,
+        audit_log,
+        expected_session_token,
+        user_session_id,
+        runtime_containment_job,
+        resolved_allowlist,
+        audit_recorder,
+        &mut strict_append,
+    )
+}
+
+/// Dispatcher body with an injectable strict-append seam (Phase 123 D-07).
+#[allow(clippy::too_many_arguments)]
+fn handle_windows_supervisor_message_inner(
+    sock: &mut nono::SupervisorSocket,
+    msg: nono::supervisor::SupervisorMessage,
+    approval_backend: &dyn ApprovalBackend,
+    target_process: nono::BrokerTargetProcess,
+    seen_request_ids: &mut HashSet<String>,
+    audit_log: &mut Vec<AuditEntry>,
+    expected_session_token: &str,
+    user_session_id: &str,
+    runtime_containment_job: HANDLE,
+    resolved_allowlist: &AipcResolvedAllowlist,
     // Phase 23 D-01: optional ledger recorder for capability-decision events.
     // `None` for callers that do not request audit-integrity (zero-overhead
     // path). When `Some`, the dispatcher emits one
@@ -1971,6 +2020,10 @@ pub(super) fn handle_windows_supervisor_message(
     audit_recorder: Option<
         &std::sync::Arc<std::sync::Mutex<crate::audit_integrity::AuditRecorder>>,
     >,
+    _strict_append: &mut dyn FnMut(
+        &AuditEntry,
+        Option<crate::audit_integrity::RejectStage>,
+    ) -> std::result::Result<(), String>,
 ) -> Result<()> {
     // Phase 23 D-01 + Discretion #3: ledger emission helper. Recorder errors
     // (lock-poison or write-failure) MUST NOT abort the supervisor — the
@@ -5367,6 +5420,418 @@ mod capability_handler_tests {
                 found,
                 "AUD-05 #1: ledger missing HandleKind {kind_token}; ledger:\n{ledger}",
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 123 D-07 (INTEG-04): audit-before-act on the dispatcher.
+    // -----------------------------------------------------------------
+
+    /// One broker-failing request per HandleKind (class coverage). Every
+    /// shape reaches the approval backend and would produce a
+    /// "broker failed: ..." reason if the broker ran.
+    fn broker_failing_requests(token: &str) -> Vec<(HandleKind, nono::CapabilityRequest)> {
+        vec![
+            (
+                HandleKind::File,
+                make_request_aipc(token, "d07-file-001", HandleKind::File, None, 0),
+            ),
+            (
+                HandleKind::Event,
+                make_request_aipc(
+                    token,
+                    "d07-event-001",
+                    HandleKind::Event,
+                    Some(HandleTarget::EventName {
+                        name: String::new(),
+                    }),
+                    policy::EVENT_DEFAULT_MASK,
+                ),
+            ),
+            (
+                HandleKind::Mutex,
+                make_request_aipc(
+                    token,
+                    "d07-mutex-001",
+                    HandleKind::Mutex,
+                    Some(HandleTarget::MutexName {
+                        name: String::new(),
+                    }),
+                    policy::MUTEX_DEFAULT_MASK,
+                ),
+            ),
+            (
+                HandleKind::Pipe,
+                make_request_aipc(
+                    token,
+                    "d07-pipe-001",
+                    HandleKind::Pipe,
+                    Some(HandleTarget::PipeName {
+                        name: String::new(),
+                    }),
+                    policy::GENERIC_READ,
+                ),
+            ),
+            (
+                HandleKind::Socket,
+                make_request_aipc(
+                    token,
+                    "d07-socket-001",
+                    HandleKind::Socket,
+                    Some(HandleTarget::SocketEndpoint {
+                        protocol: SocketProtocol::Tcp,
+                        host: String::new(),
+                        port: 8080,
+                        role: SocketRole::Connect,
+                    }),
+                    0,
+                ),
+            ),
+            (
+                HandleKind::JobObject,
+                make_request_aipc(
+                    token,
+                    "d07-jobobject-001",
+                    HandleKind::JobObject,
+                    Some(HandleTarget::JobObjectName {
+                        name: String::new(),
+                    }),
+                    policy::JOB_OBJECT_DEFAULT_MASK,
+                ),
+            ),
+        ]
+    }
+
+    fn poisoned_recorder(
+        dir: &std::path::Path,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::audit_integrity::AuditRecorder>> {
+        let recorder_arc = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::audit_integrity::AuditRecorder::new(dir.to_path_buf()).expect("recorder"),
+        ));
+        let poison_arc = recorder_arc.clone();
+        let join = std::thread::spawn(move || {
+            let _guard = poison_arc.lock().expect("acquire");
+            panic!("intentionally poison the mutex");
+        })
+        .join();
+        assert!(join.is_err());
+        assert!(
+            recorder_arc.lock().is_err(),
+            "setup: mutex must be poisoned"
+        );
+        recorder_arc
+    }
+
+    fn assert_denied_unrecorded(
+        kind: HandleKind,
+        audit_log: &[AuditEntry],
+        child: &mut nono::SupervisorSocket,
+    ) {
+        assert_eq!(audit_log.len(), 1, "{kind:?}: one audit_log entry");
+        match &audit_log[0].decision {
+            nono::ApprovalDecision::Denied { reason } => {
+                assert!(
+                    reason.contains("audit record could not be written"),
+                    "{kind:?}: expected audit-write denial, got: {reason}"
+                );
+                assert!(
+                    !reason.contains("broker failed"),
+                    "{kind:?}: broker must NOT have run, got: {reason}"
+                );
+            }
+            other => panic!("{kind:?}: expected Denied, got {other:?}"),
+        }
+        match child.recv_response().expect("drain") {
+            nono::supervisor::SupervisorResponse::Decision {
+                decision: nono::ApprovalDecision::Denied { reason },
+                ..
+            } => assert!(
+                reason.contains("audit record could not be written"),
+                "{kind:?}: wire reason: {reason}"
+            ),
+            other => panic!("{kind:?}: unexpected wire response: {other:?}"),
+        }
+    }
+
+    fn read_capability_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let ledger =
+            std::fs::read_to_string(dir.join(crate::audit_integrity::AUDIT_EVENTS_FILENAME))
+                .expect("ledger file");
+        ledger
+            .lines()
+            .filter(|l| l.contains("\"type\":\"capability_decision\""))
+            .map(|l| serde_json::from_str(l).expect("parse ndjson"))
+            .collect()
+    }
+
+    fn healthy_recorder(
+        dir: &std::path::Path,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::audit_integrity::AuditRecorder>> {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            crate::audit_integrity::AuditRecorder::new(dir.to_path_buf()).expect("recorder"),
+        ))
+    }
+
+    #[test]
+    fn audit_write_failure_denies_before_brokering() {
+        let backend = CountingGrantBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen = HashSet::new();
+        let mut audit_log = Vec::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder_arc = poisoned_recorder(dir.path());
+
+        let token = "d07-token";
+        // File path does not exist: a broker run would say "broker failed".
+        let req = make_request_aipc(token, "d07-file-poison", HandleKind::File, None, 0);
+        handle_windows_supervisor_message(
+            &mut supervisor,
+            nono::supervisor::SupervisorMessage::Request(req),
+            &backend,
+            nono::BrokerTargetProcess::current(),
+            &mut seen,
+            &mut audit_log,
+            token,
+            "testaipc12345678",
+            std::ptr::null_mut(),
+            &AipcResolvedAllowlist::default(),
+            Some(&recorder_arc),
+        )
+        .expect("dispatch");
+        assert_denied_unrecorded(HandleKind::File, &audit_log, &mut child);
+    }
+
+    #[test]
+    fn audit_write_failure_denies_every_handle_kind() {
+        let token = "d07-token";
+        for (kind, req) in broker_failing_requests(token) {
+            let backend = CountingGrantBackend::new();
+            let (mut supervisor, mut child) = new_pair();
+            let mut seen = HashSet::new();
+            let mut audit_log = Vec::new();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder_arc = poisoned_recorder(dir.path());
+            handle_windows_supervisor_message(
+                &mut supervisor,
+                nono::supervisor::SupervisorMessage::Request(req),
+                &backend,
+                nono::BrokerTargetProcess::current(),
+                &mut seen,
+                &mut audit_log,
+                token,
+                "testaipc12345678",
+                std::ptr::null_mut(),
+                &AipcResolvedAllowlist::default(),
+                Some(&recorder_arc),
+            )
+            .expect("dispatch");
+            assert_eq!(backend.calls(), 1, "{kind:?}: backend consulted");
+            assert_denied_unrecorded(kind, &audit_log, &mut child);
+        }
+    }
+
+    #[test]
+    fn strict_append_error_denies_before_brokering() {
+        let token = "d07-token";
+        for (kind, req) in broker_failing_requests(token) {
+            let backend = CountingGrantBackend::new();
+            let (mut supervisor, mut child) = new_pair();
+            let mut seen = HashSet::new();
+            let mut audit_log = Vec::new();
+            let mut attempts = 0usize;
+            let mut failing_append = |_e: &AuditEntry,
+                                      _s: Option<crate::audit_integrity::RejectStage>|
+             -> std::result::Result<(), String> {
+                attempts += 1;
+                Err("injected append failure".to_string())
+            };
+            handle_windows_supervisor_message_inner(
+                &mut supervisor,
+                nono::supervisor::SupervisorMessage::Request(req),
+                &backend,
+                nono::BrokerTargetProcess::current(),
+                &mut seen,
+                &mut audit_log,
+                token,
+                "testaipc12345678",
+                std::ptr::null_mut(),
+                &AipcResolvedAllowlist::default(),
+                None,
+                &mut failing_append,
+            )
+            .expect("dispatch");
+            assert_eq!(attempts, 1, "{kind:?}: strict append attempted once");
+            assert_denied_unrecorded(kind, &audit_log, &mut child);
+        }
+    }
+
+    #[test]
+    fn approved_event_is_recorded_before_broker() {
+        let backend = CountingGrantBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen = HashSet::new();
+        let mut audit_log = Vec::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder_arc = healthy_recorder(dir.path());
+        let token = "d07-token";
+        let req = make_request_aipc(token, "d07-file-two", HandleKind::File, None, 0);
+        handle_windows_supervisor_message(
+            &mut supervisor,
+            nono::supervisor::SupervisorMessage::Request(req),
+            &backend,
+            nono::BrokerTargetProcess::current(),
+            &mut seen,
+            &mut audit_log,
+            token,
+            "testaipc12345678",
+            std::ptr::null_mut(),
+            &AipcResolvedAllowlist::default(),
+            Some(&recorder_arc),
+        )
+        .expect("dispatch");
+        let _ = child.recv_response().expect("drain");
+        assert_eq!(audit_log.len(), 1, "audit_log keeps one final entry");
+        drop(recorder_arc);
+
+        let lines = read_capability_lines(dir.path());
+        assert_eq!(
+            lines.len(),
+            2,
+            "two events for a flipped request: {lines:?}"
+        );
+        let first = serde_json::to_string(&lines[0]["event"]).expect("str");
+        let second = serde_json::to_string(&lines[1]["event"]).expect("str");
+        assert!(
+            first.to_lowercase().contains("approved"),
+            "first event must be Approved: {first}"
+        );
+        assert!(
+            !first.contains("broker failed"),
+            "first event must be the pre-act Approved: {first}"
+        );
+        assert!(second.contains("broker failed"), "second: {second}");
+    }
+
+    #[test]
+    fn compensating_denied_carries_after_prompt_for_pipe_and_socket() {
+        let token = "d07-token";
+        for (kind, req) in broker_failing_requests(token) {
+            let backend = CountingGrantBackend::new();
+            let (mut supervisor, mut child) = new_pair();
+            let mut seen = HashSet::new();
+            let mut audit_log = Vec::new();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder_arc = healthy_recorder(dir.path());
+            handle_windows_supervisor_message(
+                &mut supervisor,
+                nono::supervisor::SupervisorMessage::Request(req),
+                &backend,
+                nono::BrokerTargetProcess::current(),
+                &mut seen,
+                &mut audit_log,
+                token,
+                "testaipc12345678",
+                std::ptr::null_mut(),
+                &AipcResolvedAllowlist::default(),
+                Some(&recorder_arc),
+            )
+            .expect("dispatch");
+            let _ = child.recv_response().expect("drain");
+            drop(recorder_arc);
+            let lines = read_capability_lines(dir.path());
+            assert_eq!(lines.len(), 2, "{kind:?}: two events: {lines:?}");
+            let stage = &lines[1]["event"]["reject_stage"];
+            if matches!(kind, HandleKind::Pipe | HandleKind::Socket) {
+                assert_eq!(stage, "after-prompt", "{kind:?}");
+            } else {
+                assert!(
+                    stage.is_null(),
+                    "{kind:?}: expected no reject_stage, got {stage}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn broker_success_adds_no_second_event() {
+        let backend = CountingGrantBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen = HashSet::new();
+        let mut audit_log = Vec::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder_arc = healthy_recorder(dir.path());
+        let token = "d07-token";
+        let req = make_request_aipc(
+            token,
+            "d07-event-ok",
+            HandleKind::Event,
+            Some(HandleTarget::EventName {
+                name: "d07-event-ok".to_string(),
+            }),
+            policy::EVENT_DEFAULT_MASK,
+        );
+        handle_windows_supervisor_message(
+            &mut supervisor,
+            nono::supervisor::SupervisorMessage::Request(req),
+            &backend,
+            nono::BrokerTargetProcess::current(),
+            &mut seen,
+            &mut audit_log,
+            token,
+            "testaipc12345678",
+            std::ptr::null_mut(),
+            &AipcResolvedAllowlist::default(),
+            Some(&recorder_arc),
+        )
+        .expect("dispatch");
+        match child.recv_response().expect("drain") {
+            nono::supervisor::SupervisorResponse::Decision { decision, .. } => {
+                assert!(
+                    decision.is_approved(),
+                    "broker should succeed: {decision:?}"
+                );
+                if let nono::ApprovalDecision::Approved(g) = &decision {
+                    close_grant_handle_if_any(g);
+                }
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        drop(recorder_arc);
+        let lines = read_capability_lines(dir.path());
+        assert_eq!(lines.len(), 1, "exactly one Approved event: {lines:?}");
+    }
+
+    #[test]
+    fn denials_still_best_effort() {
+        let backend = CountingDenyBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen = HashSet::new();
+        let mut audit_log = Vec::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recorder_arc = poisoned_recorder(dir.path());
+        let token = "d07-token";
+        let req = make_request_aipc(token, "d07-deny", HandleKind::File, None, 0);
+        handle_windows_supervisor_message(
+            &mut supervisor,
+            nono::supervisor::SupervisorMessage::Request(req),
+            &backend,
+            nono::BrokerTargetProcess::current(),
+            &mut seen,
+            &mut audit_log,
+            token,
+            "testaipc12345678",
+            std::ptr::null_mut(),
+            &AipcResolvedAllowlist::default(),
+            Some(&recorder_arc),
+        )
+        .expect("denial with a poisoned recorder must still succeed");
+        assert_eq!(audit_log.len(), 1);
+        match child.recv_response().expect("drain") {
+            nono::supervisor::SupervisorResponse::Decision {
+                decision: nono::ApprovalDecision::Denied { reason },
+                ..
+            } => assert_eq!(reason, "mock deny"),
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }
