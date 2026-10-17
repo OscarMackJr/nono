@@ -5,12 +5,14 @@
 //! entire tracked filesystem state.
 
 pub mod exclusion;
+pub mod link;
 pub mod merkle;
 pub mod object_store;
 pub mod snapshot;
 pub mod types;
 
 pub use exclusion::{ExclusionConfig, ExclusionFilter};
+pub use link::{is_link_or_reparse, read_link_entry};
 pub use merkle::MerkleTree;
 pub use object_store::ObjectStore;
 pub use snapshot::{SnapshotManager, WalkBudget};

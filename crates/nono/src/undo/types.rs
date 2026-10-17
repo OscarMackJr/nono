@@ -635,6 +635,27 @@ pub struct SnapshotManifest {
     pub files: HashMap<PathBuf, FileState>,
     /// Merkle root over all file hashes (cryptographic state commitment)
     pub merkle_root: ContentHash,
+    /// Links and reparse points seen inside the tracked roots (Phase 123, D-11).
+    ///
+    /// Links are recorded, never read through. The Merkle commitment covers
+    /// regular files only, so existing roots stay stable and a link never
+    /// contributes target content to the commitment. Older manifests without
+    /// this field deserialize to an empty list.
+    #[serde(default)]
+    pub links: Vec<LinkEntry>,
+}
+
+/// A symlink, junction or other reparse point found inside a tracked root.
+///
+/// The walker records the link itself, never the content behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEntry {
+    /// Path of the link itself (not of its target).
+    pub path: PathBuf,
+    /// Target string as returned by `read_link`, or `None` when the entry is a
+    /// reparse point whose target is not captured (cloud placeholder, dedup
+    /// file, unreadable link).
+    pub target: Option<String>,
 }
 
 #[cfg(test)]
@@ -725,6 +746,7 @@ mod tests {
             parent: None,
             files: HashMap::new(),
             merkle_root: ContentHash::from_bytes([0u8; 32]),
+            links: Vec::new(),
         };
         let json = serde_json::to_string(&manifest).expect("should serialize");
         let parsed: SnapshotManifest = serde_json::from_str(&json).expect("should deserialize");

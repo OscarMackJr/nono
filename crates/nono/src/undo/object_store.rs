@@ -435,6 +435,29 @@ mod tests {
     }
 
     #[test]
+    fn store_file_refuses_a_link() {
+        use crate::undo::link::fixtures::make_file_link;
+        let (dir, store) = setup();
+        let target = dir.path().join("outside.txt");
+        fs::write(&target, b"outside secret content").expect("write target");
+        let link = dir.path().join("link.txt");
+        make_file_link(&link, &target);
+
+        let expected = store_hash_of(b"outside secret content");
+        let result = store.store_file(&link);
+        assert!(result.is_err(), "store_file read through a link");
+        assert!(
+            !store.has_object(&expected),
+            "content behind the link was stored"
+        );
+    }
+
+    fn store_hash_of(bytes: &[u8]) -> ContentHash {
+        let h: [u8; 32] = Sha256::digest(bytes).into();
+        ContentHash::from_bytes(h)
+    }
+
+    #[test]
     fn deduplication() {
         let (_dir, store) = setup();
         let content = b"duplicate content";

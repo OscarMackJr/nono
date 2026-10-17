@@ -147,6 +147,7 @@ impl SnapshotManager {
             parent: None,
             files,
             merkle_root: *merkle.root(),
+            links: Vec::new(),
         };
 
         self.save_manifest(&manifest)?;
@@ -174,6 +175,7 @@ impl SnapshotManager {
             parent: Some(previous.number),
             files: current_files,
             merkle_root: *merkle.root(),
+            links: Vec::new(),
         };
 
         self.save_manifest(&manifest)?;
@@ -1619,6 +1621,7 @@ mod tests {
             files,
             merkle_root: ContentHash::from_bytes([0; 32]),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
+            links: Vec::new(),
         };
 
         let result = manager.validate_manifest_paths(&manifest);
@@ -1655,6 +1658,7 @@ mod tests {
             files,
             merkle_root: ContentHash::from_bytes([0; 32]),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
+            links: Vec::new(),
         };
 
         let result = manager.validate_manifest_paths(&manifest);
@@ -1894,6 +1898,231 @@ mod tests {
             temps.len() < 10,
             "Expected budget cap, got {} temps",
             temps.len()
+        );
+    }
+
+    // ---- Phase 123 INTEG-03: links and reparse points ----
+
+    use crate::undo::link::fixtures::{assert_is_link, make_dir_link, make_file_link};
+
+    const MARKER: &[u8] = b"PHASE123-OUTSIDE-SECRET-MARKER";
+
+    fn marker_hash() -> ContentHash {
+        use sha2::{Digest, Sha256};
+        let bytes: [u8; 32] = Sha256::digest(MARKER).into();
+        ContentHash::from_bytes(bytes)
+    }
+
+    /// Layout: <dir>/project (tracked, one real file), <dir>/outside (holds
+    /// `secret.txt` with MARKER and, for atomic-temp tests, `x.tmp.1.2`).
+    fn link_layout() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let (dir, tracked) = setup_test_dir();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), MARKER).expect("secret");
+        fs::write(outside.join("x.tmp.1.2"), MARKER).expect("outside temp");
+        let session_dir = dir.path().join("session");
+        fs::create_dir_all(&session_dir).expect("session dir");
+        (dir, tracked, outside, session_dir)
+    }
+
+    fn assert_marker_absent(manager: &SnapshotManager) {
+        assert!(
+            !manager.object_store.has_object(&marker_hash()),
+            "content behind a link was copied into the object store"
+        );
+    }
+
+    #[test]
+    fn walk_does_not_read_through_file_symlink_baseline() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let link = tracked.join("evil-link.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+        assert_is_link(&link);
+
+        let mut manager = make_manager(&session_dir, &tracked);
+        let manifest = manager.create_baseline().expect("baseline");
+        assert!(!manifest.files.contains_key(&link), "link listed as a file");
+        assert_marker_absent(&manager);
+    }
+
+    #[test]
+    fn walk_does_not_read_through_file_symlink_current() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+
+        let link = tracked.join("evil-link.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+        assert_is_link(&link);
+
+        let changes = manager.compute_restore_diff(&baseline).expect("diff");
+        assert!(
+            !changes.iter().any(|c| c.path == link),
+            "walk_current listed a link as a file: {changes:?}"
+        );
+        let (manifest, incr) = manager.create_incremental(&baseline).expect("incr");
+        assert!(!manifest.files.contains_key(&link));
+        assert!(!incr.iter().any(|c| c.path == link));
+        assert_marker_absent(&manager);
+    }
+
+    #[test]
+    fn walk_does_not_read_through_file_symlink_atomic_temp() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let link = tracked.join("evil.tmp.123.456");
+        make_file_link(&link, &outside.join("secret.txt"));
+        assert_is_link(&link);
+
+        let manager = make_manager(&session_dir, &tracked);
+        let temps = manager.collect_atomic_temp_files();
+        assert!(
+            !temps.contains(&link),
+            "atomic temp scan followed a link: {temps:?}"
+        );
+    }
+
+    #[test]
+    fn junction_inside_root_not_traversed_baseline() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let link = tracked.join("dirlink");
+        make_dir_link(&link, &outside);
+        assert_is_link(&link);
+
+        let mut manager = make_manager(&session_dir, &tracked);
+        let manifest = manager.create_baseline().expect("baseline");
+        assert!(
+            !manifest.files.keys().any(|p| p.starts_with(&link)),
+            "walk descended through a directory link: {:?}",
+            manifest.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            manifest.links.iter().any(|l| l.path == link),
+            "directory link not recorded in manifest.links"
+        );
+        assert_marker_absent(&manager);
+    }
+
+    #[test]
+    fn junction_inside_root_not_traversed_current() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = manager.create_baseline().expect("baseline");
+
+        let link = tracked.join("dirlink");
+        make_dir_link(&link, &outside);
+        assert_is_link(&link);
+
+        let changes = manager.compute_restore_diff(&baseline).expect("diff");
+        assert!(
+            !changes.iter().any(|c| c.path.starts_with(&link)),
+            "walk_current descended through a directory link: {changes:?}"
+        );
+        let (manifest, _) = manager.create_incremental(&baseline).expect("incr");
+        assert!(
+            manifest.links.iter().any(|l| l.path == link),
+            "incremental manifest did not record the new directory link"
+        );
+    }
+
+    #[test]
+    fn junction_as_tracked_root_is_skipped_baseline() {
+        let (dir, _tracked, outside, session_dir) = link_layout();
+        let root = dir.path().join("rootlink");
+        make_dir_link(&root, &outside);
+        assert_is_link(&root);
+
+        let mut manager = make_manager(&session_dir, &root);
+        let manifest = manager.create_baseline().expect("baseline");
+        assert!(
+            manifest.files.is_empty(),
+            "link given as tracked root was walked: {:?}",
+            manifest.files.keys().collect::<Vec<_>>()
+        );
+        assert_marker_absent(&manager);
+    }
+
+    #[test]
+    fn junction_as_tracked_root_is_skipped_current() {
+        let (dir, _tracked, outside, session_dir) = link_layout();
+        let root = dir.path().join("rootlink");
+        make_dir_link(&root, &outside);
+        assert_is_link(&root);
+
+        let manager = make_manager(&session_dir, &root);
+        let empty = SnapshotManifest {
+            number: 0,
+            timestamp: "2025-01-01T00:00:00Z".to_string(),
+            parent: None,
+            files: HashMap::new(),
+            merkle_root: ContentHash::from_bytes([0; 32]),
+            links: Vec::new(),
+        };
+        let changes = manager.compute_restore_diff(&empty).expect("diff");
+        assert!(
+            changes.is_empty(),
+            "walk_current walked a link given as tracked root: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn junction_as_tracked_root_is_skipped_atomic_temp() {
+        let (dir, _tracked, outside, session_dir) = link_layout();
+        let root = dir.path().join("rootlink");
+        make_dir_link(&root, &outside);
+        assert_is_link(&root);
+
+        let manager = make_manager(&session_dir, &root);
+        let temps = manager.collect_atomic_temp_files();
+        assert!(
+            temps.is_empty(),
+            "atomic temp scan walked a link given as tracked root: {temps:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_records_link_entry() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let link = tracked.join("filelink.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+
+        let mut manager = make_manager(&session_dir, &tracked);
+        let manifest = manager.create_baseline().expect("baseline");
+        let entry = manifest
+            .links
+            .iter()
+            .find(|l| l.path == link)
+            .expect("link recorded in manifest.links");
+        assert!(entry.target.is_some(), "symlink target string recorded");
+    }
+
+    #[test]
+    fn old_manifest_without_links_deserializes() {
+        let json = format!(
+            r#"{{"number":0,"timestamp":"1","parent":null,"files":{{}},"merkle_root":"{}"}}"#,
+            ContentHash::from_bytes([0; 32])
+        );
+        let parsed: SnapshotManifest = serde_json::from_str(&json).expect("old manifest parses");
+        assert!(parsed.links.is_empty());
+    }
+
+    #[test]
+    fn merkle_root_ignores_links() {
+        let (_dir, tracked, outside, session_dir) = link_layout();
+        let mut manager = make_manager(&session_dir, &tracked);
+        let before = manager.create_baseline().expect("baseline");
+
+        let link = tracked.join("filelink.txt");
+        make_file_link(&link, &outside.join("secret.txt"));
+        let session2 = session_dir.join("s2");
+        fs::create_dir_all(&session2).expect("s2");
+        let mut manager2 = make_manager(&session2, &tracked);
+        let after = manager2.create_baseline().expect("baseline 2");
+
+        assert!(after.links.iter().any(|l| l.path == link), "link recorded");
+        assert_eq!(
+            before.merkle_root, after.merkle_root,
+            "links must not contribute to the content Merkle root"
         );
     }
 }
