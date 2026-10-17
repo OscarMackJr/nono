@@ -152,10 +152,10 @@ fn core_filter(r: &Row) -> HostFilter {
         HostFilter::allow_all()
     } else {
         let allow: Vec<String> = r.allow.iter().map(|s| (*s).to_string()).collect();
-        HostFilter::new(&allow)
+        HostFilter::try_new(&allow).unwrap()
     };
     let deny: Vec<String> = r.deny.iter().map(|s| (*s).to_string()).collect();
-    base.with_denied_hosts(&deny)
+    base.try_with_denied_hosts(&deny).unwrap()
 }
 
 fn proxy_filter(r: &Row) -> ProxyFilter {
@@ -163,10 +163,10 @@ fn proxy_filter(r: &Row) -> ProxyFilter {
         ProxyFilter::allow_all()
     } else {
         let allow: Vec<String> = r.allow.iter().map(|s| (*s).to_string()).collect();
-        ProxyFilter::new(&allow)
+        ProxyFilter::try_new(&allow).unwrap()
     };
     let deny: Vec<String> = r.deny.iter().map(|s| (*s).to_string()).collect();
-    base.with_denied_hosts(&deny)
+    base.try_with_denied_hosts(&deny).unwrap()
 }
 
 fn classify(result: &FilterResult) -> Verdict {

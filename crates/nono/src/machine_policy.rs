@@ -1421,7 +1421,7 @@ mod tests {
             "leading-dot suffix must normalize to *.anthropic.com"
         );
 
-        let filter = HostFilter::new_strict(&allowlist);
+        let filter = HostFilter::try_new_strict(&allowlist).unwrap();
         let ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
 
         // Subdomain — must be allowed.

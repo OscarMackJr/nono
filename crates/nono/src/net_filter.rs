@@ -16,6 +16,7 @@
 //! - **Wildcard subdomain matching**: `*.googleapis.com` matches
 //!   `storage.googleapis.com` but not `googleapis.com` itself.
 
+use crate::error::NonoError;
 use std::net::IpAddr;
 
 /// Result of a host filter check.
@@ -273,35 +274,12 @@ fn is_metadata_ip(ip: &IpAddr) -> bool {
         .any(|e| canonical_ip(&e) == ip)
 }
 
-/// Normalize a configured host entry; an entry that cannot be normalized is
-/// kept lowercased so it can never match a normalized host (an allowlist
-/// entry must not vanish, which would turn the list into allow-all).
-fn normalize_entry(entry: &str) -> String {
-    match normalize_host(entry) {
-        Ok(n) => n.canonical(),
-        Err(_) => entry.to_lowercase(),
-    }
-}
-
-/// Normalize a configured entry that may start with `*`. `*.example.com`
-/// becomes `.example.com`; other `*` forms keep the legacy lowercase handling
-/// (reworked in plan 05).
-fn normalize_pattern(entry: &str) -> (bool, String) {
-    if let Some(rest) = entry.strip_prefix('*') {
-        if let Some(domain) = rest.strip_prefix('.') {
-            return (true, format!(".{}", normalize_entry(domain)));
-        }
-        return (true, rest.to_lowercase());
-    }
-    (false, normalize_entry(entry))
-}
-
 /// Host part of a configured allow or deny entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostPattern {
     /// Bare `*` (allow lists only).
     Any,
-    /// Exact canonical host.
+    /// Exact canonical host (IPv6 stored without brackets).
     Exact(String),
     /// Wildcard suffix stored with the leading dot (`.example.com`).
     Suffix(String),
@@ -316,28 +294,122 @@ pub struct DenyEntry {
     pub port: Option<u16>,
 }
 
-/// Parse an allow-list entry.
-///
-/// # Errors
-///
-/// Returns `NonoError::ConfigParse` for a malformed entry.
-pub fn parse_allow_entry(entry: &str) -> crate::error::Result<HostPattern> {
-    Ok(match normalize_pattern(entry) {
-        (true, s) => HostPattern::Suffix(s),
-        (false, e) => HostPattern::Exact(e),
-    })
+fn entry_error(entry: &str, reason: &str) -> NonoError {
+    NonoError::ConfigParse(format!("invalid host entry {entry:?}: {reason}"))
 }
 
-/// Parse a deny-list entry.
+/// Split `host`, `host:port`, `[v6]` and `[v6]:port` into host and port text.
+fn split_host_port(entry: &str) -> std::result::Result<(&str, Option<&str>), &'static str> {
+    if entry.starts_with('[') {
+        let close = entry.find(']').ok_or("unterminated IPv6 bracket")?;
+        let split_at = close.saturating_add(1);
+        let host = entry.get(..split_at).ok_or("malformed IPv6 literal")?;
+        let after = entry.get(split_at..).ok_or("malformed IPv6 literal")?;
+        if after.is_empty() {
+            return Ok((host, None));
+        }
+        return match after.strip_prefix(':') {
+            Some(port) => Ok((host, Some(port))),
+            None => Err("unexpected text after IPv6 literal"),
+        };
+    }
+    match entry.matches(':').count() {
+        0 => Ok((entry, None)),
+        1 => match entry.split_once(':') {
+            Some((host, port)) => Ok((host, Some(port))),
+            None => Ok((entry, None)),
+        },
+        _ => Err("IPv6 literals must be bracketed"),
+    }
+}
+
+/// Parse a port: digits only, 1..=65535. Ranges are not supported (D-11).
+fn parse_port(port: &str) -> std::result::Result<u16, &'static str> {
+    if port.is_empty() {
+        return Err("empty port");
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(if port.contains('-') {
+            "port ranges are not supported"
+        } else {
+            "port is not a number"
+        });
+    }
+    match port.parse::<u16>() {
+        Ok(0) => Err("port 0 is not valid"),
+        Ok(p) => Ok(p),
+        Err(_) => Err("port out of range"),
+    }
+}
+
+/// Shared host-part grammar for allow and deny entries (D-07: the host is
+/// normalized with [`normalize_host`]). Wildcards are handled here: only the
+/// `*.domain` form (and bare `*` when `allow_any`) is valid.
+fn parse_host_pattern(
+    host: &str,
+    allow_any: bool,
+) -> std::result::Result<HostPattern, &'static str> {
+    if host == "*" {
+        return if allow_any {
+            Ok(HostPattern::Any)
+        } else {
+            Err("bare * is not valid in a deny list")
+        };
+    }
+    if let Some(rest) = host.strip_prefix("*.") {
+        if rest.contains('*') {
+            return Err("wildcard is only valid as a leading *. label");
+        }
+        return match normalize_host(rest) {
+            Ok(NormalizedHost::Domain(d)) => Ok(HostPattern::Suffix(format!(".{d}"))),
+            Ok(NormalizedHost::Ip(_)) => Err("wildcard on an IP address is not valid"),
+            Err(class) => Err(class.as_str()),
+        };
+    }
+    if host.contains('*') {
+        return Err("wildcard must be written *.domain");
+    }
+    match normalize_host(host) {
+        Ok(n) => Ok(HostPattern::Exact(n.canonical())),
+        Err(class) => Err(class.as_str()),
+    }
+}
+
+/// Parse an allow-list entry: bare host, `*.domain`, `[v6]` or bare `*`.
+///
+/// A `:port` suffix is a fatal error (D-12): a port-scoped allow is not
+/// supported and must never be silently treated as the bare host.
 ///
 /// # Errors
 ///
-/// Returns `NonoError::ConfigParse` for a malformed entry.
+/// Returns `NonoError::ConfigParse` naming the entry when it is malformed or
+/// carries a port.
+pub fn parse_allow_entry(entry: &str) -> crate::error::Result<HostPattern> {
+    let (host, port) = split_host_port(entry).map_err(|r| entry_error(entry, r))?;
+    if port.is_some() {
+        return Err(entry_error(
+            entry,
+            "host:port is not allowed in an allow list; use the bare host \
+             (port-scoped allow is not supported)",
+        ));
+    }
+    parse_host_pattern(host, true).map_err(|r| entry_error(entry, r))
+}
+
+/// Parse a deny-list entry: bare host, `*.domain`, `[v6]`, each with an
+/// optional `:port` (u16, 1..=65535; no ranges).
+///
+/// # Errors
+///
+/// Returns `NonoError::ConfigParse` naming the entry when it is malformed.
 pub fn parse_deny_entry(entry: &str) -> crate::error::Result<DenyEntry> {
-    Ok(DenyEntry {
-        pattern: parse_allow_entry(entry)?,
-        port: None,
-    })
+    let (host, port) = split_host_port(entry).map_err(|r| entry_error(entry, r))?;
+    let port = match port {
+        Some(p) => Some(parse_port(p).map_err(|r| entry_error(entry, r))?),
+        None => None,
+    };
+    let pattern = parse_host_pattern(host, false).map_err(|r| entry_error(entry, r))?;
+    Ok(DenyEntry { pattern, port })
 }
 
 /// A filter for host-based network access control.
@@ -349,83 +421,68 @@ pub fn parse_deny_entry(entry: &str) -> crate::error::Result<DenyEntry> {
 /// is denied by default.
 #[derive(Debug, Clone)]
 pub struct HostFilter {
-    /// Allowed exact hosts (lowercased)
+    /// Allowed exact hosts (canonical)
     allowed_hosts: Vec<String>,
-    /// Allowed wildcard suffixes (e.g., ".googleapis.com", lowercased)
+    /// Allowed wildcard suffixes (e.g., ".googleapis.com", canonical)
     allowed_suffixes: Vec<String>,
-    /// Hostnames that are always denied (cloud metadata + caller-supplied
-    /// exact entries from `with_denied_hosts`)
+    /// Hostnames denied on every port (caller-supplied bare entries)
     deny_hosts: Vec<String>,
-    /// Caller-supplied wildcard deny suffixes (e.g. ".ads.example.com",
-    /// lowercased) from `with_denied_hosts`. Evaluated before the
-    /// allowlist — deny always wins over allow (ADR-108).
+    /// Wildcard deny suffixes (e.g. ".ads.example.com") on every port.
+    /// Evaluated before the allowlist: deny always wins (ADR-108).
     deny_suffixes: Vec<String>,
+    /// Exact hosts denied on one port only (`host:port`, `[v6]:port`).
+    deny_host_ports: Vec<(String, u16)>,
+    /// Wildcard suffixes denied on one port only (`*.domain:port`).
+    deny_suffix_ports: Vec<(String, u16)>,
     /// When true, an empty allowlist denies instead of allowing.
     strict: bool,
 }
 
 impl HostFilter {
-    /// Create a new host filter with the given allowed hosts.
+    /// Create a host filter from the given allowed hosts.
     ///
     /// Cloud metadata endpoints are automatically denied and cannot be removed.
+    /// `*.domain` entries are wildcard subdomain patterns; all others are exact
+    /// matches on the normalized host.
     ///
-    /// Hosts starting with `*.` are treated as wildcard subdomain patterns.
-    /// All other entries are exact matches. Matching is case-insensitive.
-    #[must_use]
-    pub fn new(allowed_hosts: &[String]) -> Self {
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry (empty label,
+    /// `*evil.com` without the dot, bad IDNA, control character) or any
+    /// `host:port` entry (Phase 122 D-06, D-12). Never silently drops an entry.
+    pub fn try_new(allowed_hosts: &[String]) -> crate::error::Result<Self> {
         let mut exact = Vec::new();
         let mut suffixes = Vec::new();
 
         for host in allowed_hosts {
-            // *.example.com -> .example.com (normalized like a request host)
-            match normalize_pattern(host) {
-                (true, suffix) => suffixes.push(suffix),
-                (false, exact_host) => exact.push(exact_host),
+            match parse_allow_entry(host)? {
+                // Bare `*` keeps its historical meaning: every host matches.
+                HostPattern::Any => suffixes.push(String::new()),
+                HostPattern::Exact(e) => exact.push(e),
+                HostPattern::Suffix(s) => suffixes.push(s),
             }
         }
 
-        Self {
+        Ok(Self {
             allowed_hosts: exact,
             allowed_suffixes: suffixes,
             deny_hosts: Vec::new(),
             deny_suffixes: Vec::new(),
+            deny_host_ports: Vec::new(),
+            deny_suffix_ports: Vec::new(),
             strict: false,
-        }
+        })
     }
 
     /// Create a strict host filter: empty allowlist denies everything.
-    #[must_use]
-    pub fn new_strict(allowed_hosts: &[String]) -> Self {
-        let mut filter = Self::new(allowed_hosts);
-        filter.strict = true;
-        filter
-    }
-
-    /// Fallible constructor (see [`parse_allow_entry`]).
     ///
     /// # Errors
     ///
-    /// Returns an error naming the first malformed entry.
-    pub fn try_new(allowed_hosts: &[String]) -> crate::error::Result<Self> {
-        Ok(Self::new(allowed_hosts))
-    }
-
-    /// Fallible strict constructor.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first malformed entry.
+    /// Same as [`HostFilter::try_new`].
     pub fn try_new_strict(allowed_hosts: &[String]) -> crate::error::Result<Self> {
-        Ok(Self::new_strict(allowed_hosts))
-    }
-
-    /// Fallible deny-list builder.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first malformed entry.
-    pub fn try_with_denied_hosts(self, denied: &[String]) -> crate::error::Result<Self> {
-        Ok(self.with_denied_hosts(denied))
+        let mut filter = Self::try_new(allowed_hosts)?;
+        filter.strict = true;
+        Ok(filter)
     }
 
     /// Create a host filter that allows everything (no filtering).
@@ -438,32 +495,42 @@ impl HostFilter {
             allowed_suffixes: Vec::new(),
             deny_hosts: Vec::new(),
             deny_suffixes: Vec::new(),
+            deny_host_ports: Vec::new(),
+            deny_suffix_ports: Vec::new(),
             strict: false,
         }
     }
 
-    /// Add caller-supplied deny entries to this filter, evaluated before the
-    /// allowlist. Additive to the cloud-metadata `deny_hosts` population set
-    /// at construction — never replaces it (ADR-108: adapt, deny-layer-only).
+    /// Add caller-supplied deny entries, evaluated before the allowlist.
+    /// Additive to the cloud-metadata list; never replaces it (ADR-108).
     ///
-    /// Entries starting with `*` are treated as wildcard subdomain patterns
-    /// (e.g. `*.ads.example.com` matches `tracker.ads.example.com` but not
-    /// the bare apex `ads.example.com`). All other entries are exact
-    /// hostname matches. Matching is case-insensitive.
+    /// Supported forms (D-11): `host`, `*.domain`, `[v6]`, each with an
+    /// optional `:port`. A bare entry blocks every port; a `:port` entry
+    /// blocks that port only. Any matching deny wins, including over a
+    /// wildcard allow (D-13); there is no most-specific-wins rule.
     ///
-    /// This mechanism is caller-supplied (no hardcoded policy), keeping the
-    /// library policy-free per ADR-86; the decision of *when* to select a
-    /// fail-closed filter for a deny-only configuration is CLI-side policy
-    /// (see `nono-cli::network_policy::build_proxy_config`).
-    #[must_use]
-    pub fn with_denied_hosts(mut self, denied: &[String]) -> Self {
-        for host in denied {
-            match normalize_pattern(host) {
-                (true, suffix) => self.deny_suffixes.push(suffix),
-                (false, exact_host) => self.deny_hosts.push(exact_host),
+    /// The library is policy-free (ADR-86): the decision of *when* to select a
+    /// fail-closed filter for a deny-only configuration is CLI-side policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry; a bad deny entry is
+    /// never silently dropped (D-06).
+    pub fn try_with_denied_hosts(mut self, denied: &[String]) -> crate::error::Result<Self> {
+        for raw in denied {
+            let entry = parse_deny_entry(raw)?;
+            match (entry.pattern, entry.port) {
+                (HostPattern::Exact(h), None) => self.deny_hosts.push(h),
+                (HostPattern::Suffix(s), None) => self.deny_suffixes.push(s),
+                (HostPattern::Exact(h), Some(p)) => self.deny_host_ports.push((h, p)),
+                (HostPattern::Suffix(s), Some(p)) => self.deny_suffix_ports.push((s, p)),
+                // parse_deny_entry never yields Any; fail closed regardless.
+                (HostPattern::Any, _) => {
+                    return Err(entry_error(raw, "bare * is not valid in a deny list"))
+                }
             }
         }
-        self
+        Ok(self)
     }
 
     /// Check a host against the filter.
@@ -510,8 +577,12 @@ impl HostFilter {
     /// deny list and the cloud metadata list apply in every mode, including
     /// allow-all (D-10). An un-normalizable host is denied with its class
     /// label only (D-05).
+    ///
+    /// `port` is the request port when known. Port-scoped deny entries
+    /// (`host:port`) match only a known, equal port; with `None` only bare
+    /// (all-port) denies are evaluated.
     #[must_use]
-    pub fn check_name(&self, host: &str, _port: Option<u16>) -> Option<FilterResult> {
+    pub fn check_name(&self, host: &str, port: Option<u16>) -> Option<FilterResult> {
         let normalized = match normalize_host(host) {
             Ok(n) => n,
             Err(class) => {
@@ -538,6 +609,23 @@ impl HostFilter {
         }
         for suffix in &self.deny_suffixes {
             if canonical.ends_with(suffix.as_str()) && canonical.len() > suffix.len() {
+                return deny();
+            }
+        }
+
+        // Port-scoped deny entries apply only when the request port is known
+        // and equal. Evaluated before the allowlist like every deny.
+        if let Some(p) = port {
+            if self
+                .deny_host_ports
+                .iter()
+                .any(|(h, dp)| *dp == p && *h == canonical)
+            {
+                return deny();
+            }
+            if self.deny_suffix_ports.iter().any(|(s, dp)| {
+                *dp == p && canonical.ends_with(s.as_str()) && canonical.len() > s.len()
+            }) {
                 return deny();
             }
         }
@@ -604,21 +692,21 @@ mod tests {
 
     #[test]
     fn test_exact_host_allowed() {
-        let filter = HostFilter::new(&["api.openai.com".to_string()]);
+        let filter = HostFilter::try_new(&["api.openai.com".to_string()]).unwrap();
         let result = filter.check_host("api.openai.com", &public_ip());
         assert!(result.is_allowed());
     }
 
     #[test]
     fn test_exact_host_case_insensitive() {
-        let filter = HostFilter::new(&["API.OpenAI.COM".to_string()]);
+        let filter = HostFilter::try_new(&["API.OpenAI.COM".to_string()]).unwrap();
         let result = filter.check_host("api.openai.com", &public_ip());
         assert!(result.is_allowed());
     }
 
     #[test]
     fn test_host_not_in_allowlist() {
-        let filter = HostFilter::new(&["api.openai.com".to_string()]);
+        let filter = HostFilter::try_new(&["api.openai.com".to_string()]).unwrap();
         let result = filter.check_host("evil.com", &public_ip());
         assert!(!result.is_allowed());
         assert!(matches!(result, FilterResult::DenyNotAllowed { .. }));
@@ -626,7 +714,7 @@ mod tests {
 
     #[test]
     fn test_wildcard_subdomain_match() {
-        let filter = HostFilter::new(&["*.googleapis.com".to_string()]);
+        let filter = HostFilter::try_new(&["*.googleapis.com".to_string()]).unwrap();
 
         // Subdomain should match
         let result = filter.check_host("storage.googleapis.com", &public_ip());
@@ -639,7 +727,7 @@ mod tests {
 
     #[test]
     fn test_wildcard_does_not_match_bare_domain() {
-        let filter = HostFilter::new(&["*.googleapis.com".to_string()]);
+        let filter = HostFilter::try_new(&["*.googleapis.com".to_string()]).unwrap();
 
         // Bare domain should NOT match wildcard
         let result = filter.check_host("googleapis.com", &public_ip());
@@ -648,7 +736,7 @@ mod tests {
 
     #[test]
     fn test_deny_cloud_metadata_hostname() {
-        let filter = HostFilter::new(&["169.254.169.254".to_string()]);
+        let filter = HostFilter::try_new(&["169.254.169.254".to_string()]).unwrap();
 
         // Should be denied even if in allowlist
         let result = filter.check_host("169.254.169.254", &public_ip());
@@ -658,7 +746,7 @@ mod tests {
 
     #[test]
     fn test_deny_google_metadata() {
-        let filter = HostFilter::new(&["metadata.google.internal".to_string()]);
+        let filter = HostFilter::try_new(&["metadata.google.internal".to_string()]).unwrap();
         let result = filter.check_host("metadata.google.internal", &public_ip());
         assert!(!result.is_allowed());
     }
@@ -690,7 +778,7 @@ mod tests {
 
     #[test]
     fn test_deny_link_local_ipv4() {
-        let filter = HostFilter::new(&["*.example.com".to_string()]);
+        let filter = HostFilter::try_new(&["*.example.com".to_string()]).unwrap();
         let link_local = vec![IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))];
         let result = filter.check_host("api.example.com", &link_local);
         assert!(!result.is_allowed());
@@ -699,7 +787,7 @@ mod tests {
 
     #[test]
     fn test_deny_link_local_ipv6() {
-        let filter = HostFilter::new(&["*.example.com".to_string()]);
+        let filter = HostFilter::try_new(&["*.example.com".to_string()]).unwrap();
         let link_local = vec![IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))];
         let result = filter.check_host("api.example.com", &link_local);
         assert!(!result.is_allowed());
@@ -709,7 +797,7 @@ mod tests {
     #[test]
     fn test_deny_ipv4_mapped_ipv6_link_local() {
         // Attacker returns AAAA record ::ffff:169.254.169.254 to bypass IPv4 check
-        let filter = HostFilter::new(&["attacker.com".to_string()]);
+        let filter = HostFilter::try_new(&["attacker.com".to_string()]).unwrap();
         let mapped = vec![IpAddr::V6(Ipv6Addr::new(
             0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe,
         ))];
@@ -743,7 +831,7 @@ mod tests {
     #[test]
     fn test_dns_rebinding_to_metadata_ip() {
         // Attacker's domain resolves to cloud metadata IP — must be blocked
-        let filter = HostFilter::new(&["attacker.com".to_string()]);
+        let filter = HostFilter::try_new(&["attacker.com".to_string()]).unwrap();
         let metadata_ip = vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))];
         let result = filter.check_host("attacker.com", &metadata_ip);
         assert!(!result.is_allowed());
@@ -761,7 +849,7 @@ mod tests {
 
     #[test]
     fn test_empty_resolved_ips_skips_link_local_check() {
-        let filter = HostFilter::new(&["api.openai.com".to_string()]);
+        let filter = HostFilter::try_new(&["api.openai.com".to_string()]).unwrap();
         // No resolved IPs = skip link-local check, just check hostname
         let result = filter.check_host("api.openai.com", &[]);
         assert!(result.is_allowed());
@@ -769,7 +857,7 @@ mod tests {
 
     #[test]
     fn test_multiple_ips_any_link_local_denied() {
-        let filter = HostFilter::new(&["multi.example.com".to_string()]);
+        let filter = HostFilter::try_new(&["multi.example.com".to_string()]).unwrap();
         // First IP is public, second is link-local
         let ips = vec![
             IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96)),
@@ -781,11 +869,12 @@ mod tests {
 
     #[test]
     fn test_allowed_count() {
-        let filter = HostFilter::new(&[
+        let filter = HostFilter::try_new(&[
             "api.openai.com".to_string(),
             "*.googleapis.com".to_string(),
             "github.com".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(filter.allowed_count(), 3);
     }
 
@@ -807,14 +896,14 @@ mod tests {
 
     #[test]
     fn test_strict_filter_empty_allowlist_denies() {
-        let filter = HostFilter::new_strict(&[]);
+        let filter = HostFilter::try_new_strict(&[]).unwrap();
         let result = filter.check_host("example.com", &public_ip());
         assert!(matches!(result, FilterResult::DenyNotAllowed { .. }));
     }
 
     #[test]
     fn test_strict_filter_respects_explicit_allowlist() {
-        let filter = HostFilter::new_strict(&["api.openai.com".to_string()]);
+        let filter = HostFilter::try_new_strict(&["api.openai.com".to_string()]).unwrap();
         let allowed = filter.check_host("api.openai.com", &public_ip());
         assert!(matches!(allowed, FilterResult::Allow));
 
@@ -824,7 +913,7 @@ mod tests {
 
     #[test]
     fn test_non_strict_empty_allowlist_allows() {
-        let filter = HostFilter::new(&[]);
+        let filter = HostFilter::try_new(&[]).unwrap();
         let result = filter.check_host("example.com", &public_ip());
         assert!(matches!(result, FilterResult::Allow));
     }
@@ -835,7 +924,9 @@ mod tests {
 
     #[test]
     fn test_user_deny_host_exact() {
-        let filter = HostFilter::allow_all().with_denied_hosts(&["evil.com".to_string()]);
+        let filter = HostFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com".to_string()])
+            .unwrap();
         let result = filter.check_host("evil.com", &public_ip());
         assert!(!result.is_allowed());
         assert!(matches!(result, FilterResult::DenyHost { .. }));
@@ -843,14 +934,18 @@ mod tests {
 
     #[test]
     fn test_user_deny_host_does_not_affect_others() {
-        let filter = HostFilter::allow_all().with_denied_hosts(&["evil.com".to_string()]);
+        let filter = HostFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com".to_string()])
+            .unwrap();
         let result = filter.check_host("good.com", &public_ip());
         assert!(result.is_allowed());
     }
 
     #[test]
     fn test_user_deny_host_wildcard() {
-        let filter = HostFilter::allow_all().with_denied_hosts(&["*.ads.example.com".to_string()]);
+        let filter = HostFilter::allow_all()
+            .try_with_denied_hosts(&["*.ads.example.com".to_string()])
+            .unwrap();
 
         let subdomain = filter.check_host("tracker.ads.example.com", &public_ip());
         assert!(!subdomain.is_allowed());
@@ -867,8 +962,10 @@ mod tests {
     #[test]
     fn test_user_deny_beats_allowlist() {
         // evil.com is both explicitly allowed AND explicitly denied — deny wins.
-        let filter =
-            HostFilter::new(&["evil.com".to_string()]).with_denied_hosts(&["evil.com".to_string()]);
+        let filter = HostFilter::try_new(&["evil.com".to_string()])
+            .unwrap()
+            .try_with_denied_hosts(&["evil.com".to_string()])
+            .unwrap();
         let result = filter.check_host("evil.com", &public_ip());
         assert!(!result.is_allowed());
         assert!(matches!(result, FilterResult::DenyHost { .. }));
@@ -876,7 +973,9 @@ mod tests {
 
     #[test]
     fn test_user_deny_case_insensitive() {
-        let filter = HostFilter::allow_all().with_denied_hosts(&["EVIL.COM".to_string()]);
+        let filter = HostFilter::allow_all()
+            .try_with_denied_hosts(&["EVIL.COM".to_string()])
+            .unwrap();
         let result = filter.check_host("evil.com", &public_ip());
         assert!(!result.is_allowed());
         assert!(matches!(result, FilterResult::DenyHost { .. }));
@@ -896,7 +995,7 @@ mod tests {
     /// | `anthropic.com.evil.com` | Deny | Suffix-injection rejected |
     #[test]
     fn sc4_dns_component_matrix() {
-        let f = HostFilter::new_strict(&["*.anthropic.com".to_string()]);
+        let f = HostFilter::try_new_strict(&["*.anthropic.com".to_string()]).unwrap();
         let ip = public_ip();
 
         // Case 1: legitimate subdomain — must be allowed
@@ -1117,11 +1216,12 @@ mod tests {
         ];
         let filters = [
             HostFilter::allow_all(),
-            HostFilter::new(&[
+            HostFilter::try_new(&[
                 "metadata.google.internal".to_string(),
                 "*.internal".to_string(),
-            ]),
-            HostFilter::new_strict(&["metadata.azure.internal".to_string()]),
+            ])
+            .unwrap(),
+            HostFilter::try_new_strict(&["metadata.azure.internal".to_string()]).unwrap(),
         ];
         for f in &filters {
             for v in variants {
@@ -1154,13 +1254,17 @@ mod tests {
             "T.ADS.example.com",
         ];
         let filters = [
-            HostFilter::allow_all().with_denied_hosts(&deny),
-            HostFilter::new(&[
+            HostFilter::allow_all()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+            HostFilter::try_new(&[
                 "evil.com".to_string(),
                 "*.example.com".to_string(),
                 "xn--bcher-kva.de".to_string(),
             ])
-            .with_denied_hosts(&deny),
+            .unwrap()
+            .try_with_denied_hosts(&deny)
+            .unwrap(),
         ];
         for f in &filters {
             for v in variants {
@@ -1177,16 +1281,17 @@ mod tests {
 
     #[test]
     fn check_name_strict_and_allowlist_verdicts() {
-        let strict = HostFilter::new_strict(&[]);
+        let strict = HostFilter::try_new_strict(&[]).unwrap();
         assert!(matches!(
             strict.check_name("example.com", None),
             Some(FilterResult::DenyNotAllowed { .. })
         ));
 
-        let f = HostFilter::new(&[
+        let f = HostFilter::try_new(&[
             "api.example.com".to_string(),
             "*.googleapis.com".to_string(),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(f.check_name("API.Example.COM.", None), None);
         assert_eq!(f.check_name("storage.GoogleAPIs.com.", None), None);
         assert!(matches!(
@@ -1207,8 +1312,8 @@ mod tests {
     fn check_name_unnormalizable_is_denied_with_class_only() {
         for f in [
             HostFilter::allow_all(),
-            HostFilter::new(&["a.com".to_string()]),
-            HostFilter::new_strict(&[]),
+            HostFilter::try_new(&["a.com".to_string()]).unwrap(),
+            HostFilter::try_new_strict(&[]).unwrap(),
         ] {
             for bad in [
                 "secret\0host.example",
@@ -1254,7 +1359,7 @@ mod tests {
 
     #[test]
     fn check_host_composes_name_then_resolved_on_canonical_host() {
-        let f = HostFilter::new(&["api.example.com".to_string()]);
+        let f = HostFilter::try_new(&["api.example.com".to_string()]).unwrap();
         assert!(f.check_host("API.Example.COM.", &public_ip()).is_allowed());
         assert!(!f
             .check_host(
@@ -1272,13 +1377,6 @@ mod tests {
         ));
     }
 
-    /// Plan 05 owns `*evil.com` (no dot) entries; this plan must not touch them.
-    #[test]
-    fn star_without_dot_entry_behaviour_unchanged_here() {
-        let f = HostFilter::new(&["*evil.com".to_string()]);
-        // Legacy suffix semantics: "evil.com" suffix, strictly longer host.
-        assert_eq!(f.check_name("xevil.com", None), None);
-    }
     // ========================================================================
     // Phase 122 NETH-03: host:port deny, entry grammar, fatal load errors
     // ========================================================================

@@ -267,10 +267,31 @@ pub fn query_network(
             let filter = if allowed_domains.is_empty() {
                 nono::net_filter::HostFilter::allow_all()
             } else {
-                nono::net_filter::HostFilter::new(allowed_domains)
+                match nono::net_filter::HostFilter::try_new(allowed_domains) {
+                    Ok(f) => f,
+                    // Fail secure (D-06): an unparseable allowlist is never
+                    // treated as allow-all. The proxy would refuse to start.
+                    Err(e) => {
+                        return QueryResult::Denied {
+                            reason: "invalid_allowlist".to_string(),
+                            details: Some(format!(
+                                "The domain allowlist is invalid and the proxy would refuse to start: {e}"
+                            )),
+                            policy_source: Some("domain allowlist".to_string()),
+                            matching_capability: None,
+                            suggested_flag: None,
+                            endpoint_rules: None,
+                        };
+                    }
+                }
             };
-            // Pass empty IPs: DNS resolution happens at proxy time, not query time.
-            match filter.check_host(&domain, &[]) {
+            // Port-aware name verdict first (D-11/D-13), so port-scoped denies are
+            // honoured whenever a deny list is present on the filter. Pass empty
+            // IPs: DNS resolution happens at proxy time, not query time.
+            let verdict = filter
+                .check_name(&domain, Some(port))
+                .unwrap_or_else(|| filter.check_host(&domain, &[]));
+            match verdict {
                 nono::net_filter::FilterResult::Allow => {
                     let matching_endpoints = domain_endpoints
                         .iter()
@@ -1082,6 +1103,23 @@ mod tests {
             query_network("169.254.169.254", 80, &caps, &allowed, &[]),
             QueryResult::Denied { .. }
         ));
+    }
+
+    /// Phase 122 D-06: a malformed allowlist is reported as denied, never
+    /// silently widened to allow-all.
+    #[test]
+    fn test_query_network_invalid_allowlist_is_denied_not_allow_all() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        for bad in ["api.good.com:443", "*evil.com"] {
+            let allowed = vec![bad.to_string()];
+            match query_network("anything.example.org", 443, &caps, &allowed, &[]) {
+                QueryResult::Denied { reason, .. } => assert_eq!(reason, "invalid_allowlist"),
+                other => panic!("expected invalid_allowlist denial for {bad:?}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

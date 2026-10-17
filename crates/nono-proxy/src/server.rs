@@ -626,14 +626,16 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
     // `with_denied_hosts` layers caller-supplied deny entries (deny_domain,
     // ADR-108) on top — deny is always evaluated before the allowlist and
     // never activates the proxy or widens it on its own.
+    // Phase 122 D-06/D-12: last choke point. A malformed entry or a host:port
+    // allow entry aborts startup (also reached by callers that bypass the CLI).
     let filter = if config.strict_filter {
-        ProxyFilter::new_strict(&config.allowed_hosts)
+        ProxyFilter::try_new_strict(&config.allowed_hosts)?
     } else if config.allowed_hosts.is_empty() {
         ProxyFilter::allow_all()
     } else {
-        ProxyFilter::new(&config.allowed_hosts)
+        ProxyFilter::try_new(&config.allowed_hosts)?
     }
-    .with_denied_hosts(&config.denied_hosts);
+    .try_with_denied_hosts(&config.denied_hosts)?;
 
     // Build shared TLS connector (root cert store is expensive to construct).
     // Use the ring provider explicitly to avoid ambiguity when multiple
@@ -3050,10 +3052,11 @@ mod tests {
         // `test_smart_no_proxy_entry_filters_ambiguous_bare_domains` for the
         // direct grammar-tightening coverage.
         let config = ProxyConfig {
-            allowed_hosts: vec![
-                "203.0.113.5".to_string(),
-                "server.internal:4222".to_string(),
-            ],
+            // Phase 122 D-12: a `host:port` allow entry is now a fatal load error
+            // (see start_rejects_host_port_allow_and_malformed_deny_entries), so
+            // the former `server.internal:4222` fixture is gone; ports reach the
+            // smart-NO_PROXY derivation only via the implicit default of 443.
+            allowed_hosts: vec!["203.0.113.5".to_string()],
             direct_connect_ports: vec![443],
             ..Default::default()
         };
@@ -3064,10 +3067,6 @@ mod tests {
         assert!(
             no_proxy.1.contains("203.0.113.5"),
             "IP-literal host on port 443 should be in NO_PROXY when 443 is in direct_connect_ports"
-        );
-        assert!(
-            !no_proxy.1.contains("server.internal"),
-            "host on port 4222 should NOT be in NO_PROXY when only 443 is allowed"
         );
 
         handle.shutdown();

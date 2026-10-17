@@ -28,47 +28,27 @@ pub struct ProxyFilter {
 }
 
 impl ProxyFilter {
-    /// Create a new proxy filter with the given allowed hosts.
-    #[must_use]
-    pub fn new(allowed_hosts: &[String]) -> Self {
-        Self {
-            inner: HostFilter::new(allowed_hosts),
-        }
+    /// Create a proxy filter with the given allowed hosts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Config` for a malformed entry or a `host:port`
+    /// entry (Phase 122 D-06, D-12); an entry is never silently dropped.
+    pub fn try_new(allowed_hosts: &[String]) -> Result<Self> {
+        Ok(Self {
+            inner: HostFilter::try_new(allowed_hosts).map_err(config_error)?,
+        })
     }
 
     /// Create a strict proxy filter: an empty allowlist denies every host.
-    #[must_use]
-    pub fn new_strict(allowed_hosts: &[String]) -> Self {
-        Self {
-            inner: HostFilter::new_strict(allowed_hosts),
-        }
-    }
-
-    /// Fallible constructor.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the first malformed entry.
-    pub fn try_new(allowed_hosts: &[String]) -> Result<Self> {
-        Ok(Self::new(allowed_hosts))
-    }
-
-    /// Fallible strict constructor.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first malformed entry.
+    /// Same as [`ProxyFilter::try_new`].
     pub fn try_new_strict(allowed_hosts: &[String]) -> Result<Self> {
-        Ok(Self::new_strict(allowed_hosts))
-    }
-
-    /// Fallible deny-list builder.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the first malformed entry.
-    pub fn try_with_denied_hosts(self, denied: &[String]) -> Result<Self> {
-        Ok(self.with_denied_hosts(denied))
+        Ok(Self {
+            inner: HostFilter::try_new_strict(allowed_hosts).map_err(config_error)?,
+        })
     }
 
     /// Create a filter that allows all hosts (except cloud metadata).
@@ -80,16 +60,22 @@ impl ProxyFilter {
     }
 
     /// Add caller-supplied deny entries to this filter, evaluated before the
-    /// allowlist (ADR-108: adapt, deny-layer-only — never an allowlist
-    /// substitute). No-ops when `denied` is empty. Chains to
-    /// `HostFilter::with_denied_hosts`.
-    #[must_use]
-    pub fn with_denied_hosts(mut self, denied: &[String]) -> Self {
+    /// allowlist (ADR-108: adapt, deny-layer-only; never an allowlist
+    /// substitute). Entries may be port-scoped (`host:port`, D-11/D-13).
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProxyError::Config` for a malformed deny entry; a bad deny
+    /// entry is never silently dropped (D-06).
+    pub fn try_with_denied_hosts(mut self, denied: &[String]) -> Result<Self> {
         if denied.is_empty() {
-            return self;
+            return Ok(self);
         }
-        self.inner = self.inner.with_denied_hosts(denied);
-        self
+        self.inner = self
+            .inner
+            .try_with_denied_hosts(denied)
+            .map_err(config_error)?;
+        Ok(self)
     }
 
     /// Check a host against the filter with async DNS resolution.
@@ -127,7 +113,7 @@ impl ProxyFilter {
         R: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
     {
-        let canonical = match self.name_gate(host) {
+        let canonical = match self.name_gate(host, port) {
             Ok(canonical) => canonical,
             Err(result) => return Ok(denied(result)),
         };
@@ -169,8 +155,8 @@ impl ProxyFilter {
     /// Name-only policy gate: normalize, deny list, metadata and allowlist,
     /// with no DNS and no resolution-failure deny (D-24). Used by the external
     /// enterprise-proxy path, where the upstream proxy resolves the name.
-    pub fn check_name_only(&self, host: &str, _port: u16) -> Result<CheckResult> {
-        let result = match self.name_gate(host) {
+    pub fn check_name_only(&self, host: &str, port: u16) -> Result<CheckResult> {
+        let result = match self.name_gate(host, port) {
             Ok(_) => FilterResult::Allow,
             Err(result) => result,
         };
@@ -181,8 +167,8 @@ impl ProxyFilter {
     }
 
     /// Pre-DNS name verdict. `Ok(canonical)` to proceed, `Err(deny)` otherwise.
-    fn name_gate(&self, host: &str) -> std::result::Result<String, FilterResult> {
-        if let Some(deny) = self.inner.check_name(host, None) {
+    fn name_gate(&self, host: &str, port: u16) -> std::result::Result<String, FilterResult> {
+        if let Some(deny) = self.inner.check_name(host, Some(port)) {
             return Err(deny);
         }
         // check_name succeeded so normalization succeeded; fail closed anyway.
@@ -207,6 +193,10 @@ impl ProxyFilter {
     }
 }
 
+fn config_error(e: nono::NonoError) -> crate::error::ProxyError {
+    crate::error::ProxyError::Config(e.to_string())
+}
+
 fn denied(result: FilterResult) -> CheckResult {
     CheckResult {
         result,
@@ -222,7 +212,7 @@ mod tests {
 
     #[test]
     fn test_proxy_filter_delegates_to_host_filter() {
-        let filter = ProxyFilter::new(&["api.openai.com".to_string()]);
+        let filter = ProxyFilter::try_new(&["api.openai.com".to_string()]).unwrap();
         let public_ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
 
         let result = filter.check_host_with_ips("api.openai.com", &public_ip);
@@ -262,7 +252,9 @@ mod tests {
 
     #[test]
     fn test_proxy_filter_with_denied_hosts() {
-        let filter = ProxyFilter::allow_all().with_denied_hosts(&["evil.com".to_string()]);
+        let filter = ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com".to_string()])
+            .unwrap();
         let public_ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
 
         let result = filter.check_host_with_ips("evil.com", &public_ip);
@@ -274,7 +266,9 @@ mod tests {
 
     #[test]
     fn test_proxy_filter_with_denied_hosts_wildcard() {
-        let filter = ProxyFilter::allow_all().with_denied_hosts(&["*.ads.example.com".to_string()]);
+        let filter = ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["*.ads.example.com".to_string()])
+            .unwrap();
         let public_ip = vec![IpAddr::V4(Ipv4Addr::new(104, 18, 7, 96))];
 
         let subdomain = filter.check_host_with_ips("tracker.ads.example.com", &public_ip);
@@ -355,12 +349,16 @@ mod tests {
         vec![
             (
                 "allow-all",
-                ProxyFilter::allow_all().with_denied_hosts(&["evil.com".to_string()]),
+                ProxyFilter::allow_all()
+                    .try_with_denied_hosts(&["evil.com".to_string()])
+                    .unwrap(),
             ),
             (
                 "allowlist",
-                ProxyFilter::new(&["*.good.com".to_string()])
-                    .with_denied_hosts(&["evil.com".to_string()]),
+                ProxyFilter::try_new(&["*.good.com".to_string()])
+                    .unwrap()
+                    .try_with_denied_hosts(&["evil.com".to_string()])
+                    .unwrap(),
             ),
         ]
     }
@@ -405,9 +403,13 @@ mod tests {
     #[tokio::test]
     async fn denied_punycode_variant_never_reaches_the_resolver() {
         for filter in [
-            ProxyFilter::allow_all().with_denied_hosts(&["b\u{fc}cher.example".to_string()]),
-            ProxyFilter::new(&["*.example".to_string()])
-                .with_denied_hosts(&["xn--bcher-kva.example".to_string()]),
+            ProxyFilter::allow_all()
+                .try_with_denied_hosts(&["b\u{fc}cher.example".to_string()])
+                .unwrap(),
+            ProxyFilter::try_new(&["*.example".to_string()])
+                .unwrap()
+                .try_with_denied_hosts(&["xn--bcher-kva.example".to_string()])
+                .unwrap(),
         ] {
             for host in [
                 "xn--bcher-kva.example",
@@ -423,7 +425,7 @@ mod tests {
 
     #[tokio::test]
     async fn disallowed_name_in_allowlist_mode_never_reaches_the_resolver() {
-        let filter = ProxyFilter::new(&["*.good.com".to_string()]);
+        let filter = ProxyFilter::try_new(&["*.good.com".to_string()]).unwrap();
         let (res, calls) = run_with(&filter, "other.com", Ok(vec![public_addr()])).await;
         assert!(!res.result.is_allowed());
         assert!(calls.is_empty());
@@ -431,7 +433,7 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_name_resolves_the_canonical_form_exactly_once() {
-        let filter = ProxyFilter::new(&["*.good.com".to_string()]);
+        let filter = ProxyFilter::try_new(&["*.good.com".to_string()]).unwrap();
         let (res, calls) = run_with(&filter, "API.Good.COM.", Ok(vec![public_addr()])).await;
         assert!(res.result.is_allowed(), "{:?}", res.result);
         assert_eq!(calls, vec!["api.good.com:443".to_string()]);
@@ -534,7 +536,7 @@ mod tests {
 
     #[test]
     fn name_only_allows_an_allowed_unresolvable_name() {
-        let filter = ProxyFilter::new(&["*.good.test".to_string()]);
+        let filter = ProxyFilter::try_new(&["*.good.test".to_string()]).unwrap();
         let res = filter.check_name_only("x.good.test", 443).unwrap();
         assert!(res.result.is_allowed(), "{:?}", res.result);
         assert!(res.resolved_addrs.is_empty());

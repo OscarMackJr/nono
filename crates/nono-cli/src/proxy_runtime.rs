@@ -388,11 +388,24 @@ pub(crate) fn build_proxy_config_from_flags(
     // the proxy filter allowlist allows upstream TCP connections for TLS-intercept routes.
     let (mut plain_hosts, endpoint_routes) =
         network_policy::partition_allow_domain(&net_policy, &proxy.allow_domain)?;
+    // Phase 122 D-12: allow-list entries are bare hosts (a host:port allow entry
+    // is a fatal load error), so the upstream authority is reduced to its host
+    // by URL parsing (IPv6 safe), never by slicing on ':'.
     for route in &endpoint_routes {
-        if let Some(hp) = route.upstream.strip_prefix("https://") {
-            plain_hosts.push(hp.to_string());
-        } else if let Some(hp) = route.upstream.strip_prefix("http://") {
-            plain_hosts.push(hp.to_string());
+        if route.upstream.starts_with("https://") || route.upstream.starts_with("http://") {
+            let parsed = url::Url::parse(&route.upstream).map_err(|e| {
+                nono::NonoError::ConfigParse(format!(
+                    "endpoint route upstream {:?} is not a valid URL: {e}",
+                    route.upstream
+                ))
+            })?;
+            let host = parsed.host_str().ok_or_else(|| {
+                nono::NonoError::ConfigParse(format!(
+                    "endpoint route upstream {:?} has no host",
+                    route.upstream
+                ))
+            })?;
+            plain_hosts.push(host.to_string());
         }
     }
     resolved.routes.extend(endpoint_routes);

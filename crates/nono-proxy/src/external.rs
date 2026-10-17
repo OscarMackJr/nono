@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 ///
 /// Supports exact hostname match and `*.` wildcard suffix match,
 /// both case-insensitive. Uses the same `*`-prefix parsing pattern
-/// as `HostFilter::new()`.
+/// as `HostFilter::try_new()`.
 #[derive(Debug, Clone)]
 pub struct BypassMatcher {
     /// Exact hostnames (lowercased)
