@@ -3,7 +3,6 @@ use crate::cli::SandboxArgs;
 #[cfg(target_os = "linux")]
 use crate::config;
 use crate::credential_runtime::load_env_credentials;
-use crate::network_policy;
 use crate::profile;
 use crate::profile::WorkdirAccess;
 use crate::{output, policy, protected_paths, sandbox_state};
@@ -14,16 +13,6 @@ use std::collections::HashMap;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use tracing::info;
-
-fn print_allow_domain_port_warnings(entries: &[String], context: &str, silent: bool) {
-    if silent {
-        return;
-    }
-
-    for warning in network_policy::collect_allow_domain_port_warnings(entries, context) {
-        output::print_warning(&warning);
-    }
-}
 
 fn collect_missing_cli_requested_paths(args: &SandboxArgs) -> Vec<String> {
     let mut missing = Vec::new();
@@ -476,11 +465,11 @@ pub(crate) fn prepare_sandbox_with_context(
             .as_ref()
             .map(|network| network.allow_domains.clone())
             .unwrap_or_default();
-        print_allow_domain_port_warnings(&allow_domain_strings, "manifest allow_domain", silent);
         let allow_domain: Vec<crate::profile::AllowDomainEntry> = allow_domain_strings
             .into_iter()
             .map(crate::profile::AllowDomainEntry::Plain)
             .collect();
+        crate::proxy_runtime::validate_user_domain_lists(&allow_domain, &[])?;
         let credentials = manifest
             .credentials
             .iter()
@@ -578,25 +567,23 @@ pub(crate) fn prepare_sandbox_with_context(
         set_vars: profile_set_vars,
     } = prepared_profile;
 
-    // OAUTH-03 (Plan 22-04): warn when allow_domain entries include `:port`
-    // suffixes — nono now ignores ports in allow-domain rules and only applies
-    // hostname filtering through the proxy. Cherry-picked from upstream
-    // 005579a9 + 60ad1eb3 (DRY helper). The deprecation-warning call from
-    // upstream's loaded_profile.as_ref() block is intentionally omitted —
-    // fork has no `command_blocking_deprecation` flow at this site
-    // (deprecation warnings emit at profile-load time instead).
-    let profile_allow_domain_strings: Vec<String> = profile_allow_domain
-        .iter()
-        .map(|e| e.domain().to_string())
-        .collect();
-    print_allow_domain_port_warnings(
-        &profile_allow_domain_strings,
-        "profile allow_domain",
-        silent,
-    );
-    print_allow_domain_port_warnings(&args.allow_proxy, "--allow-domain", silent);
-    print_allow_domain_port_warnings(&profile_deny_domain, "profile deny_domain", silent);
-    print_allow_domain_port_warnings(&args.deny_proxy, "--deny-domain", silent);
+    // Phase 122 NETH-03 (D-06, D-12): malformed allow/deny entries and any
+    // `host:port` allow entry are FATAL here, at the earliest user-facing
+    // point (this replaces the former warn-and-strip behaviour). Deny entries
+    // keep their ports (D-11). `--allow-domain` strings go through the same
+    // parser the proxy launch path uses.
+    {
+        let mut allow_domain_all: Vec<crate::profile::AllowDomainEntry> =
+            profile_allow_domain.clone();
+        allow_domain_all.extend(
+            args.allow_proxy
+                .iter()
+                .map(|s| crate::proxy_runtime::parse_allow_domain_arg(s)),
+        );
+        let mut deny_domain_all: Vec<String> = profile_deny_domain.clone();
+        deny_domain_all.extend(args.deny_proxy.iter().cloned());
+        crate::proxy_runtime::validate_user_domain_lists(&allow_domain_all, &deny_domain_all)?;
+    }
 
     #[cfg(target_os = "linux")]
     if args.profile.as_deref() == Some("claude-code") {

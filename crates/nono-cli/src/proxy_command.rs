@@ -520,7 +520,7 @@ mod tests {
                 "block": true,
                 "allow_domain": ["*.corp.com"],
                 "deny_domain": ["secrets.corp.com"],
-                "no_proxy": ["internal-only.example"]
+                "no_proxy": ["*.internal-only.example"]
             }"#,
         );
 
@@ -535,7 +535,8 @@ mod tests {
             opts.deny_domain
         );
         assert!(
-            opts.no_proxy.contains(&"internal-only.example".to_string()),
+            opts.no_proxy
+                .contains(&"*.internal-only.example".to_string()),
             "profile no_proxy must reach ProxyLaunchOptions: {:?}",
             opts.no_proxy
         );

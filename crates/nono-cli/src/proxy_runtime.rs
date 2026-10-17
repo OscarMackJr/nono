@@ -35,9 +35,11 @@ pub(crate) struct EffectiveProxySettings {
 /// Parse a `--allow-domain` CLI argument that may be a bare hostname or a URL with path.
 ///
 /// - Plain hostname (e.g. `api.openai.com`) → `AllowDomainEntry::Plain`
-/// - `host:port` (e.g. `api.openai.com:8080`) → `AllowDomainEntry::Plain` (port is stripped
-///   by downstream filtering; no URL parsing attempted, prevents the scheme-confusion
-///   where `url::Url::parse("host:port")` treats the host as the URL scheme)
+/// - `host:port` (e.g. `api.openai.com:8080`) → `AllowDomainEntry::Plain` carrying the port
+///   verbatim (no URL parsing attempted, prevents the scheme-confusion where
+///   `url::Url::parse("host:port")` treats the host as the URL scheme). Phase 122 D-12: a
+///   port-suffixed allow entry is a FATAL error, raised by `validate_user_domain_lists`
+///   (and again by `network_policy::expand_proxy_allow`); the port is never stripped.
 /// - URL with non-root path (e.g. `https://api.github.com/repos/my-org/**`) →
 ///   `AllowDomainEntry::WithEndpoints` with a single wildcard-method rule
 /// - URL with root or empty path → `AllowDomainEntry::Plain` (no endpoint restriction)
@@ -120,10 +122,14 @@ pub(crate) fn parse_allow_endpoint_arg(
 /// Validate the user-supplied allow/deny domain lists (profile + CLI flags)
 /// against the core entry grammar before any further work.
 pub(crate) fn validate_user_domain_lists(
-    _allow_domain: &[AllowDomainEntry],
-    _deny_domain: &[String],
+    allow_domain: &[AllowDomainEntry],
+    deny_domain: &[String],
 ) -> Result<()> {
-    Ok(())
+    let net_policy = network_policy::load_network_policy(
+        crate::config::embedded::embedded_network_policy_json(),
+    )?;
+    network_policy::validate_allow_domain_entries(&net_policy, allow_domain)?;
+    network_policy::validate_deny_domain_entries(&net_policy, deny_domain)
 }
 
 /// Prepare the network intent for the sandbox run.

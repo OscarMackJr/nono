@@ -2894,8 +2894,8 @@ mod tests {
                 "network": {
                     "allow_domain": [
                         "api.example.com",
-                        "nats.example.com:4222",
-                        "postgres.example.com:5432"
+                        "nats.example.com",
+                        "postgres.example.com"
                     ]
                 }
             }"#,
@@ -2913,6 +2913,26 @@ mod tests {
             "allow_domain should not grant direct TCP ports in proxy mode, got: {:?}",
             caps.tcp_connect_ports()
         );
+    }
+
+    /// Phase 122 NETH-03 (D-12): a `host:port` allow_domain entry is fatal at
+    /// profile load; it is no longer warned about and stripped.
+    #[test]
+    fn test_profile_allow_domain_host_port_is_rejected_at_load() {
+        let dir = tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("allow-domain-host-port.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "allow-domain-host-port" },
+                "filesystem": { "allow": ["/tmp"] },
+                "network": { "allow_domain": ["nats.example.com:4222"] }
+            }"#,
+        )
+        .expect("write profile");
+        let err = crate::profile::load_profile_from_path(&profile_path)
+            .expect_err("host:port allow_domain must be fatal");
+        assert!(err.to_string().contains("nats.example.com:4222"), "{err}");
     }
 
     #[test]

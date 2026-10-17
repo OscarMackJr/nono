@@ -352,59 +352,60 @@ pub fn build_proxy_config(
     }
 }
 
+/// Append a network-policy group's hosts and `*.suffix` wildcards to `out`.
+fn extend_with_group(out: &mut Vec<String>, group: &NetworkGroup) {
+    out.extend(group.hosts.clone());
+    for suffix in &group.suffixes {
+        let wildcard = if suffix.starts_with('.') {
+            format!("*{}", suffix)
+        } else {
+            format!("*.{}", suffix)
+        };
+        out.push(wildcard);
+    }
+}
+
 /// Expand `--allow-domain` entries: if an entry matches a group name in the
 /// network policy, expand it to the group's hosts and suffixes. Otherwise
-/// treat it as a literal hostname.
+/// the entry must parse as an allow entry under the core grammar
+/// ([`nono::net_filter::parse_allow_entry`]).
+///
+/// # Errors
+///
+/// Phase 122 NETH-03 (D-06, D-12): a malformed entry or a `host:port` entry is
+/// a fatal error naming the entry. Ports are NEVER stripped: stripping would
+/// silently widen a port-scoped intent to every port of the host.
 pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for entry in entries {
         if let Some(group) = policy.groups.get(entry.as_str()) {
-            result.extend(group.hosts.clone());
-            for suffix in &group.suffixes {
-                let wildcard = if suffix.starts_with('.') {
-                    format!("*{}", suffix)
-                } else {
-                    format!("*.{}", suffix)
-                };
-                result.push(wildcard);
-            }
+            extend_with_group(&mut result, group);
         } else {
-            // Strip optional :port suffix — the proxy host filter matches
-            // hostnames only, even if user input includes host:port syntax.
-            let host = entry
-                .rsplit_once(':')
-                .and_then(|(h, p)| p.parse::<u16>().ok().map(|_| h))
-                .unwrap_or(entry.as_str());
-            result.push(host.to_string());
+            nono::net_filter::parse_allow_entry(entry)?;
+            result.push(entry.clone());
         }
     }
     Ok(result)
 }
 
 /// Expand `--deny-domain` entries: if an entry matches a group name in the
-/// network policy, expand it to the group's hosts and suffixes. Otherwise
-/// treat it as a literal hostname. Mirrors `expand_proxy_allow` exactly.
+/// network policy, expand it to the group's hosts and suffixes. Otherwise the
+/// entry must parse as a deny entry under the core grammar
+/// ([`nono::net_filter::parse_deny_entry`]).
+///
+/// # Errors
+///
+/// Phase 122 NETH-03 (D-06, D-11): a malformed entry is fatal. `host:port`,
+/// `*.domain:port` and `[v6]:port` survive to the filter unchanged so a
+/// port-scoped deny blocks that port only.
 pub fn expand_proxy_deny(policy: &NetworkPolicy, entries: &[String]) -> Result<Vec<String>> {
     let mut result = Vec::new();
     for entry in entries {
         if let Some(group) = policy.groups.get(entry.as_str()) {
-            result.extend(group.hosts.clone());
-            for suffix in &group.suffixes {
-                let wildcard = if suffix.starts_with('.') {
-                    format!("*{}", suffix)
-                } else {
-                    format!("*.{}", suffix)
-                };
-                result.push(wildcard);
-            }
+            extend_with_group(&mut result, group);
         } else {
-            // Strip optional :port suffix — the proxy host filter matches
-            // hostnames only, even if user input includes host:port syntax.
-            let host = entry
-                .rsplit_once(':')
-                .and_then(|(h, p)| p.parse::<u16>().ok().map(|_| h))
-                .unwrap_or(entry.as_str());
-            result.push(host.to_string());
+            nono::net_filter::parse_deny_entry(entry)?;
+            result.push(entry.clone());
         }
     }
     Ok(result)
@@ -497,33 +498,52 @@ pub fn partition_allow_domain(
 
 /// Validate every `allow_domain` entry (CLI flag or profile) against the core
 /// grammar. Group names are accepted; everything else must parse as an allow
-/// entry (no `host:port`).
+/// entry (a `host:port` entry is fatal, D-12).
+///
+/// An endpoint-scoped entry (`WithEndpoints` with rules) names an L7 route
+/// upstream, which may legitimately carry a port; only its host is held to
+/// the allow grammar.
+///
+/// # Errors
+///
+/// Returns `NonoError::ConfigParse` naming the first offending entry.
 pub fn validate_allow_domain_entries(
-    _policy: &NetworkPolicy,
-    _entries: &[AllowDomainEntry],
+    policy: &NetworkPolicy,
+    entries: &[AllowDomainEntry],
 ) -> Result<()> {
+    for entry in entries {
+        match entry {
+            AllowDomainEntry::Plain(host) => {
+                expand_proxy_allow(policy, std::slice::from_ref(host))?;
+            }
+            AllowDomainEntry::WithEndpoints { domain, endpoints } => {
+                if endpoints.is_empty() {
+                    expand_proxy_allow(policy, std::slice::from_ref(domain))?;
+                } else {
+                    let host = url::Url::parse(&format!("https://{domain}"))
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .ok_or_else(|| {
+                            NonoError::ConfigParse(format!(
+                                "allow_domain entry {domain:?} with endpoints is not a valid host"
+                            ))
+                        })?;
+                    nono::net_filter::parse_allow_entry(&host)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-/// Validate every `deny_domain` entry against the core grammar.
-pub fn validate_deny_domain_entries(_policy: &NetworkPolicy, _entries: &[String]) -> Result<()> {
-    Ok(())
-}
-
-pub fn collect_allow_domain_port_warnings(entries: &[String], source: &str) -> Vec<String> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .rsplit_once(':')
-                .and_then(|(_host, port)| port.parse::<u16>().ok())
-                .map(|_| {
-                    format!(
-                        "{source} entry '{entry}' includes a :port suffix. nono now ignores ports in allow-domain rules and only applies hostname filtering through the proxy."
-                    )
-                })
-        })
-        .collect()
+/// Validate every `deny_domain` entry against the core grammar (group names
+/// accepted).
+///
+/// # Errors
+///
+/// Returns `NonoError::ConfigParse` naming the first offending entry.
+pub fn validate_deny_domain_entries(policy: &NetworkPolicy, entries: &[String]) -> Result<()> {
+    expand_proxy_deny(policy, entries).map(|_| ())
 }
 
 #[cfg(test)]

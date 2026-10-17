@@ -1735,7 +1735,47 @@ fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
 
 /// NETH-03 (D-06, D-12): reject malformed `allow_domain` / `deny_domain` /
 /// `no_proxy` / `upstream_bypass` entries at profile load time.
-fn validate_profile_network_entries(_profile: &Profile) -> Result<()> {
+///
+/// `allow_domain` and `deny_domain` run through the SAME core parsers as the
+/// proxy (`parse_allow_entry` / `parse_deny_entry`, via the network-policy
+/// validators), so `nono profile validate` fails exactly where `nono run`
+/// would. `no_proxy` uses the proxy crate's own entry validator;
+/// `upstream_bypass` entries must be a host or `*.domain` under the core
+/// host normalizer, with no port.
+fn validate_profile_network_entries(profile: &Profile) -> Result<()> {
+    let net = &profile.network;
+    if !net.allow_domain.is_empty() || !net.deny_domain.is_empty() {
+        let policy = crate::network_policy::load_network_policy(
+            crate::config::embedded::embedded_network_policy_json(),
+        )
+        .map_err(|e| NonoError::ProfileParse(e.to_string()))?;
+        crate::network_policy::validate_allow_domain_entries(&policy, &net.allow_domain)
+            .map_err(|e| NonoError::ProfileParse(format!("network.allow_domain: {e}")))?;
+        crate::network_policy::validate_deny_domain_entries(&policy, &net.deny_domain)
+            .map_err(|e| NonoError::ProfileParse(format!("network.deny_domain: {e}")))?;
+    }
+    for entry in &net.no_proxy {
+        nono_proxy::config::validate_no_proxy_entry(entry).map_err(|e| {
+            NonoError::ProfileParse(format!("network.no_proxy entry {entry:?}: {e}"))
+        })?;
+    }
+    for entry in &net.upstream_bypass {
+        validate_upstream_bypass_entry(entry)?;
+    }
+    Ok(())
+}
+
+/// `upstream_bypass` entry grammar: a host or `*.domain` accepted by the core
+/// host normalizer, never carrying a port.
+fn validate_upstream_bypass_entry(entry: &str) -> Result<()> {
+    let parsed = nono::net_filter::parse_deny_entry(entry).map_err(|e| {
+        NonoError::ProfileParse(format!("network.upstream_bypass entry {entry:?}: {e}"))
+    })?;
+    if parsed.port.is_some() {
+        return Err(NonoError::ProfileParse(format!(
+            "network.upstream_bypass entry {entry:?} must not include a port;              use the bare host"
+        )));
+    }
     Ok(())
 }
 
@@ -10846,7 +10886,7 @@ mod platform_overrides_tests {
         let json = r#"{"network":{"upstream_bypass":["internal.corp:80"]}}"#;
         assert!(parse_profile_bytes(json.as_bytes()).is_err());
         let json =
-            r#"{"network":{"no_proxy":["internal.corp"],"upstream_bypass":["*.private.net"]}}"#;
+            r#"{"network":{"no_proxy":["*.internal.corp"],"upstream_bypass":["*.private.net"]}}"#;
         assert!(parse_profile_bytes(json.as_bytes()).is_ok());
     }
 
