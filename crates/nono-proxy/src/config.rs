@@ -552,10 +552,7 @@ fn validate_no_proxy_host_pattern(pattern: &str) -> crate::error::Result<()> {
 use nono::net_filter::CLOUD_METADATA_HOSTS;
 
 pub(crate) fn is_proxy_denied_metadata_ip(ip: &IpAddr) -> bool {
-    CLOUD_METADATA_HOSTS
-        .iter()
-        .filter_map(|host| host.parse::<IpAddr>().ok())
-        .any(|denied| denied == *ip)
+    nono::net_filter::is_cloud_metadata_ip(ip)
 }
 
 // Mirrors the proxy HostFilter's non-overridable metadata deny list at the
@@ -1946,6 +1943,17 @@ mod host_regression;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// CR-01 / IN-01: the no_proxy metadata check collapses IPv4-mapped IPv6.
+    #[test]
+    fn proxy_denied_metadata_ip_collapses_ipv4_mapped_ipv6() {
+        for ip in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(is_proxy_denied_metadata_ip(&parsed), "{ip}");
+        }
+        let other: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert!(!is_proxy_denied_metadata_ip(&other));
+    }
 
     /// Phase 114 UAT Test 5 regression. An unknown key inside a `capture`
     /// block must be REJECTED, not silently swallowed.

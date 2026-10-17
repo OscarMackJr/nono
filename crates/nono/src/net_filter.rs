@@ -185,6 +185,10 @@ const MAX_HOST_LEN: usize = 253;
 ///    `2852039166`, `169.254.169.254.`).
 /// 6. Length cap.
 ///
+/// IP results are canonicalized: an IPv4-mapped IPv6 literal
+/// (`[::ffff:10.0.0.5]`) collapses to the IPv4 address, so deny, allow and
+/// metadata matching see one form for both spellings (D-08).
+///
 /// # Errors
 ///
 /// Returns the [`HostClass`] describing why the host is un-normalizable. The
@@ -205,7 +209,7 @@ pub fn normalize_host(raw: &str) -> Result<NormalizedHost, HostClass> {
         let inner = inner.strip_suffix(']').ok_or(HostClass::Malformed)?;
         return inner
             .parse::<std::net::Ipv6Addr>()
-            .map(|v6| NormalizedHost::Ip(IpAddr::V6(v6)))
+            .map(|v6| NormalizedHost::Ip(canonical_ip(&IpAddr::V6(v6))))
             .map_err(|_| HostClass::Malformed);
     }
 
@@ -225,7 +229,7 @@ pub fn normalize_host(raw: &str) -> Result<NormalizedHost, HostClass> {
 
     match url::Host::parse(canon) {
         Ok(url::Host::Ipv4(v4)) => Ok(NormalizedHost::Ip(IpAddr::V4(v4))),
-        Ok(url::Host::Ipv6(v6)) => Ok(NormalizedHost::Ip(IpAddr::V6(v6))),
+        Ok(url::Host::Ipv6(v6)) => Ok(NormalizedHost::Ip(canonical_ip(&IpAddr::V6(v6)))),
         Ok(url::Host::Domain(_)) => {
             if canon.len() > MAX_HOST_LEN {
                 return Err(HostClass::TooLong);
@@ -265,8 +269,10 @@ fn is_metadata_host(host: &NormalizedHost) -> bool {
     })
 }
 
-/// Whether a resolved IP is a cloud metadata address.
-fn is_metadata_ip(ip: &IpAddr) -> bool {
+/// Whether an IP is a cloud metadata address. IPv4-mapped IPv6 spellings
+/// are collapsed first, so `::ffff:169.254.169.254` is a metadata address.
+#[must_use]
+pub fn is_cloud_metadata_ip(ip: &IpAddr) -> bool {
     let ip = canonical_ip(ip);
     CLOUD_METADATA_HOSTS
         .iter()
@@ -662,7 +668,7 @@ impl HostFilter {
             if is_link_local(ip) {
                 return FilterResult::DenyLinkLocal { ip: *ip };
             }
-            if is_metadata_ip(ip) {
+            if is_cloud_metadata_ip(ip) {
                 return FilterResult::DenyHost {
                     host: host.to_string(),
                 };
@@ -1375,6 +1381,94 @@ mod tests {
             HostFilter::allow_all().check_host("0xa9fea9fe", &public_ip()),
             FilterResult::DenyHost { .. }
         ));
+    }
+
+    // ========================================================================
+    // Phase 122 CR-01: IPv4-mapped IPv6 collapses to IPv4 everywhere (D-08)
+    // ========================================================================
+
+    #[test]
+    fn normalize_host_collapses_ipv4_mapped_ipv6() {
+        for input in [
+            "[::ffff:10.0.0.5]",
+            "[::FFFF:a00:5]",
+            "[0:0:0:0:0:ffff:10.0.0.5]",
+        ] {
+            assert_eq!(normalize_host(input), Ok(v4(10, 0, 0, 5)), "{input}");
+            assert_eq!(normalize_host(input).unwrap().canonical(), "10.0.0.5");
+        }
+        // Non-mapped IPv6 is untouched.
+        assert_eq!(
+            normalize_host("[::1]"),
+            Ok(NormalizedHost::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)))
+        );
+    }
+
+    #[test]
+    fn check_name_denies_ipv4_mapped_variant_of_denied_ip_in_all_modes() {
+        let deny = s(&["10.0.0.5", "[::ffff:10.0.0.6]", "10.0.0.7:22"]);
+        let filters = [
+            HostFilter::allow_all()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+            HostFilter::try_new(&s(&["*"]))
+                .unwrap()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+            HostFilter::try_new(&s(&["10.0.0.5", "10.0.0.6", "10.0.0.7"]))
+                .unwrap()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+        ];
+        for f in &filters {
+            for (host, port) in [
+                ("10.0.0.5", 443),
+                ("[::ffff:10.0.0.5]", 443),
+                ("[::ffff:a00:5]", 80),
+                ("10.0.0.6", 443),
+                ("[::ffff:10.0.0.6]", 443),
+                ("[::ffff:10.0.0.7]", 22),
+                ("10.0.0.7", 22),
+            ] {
+                assert!(
+                    denies(f, host, Some(port)),
+                    "{host}:{port} must be denied, got {:?}",
+                    f.check_name(host, Some(port))
+                );
+            }
+            // Port scoping is preserved for the mapped spelling.
+            assert!(!denies(f, "[::ffff:10.0.0.7]", Some(80)));
+        }
+    }
+
+    #[test]
+    fn mapped_metadata_literal_is_denied_by_name_and_by_resolved_ip() {
+        let mapped = "[::ffff:169.254.169.254]";
+        for f in [
+            HostFilter::allow_all(),
+            HostFilter::try_new(&s(&["*"])).unwrap(),
+            HostFilter::try_new_strict(&s(&["169.254.169.254"])).unwrap(),
+        ] {
+            assert!(matches!(
+                f.check_name(mapped, Some(80)),
+                Some(FilterResult::DenyHost { .. })
+            ));
+        }
+        let m: Ipv6Addr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(is_cloud_metadata_ip(&IpAddr::V6(m)));
+        assert!(is_cloud_metadata_ip(&IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(!is_cloud_metadata_ip(&IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 1
+        ))));
+    }
+
+    #[test]
+    fn mapped_allow_entry_matches_plain_ipv4_request() {
+        let f = HostFilter::try_new(&s(&["[::ffff:10.0.0.9]"])).unwrap();
+        assert_eq!(f.check_name("10.0.0.9", Some(443)), None);
+        assert_eq!(f.check_name("[::ffff:10.0.0.9]", Some(443)), None);
     }
 
     // ========================================================================

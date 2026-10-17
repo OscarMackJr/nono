@@ -400,6 +400,51 @@ mod tests {
         }
     }
 
+    /// CR-01: an IPv4-mapped IPv6 spelling of a denied IPv4 literal is denied
+    /// before the resolver, in allow-all, bare-`*` and allowlist modes, and
+    /// the dialed address for an allowed mapped literal is the IPv4 form.
+    #[tokio::test]
+    async fn ipv4_mapped_variant_of_denied_ip_is_denied_before_resolver() {
+        let deny = ["10.0.0.5".to_string(), "10.0.0.7:443".to_string()];
+        let filters = [
+            ProxyFilter::allow_all()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+            ProxyFilter::try_new(&["*".to_string()])
+                .unwrap()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+            ProxyFilter::try_new(&["10.0.0.5".to_string(), "10.0.0.7".to_string()])
+                .unwrap()
+                .try_with_denied_hosts(&deny)
+                .unwrap(),
+        ];
+        for filter in &filters {
+            for host in [
+                "[::ffff:10.0.0.5]",
+                "[::ffff:a00:5]",
+                "[::ffff:10.0.0.7]",
+                "[::ffff:169.254.169.254]",
+            ] {
+                let (res, calls) = run_with(filter, host, Ok(vec![public_addr()])).await;
+                assert!(
+                    !res.result.is_allowed(),
+                    "{host:?} must be denied, got {:?}",
+                    res.result
+                );
+                assert!(calls.is_empty(), "{host:?} reached the resolver");
+                assert!(res.resolved_addrs.is_empty());
+            }
+        }
+        // An allowed mapped literal is dialed in canonical IPv4 form.
+        let (res, _) = run_with(&ProxyFilter::allow_all(), "[::ffff:10.0.0.9]", Ok(vec![])).await;
+        assert!(res.result.is_allowed());
+        assert_eq!(
+            res.resolved_addrs,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 443)]
+        );
+    }
+
     #[tokio::test]
     async fn denied_punycode_variant_never_reaches_the_resolver() {
         for filter in [
