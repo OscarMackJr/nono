@@ -383,6 +383,37 @@ mod tests {
         assert!(size.unreadable >= 1, "got {size:?}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn dir_size_counts_unreadable_directory_windows() {
+        // Windows twin of the mode-000 test: deny "list folder" to Everyone on a
+        // subdirectory so `read_dir` fails during the walk.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("locked");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("f"), b"x").unwrap();
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&sub)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !icacls(&["/deny", "*S-1-1-0:(RD)"]) {
+            eprintln!("icacls could not deny list access: cannot build the fixture");
+            return;
+        }
+        let denied = fs::read_dir(&sub).is_err();
+        let size = calculate_dir_size(dir.path());
+        let _ = icacls(&["/remove:d", "*S-1-1-0"]);
+        if !denied {
+            eprintln!("process can still list the denied directory: fixture not effective");
+            return;
+        }
+        assert!(size.unreadable >= 1, "got {size:?}");
+    }
+
     #[test]
     fn dir_size_does_not_follow_link_or_cycle() {
         let dir = tempfile::tempdir().unwrap();
