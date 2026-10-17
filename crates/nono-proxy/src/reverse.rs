@@ -385,6 +385,10 @@ pub async fn handle_reverse_proxy(
     };
 
     // DNS resolve + host check via the filter
+    if !enforce_route_rate_limit(stream, ctx, &service).await? {
+        return Ok(());
+    }
+
     let check = ctx.filter.check_host(&upstream_host, upstream_port).await?;
     if !check.result.is_allowed() {
         let reason = check.result.reason();
@@ -702,6 +706,10 @@ async fn handle_spiffe_route(
     // `spiffe_integration.rs::d17_spiffe_dispatch_host_check_precedes_mint_structurally`,
     // which enumerates the SPIFFE dispatch functions from this source rather
     // than naming one.
+    if !enforce_route_rate_limit(stream, ctx, service).await? {
+        return Ok(());
+    }
+
     let check = ctx.filter.check_host(&upstream_host, upstream_port).await?;
     if !check.result.is_allowed() {
         let reason = check.result.reason();
@@ -1051,6 +1059,10 @@ async fn handle_spiffe_assertion_credential(
     // The check's inputs (`spiffe_assertion.upstream` + `upstream_path`, then
     // parse_upstream_url) do not depend on the exchanged access token, so the
     // ordering is free — no deny that fired before still fires, only earlier.
+    if !enforce_route_rate_limit(stream, ctx, service).await? {
+        return Ok(());
+    }
+
     let check = ctx.filter.check_host(&upstream_host, upstream_port).await?;
     if !check.result.is_allowed() {
         let reason = check.result.reason();
@@ -1728,6 +1740,62 @@ fn spiffe_audit_path(upstream_path: &str, session_token: &str) -> String {
         phantom: session_token,
     }
     .to_string()
+}
+
+/// Per-route rate limit gate (Phase 122 NETH-05, #1428).
+///
+/// Runs after route resolution and the forward-path gate and BEFORE
+/// `ctx.filter.check_host(`, so the host-check-before-credential-mint ordering
+/// is preserved. Returns `Ok(true)` to proceed (sleeping first on a bounded
+/// delay) and `Ok(false)` after answering 429. The audit reason and response
+/// carry the route id only.
+async fn enforce_route_rate_limit(
+    stream: &mut TcpStream,
+    ctx: &ReverseProxyCtx<'_>,
+    service: &str,
+) -> Result<bool> {
+    use crate::rate_limit::RateLimitDecision;
+    match ctx.rate_limiter.acquire(service).await {
+        RateLimitDecision::Allowed => Ok(true),
+        RateLimitDecision::Delayed(wait) => {
+            tokio::time::sleep(wait).await;
+            Ok(true)
+        }
+        RateLimitDecision::Denied { retry_after } => {
+            let reason = format!("rate limited: route '{service}'");
+            warn!("{}", reason);
+            audit::log_denied(
+                ctx.audit_log,
+                audit::ProxyMode::Reverse,
+                nono::undo::NetworkAuditDenialCategory::EndpointPolicy,
+                &audit::EventContext {
+                    route_id: Some(service),
+                    ..Default::default()
+                },
+                service,
+                0,
+                &reason,
+            );
+            // Round up to whole seconds, minimum 1.
+            let secs = retry_after
+                .as_secs()
+                .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+                .max(1);
+            let body = "{\"error\":\"Too Many Requests\"}";
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+Retry-After: {secs}
+Content-Length: {}
+
+{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+            stream.flush().await?;
+            Ok(false)
+        }
+    }
 }
 
 /// Deny a request whose forwarded path differs from the evaluated path.

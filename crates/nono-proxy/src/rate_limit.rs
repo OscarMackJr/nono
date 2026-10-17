@@ -82,27 +82,70 @@ struct Bucket {
 
 impl RouteRateLimiter {
     /// Build a limiter from validated configuration.
+    ///
+    /// Keys are normalized like route prefixes (`trim_matches('/')`). Values
+    /// are clamped into their legal range as defence in depth; out-of-range
+    /// values are rejected earlier by `config::validate_route_rate_limits`.
     #[must_use]
     pub fn new(map: &BTreeMap<String, RouteRateLimitConfig>) -> Self {
-        let _ = map;
-        Self::default()
+        let mut buckets = BTreeMap::new();
+        for (key, cfg) in map {
+            let rpm = u64::from(cfg.requests_per_minute.clamp(1, MAX_RATE_LIMIT_RPM));
+            let burst = cfg.burst.clamp(1, MAX_RATE_LIMIT_BURST);
+            let interval_nanos = 60_000_000_000u64.checked_div(rpm).unwrap_or(60_000_000_000);
+            buckets.insert(
+                key.trim_matches('/').to_string(),
+                Mutex::new(Bucket {
+                    interval: Duration::from_nanos(interval_nanos),
+                    burst,
+                    tat: None,
+                }),
+            );
+        }
+        Self { buckets }
     }
 
     /// Acquire one token for `route_prefix`, using the wall clock.
+    ///
+    /// The caller is responsible for sleeping on [`RateLimitDecision::Delayed`].
     pub async fn acquire(&self, route_prefix: &str) -> RateLimitDecision {
         self.acquire_at(route_prefix, Instant::now())
     }
 
     /// Clock-injected acquisition used by [`Self::acquire`] and tests.
+    ///
+    /// Generic cell rate algorithm: `tat` is the theoretical arrival time of
+    /// the next conforming request; the bucket holds `burst` intervals of
+    /// slack. The mutex is held only for this synchronous computation.
     #[must_use]
     pub fn acquire_at(&self, route_prefix: &str, now: Instant) -> RateLimitDecision {
-        let _ = (route_prefix, now, &self.buckets);
-        let _ = Bucket {
-            interval: Duration::ZERO,
-            burst: 0,
-            tat: None,
+        let Some(bucket) = self.buckets.get(route_prefix.trim_matches('/')) else {
+            return RateLimitDecision::Allowed;
         };
-        RateLimitDecision::Allowed
+        let mut bucket = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let base = bucket.tat.map_or(now, |t| t.max(now));
+        let Some(new_tat) = base.checked_add(bucket.interval) else {
+            // Unrepresentable clock value: refuse rather than guess.
+            return RateLimitDecision::Denied {
+                retry_after: MAX_RATE_LIMIT_DELAY,
+            };
+        };
+        let allowance = bucket
+            .interval
+            .checked_mul(bucket.burst)
+            .unwrap_or(Duration::MAX);
+        let wait = new_tat
+            .saturating_duration_since(now)
+            .saturating_sub(allowance);
+        if wait.is_zero() {
+            bucket.tat = Some(new_tat);
+            RateLimitDecision::Allowed
+        } else if wait <= MAX_RATE_LIMIT_DELAY {
+            bucket.tat = Some(new_tat);
+            RateLimitDecision::Delayed(wait)
+        } else {
+            RateLimitDecision::Denied { retry_after: wait }
+        }
     }
 }
 

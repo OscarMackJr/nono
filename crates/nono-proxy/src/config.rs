@@ -163,13 +163,41 @@ impl Default for ProxyConfig {
     }
 }
 
-/// Validate `ProxyConfig::route_rate_limits` (stub).
+/// Validate `ProxyConfig::route_rate_limits` (Phase 122 NETH-05, D-14).
+///
+/// Every entry must name a configured route prefix (normalized the way routes
+/// are keyed), have `requests_per_minute` in `1..=MAX_RATE_LIMIT_RPM` and
+/// `burst` in `1..=MAX_RATE_LIMIT_BURST`. Errors name the route id and the
+/// field only; no credential or limit value derived from secrets is echoed.
 ///
 /// # Errors
 ///
-/// Returns [`crate::error::ProxyError::Config`] on the first violation.
+/// Returns [`crate::error::ProxyError::Config`] on the first violation, which
+/// fails proxy start closed.
 pub fn validate_route_rate_limits(config: &ProxyConfig) -> crate::error::Result<()> {
-    let _ = config;
+    use crate::rate_limit::{MAX_RATE_LIMIT_BURST, MAX_RATE_LIMIT_RPM};
+    for (key, limit) in &config.route_rate_limits {
+        let label = key.trim_matches('/');
+        if !config
+            .routes
+            .iter()
+            .any(|r| r.prefix.trim_matches('/') == label)
+        {
+            return Err(route_config_error(format!(
+                "route '{label}': route_rate_limits names no configured route; refusing to start"
+            )));
+        }
+        if limit.requests_per_minute == 0 || limit.requests_per_minute > MAX_RATE_LIMIT_RPM {
+            return Err(route_config_error(format!(
+                "route '{label}': route_rate_limits requests_per_minute must be in                  1..={MAX_RATE_LIMIT_RPM}; refusing to start"
+            )));
+        }
+        if limit.burst == 0 || limit.burst > MAX_RATE_LIMIT_BURST {
+            return Err(route_config_error(format!(
+                "route '{label}': route_rate_limits burst must be in                  1..={MAX_RATE_LIMIT_BURST}; refusing to start"
+            )));
+        }
+    }
     Ok(())
 }
 

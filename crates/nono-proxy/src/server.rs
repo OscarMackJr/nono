@@ -582,6 +582,9 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
     // or partially applied.
     validate_no_proxy_config(&config)?;
 
+    // Phase 122 NETH-05 (D-14): a bad rate-limit config fails start closed.
+    crate::config::validate_route_rate_limits(&config)?;
+
     // Generate session token
     let session_token = token::generate_session_token()?;
 
@@ -1579,6 +1582,21 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// NETH-05 (D-14): a bad `route_rate_limits` entry fails `start` closed.
+    #[tokio::test]
+    async fn start_rejects_bad_route_rate_limits() {
+        let mut config = ProxyConfig::default();
+        config.route_rate_limits.insert(
+            "nosuch".to_string(),
+            crate::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: 10,
+                burst: 1,
+            },
+        );
+        let err = start(config).await.err().expect("must fail closed");
+        assert!(err.to_string().contains("nosuch"), "{err}");
+    }
 
     #[tokio::test]
     async fn test_proxy_starts_and_binds() {
