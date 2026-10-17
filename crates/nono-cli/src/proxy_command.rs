@@ -118,6 +118,10 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
 
     if let Some(ref name) = args.profile {
         let loaded = profile::load_profile(name)?;
+        // #1789 / Phase 122 D-26: a pack-supplied profile must pass pack trust
+        // verification BEFORE any of its credential routes or domain lists
+        // are read, exactly as on the `nono run` path.
+        crate::profile_runtime::verify_profile_packs(&loaded.packs, &loaded)?;
         let net = loaded.network;
         if network_profile.is_none() {
             network_profile = net.resolved_network_profile().map(ToString::to_string);

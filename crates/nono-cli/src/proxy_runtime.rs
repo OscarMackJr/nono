@@ -196,6 +196,30 @@ pub(crate) fn prepare_proxy_launch_options(
         || upstream_proxy.is_some()
         || !prepared.custom_credentials.is_empty(); // #1197 / D-07
 
+    // #1392 / Phase 122 D-16: blocking all network access and routing through
+    // an upstream proxy contradict each other (the upstream proxy would be
+    // unreachable, or, for profile `network.block`, the session would be
+    // silently half-confined). Hard error, no warn-first.
+    if args.block_net || prepared.profile_network_block {
+        let upstream_source = if args.external_proxy.is_some() {
+            Some("--upstream-proxy")
+        } else if prepared.upstream_proxy.is_some() && !args.allow_net {
+            Some("profile `network.upstream_proxy`")
+        } else {
+            None
+        };
+        if let Some(upstream_source) = upstream_source {
+            let block_source = if args.block_net {
+                "--block-net"
+            } else {
+                "profile `network.block`"
+            };
+            return Err(nono::NonoError::ConfigParse(format!(
+                "{block_source} cannot be combined with {upstream_source}: blocking all                  network access makes the upstream proxy unreachable. Remove                  {block_source} to use the upstream proxy, or remove {upstream_source}                  to keep the network blocked."
+            )));
+        }
+    }
+
     // --block-net always wins; profile network.block yields to any proxy config.
     // Per upstream 72bcfd66 (#1225): block_wins replaces the old NetworkMode::Blocked check.
     let block_wins = args.block_net || (prepared.profile_network_block && !would_activate);
