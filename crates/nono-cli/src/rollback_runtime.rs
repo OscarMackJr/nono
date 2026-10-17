@@ -96,12 +96,43 @@ pub(crate) enum SizePrunePlan {
     Prune(Vec<usize>),
 }
 
+/// Decide which sessions size-based retention may delete (D-12).
+///
+/// A size that includes unreadable entries is only a lower bound, and deleting
+/// against a lower bound over-prunes (each removed session's under-counted size
+/// is subtracted from the running total, so the loop keeps going). So if the
+/// total, or any deletion candidate, has unreadable entries the answer is
+/// `Unknown` and nothing is selected. Arithmetic saturates.
 fn plan_size_pruning(
-    _total: &crate::state_paths::DirSize,
-    _max_bytes: u64,
-    _sessions_newest_first: &[SessionSizeView],
+    total: &crate::state_paths::DirSize,
+    max_bytes: u64,
+    sessions_newest_first: &[SessionSizeView],
 ) -> SizePrunePlan {
-    SizePrunePlan::NotNeeded
+    let candidate_unreadable = sessions_newest_first
+        .iter()
+        .filter(|s| !s.is_alive)
+        .fold(0u64, |acc, s| acc.saturating_add(s.unreadable));
+    let unreadable = total.unreadable.saturating_add(candidate_unreadable);
+    if unreadable > 0 {
+        return SizePrunePlan::Unknown { unreadable };
+    }
+    if total.bytes <= max_bytes {
+        return SizePrunePlan::NotNeeded;
+    }
+
+    let mut current = total.bytes;
+    let mut selected = Vec::new();
+    for (idx, session) in sessions_newest_first.iter().enumerate().rev() {
+        if current <= max_bytes {
+            break;
+        }
+        if session.is_alive {
+            continue;
+        }
+        current = current.saturating_sub(session.disk_size);
+        selected.push(idx);
+    }
+    SizePrunePlan::Prune(selected)
 }
 
 fn enforce_rollback_limits(silent: bool) {
@@ -154,31 +185,53 @@ fn enforce_rollback_limits(silent: bool) {
     }
 
     let total = match rollback_session::total_storage_bytes() {
-        // Bridge only: the unreadable count is deliberately ignored here (plan 10).
-        Ok(total) => total.bytes,
+        Ok(total) => total,
         Err(_) => return,
     };
 
-    if total > max_storage_bytes {
+    if total.bytes > max_storage_bytes || total.unreadable > 0 {
         let remaining = match rollback_session::discover_sessions() {
             Ok(sessions) => sessions,
             Err(_) => return,
         };
+        let views: Vec<SessionSizeView> = remaining
+            .iter()
+            .map(|s| SessionSizeView {
+                disk_size: s.disk_size,
+                unreadable: s.disk_size_unreadable,
+                is_alive: s.is_alive,
+            })
+            .collect();
 
-        let mut current_total = total;
-        for session in remaining.iter().rev().filter(|session| !session.is_alive) {
-            if current_total <= max_storage_bytes {
-                break;
-            }
-            if let Err(e) = rollback_session::remove_session(&session.dir) {
+        match plan_size_pruning(&total, max_storage_bytes, &views) {
+            SizePrunePlan::NotNeeded => {}
+            SizePrunePlan::Unknown { unreadable } => {
                 tracing::warn!(
-                    "Failed to prune session {}: {e}",
-                    session.metadata.session_id
+                    "Rollback storage size unknown ({unreadable} unreadable entries); \
+                     size-based pruning skipped"
                 );
-            } else {
-                current_total = current_total.saturating_sub(session.disk_size);
-                pruned = pruned.saturating_add(1);
-                pruned_bytes = pruned_bytes.saturating_add(session.disk_size);
+                if !silent {
+                    eprintln!(
+                        "  [nono] Rollback storage size unknown ({unreadable} unreadable \
+                         entries); size-based pruning skipped."
+                    );
+                }
+            }
+            SizePrunePlan::Prune(indices) => {
+                for idx in indices {
+                    let Some(session) = remaining.get(idx) else {
+                        continue;
+                    };
+                    if let Err(e) = rollback_session::remove_session(&session.dir) {
+                        tracing::warn!(
+                            "Failed to prune session {}: {e}",
+                            session.metadata.session_id
+                        );
+                    } else {
+                        pruned = pruned.saturating_add(1);
+                        pruned_bytes = pruned_bytes.saturating_add(session.disk_size);
+                    }
+                }
             }
         }
     }

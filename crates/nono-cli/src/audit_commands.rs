@@ -39,31 +39,29 @@ pub fn run_audit(args: AuditArgs) -> Result<()> {
 // nono audit cleanup
 // ---------------------------------------------------------------------------
 
-/// Plan 22-05b Task 2 (upstream `4f9552ec`): peer to `nono session cleanup`,
-/// operates on audit ledger sessions. AUD-04 acceptance #2.
-///
-/// Filters audit-tracked sessions by `--older-than` (in DAYS, matching
-/// upstream's `Option<u64>` shape) and/or `--keep` (retain N newest), or
-/// `--all` (remove every non-active audit session). Active sessions
-/// (`is_alive == true`) are skipped to mirror the runtime-side
-/// `auto_prune_if_needed` retention contract.
-///
-/// `--dry-run` previews what would be removed without deleting.
 /// True when at least one cleanup selector was given.
 fn cleanup_filter_specified(args: &AuditCleanupArgs) -> bool {
-    args.keep.is_some() || args.older_than.is_some() || args.all
+    args.keep.is_some() || args.older_than.is_some() || args.max_total_size.is_some() || args.all
 }
 
 /// Split point in `to_remove_sizes` (newest-first disk sizes) past which
 /// sessions must be removed to keep the total under `budget_bytes`.
 /// `already_kept_size` still counts against the budget. Returns
-/// `to_remove_sizes.len()` when the budget is never exceeded.
+/// `to_remove_sizes.len()` when the budget is never exceeded. Saturating
+/// arithmetic throughout (ported from upstream #1819).
 fn max_total_size_split_at(
-    _to_remove_sizes: &[u64],
-    _already_kept_size: u64,
-    _budget_bytes: u64,
+    to_remove_sizes: &[u64],
+    already_kept_size: u64,
+    budget_bytes: u64,
 ) -> usize {
-    0
+    let mut cumulative = already_kept_size;
+    for (i, size) in to_remove_sizes.iter().enumerate() {
+        cumulative = cumulative.saturating_add(*size);
+        if cumulative > budget_bytes {
+            return i;
+        }
+    }
+    to_remove_sizes.len()
 }
 
 /// Outcome of `--max-total-size` selection.
@@ -78,19 +76,57 @@ enum SizeSelection<'a> {
 
 /// Select the oldest sessions to remove so the rest fit in `budget_bytes`.
 /// `sessions_newest_first` is the set that would otherwise remain on disk.
+///
+/// Fail closed (D-12): if any session's size has unreadable entries the sizes
+/// are lower bounds and nothing is selected.
 fn select_by_max_total_size<'a>(
-    _sessions_newest_first: &[&'a SessionInfo],
-    _budget_bytes: u64,
+    sessions_newest_first: &[&'a SessionInfo],
+    budget_bytes: u64,
 ) -> SizeSelection<'a> {
-    SizeSelection::Remove(Vec::new())
+    let unreadable = sessions_newest_first
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.disk_size_unreadable));
+    if unreadable > 0 {
+        return SizeSelection::Unknown { unreadable };
+    }
+    let sizes: Vec<u64> = sessions_newest_first.iter().map(|s| s.disk_size).collect();
+    let split_at = max_total_size_split_at(&sizes, 0, budget_bytes);
+    SizeSelection::Remove(
+        sessions_newest_first
+            .iter()
+            .skip(split_at)
+            .copied()
+            .collect(),
+    )
 }
 
 /// Collapse capability-decision ledger events to one per `request_id`
-/// (last event wins, order of the surviving events preserved).
+/// (last event wins, order of the surviving events preserved). A flipped
+/// request is recorded as two events (Approved, then compensating Denied);
+/// events with no `request_id` cannot be correlated and are all kept.
 fn dedupe_capability_decisions_by_request_id(
     decisions: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
-    decisions.to_vec()
+    let id_of = |d: &serde_json::Value| -> Option<String> {
+        d.pointer("/event/entry/request/request_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let mut last_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, d) in decisions.iter().enumerate() {
+        if let Some(id) = id_of(d) {
+            last_index.insert(id, i);
+        }
+    }
+    decisions
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| match id_of(d) {
+            Some(id) => last_index.get(&id) == Some(i),
+            None => true,
+        })
+        .map(|(_, d)| d.clone())
+        .collect()
 }
 
 /// `(total, before_prompt, after_prompt)` over an already-deduped list.
@@ -108,20 +144,34 @@ fn capability_decision_counts(deduped: &[serde_json::Value]) -> (usize, usize, u
 /// Raw events (null when empty) plus the deduped request count for `--json`.
 fn capability_decisions_json_fields(
     decisions: Vec<serde_json::Value>,
-    _deduped_count: usize,
+    deduped_count: usize,
 ) -> (serde_json::Value, usize) {
-    let count = decisions.len();
     if decisions.is_empty() {
         (serde_json::Value::Null, 0)
     } else {
-        (serde_json::Value::Array(decisions), count)
+        (serde_json::Value::Array(decisions), deduped_count)
     }
 }
 
+/// Plan 22-05b Task 2 (upstream `4f9552ec`): peer to `nono session cleanup`,
+/// operates on audit ledger sessions. AUD-04 acceptance #2.
+///
+/// Filters audit-tracked sessions by `--older-than` (in DAYS, matching
+/// upstream's `Option<u64>` shape), `--keep` (retain N newest),
+/// `--max-total-size` (oldest first until the remainder fits in N MB), or
+/// `--all` (remove every non-active audit session). Active sessions
+/// (`is_alive == true`) are skipped to mirror the runtime-side
+/// `auto_prune_if_needed` retention contract.
+///
+/// `--max-total-size` is skipped (with a message) when any session size has
+/// unreadable entries; the other filters still run.
+///
+/// `--dry-run` previews what would be removed without deleting.
 fn cmd_cleanup(args: AuditCleanupArgs) -> Result<()> {
     if !cleanup_filter_specified(&args) {
         return Err(NonoError::ConfigParse(
-            "audit cleanup: specify one of --keep <N>, --older-than <DAYS>, or --all".to_string(),
+            "audit cleanup: specify one of --keep <N>, --older-than <DAYS>, --max-total-size <MB>, or --all"
+                .to_string(),
         ));
     }
 
@@ -170,6 +220,33 @@ fn cmd_cleanup(args: AuditCleanupArgs) -> Result<()> {
 
         filtered
     };
+    let mut to_remove = to_remove;
+
+    // Size budget applies to what the other filters leave on disk (union).
+    let mut size_selected: Vec<&SessionInfo> = Vec::new();
+    if let (Some(max_mb), false) = (args.max_total_size, args.all) {
+        let budget = max_mb.saturating_mul(1024 * 1024);
+        let remaining: Vec<&SessionInfo> = audit_sessions
+            .iter()
+            .copied()
+            .filter(|s| !to_remove.iter().any(|x| x.dir == s.dir))
+            .collect();
+        match select_by_max_total_size(&remaining, budget) {
+            SizeSelection::Remove(selected) => {
+                for s in selected {
+                    size_selected.push(s);
+                    to_remove.push(s);
+                }
+            }
+            SizeSelection::Unknown { unreadable } => {
+                eprintln!(
+                    "{} Session sizes unknown ({unreadable} unreadable entries); \
+                     --max-total-size skipped.",
+                    prefix()
+                );
+            }
+        }
+    }
 
     if to_remove.is_empty() {
         eprintln!("{} No audit sessions match the cleanup filters.", prefix());
@@ -183,7 +260,15 @@ fn cmd_cleanup(args: AuditCleanupArgs) -> Result<()> {
             to_remove.len()
         );
         for s in &to_remove {
-            eprintln!("  {} ({})", s.metadata.session_id, s.metadata.started);
+            let marker = if size_selected.iter().any(|x| x.dir == s.dir) {
+                " [over --max-total-size]"
+            } else {
+                ""
+            };
+            eprintln!(
+                "  {} ({}){marker}",
+                s.metadata.session_id, s.metadata.started
+            );
         }
         return Ok(());
     }
@@ -509,19 +594,9 @@ fn cmd_show(args: AuditShowArgs) -> Result<()> {
     // — see CONTEXT.md § Deferred Ideas).
     let decisions = read_capability_decisions_from_ledger(&session.dir).unwrap_or_default();
     if !decisions.is_empty() {
-        let total = decisions.len();
-        let before_prompt = decisions
-            .iter()
-            .filter(|d| {
-                d.pointer("/event/reject_stage").and_then(|v| v.as_str()) == Some("before-prompt")
-            })
-            .count();
-        let after_prompt = decisions
-            .iter()
-            .filter(|d| {
-                d.pointer("/event/reject_stage").and_then(|v| v.as_str()) == Some("after-prompt")
-            })
-            .count();
+        // A flipped request is two ledger events; count it once (last wins).
+        let deduped = dedupe_capability_decisions_by_request_id(&decisions);
+        let (total, before_prompt, after_prompt) = capability_decision_counts(&deduped);
         eprintln!();
         eprintln!(
             "  Capability Decisions: {total} ({before_prompt} before-prompt, {after_prompt} after-prompt rejections)"
@@ -659,9 +734,10 @@ fn print_show_json(session: &SessionInfo) -> Result<()> {
     // is missing or contains no capability_decision events — preserving
     // the established Phase 22-05a `audit_integrity` precedent for
     // optional fields.
-    let capability_decisions_json = read_capability_decisions_from_ledger(&session.dir)
-        .ok()
-        .filter(|v| !v.is_empty());
+    let raw_decisions = read_capability_decisions_from_ledger(&session.dir).unwrap_or_default();
+    let deduped_count = dedupe_capability_decisions_by_request_id(&raw_decisions).len();
+    let (capability_decisions_json, capability_decisions_deduped_count) =
+        capability_decisions_json_fields(raw_decisions, deduped_count);
 
     let output = serde_json::json!({
         "session_id": session.metadata.session_id,
@@ -676,6 +752,7 @@ fn print_show_json(session: &SessionInfo) -> Result<()> {
         "audit_event_count": session.metadata.audit_event_count,
         "audit_integrity": audit_integrity_json,
         "capability_decisions": capability_decisions_json,
+        "capability_decisions_deduped_count": capability_decisions_deduped_count,
         "snapshots": snapshots,
     });
 
