@@ -3629,6 +3629,10 @@ pub struct AuditCleanupArgs {
     #[arg(long, value_name = "DAYS")]
     pub older_than: Option<u64>,
 
+    /// Remove oldest sessions until the remaining total is under N megabytes
+    #[arg(long, value_name = "MB")]
+    pub max_total_size: Option<u64>,
+
     /// Show what would be removed without deleting
     #[arg(long)]
     pub dry_run: bool,
@@ -4216,6 +4220,32 @@ pub struct TrustExportKeyArgs {
 mod parser_tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn audit_cleanup_max_total_size_parses() {
+        let cli = Cli::try_parse_from(["nono", "audit", "cleanup", "--max-total-size", "500"])
+            .expect("valid size parses");
+        match cli.command {
+            Commands::Audit(args) => match args.command {
+                AuditCommands::Cleanup(c) => {
+                    assert_eq!(c.max_total_size, Some(500));
+                    assert!(c.keep.is_none());
+                }
+                _ => panic!("Expected Cleanup subcommand"),
+            },
+            _ => panic!("Expected Audit command"),
+        }
+    }
+
+    #[test]
+    fn audit_cleanup_max_total_size_rejects_garbage() {
+        assert!(
+            Cli::try_parse_from(["nono", "audit", "cleanup", "--max-total-size", "lots"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["nono", "audit", "cleanup", "--max-total-size", "-5"]).is_err()
+        );
+    }
 
     #[test]
     fn parse_byte_size_accepts_kmgt_suffixes() {

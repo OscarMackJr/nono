@@ -77,6 +77,33 @@ fn rollback_vcs_exclusions() -> Vec<String> {
         .collect()
 }
 
+/// The size facts `plan_size_pruning` needs about one session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionSizeView {
+    pub disk_size: u64,
+    pub unreadable: u64,
+    pub is_alive: bool,
+}
+
+/// Outcome of the size-based retention decision.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SizePrunePlan {
+    /// Total is known and within the limit.
+    NotNeeded,
+    /// The size cannot be trusted (unreadable entries): delete nothing.
+    Unknown { unreadable: u64 },
+    /// Indices (into the newest-first input) to delete, oldest first.
+    Prune(Vec<usize>),
+}
+
+fn plan_size_pruning(
+    _total: &crate::state_paths::DirSize,
+    _max_bytes: u64,
+    _sessions_newest_first: &[SessionSizeView],
+) -> SizePrunePlan {
+    SizePrunePlan::NotNeeded
+}
+
 fn enforce_rollback_limits(silent: bool) {
     let config = match config::user::load_user_config() {
         Ok(Some(config)) => config,
@@ -718,7 +745,63 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_paths::DirSize;
     use crate::test_env::{lock_env, EnvVarGuard};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn view(disk_size: u64, unreadable: u64, is_alive: bool) -> SessionSizeView {
+        SessionSizeView {
+            disk_size,
+            unreadable,
+            is_alive,
+        }
+    }
+
+    #[test]
+    fn auto_prune_skips_size_pruning_when_size_unknown() {
+        let total = DirSize {
+            bytes: 10 * GIB,
+            unreadable: 2,
+        };
+        let sessions = [view(5 * GIB, 0, false), view(5 * GIB, 0, false)];
+        let plan = plan_size_pruning(&total, GIB, &sessions);
+        assert_eq!(plan, SizePrunePlan::Unknown { unreadable: 2 });
+    }
+
+    #[test]
+    fn auto_prune_prunes_oldest_when_size_known() {
+        let total = DirSize {
+            bytes: 10 * GIB,
+            unreadable: 0,
+        };
+        // newest first: [0] alive, [1] done, [2] done, [3] done (oldest)
+        let sessions = [
+            view(4 * GIB, 0, true),
+            view(2 * GIB, 0, false),
+            view(2 * GIB, 0, false),
+            view(2 * GIB, 0, false),
+        ];
+        // 10 -> need <= 5: remove oldest (3) -> 8, then 2 -> 6, then 1 -> 4.
+        let plan = plan_size_pruning(&total, 5 * GIB, &sessions);
+        assert_eq!(plan, SizePrunePlan::Prune(vec![3, 2, 1]));
+        // Within limit: nothing to do.
+        assert_eq!(
+            plan_size_pruning(&total, 20 * GIB, &sessions),
+            SizePrunePlan::NotNeeded
+        );
+    }
+
+    #[test]
+    fn auto_prune_never_selects_a_session_with_unreadable_entries_to_satisfy_size() {
+        let total = DirSize {
+            bytes: 10 * GIB,
+            unreadable: 0,
+        };
+        let sessions = [view(5 * GIB, 0, false), view(5 * GIB, 1, false)];
+        let plan = plan_size_pruning(&total, GIB, &sessions);
+        assert_eq!(plan, SizePrunePlan::Unknown { unreadable: 1 });
+    }
 
     #[test]
     fn plain_run_creates_audit_session_default_on_no_audit_opts_out() {

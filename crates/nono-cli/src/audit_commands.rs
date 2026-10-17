@@ -49,8 +49,77 @@ pub fn run_audit(args: AuditArgs) -> Result<()> {
 /// `auto_prune_if_needed` retention contract.
 ///
 /// `--dry-run` previews what would be removed without deleting.
+/// True when at least one cleanup selector was given.
+fn cleanup_filter_specified(args: &AuditCleanupArgs) -> bool {
+    args.keep.is_some() || args.older_than.is_some() || args.all
+}
+
+/// Split point in `to_remove_sizes` (newest-first disk sizes) past which
+/// sessions must be removed to keep the total under `budget_bytes`.
+/// `already_kept_size` still counts against the budget. Returns
+/// `to_remove_sizes.len()` when the budget is never exceeded.
+fn max_total_size_split_at(
+    _to_remove_sizes: &[u64],
+    _already_kept_size: u64,
+    _budget_bytes: u64,
+) -> usize {
+    0
+}
+
+/// Outcome of `--max-total-size` selection.
+#[derive(Debug)]
+enum SizeSelection<'a> {
+    Remove(Vec<&'a SessionInfo>),
+    /// Some session size is a lower bound; no size-based removal is safe.
+    Unknown {
+        unreadable: u64,
+    },
+}
+
+/// Select the oldest sessions to remove so the rest fit in `budget_bytes`.
+/// `sessions_newest_first` is the set that would otherwise remain on disk.
+fn select_by_max_total_size<'a>(
+    _sessions_newest_first: &[&'a SessionInfo],
+    _budget_bytes: u64,
+) -> SizeSelection<'a> {
+    SizeSelection::Remove(Vec::new())
+}
+
+/// Collapse capability-decision ledger events to one per `request_id`
+/// (last event wins, order of the surviving events preserved).
+fn dedupe_capability_decisions_by_request_id(
+    decisions: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    decisions.to_vec()
+}
+
+/// `(total, before_prompt, after_prompt)` over an already-deduped list.
+fn capability_decision_counts(deduped: &[serde_json::Value]) -> (usize, usize, usize) {
+    let stage = |d: &serde_json::Value, want: &str| {
+        d.pointer("/event/reject_stage").and_then(|v| v.as_str()) == Some(want)
+    };
+    (
+        deduped.len(),
+        deduped.iter().filter(|d| stage(d, "before-prompt")).count(),
+        deduped.iter().filter(|d| stage(d, "after-prompt")).count(),
+    )
+}
+
+/// Raw events (null when empty) plus the deduped request count for `--json`.
+fn capability_decisions_json_fields(
+    decisions: Vec<serde_json::Value>,
+    _deduped_count: usize,
+) -> (serde_json::Value, usize) {
+    let count = decisions.len();
+    if decisions.is_empty() {
+        (serde_json::Value::Null, 0)
+    } else {
+        (serde_json::Value::Array(decisions), count)
+    }
+}
+
 fn cmd_cleanup(args: AuditCleanupArgs) -> Result<()> {
-    if args.keep.is_none() && args.older_than.is_none() && !args.all {
+    if !cleanup_filter_specified(&args) {
         return Err(NonoError::ConfigParse(
             "audit cleanup: specify one of --keep <N>, --older-than <DAYS>, or --all".to_string(),
         ));
@@ -898,6 +967,166 @@ mod tests {
             unstaged, 1,
             "1 record without reject_stage expected (Approved path)",
         );
+    }
+
+    fn mk_session(id: &str, size: u64, unreadable: u64) -> crate::rollback_session::SessionInfo {
+        crate::rollback_session::SessionInfo {
+            metadata: nono::undo::SessionMetadata {
+                session_id: id.to_string(),
+                started: "2026-02-19T10:00:00Z".to_string(),
+                ended: None,
+                command: vec!["x".to_string()],
+                executable_identity: None,
+                tracked_paths: vec![],
+                snapshot_count: 0,
+                exit_code: None,
+                merkle_roots: vec![],
+                network_events: vec![],
+                audit_event_count: 0,
+                audit_integrity: None,
+                audit_attestation: None,
+                rollback_status: nono::undo::RollbackStatus::Available,
+            },
+            dir: std::path::PathBuf::from(id),
+            disk_size: size,
+            disk_size_unreadable: unreadable,
+            is_alive: false,
+            is_stale: false,
+        }
+    }
+
+    #[test]
+    fn max_total_size_split_at_noop_when_under_budget() {
+        let sizes = [10, 10, 10];
+        assert_eq!(super::max_total_size_split_at(&sizes, 0, 100), sizes.len());
+    }
+
+    #[test]
+    fn max_total_size_split_at_removes_oldest_until_under_budget() {
+        let sizes = [40, 40, 40];
+        assert_eq!(super::max_total_size_split_at(&sizes, 0, 100), 2);
+    }
+
+    #[test]
+    fn max_total_size_split_at_counts_sessions_already_kept_by_other_filters() {
+        let sizes = [10, 10, 10];
+        assert_eq!(super::max_total_size_split_at(&sizes, 80, 100), 2);
+    }
+
+    #[test]
+    fn max_total_size_split_at_removes_everything_when_already_kept_exceeds_budget() {
+        let sizes = [10, 10, 10];
+        assert_eq!(super::max_total_size_split_at(&sizes, 200, 100), 0);
+    }
+
+    #[test]
+    fn max_total_size_split_at_saturates_instead_of_overflowing() {
+        let sizes = [u64::MAX, u64::MAX];
+        assert_eq!(super::max_total_size_split_at(&sizes, u64::MAX, 100), 0);
+    }
+
+    #[test]
+    fn max_total_size_refuses_on_unknown_size() {
+        let a = mk_session("a", 40, 0);
+        let b = mk_session("b", 40, 3);
+        let c = mk_session("c", 40, 0);
+        let refs = [&a, &b, &c];
+        match super::select_by_max_total_size(&refs, 50) {
+            super::SizeSelection::Unknown { unreadable } => assert_eq!(unreadable, 3),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_total_size_removes_older_tail_when_all_known() {
+        let a = mk_session("a", 40, 0);
+        let b = mk_session("b", 40, 0);
+        let c = mk_session("c", 40, 0);
+        let refs = [&a, &b, &c];
+        match super::select_by_max_total_size(&refs, 100) {
+            super::SizeSelection::Remove(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(v[0].metadata.session_id, "c");
+            }
+            other => panic!("expected Remove, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cleanup_guard_accepts_max_total_size_alone() {
+        use crate::cli::{AuditCommands, Cli, Commands};
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["nono", "audit", "cleanup"];
+            argv.extend_from_slice(extra);
+            match Cli::parse_from(argv).command {
+                Commands::Audit(a) => match a.command {
+                    AuditCommands::Cleanup(c) => c,
+                    _ => panic!("expected cleanup"),
+                },
+                _ => panic!("expected audit"),
+            }
+        };
+        assert!(super::cleanup_filter_specified(&parse(&[
+            "--max-total-size",
+            "5"
+        ])));
+        assert!(!super::cleanup_filter_specified(&parse(&[])));
+    }
+
+    fn decision(request_id: &str, approved: bool, stage: Option<&str>) -> serde_json::Value {
+        let decision = if approved {
+            serde_json::json!({"Approved": null})
+        } else {
+            serde_json::json!({"Denied": {"reason": "x"}})
+        };
+        let mut event = serde_json::json!({
+            "type": "capability_decision",
+            "entry": {"request": {"request_id": request_id}, "decision": decision}
+        });
+        if let Some(stage) = stage {
+            event["reject_stage"] = serde_json::json!(stage);
+        }
+        serde_json::json!({"event": event})
+    }
+
+    #[test]
+    fn capability_decisions_deduped_by_request_id_last_wins() {
+        let flipped = vec![
+            decision("r1", true, None),
+            decision("r1", false, Some("after-prompt")),
+        ];
+        let deduped = super::dedupe_capability_decisions_by_request_id(&flipped);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(
+            deduped[0]
+                .pointer("/event/reject_stage")
+                .and_then(|v| v.as_str()),
+            Some("after-prompt")
+        );
+        assert_eq!(super::capability_decision_counts(&deduped), (1, 0, 1));
+
+        let two = vec![decision("r1", true, None), decision("r2", true, None)];
+        assert_eq!(
+            super::dedupe_capability_decisions_by_request_id(&two).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn capability_decisions_json_adds_deduped_count() {
+        let events = vec![
+            decision("r1", true, None),
+            decision("r1", false, Some("after-prompt")),
+            decision("r2", true, None),
+        ];
+        let deduped = super::dedupe_capability_decisions_by_request_id(&events);
+        let (raw, count) = super::capability_decisions_json_fields(events, deduped.len());
+        assert_eq!(raw.as_array().map(Vec::len), Some(3), "raw events kept");
+        assert_eq!(count, 2);
+        let (raw, count) = super::capability_decisions_json_fields(Vec::new(), 0);
+        assert!(raw.is_null());
+        assert_eq!(count, 0);
     }
 
     /// Phase 23 Task 3 Step 8 part 2: helper degrades gracefully on missing
