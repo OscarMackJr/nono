@@ -464,7 +464,11 @@ fn reserved_profile_source(name: &str) -> nono::Result<Option<&'static str>> {
     }
     // Package-managed check: walk the pack store for a profile artifact
     // matching `name`. Upstream uses find_pack_store_profile directly.
-    if crate::profile::find_pack_store_profile(name).is_some() {
+    if crate::profile::find_pack_store_profile(name)
+        .ok()
+        .flatten()
+        .is_some()
+    {
         return Ok(Some("package-managed"));
     }
     Ok(None)
@@ -4367,5 +4371,15 @@ mod tests {
             refresh: false,
         });
         assert!(result.is_ok(), "expected ok, got: {:?}", result.err());
+    }
+
+    #[test]
+    fn reserved_name_check_propagates_pack_store_error() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            let err = reserved_profile_source("hid-prof")
+                .expect_err("an invalid pack supplying the name must fail closed");
+            assert!(err.to_string().contains(".hidden"), "{err}");
+        });
     }
 }

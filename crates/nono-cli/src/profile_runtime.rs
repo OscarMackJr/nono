@@ -2241,4 +2241,20 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn verify_profile_packs_rejects_traversal_pack_ref_naming_pack_and_rule() {
+        crate::test_links::with_pack_env(|_| {
+            for bad in ["../evil", "/x", "acme/.."] {
+                let err = super::verify_profile_packs(&[bad.to_string()], &Profile::default())
+                    .expect_err("a traversal pack ref must fail closed");
+                let msg = err.to_string();
+                assert!(msg.contains(bad), "must name the pack {bad:?}: {msg}");
+                assert!(
+                    msg.contains("invalid package") || msg.contains("invalid pack reference"),
+                    "must name the rule: {msg}"
+                );
+            }
+        });
+    }
 }

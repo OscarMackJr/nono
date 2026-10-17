@@ -889,9 +889,7 @@ fn install_package(
         force,
         execute_opts.allow_unmanaged_identical_write_files
     );
-    let staging_parent = package::package_store_dir()?
-        .join(".staging")
-        .join(&package_ref.namespace);
+    let staging_parent = staging_dir_for(&package_ref.namespace)?;
     fs::create_dir_all(&staging_parent).map_err(NonoError::Io)?;
     let tempdir = TempDir::new_in(&staging_parent).map_err(NonoError::Io)?;
     let staging_root = tempdir.path().join(&package_ref.name);
@@ -948,6 +946,12 @@ fn install_package(
         copied_to_project,
         external_paths,
     })
+}
+
+fn staging_dir_for(namespace: &str) -> Result<PathBuf> {
+    Ok(package::package_store_dir()?
+        .join(".staging")
+        .join(namespace))
 }
 
 fn write_supporting_artifacts(
@@ -1798,5 +1802,161 @@ mod tests {
 
         assert_eq!(prerelease_vs_stable, Ordering::Less);
         assert_eq!(stable_vs_prerelease, Ordering::Greater);
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 123 INTEG-01: caller-class coverage for the containment choke point
+    // ---------------------------------------------------------------------
+
+    fn write_test_lock(keys: &[&str]) {
+        let mut packages = BTreeMap::new();
+        for key in keys {
+            packages.insert(
+                (*key).to_string(),
+                LockedPackage {
+                    version: "1.0.0".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        package::write_lockfile(&package::Lockfile {
+            lockfile_version: package::LOCKFILE_VERSION,
+            registry: "https://registry.example.test".to_string(),
+            packages,
+        })
+        .expect("write lockfile");
+    }
+
+    fn remove_args(package_ref: &str) -> RemoveArgs {
+        RemoveArgs {
+            package_ref: package_ref.to_string(),
+            help: None,
+        }
+    }
+
+    #[test]
+    fn update_rejects_traversal_lockfile_key() {
+        for key in ["../evil", "acme/.."] {
+            crate::test_links::with_pack_env(|_| {
+                write_test_lock(&[key]);
+                let err = run_update(UpdateArgs {
+                    package_ref: None,
+                    // Unreachable on purpose: a fixed implementation must
+                    // reject the key before any network call.
+                    registry: Some("http://127.0.0.1:1".to_string()),
+                    dry_run: true,
+                    force: false,
+                    help: None,
+                })
+                .expect_err("a traversal lockfile key must fail closed");
+                let msg = err.to_string();
+                assert!(msg.contains(key), "error must name the key: {msg}");
+                assert!(
+                    msg.contains("invalid package"),
+                    "error must name the rule: {msg}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn staging_dir_rejects_unsafe_namespace() {
+        crate::test_links::with_pack_env(|_| {
+            for ns in [".staging", "..", "a/b"] {
+                assert!(
+                    staging_dir_for(ns).is_err(),
+                    "staging namespace {ns:?} must be rejected"
+                );
+            }
+            let ok = staging_dir_for("acme").expect("valid namespace");
+            let store = package::package_store_dir().expect("store");
+            assert!(ok.starts_with(store.join(".staging")));
+        });
+    }
+
+    #[test]
+    fn remove_invalid_named_pack_still_works() {
+        crate::test_links::with_pack_env(|_| {
+            // `.hidden` is creatable on disk but rejected by the strict grammar.
+            let dir = crate::test_links::write_test_pack("acme", ".hidden", None, false);
+            std::fs::write(dir.join("marker.txt"), "x").expect("marker");
+            write_test_lock(&["acme/.hidden"]);
+
+            run_remove(remove_args("acme/.hidden"))
+                .expect("an invalid-named pack must be removable");
+
+            assert!(!dir.exists(), "install dir must be gone");
+            let lock = package::read_lockfile().expect("lockfile");
+            assert!(!lock.packages.contains_key("acme/.hidden"));
+        });
+    }
+
+    #[test]
+    fn remove_valid_pack_with_underscore_and_dot_works() {
+        crate::test_links::with_pack_env(|_| {
+            let dir = crate::test_links::write_test_pack("acme", "a_b.c", Some("abc"), false);
+            write_test_lock(&["acme/a_b.c"]);
+            let profiles = package::profiles_dir().expect("profiles dir");
+            std::fs::create_dir_all(&profiles).expect("mkdir profiles");
+            let link = profiles.join("a_b.c.json");
+            crate::test_links::make_file_link(&link, &dir.join("profiles").join("abc.json"));
+
+            run_remove(remove_args("acme/a_b.c")).expect("a valid pack must be removable");
+
+            assert!(!dir.exists(), "install dir must be gone");
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "profile link must be removed"
+            );
+        });
+    }
+
+    #[test]
+    fn remove_failure_before_teardown_leaves_install_untouched() {
+        crate::test_links::with_pack_env(|_| {
+            let dir = crate::test_links::write_test_pack("acme", "widget", None, false);
+            std::fs::write(dir.join("marker.txt"), "x").expect("marker");
+            let lock_path = package::lockfile_path().expect("lock path");
+            std::fs::write(&lock_path, "{ not json").expect("corrupt lockfile");
+
+            run_remove(remove_args("acme/widget")).expect_err("corrupt lockfile is fatal");
+
+            assert!(
+                dir.join("marker.txt").exists(),
+                "a fatal pre-check must not leave a half-removed pack"
+            );
+        });
+    }
+
+    #[test]
+    fn remove_external_artifact_rejects_parent_dir_path() {
+        let base = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(base.path().join("sub")).expect("mkdir sub");
+        let victim = base.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").expect("victim");
+        let traversal = format!("{}/sub/../victim.txt", base.path().display());
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "x".to_string(),
+            LockedArtifact {
+                sha256: String::new(),
+                artifact_type: ArtifactType::Instruction,
+                installed_path: Some(traversal),
+            },
+        );
+        let pkg = LockedPackage {
+            version: "1.0.0".to_string(),
+            artifacts,
+            ..Default::default()
+        };
+
+        let logs = crate::test_links::capture_logs(|| remove_external_artifacts(&pkg));
+
+        assert!(
+            victim.exists(),
+            "a ParentDir artifact path must not be deleted"
+        );
+        assert!(logs.contains("WARN"), "a warn must be logged: {logs}");
     }
 }

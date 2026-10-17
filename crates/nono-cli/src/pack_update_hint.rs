@@ -414,4 +414,18 @@ mod tests {
 
         assert!(is_opted_out());
     }
+
+    #[test]
+    fn invalid_named_pack_logs_warn_and_returns_no_hint() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            let mut packs = vec![("sentinel".to_string(), "x".to_string())];
+            let logs = crate::test_links::capture_logs(|| {
+                packs = collect_profile_packs("hid-prof");
+            });
+            assert!(packs.is_empty(), "no hint for an invalid pack: {packs:?}");
+            assert!(logs.contains("WARN"), "warn expected: {logs}");
+            assert!(logs.contains(".hidden"), "warn must name the pack: {logs}");
+        });
+    }
 }

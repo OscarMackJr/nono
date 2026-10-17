@@ -89,3 +89,100 @@ pub(crate) fn make_file_link(link: &Path, target: &Path) {
     }
     assert_is_link(link);
 }
+
+/// Run `f` with the user config dir pointed at a fresh tempdir, holding the
+/// process-wide env lock and restoring the environment on return. `f` receives
+/// the canonical tempdir root (the config dir).
+pub(crate) fn with_pack_env<F, R>(f: F) -> R
+where
+    F: FnOnce(&Path) -> R,
+{
+    let _lock = crate::test_env::lock_env();
+    let tmp = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let root = tmp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("canonicalize tempdir: {e}"));
+    let root_str = root
+        .to_str()
+        .unwrap_or_else(|| panic!("tempdir path is not UTF-8"));
+    let _env = crate::test_env::EnvVarGuard::set_all(&[
+        ("XDG_CONFIG_HOME", root_str),
+        ("APPDATA", root_str),
+    ]);
+    f(&root)
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Run `f` with a thread-local tracing subscriber at DEBUG level and return
+/// everything it logged (so tests can assert a warn/debug trace was emitted).
+pub(crate) fn capture_logs<F: FnOnce()>(f: F) -> String {
+    let buf = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(buf.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let bytes = buf.0.lock().map(|g| g.clone()).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Write a fixture pack at `<store>/<ns>/<pack>` (the path is built by hand so
+/// names the strict grammar now rejects, e.g. `.hidden`, can still be
+/// installed on disk). With `install_as` it declares one profile artifact and
+/// writes `profiles/<install_as>.json`; with `corrupt_manifest` it writes an
+/// unparseable `package.json`. Must be called inside [`with_pack_env`].
+pub(crate) fn write_test_pack(
+    ns: &str,
+    pack: &str,
+    install_as: Option<&str>,
+    corrupt_manifest: bool,
+) -> std::path::PathBuf {
+    let store = crate::package::package_store_dir().unwrap_or_else(|e| panic!("store dir: {e}"));
+    let dir = store.join(ns).join(pack);
+    std::fs::create_dir_all(dir.join("profiles")).unwrap_or_else(|e| panic!("mkdir pack: {e}"));
+    if corrupt_manifest {
+        std::fs::write(dir.join("package.json"), "{ this is not json")
+            .unwrap_or_else(|e| panic!("write manifest: {e}"));
+    } else if let Some(name) = install_as {
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "name": pack,
+            "artifacts": [{
+                "type": "profile",
+                "path": format!("profiles/{name}.json"),
+                "install_as": name,
+            }],
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string())
+            .unwrap_or_else(|e| panic!("write manifest: {e}"));
+        std::fs::write(
+            dir.join("profiles").join(format!("{name}.json")),
+            format!(r#"{{"meta":{{"name":"{name}"}}}}"#),
+        )
+        .unwrap_or_else(|e| panic!("write profile: {e}"));
+    }
+    dir
+}

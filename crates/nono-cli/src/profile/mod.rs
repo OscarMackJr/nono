@@ -2962,7 +2962,7 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
 
     // Pack-store: any installed pack that declares a profile artifact with
     // matching `install_as`.
-    if let Some((profile_path, _)) = find_pack_store_profile(name_or_path) {
+    if let Some((profile_path, _)) = find_pack_store_profile(name_or_path).ok().flatten() {
         return parse_profile_file(&profile_path)
             .ok()
             .and_then(|p| p.extends);
@@ -3051,7 +3051,7 @@ pub fn load_profile_with_context(name_or_path: &str, ctx: &ResolveContext) -> Re
     // 2. Pack-store: any installed pack that declares a profile artifact with
     // matching `install_as`. Inject the source pack ref into `profile.packs`
     // so it is always present in the verification list.
-    if let Some((profile_path, pack_key)) = find_pack_store_profile(name_or_path) {
+    if let Some((profile_path, pack_key)) = find_pack_store_profile(name_or_path)? {
         tracing::info!(
             "Loading pack-store profile from: {}",
             profile_path.display()
@@ -3619,7 +3619,7 @@ fn load_base_profile_raw(
     // Inject the source pack key into `packs` so it propagates through
     // the merge chain and reaches verification even if the profile JSON
     // doesn't declare its own pack.
-    if let Some((profile_path, pack_key)) = find_pack_store_profile(name) {
+    if let Some((profile_path, pack_key)) = find_pack_store_profile(name)? {
         let mut base = parse_profile_file(&profile_path)?;
         resolve_store_pack_session_hooks(&mut base, &pack_key)?;
         if !base.packs.contains(&pack_key) {
@@ -4426,7 +4426,11 @@ fn current_uid_string() -> String {
 /// also checks `artifact.aliases`; fork's `ArtifactEntry` does not carry an
 /// `aliases` field (upstream-only addition), so alias enumeration is
 /// structurally absent. Only canonical `install_as` matches are returned.
-pub(crate) fn find_pack_store_profile(name: &str) -> Option<(PathBuf, String)> {
+pub(crate) fn find_pack_store_profile(name: &str) -> Result<Option<(PathBuf, String)>> {
+    Ok(find_pack_store_profile_legacy(name))
+}
+
+fn find_pack_store_profile_legacy(name: &str) -> Option<(PathBuf, String)> {
     let store = crate::package::package_store_dir().ok()?;
     if !store.exists() {
         return None;
@@ -9273,6 +9277,137 @@ mod tests {
             err.to_string().contains("unknown field"),
             "unexpected error: {err}"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 123 INTEG-01 D-06: scoped fail-closed pack-store resolution
+    // ---------------------------------------------------------------------
+
+    const RULE_LEADING_DOT: &str = "must not start with '.'";
+
+    #[test]
+    fn find_pack_store_profile_finds_valid_pack_by_install_as() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", "good", Some("good-prof"), false);
+            let found = find_pack_store_profile("good-prof")
+                .expect("lookup must not fail")
+                .expect("pack must be found");
+            assert_eq!(found.1, "acme/good");
+        });
+    }
+
+    #[test]
+    fn find_pack_store_profile_rejects_traversal_ref() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", "good", Some("good-prof"), false);
+            for bad in ["acme/..", "acme/nul", "acme/.hidden"] {
+                let err = find_pack_store_profile(bad)
+                    .expect_err("an explicit invalid pack ref must fail closed");
+                assert!(err.to_string().contains("invalid package"), "{err}");
+            }
+        });
+    }
+
+    #[test]
+    fn builtin_profile_resolves_with_unrelated_invalid_pack_present() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            assert!(find_pack_store_profile("default")
+                .expect("unrelated invalid pack must not fail the lookup")
+                .is_none());
+            load_profile("default").expect("built-in profile must still resolve");
+        });
+    }
+
+    #[test]
+    fn other_valid_pack_profile_resolves_with_unrelated_invalid_pack_present() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            crate::test_links::write_test_pack("acme", "good", Some("good-prof"), false);
+            let found = find_pack_store_profile("good-prof")
+                .expect("unrelated invalid pack must not fail the lookup")
+                .expect("valid pack must be found");
+            assert_eq!(found.1, "acme/good");
+        });
+    }
+
+    #[test]
+    fn requesting_invalid_pack_profile_errors_naming_pack_and_rule() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            // By install_as match in the manifest.
+            let err = find_pack_store_profile("hid-prof")
+                .expect_err("the invalid pack supplying the profile must error");
+            let msg = err.to_string();
+            assert!(msg.contains(".hidden"), "must name the pack: {msg}");
+            assert!(msg.contains(RULE_LEADING_DOT), "must name the rule: {msg}");
+            // By explicit ns/pack ref.
+            let err = find_pack_store_profile("acme/.hidden")
+                .expect_err("explicit ref to an invalid pack must error");
+            let msg = err.to_string();
+            assert!(msg.contains(".hidden"), "must name the pack: {msg}");
+            assert!(msg.contains(RULE_LEADING_DOT), "must name the rule: {msg}");
+        });
+    }
+
+    #[test]
+    fn load_invalid_named_pack_fails_closed() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            for name in ["hid-prof", "acme/.hidden"] {
+                let err = load_profile(name).expect_err("an invalid-named pack must not load");
+                assert!(err.to_string().contains(".hidden"), "{err}");
+            }
+        });
+    }
+
+    #[test]
+    fn scan_branch_skips_unrelated_invalid_pack_with_debug_trace() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            let mut result = None;
+            let logs = crate::test_links::capture_logs(|| {
+                result = Some(find_pack_store_profile("default"));
+            });
+            assert!(matches!(result, Some(Ok(None))));
+            assert!(logs.contains("DEBUG"), "debug trace expected: {logs}");
+            assert!(logs.contains(".hidden"), "trace must name the pack: {logs}");
+        });
+    }
+
+    #[test]
+    fn list_pack_store_profiles_warns_naming_invalid_pack_without_failing() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            crate::test_links::write_test_pack("acme", "good", Some("good-prof"), false);
+            let mut listed = Vec::new();
+            let logs = crate::test_links::capture_logs(|| {
+                listed = list_pack_store_profiles();
+            });
+            assert_eq!(
+                listed,
+                vec![("good-prof".to_string(), "acme/good".to_string())]
+            );
+            assert!(logs.contains("WARN"), "warn expected: {logs}");
+            assert!(logs.contains(".hidden"), "warn must name the pack: {logs}");
+        });
+    }
+
+    #[test]
+    fn invalid_pack_with_corrupt_manifest_warns_and_explicit_ref_errors() {
+        crate::test_links::with_pack_env(|_| {
+            crate::test_links::write_test_pack("acme", ".hidden", None, true);
+            let mut result = None;
+            let logs = crate::test_links::capture_logs(|| {
+                result = Some(find_pack_store_profile("some-prof"));
+            });
+            assert!(matches!(result, Some(Ok(None))));
+            assert!(logs.contains("WARN"), "warn expected: {logs}");
+            assert!(logs.contains(".hidden"), "warn must name the pack: {logs}");
+            let err = find_pack_store_profile("acme/.hidden")
+                .expect_err("explicit ref must still error by name");
+            assert!(err.to_string().contains(".hidden"), "{err}");
+        });
     }
 }
 

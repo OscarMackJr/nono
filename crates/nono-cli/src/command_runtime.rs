@@ -147,15 +147,7 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
     // Append profile command_args if applicable
     if let Some((_, ref loaded)) = loaded_profile {
         if !loaded.command_args.is_empty() {
-            let all_packs_installed = loaded.packs.iter().all(|pack_ref| {
-                let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
-                if parts.len() != 2 {
-                    return false;
-                }
-                crate::package::package_install_dir(parts[0], parts[1])
-                    .map(|dir| dir.exists())
-                    .unwrap_or(false)
-            });
+            let all_packs_installed = packs_all_installed(&loaded.packs)?;
 
             if all_packs_installed || loaded.packs.is_empty() {
                 let workdir = run_args
@@ -444,4 +436,43 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
             ..ExecutionFlags::defaults(silent)?
         },
     })
+}
+
+/// True when every declared pack has an install directory.
+fn packs_all_installed(packs: &[String]) -> Result<bool> {
+    Ok(packs.iter().all(|pack_ref| {
+        let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
+        if parts.len() != 2 {
+            return false;
+        }
+        crate::package::package_install_dir(parts[0], parts[1])
+            .map(|dir| dir.exists())
+            .unwrap_or(false)
+    }))
+}
+
+#[cfg(test)]
+mod pack_path_tests {
+    use super::packs_all_installed;
+
+    #[test]
+    fn traversal_pack_ref_is_an_error_not_a_silent_false() {
+        crate::test_links::with_pack_env(|_| {
+            for bad in ["../evil", "acme/..", "/x"] {
+                let err = packs_all_installed(&[bad.to_string()])
+                    .expect_err("an unsafe pack ref must fail closed");
+                assert!(err.to_string().contains(bad), "must name the pack: {err}");
+            }
+        });
+    }
+
+    #[test]
+    fn missing_valid_pack_is_false_and_present_pack_is_true() {
+        crate::test_links::with_pack_env(|_| {
+            let refs = vec!["acme/widget".to_string()];
+            assert!(!packs_all_installed(&refs).expect("valid ref"));
+            crate::test_links::write_test_pack("acme", "widget", None, false);
+            assert!(packs_all_installed(&refs).expect("valid ref"));
+        });
+    }
 }

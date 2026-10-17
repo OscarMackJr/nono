@@ -3879,4 +3879,24 @@ mod tests {
             assert_group_not_merged(&policy, before);
         });
     }
+
+    #[test]
+    fn pack_groups_load_rejects_invalid_lockfile_key() {
+        with_pack_config_env(|| {
+            let mut packages = std::collections::BTreeMap::new();
+            packages.insert("../evil".to_string(), package::LockedPackage::default());
+            package::write_lockfile(&package::Lockfile {
+                lockfile_version: package::LOCKFILE_VERSION,
+                registry: "https://registry.example.test".to_string(),
+                packages,
+            })
+            .expect("write lockfile");
+            let mut policy = fresh_policy();
+            let err = load_package_groups(&mut policy)
+                .expect_err("a traversal lockfile key must fail closed");
+            let msg = err.to_string();
+            assert!(msg.contains("../evil"), "must name the pack: {msg}");
+            assert!(msg.contains("invalid package"), "must name the rule: {msg}");
+        });
+    }
 }
