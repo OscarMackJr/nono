@@ -12,6 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use super::link::{is_link_or_reparse, open_regular_nofollow};
 use super::types::ContentHash;
 
 /// Size of the read buffer for streaming file hashing
@@ -47,9 +48,9 @@ impl ObjectStore {
     /// Falls back to regular copy on other filesystems/platforms.
     /// If an object with the same hash already exists, skips the write (deduplication).
     pub fn store_file(&self, path: &Path) -> Result<ContentHash> {
-        let mut file = fs::File::open(path).map_err(|e| {
-            NonoError::ObjectStore(format!("Failed to open {}: {}", path.display(), e))
-        })?;
+        // Refuses a link or reparse point: the walk's type test is advisory,
+        // this open is the enforcing check (Phase 123, D-10).
+        let mut file = open_regular_nofollow(path)?;
 
         // Stream-hash without buffering entire file in memory
         let mut hasher = Sha256::new();
@@ -260,6 +261,20 @@ impl ObjectStore {
         let temp_path =
             prefix_dir.join(format!(".tmp-{}-{:08x}", std::process::id(), random_u32()));
 
+        // `clone_or_copy` takes a path and follows links, so vet the source
+        // first. A link swapped in after this check is caught by the content
+        // hash comparison below (the hash was computed through a no-follow
+        // open); the residual is documented on `open_regular_nofollow`.
+        let source_meta = fs::symlink_metadata(source).map_err(|e| {
+            NonoError::ObjectStore(format!("Failed to inspect {}: {}", source.display(), e))
+        })?;
+        if is_link_or_reparse(&source_meta) {
+            return Err(NonoError::ObjectStore(format!(
+                "Refusing to copy through link or reparse point: {}",
+                source.display()
+            )));
+        }
+
         // Clone/copy source to temp location
         let clone_result = clone_or_copy(source, &temp_path);
 
@@ -270,9 +285,12 @@ impl ObjectStore {
                 source.display(),
                 e
             );
-            let content = fs::read(source).map_err(|e| {
-                NonoError::ObjectStore(format!("Failed to read {}: {}", source.display(), e))
-            })?;
+            let mut content = Vec::new();
+            open_regular_nofollow(source)?
+                .read_to_end(&mut content)
+                .map_err(|e| {
+                    NonoError::ObjectStore(format!("Failed to read {}: {}", source.display(), e))
+                })?;
             return self.write_object(hash, &content);
         }
 

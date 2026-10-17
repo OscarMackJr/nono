@@ -7,13 +7,17 @@
 use crate::error::{NonoError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::exclusion::ExclusionFilter;
+use super::link::{is_link_or_reparse, open_regular_nofollow, read_link_entry};
 use super::merkle::MerkleTree;
 use super::object_store::ObjectStore;
-use super::types::{Change, ChangeType, ContentHash, FileState, SessionMetadata, SnapshotManifest};
+use super::types::{
+    Change, ChangeType, ContentHash, FileState, LinkEntry, SessionMetadata, SnapshotManifest,
+};
 
 /// Budget limits for directory walks during snapshot operations.
 ///
@@ -138,7 +142,7 @@ impl SnapshotManager {
     /// stores each file, builds the manifest with Merkle root, and writes
     /// it atomically to `snapshots/000.json`.
     pub fn create_baseline(&mut self) -> Result<SnapshotManifest> {
-        let files = self.walk_and_store()?;
+        let WalkResult { files, links } = self.walk_and_store()?;
         let merkle = MerkleTree::from_manifest(&files)?;
 
         let manifest = SnapshotManifest {
@@ -147,7 +151,7 @@ impl SnapshotManager {
             parent: None,
             files,
             merkle_root: *merkle.root(),
-            links: Vec::new(),
+            links,
         };
 
         self.save_manifest(&manifest)?;
@@ -164,7 +168,10 @@ impl SnapshotManager {
         &mut self,
         previous: &SnapshotManifest,
     ) -> Result<(SnapshotManifest, Vec<Change>)> {
-        let current_files = self.walk_and_store()?;
+        let WalkResult {
+            files: current_files,
+            links,
+        } = self.walk_and_store()?;
         let changes = compute_changes(&previous.files, &current_files);
         let merkle = MerkleTree::from_manifest(&current_files)?;
 
@@ -175,7 +182,7 @@ impl SnapshotManager {
             parent: Some(previous.number),
             files: current_files,
             merkle_root: *merkle.root(),
-            links: Vec::new(),
+            links,
         };
 
         self.save_manifest(&manifest)?;
@@ -202,7 +209,7 @@ impl SnapshotManager {
     /// the list of changes that would be applied. Useful for dry-run previews.
     pub fn compute_restore_diff(&self, manifest: &SnapshotManifest) -> Result<Vec<Change>> {
         self.validate_manifest_paths(manifest)?;
-        let current_files = self.walk_current()?;
+        let current_files = self.walk_current()?.files;
         let mut changes = Vec::new();
 
         for (path, state) in &manifest.files {
@@ -263,7 +270,7 @@ impl SnapshotManager {
     /// rollback success.
     pub fn restore_to(&self, manifest: &SnapshotManifest) -> Result<Vec<Change>> {
         self.validate_manifest_paths(manifest)?;
-        let current_files = self.walk_current()?;
+        let current_files = self.walk_current()?.files;
         let mut applied_changes = Vec::new();
         let mut restore_failures: Vec<(std::path::PathBuf, String)> = Vec::new();
 
@@ -381,43 +388,29 @@ impl SnapshotManager {
     pub fn collect_atomic_temp_files(&self) -> HashSet<PathBuf> {
         let mut files = HashSet::new();
         let mut entries_visited: usize = 0;
+        // Links found by the scan are not needed here; they are never candidates.
+        let mut links = Vec::new();
 
         for tracked in &self.tracked_paths {
-            if !tracked.exists() {
-                continue;
-            }
-
             let exclusion = self.filter_for_root(tracked);
 
-            if tracked.is_file() {
-                if has_atomic_temp_suffix(tracked) {
-                    files.insert(tracked.clone());
-                }
-                continue;
-            }
-
-            for entry in WalkDir::new(tracked)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| !exclusion.is_excluded(e.path()))
-                .filter_map(|e| e.ok())
-            {
+            let flow = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
                 entries_visited = entries_visited.saturating_add(1);
                 if self.budget.max_entries > 0 && entries_visited > self.budget.max_entries {
                     tracing::warn!(
                         "Atomic temp file scan capped at {} entries (budget limit)",
                         entries_visited
                     );
-                    return files;
+                    return Ok(ControlFlow::Break(()));
                 }
-
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if has_atomic_temp_suffix(path) {
+                if !is_link && meta.is_file() && has_atomic_temp_suffix(path) {
                     files.insert(path.to_path_buf());
                 }
+                Ok(ControlFlow::Continue(()))
+            });
+            // The callback never returns Err; a Break is the budget cap.
+            if matches!(flow, Ok(ControlFlow::Break(())) | Err(_)) {
+                return files;
             }
         }
 
@@ -476,7 +469,7 @@ impl SnapshotManager {
     /// sessions that need a cryptographic commitment to filesystem state
     /// without the overhead of full snapshot storage.
     pub fn compute_merkle_root(&self) -> Result<ContentHash> {
-        let files = self.walk_current()?;
+        let files = self.walk_current()?.files;
         let merkle = MerkleTree::from_manifest(&files)?;
         Ok(*merkle.root())
     }
@@ -720,77 +713,35 @@ impl SnapshotManager {
         )
     }
 
-    fn walk_and_store(&self) -> Result<HashMap<PathBuf, FileState>> {
+    fn walk_and_store(&self) -> Result<WalkResult> {
         let mut files = HashMap::new();
+        let mut links = Vec::new();
         let mut entries_visited: usize = 0;
         let mut total_bytes: u64 = 0;
 
         for tracked in &self.tracked_paths {
-            if !tracked.exists() {
-                continue;
-            }
-
             let exclusion = self.filter_for_root(tracked);
 
-            if tracked.is_file() {
-                if !exclusion.is_excluded(tracked) {
-                    // Pre-check file size against budget before expensive I/O
-                    if let Ok(meta) = fs::metadata(tracked) {
-                        let file_size = meta.len();
-                        if self.budget.max_bytes > 0
-                            && total_bytes.saturating_add(file_size) > self.budget.max_bytes
-                        {
-                            return Err(NonoError::Snapshot(format!(
-                                "Rollback budget exceeded: {} bytes tracked (limit: {} bytes). \
-                                 Consider adding exclusion patterns for large directories, \
-                                 or disable rollback with --no-rollback.",
-                                total_bytes.saturating_add(file_size),
-                                self.budget.max_bytes
-                            )));
-                        }
-                    }
-                    match self.hash_and_store_file(tracked) {
-                        Ok(state) => {
-                            entries_visited = entries_visited.saturating_add(1);
-                            total_bytes = total_bytes.saturating_add(state.size);
-                            self.check_budget(entries_visited, total_bytes)?;
-                            files.insert(tracked.clone(), state);
-                        }
-                        Err(e) => {
-                            tracing::warn!("Skipping unreadable file {}: {}", tracked.display(), e);
-                        }
-                    }
-                }
-                continue;
-            }
-
-            for entry in WalkDir::new(tracked)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| !exclusion.is_excluded(e.path()))
-                .filter_map(|e| e.ok())
-            {
+            let _ = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
                 entries_visited = entries_visited.saturating_add(1);
                 self.check_budget(entries_visited, total_bytes)?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+                if is_link || !meta.is_file() {
+                    return Ok(ControlFlow::Continue(()));
                 }
 
-                // Pre-check file size against budget before expensive hash+store
-                if let Ok(meta) = fs::metadata(path) {
-                    let file_size = meta.len();
-                    if self.budget.max_bytes > 0
-                        && total_bytes.saturating_add(file_size) > self.budget.max_bytes
-                    {
-                        return Err(NonoError::Snapshot(format!(
-                            "Rollback budget exceeded: {} bytes tracked (limit: {} bytes). \
-                             Consider adding exclusion patterns for large directories, \
-                             or disable rollback with --no-rollback.",
-                            total_bytes.saturating_add(file_size),
-                            self.budget.max_bytes
-                        )));
-                    }
+                // Pre-check file size against budget before expensive hash+store.
+                // `meta` is lstat-class metadata from the walk.
+                let file_size = meta.len();
+                if self.budget.max_bytes > 0
+                    && total_bytes.saturating_add(file_size) > self.budget.max_bytes
+                {
+                    return Err(NonoError::Snapshot(format!(
+                        "Rollback budget exceeded: {} bytes tracked (limit: {} bytes). \
+                         Consider adding exclusion patterns for large directories, \
+                         or disable rollback with --no-rollback.",
+                        total_bytes.saturating_add(file_size),
+                        self.budget.max_bytes
+                    )));
                 }
 
                 match self.hash_and_store_file(path) {
@@ -803,50 +754,31 @@ impl SnapshotManager {
                         tracing::warn!("Skipping unreadable file {}: {}", path.display(), e);
                     }
                 }
-            }
+                Ok(ControlFlow::Continue(()))
+            })?;
         }
 
-        Ok(files)
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(WalkResult { files, links })
     }
 
     /// Walk tracked paths to get current file states without storing.
     ///
-    /// Uses `filter_entry()` to prune excluded subtrees and enforces the walk budget.
-    fn walk_current(&self) -> Result<HashMap<PathBuf, FileState>> {
+    /// Uses the same link-aware walk as `walk_and_store` and enforces the walk budget.
+    fn walk_current(&self) -> Result<WalkResult> {
         let mut files = HashMap::new();
+        let mut links = Vec::new();
         let mut entries_visited: usize = 0;
         let mut total_bytes: u64 = 0;
 
         for tracked in &self.tracked_paths {
-            if !tracked.exists() {
-                continue;
-            }
-
             let exclusion = self.filter_for_root(tracked);
 
-            if tracked.is_file() {
-                if !exclusion.is_excluded(tracked) {
-                    if let Ok(state) = file_state_from_metadata(tracked) {
-                        entries_visited = entries_visited.saturating_add(1);
-                        total_bytes = total_bytes.saturating_add(state.size);
-                        self.check_budget(entries_visited, total_bytes)?;
-                        files.insert(tracked.clone(), state);
-                    }
-                }
-                continue;
-            }
-
-            for entry in WalkDir::new(tracked)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|e| !exclusion.is_excluded(e.path()))
-                .filter_map(|e| e.ok())
-            {
+            let _ = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
                 entries_visited = entries_visited.saturating_add(1);
                 self.check_budget(entries_visited, total_bytes)?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+                if is_link || !meta.is_file() {
+                    return Ok(ControlFlow::Continue(()));
                 }
 
                 if let Ok(state) = file_state_from_metadata(path) {
@@ -854,21 +786,32 @@ impl SnapshotManager {
                     self.check_budget(entries_visited, total_bytes)?;
                     files.insert(path.to_path_buf(), state);
                 }
-            }
+                Ok(ControlFlow::Continue(()))
+            })?;
         }
 
-        Ok(files)
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(WalkResult { files, links })
     }
 
     /// Hash a file, store it in the object store, and return its FileState.
+    ///
+    /// Both the content read (`store_file`) and the metadata re-read refuse a
+    /// link: the walk's type test is advisory, this is the enforcing check.
     fn hash_and_store_file(&self, path: &Path) -> Result<FileState> {
         let hash = self.object_store.store_file(path)?;
-        let metadata = fs::metadata(path).map_err(|e| {
+        let metadata = fs::symlink_metadata(path).map_err(|e| {
             NonoError::Snapshot(format!(
                 "Failed to read metadata for {}: {e}",
                 path.display()
             ))
         })?;
+        if is_link_or_reparse(&metadata) {
+            return Err(NonoError::Snapshot(format!(
+                "Refusing to record link or reparse point as a file: {}",
+                path.display()
+            )));
+        }
 
         Ok(FileState {
             hash,
@@ -911,6 +854,105 @@ impl SnapshotManager {
             .map_err(|e| NonoError::Snapshot(format!("Failed to serialize manifest: {e}")))?;
         atomic_write(&path, json.as_bytes())
     }
+}
+
+/// Result of a link-aware walk: regular files plus the links that were
+/// recorded instead of read.
+struct WalkResult {
+    files: HashMap<PathBuf, FileState>,
+    links: Vec<LinkEntry>,
+}
+
+/// Walk one tracked root without ever reading or descending through a link.
+///
+/// This is the single traversal used by every snapshot walk (baseline,
+/// current-state, atomic-temp scan and thereby cleanup). Rules (D-10/D-11):
+///
+/// - The root is vetted with `symlink_metadata` BEFORE `WalkDir::new`, because
+///   walkdir follows a link given as the root. A link or reparse-point root is
+///   recorded and skipped; a missing root is skipped.
+/// - Every entry is classified from lstat-class metadata (`DirEntry::metadata`
+///   under `follow_links(false)`), never from `Path::is_file()`, which follows
+///   links. A link or reparse point is recorded in `links`, its subtree is
+///   pruned, and `visit` is told `is_link = true`.
+/// - `visit(path, meta, is_link)` is called for every non-excluded entry
+///   (directories included, so budgets count them). `Break` stops the walk.
+fn walk_tracked<F>(
+    tracked: &Path,
+    exclusion: &ExclusionFilter,
+    links: &mut Vec<LinkEntry>,
+    mut visit: F,
+) -> Result<ControlFlow<()>>
+where
+    F: FnMut(&Path, &fs::Metadata, bool) -> Result<ControlFlow<()>>,
+{
+    let root_meta = match fs::symlink_metadata(tracked) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ControlFlow::Continue(()));
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Skipping unreadable tracked root {}: {}",
+                tracked.display(),
+                e
+            );
+            return Ok(ControlFlow::Continue(()));
+        }
+    };
+
+    if is_link_or_reparse(&root_meta) {
+        tracing::debug!("Tracked root is a link, not walked: {}", tracked.display());
+        links.push(read_link_entry(tracked));
+        return visit(tracked, &root_meta, true);
+    }
+
+    if !root_meta.is_dir() {
+        if exclusion.is_excluded(tracked) {
+            return Ok(ControlFlow::Continue(()));
+        }
+        return visit(tracked, &root_meta, false);
+    }
+
+    let mut walker = WalkDir::new(tracked).follow_links(false).into_iter();
+    loop {
+        let entry = match walker.next() {
+            None => break,
+            Some(Err(_)) => continue,
+            Some(Ok(entry)) => entry,
+        };
+
+        if exclusion.is_excluded(entry.path()) {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+
+        // lstat-class under follow_links(false); an unreadable entry is skipped.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+
+        if is_link_or_reparse(&meta) {
+            tracing::debug!("Not following link: {}", entry.path().display());
+            links.push(read_link_entry(entry.path()));
+            // A non-symlink reparse directory would otherwise be descended.
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            if let ControlFlow::Break(()) = visit(entry.path(), &meta, true)? {
+                return Ok(ControlFlow::Break(()));
+            }
+            continue;
+        }
+
+        if let ControlFlow::Break(()) = visit(entry.path(), &meta, false)? {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Compute changes between two snapshot file maps.
@@ -983,12 +1025,16 @@ fn compute_changes(
 /// we only need to track which files exist for deletion during restore).
 fn file_state_from_metadata(path: &Path) -> Result<FileState> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
 
-    let content = fs::read(path)
+    // Refuses a link; metadata comes from the same handle as the content.
+    let mut file = open_regular_nofollow(path)?;
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)
         .map_err(|e| NonoError::Snapshot(format!("Failed to read {}: {e}", path.display())))?;
     let hash_bytes: [u8; 32] = Sha256::digest(&content).into();
 
-    let metadata = fs::metadata(path).map_err(|e| {
+    let metadata = file.metadata().map_err(|e| {
         NonoError::Snapshot(format!(
             "Failed to read metadata for {}: {e}",
             path.display()
