@@ -1544,7 +1544,8 @@ mod tests {
     #[test]
     fn validate_user_domain_lists_rejects_allow_host_port() {
         let allow = vec![AllowDomainEntry::Plain("x.com:443".to_string())];
-        let err = validate_user_domain_lists(&allow, &[]).unwrap_err();
+        let err =
+            validate_user_domain_lists(&allow, &[]).expect_err("host:port allow must be fatal");
         assert!(err.to_string().contains("x.com:443"), "{err}");
     }
 
@@ -1623,7 +1624,7 @@ mod tests {
             deny_domain: vec!["evil.com:443".to_string(), "[::1]:8080".to_string()],
             ..ProxyLaunchOptions::default()
         };
-        let config = build_proxy_config_from_flags(&ok).unwrap();
+        let config = build_proxy_config_from_flags(&ok).expect("valid lists build");
         assert_eq!(
             config.denied_hosts,
             vec!["evil.com:443".to_string(), "[::1]:8080".to_string()]
