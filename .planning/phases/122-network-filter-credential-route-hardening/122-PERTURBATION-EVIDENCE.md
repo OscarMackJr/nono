@@ -261,3 +261,29 @@ Failed on assertion (RED):
 - oauth2::tests::jwt_bearer_token_url_query_reaches_the_wire (#1913 ALREADY PRESENT, D-26): green on the pre-change fork by design, excepted from RED-first; row 8 is its control.
 - oauth2::tests::chunked_oversize_token_response_is_rejected: characterization, green pre-change because the raw-size guard in read_http_response already rejects it.
 - config::tests::enable_network_audit_defaults_to_true: green pre-change (the stub already carries the fail-secure default); it pins the default (row 5).
+
+### Perturbation rows (NETH-05 proxy, impl commit 4a44bccf)
+
+Selector on the restored tree: `cargo test -p nono-sandbox-proxy --lib` runs 447 tests (all pass); CLI row 7 uses `cargo test -p nono-sandbox-cli --bin nono -- proxy_runtime:: proxy_command::` (62 tests). Each row made one scratch edit, ran the selector, then `git checkout -- <file>`; `git status --porcelain crates/` was empty after every row. Because both exchange paths share `token_response_body`, rows 1 and 1b bypass the helper at ONE call site (raw body after the header separator, no chunk decode); row 1c disables chunk detection inside the helper.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | exchange_token bypasses token_response_body (no chunk decode) | 3 red: chunked_client_credentials_token_response_is_decoded, chunked_malformed_and_truncated_token_responses_fail_without_echo, wr02_oauth2_error_body_not_logged (status check lost too) | restored |
+| 1b | exchange_assertion_for_token bypasses the helper | 3 red: chunked_jwt_bearer_token_response_is_decoded, chunked_malformed_and_truncated_token_responses_fail_without_echo, wr02_jwt_assertion_error_status_body_not_echoed | restored |
+| 1c | helper: `if true \|\| !headers.chunked` (chunked ignored, both paths) | 3 red: both chunked_*_is_decoded tests and chunked_malformed_and_truncated_token_responses_fail_without_echo | restored |
+| 2 | helper: decoded MAX_TOKEN_RESPONSE check disabled | none (GAP, see below) | restored |
+| 3 | malformed-chunk error interpolates the raw body | 1 red: chunked_malformed_and_truncated_token_responses_fail_without_echo | restored |
+| 4 | malformed/truncated chunk decode error swallowed (falls back to raw body) | 1 red: chunked_malformed_and_truncated_token_responses_fail_without_echo | restored |
+| 5 | ProxyConfig Default and serde default flipped to `enable_network_audit: false` | 7 red: config::tests::enable_network_audit_defaults_to_true plus 6 server tests that drain audit events (forward_http_denied_host_returns_403_and_audits, forward_http_allowed_host_is_forwarded, ...) | restored |
+| 6 | server.rs start(): always allocates the audit log (ignores the flag) | 1 red: server::tests::network_audit_toggle_controls_audit_log_allocation | restored |
+| 7 | proxy_runtime.rs: `proxy_config.enable_network_audit = !proxy.audit_disabled` removed | 1 red: proxy_runtime::tests::test_build_proxy_config_maps_audit_disabled_to_enable_network_audit | restored |
+| 8 | D-04 control: exchange_assertion_for_token drops the query from path_with_query | 1 red: oauth2::tests::jwt_bearer_token_url_query_reaches_the_wire | restored |
+
+### Suite gaps (NETH-05 proxy)
+
+- Row 2: the decoded-size check is unreachable by construction. `read_http_response` already caps the RAW bytes at MAX_TOKEN_RESPONSE and a decoded chunked body is never larger than its framed raw form, so no test can drive decoded > MAX with raw <= MAX. The check is kept as defence in depth (cheap, and guards a future raw-cap change); accepted gap.
+- No `Transfer-Encoding: chunked` + `Content-Encoding` handling was added (token endpoints return identity-encoded JSON; same assumption as before this plan).
+
+### End state (NETH-05 proxy)
+
+`git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu (cross) exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo build --workspace --all-targets` ok.
