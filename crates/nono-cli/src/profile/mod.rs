@@ -4549,6 +4549,21 @@ pub fn expand_vars(path: &str, workdir: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(expanded))
 }
 
+/// Expand the portable `$WORKDIR` / `$HOME` leading component of a session-hook
+/// script path (D-15). Pure inner function: `home` is injected.
+pub(crate) fn expand_hook_script_with_home(
+    script: &Path,
+    _workdir: &Path,
+    _home: Option<&Path>,
+) -> Result<PathBuf> {
+    Ok(script.to_path_buf())
+}
+
+/// Expand a session-hook script path using the hook-scoped home directory.
+pub(crate) fn expand_hook_script_path(script: &Path, workdir: &Path) -> Result<PathBuf> {
+    expand_hook_script_with_home(script, workdir, None)
+}
+
 #[cfg(unix)]
 fn current_uid_string() -> String {
     nix::unistd::getuid().to_string()
@@ -11935,6 +11950,93 @@ mod platform_overrides_tests {
                     panic!("built-in profile {name} network profile {np}: {e}")
                 });
             }
+        }
+    }
+
+    mod hook_script_expansion {
+        use super::*;
+        use crate::test_env::EnvVarGuard;
+        use tempfile::tempdir;
+
+        fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+            crate::test_env::lock_env()
+        }
+
+        #[test]
+        fn hook_script_expands_workdir_and_home() {
+            let tmp = tempdir().expect("tmp");
+            let home = tmp.path().join("home");
+            let work = tmp.path().join("work");
+            let s =
+                expand_hook_script_with_home(Path::new("$WORKDIR/hooks/a.sh"), &work, Some(&home))
+                    .expect("workdir");
+            assert_eq!(s, work.join("hooks").join("a.sh"));
+            let s = expand_hook_script_with_home(Path::new("$HOME/hooks/a.sh"), &work, Some(&home))
+                .expect("home");
+            assert_eq!(s, home.join("hooks").join("a.sh"));
+            let s = expand_hook_script_with_home(Path::new("$HOME"), &work, Some(&home))
+                .expect("bare home");
+            assert_eq!(s, home);
+        }
+
+        #[test]
+        fn hook_script_token_boundary() {
+            let tmp = tempdir().expect("tmp");
+            for raw in [
+                "$HOMEevil/x",
+                "$WORKDIRX/x",
+                "a/$HOME/x",
+                "$TMPDIR/x",
+                "~/x",
+            ] {
+                let s = expand_hook_script_with_home(Path::new(raw), tmp.path(), Some(tmp.path()))
+                    .expect("literal");
+                assert_eq!(s, PathBuf::from(raw), "{raw} must stay literal");
+            }
+        }
+
+        #[test]
+        fn hook_script_percent_var_stays_literal_and_fails_closed() {
+            let tmp = tempdir().expect("tmp");
+            let raw = Path::new(r"%USERPROFILE%\hooks\a.ps1");
+            let s =
+                expand_hook_script_with_home(raw, tmp.path(), Some(tmp.path())).expect("literal");
+            assert_eq!(s, raw);
+            assert!(!s.is_absolute(), "percent form must not become absolute");
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn hook_script_home_is_not_taken_from_env_home() {
+            let _lock = env_lock();
+            let fake = r"C:
+ono-fake-injected-home";
+            let _env = EnvVarGuard::set_all(&[
+                ("HOME", fake),
+                ("USERPROFILE", fake),
+                ("NONO_TEST_HOME", "sentinel"),
+            ]);
+            _env.remove("NONO_TEST_HOME");
+            let work = Path::new(r"C:\work");
+            let s = expand_hook_script_path(Path::new("$HOME/h.ps1"), work).expect("expand");
+            assert!(
+                !s.starts_with(fake),
+                "home must not come from env HOME/USERPROFILE, got {}",
+                s.display()
+            );
+            assert!(s.is_absolute());
+        }
+
+        #[test]
+        fn hook_script_unresolvable_home_is_fatal() {
+            let tmp = tempdir().expect("tmp");
+            let err = expand_hook_script_with_home(Path::new("$HOME/h.sh"), tmp.path(), None)
+                .expect_err("must fail");
+            assert!(err.to_string().contains("$HOME/h.sh"), "got: {err}");
+            // $WORKDIR does not need a home.
+            assert!(
+                expand_hook_script_with_home(Path::new("$WORKDIR/h.sh"), tmp.path(), None).is_ok()
+            );
         }
     }
 }

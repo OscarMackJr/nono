@@ -836,6 +836,57 @@ mod tests {
     use crate::test_ownership_windows::take_ownership_of_script_and_parent;
     use tempfile::TempDir;
 
+    #[test]
+    fn hook_call_sites_expand_before_validating() {
+        for (name, src) in [
+            ("hook_runtime.rs", include_str!("hook_runtime.rs")),
+            (
+                "hook_runtime_windows.rs",
+                include_str!("hook_runtime_windows.rs"),
+            ),
+        ] {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let mut calls = 0;
+            for line in prod.lines() {
+                let t = line.trim();
+                if t.starts_with("//") || t.starts_with("fn ") {
+                    continue;
+                }
+                for f in ["validate_hook_script_windows(", "validate_hook_script("] {
+                    if let Some(idx) = t.find(f) {
+                        if t[..idx].ends_with("fn ") {
+                            continue;
+                        }
+                        calls += 1;
+                        assert!(
+                            t[idx + f.len()..].starts_with("&expanded"),
+                            "{name}: validate call not fed by expansion helper: {t}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                calls >= 2,
+                "{name}: expected >= 2 validate call sites, saw {calls}"
+            );
+            assert!(
+                prod.matches("expand_hook_script_path(").count() >= 2,
+                "{name}: expand_hook_script_path must be called at both sites"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_var_script_fails_closed_naming_script() {
+        let tmp = TempDir::new().expect("tmp");
+        let raw = Path::new(r"%USERPROFILE%\hooks\a.ps1");
+        let expanded =
+            crate::profile::expand_hook_script_with_home(raw, tmp.path(), Some(tmp.path()))
+                .expect("literal");
+        let err = validate_hook_script_windows(&expanded).expect_err("must fail closed");
+        assert!(err.to_string().contains("%USERPROFILE%"), "got: {err}");
+    }
+
     fn isolated_home() -> (
         std::sync::MutexGuard<'static, ()>,
         crate::test_env::EnvVarGuard,
