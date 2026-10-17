@@ -123,6 +123,14 @@ pub struct ProxyConfig {
     /// Phase 112 SEC-07 (adapted from upstream `2663e990`, #1261).
     #[serde(default)]
     pub strict_connect_auth: bool,
+
+    /// When `true` (the default, fail-secure) the proxy keeps an in-memory
+    /// network audit log that callers drain via `ProxyHandle::drain_audit_events`.
+    /// When `false` no audit buffer is allocated and every audit record is a
+    /// no-op, so the bounded-buffer-full warning can never fire. Wired from
+    /// `nono run --no-audit` (D-26, absorbs upstream #1682).
+    #[serde(default = "default_enable_network_audit")]
+    pub enable_network_audit: bool,
 }
 
 impl Default for ProxyConfig {
@@ -141,8 +149,13 @@ impl Default for ProxyConfig {
             enable_h2: false,
             require_auth: true,
             strict_connect_auth: false,
+            enable_network_audit: true,
         }
     }
+}
+
+fn default_enable_network_audit() -> bool {
+    true
 }
 
 fn default_require_auth() -> bool {
@@ -3267,5 +3280,18 @@ mod tests {
         });
         let r: RouteConfig = serde_json::from_value(json).expect("parses");
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn enable_network_audit_defaults_to_true() {
+        assert!(ProxyConfig::default().enable_network_audit);
+        let parsed: ProxyConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert!(
+            parsed.enable_network_audit,
+            "missing field must deserialize to true (fail-secure audit on)"
+        );
+        let off: ProxyConfig =
+            serde_json::from_str(r#"{"enable_network_audit":false}"#).expect("parses");
+        assert!(!off.enable_network_audit);
     }
 }

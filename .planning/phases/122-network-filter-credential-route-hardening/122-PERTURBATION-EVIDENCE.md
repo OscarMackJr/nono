@@ -243,3 +243,21 @@ Selectors on the restored tree: `proxy_runtime::` 46 tests, `proxy_command::` 15
 ### End state (NETH-05 CLI)
 
 `git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0.
+
+## NETH-05 proxy (oauth2.rs, config.rs, server.rs)
+
+### Pre-change RED proof
+
+Selector: `cargo test -p nono-sandbox-proxy --lib -- oauth2:: network_audit_toggle enable_network_audit` ran 27 tests (23 passed, 4 failed) on the pre-change fork (config field present only as an unconsumed stub). The `oauth2::` module alone runs 25 tests; the audit toggle test lives in `server::tests` (there is no `audit::` test selector hit for it), so the selector used for the toggle is `server::tests::network_audit_toggle_controls_audit_log_allocation`.
+
+Failed on assertion (RED):
+- oauth2::tests::chunked_client_credentials_token_response_is_decoded (invalid JSON: chunk framing parsed as body)
+- oauth2::tests::chunked_jwt_bearer_token_response_is_decoded (same)
+- oauth2::tests::chunked_malformed_and_truncated_token_responses_fail_without_echo (mislabelled body was ACCEPTED as a token)
+- server::tests::network_audit_toggle_controls_audit_log_allocation (denial recorded although enable_network_audit=false)
+
+### D-04 exceptions
+
+- oauth2::tests::jwt_bearer_token_url_query_reaches_the_wire (#1913 ALREADY PRESENT, D-26): green on the pre-change fork by design, excepted from RED-first; row 8 is its control.
+- oauth2::tests::chunked_oversize_token_response_is_rejected: characterization, green pre-change because the raw-size guard in read_http_response already rejects it.
+- config::tests::enable_network_audit_defaults_to_true: green pre-change (the stub already carries the fail-secure default); it pins the default (row 5).

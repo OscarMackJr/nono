@@ -1895,6 +1895,60 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Send one denied absolute-form request through a freshly started proxy
+    /// and return the drained audit events.
+    async fn denied_request_audit_events(
+        enable_network_audit: bool,
+    ) -> Vec<nono::undo::NetworkAuditEvent> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["example.com".to_string()],
+            enable_network_audit,
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let token = handle.token.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", token))
+        };
+        let request = format!(
+            "GET http://denied.example.org/secret HTTP/1.1\r\nHost: denied.example.org\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            creds
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 403"),
+            "the request must still be denied regardless of the audit toggle"
+        );
+        let events = handle.drain_audit_events();
+        handle.shutdown();
+        events
+    }
+
+    /// D-26 / #1682: `enable_network_audit = false` allocates no audit log,
+    /// while the enforcement decision (403) is unchanged; `true` keeps the log.
+    #[tokio::test]
+    async fn network_audit_toggle_controls_audit_log_allocation() {
+        let on = denied_request_audit_events(true).await;
+        assert!(
+            !on.is_empty(),
+            "enable_network_audit=true must record the denial"
+        );
+        let off = denied_request_audit_events(false).await;
+        assert!(
+            off.is_empty(),
+            "enable_network_audit=false must hold no audit log, got: {off:?}"
+        );
+    }
+
     /// Absolute-form https:// is rejected with guidance to use CONNECT.
     #[tokio::test]
     async fn forward_https_absolute_form_is_rejected_with_connect_guidance() {

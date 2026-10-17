@@ -1133,4 +1133,148 @@ mod tests {
         assert!(!msg.contains(TOKEN), "token leaked: {msg}");
         crate::reverse::wr02_capture::assert_clean(&events, &[ASSERTION, TOKEN]);
     }
+
+    // ── #1976: chunked token responses; #1913: jwt-bearer token_url query ──
+
+    /// Frame `body` as a `Transfer-Encoding: chunked` 200 response, splitting
+    /// the body into two chunks.
+    fn chunked_response(body: &str) -> String {
+        let mid = body.len() / 2;
+        let (a, b) = body.split_at(mid);
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            a.len(),
+            a,
+            b.len(),
+            b
+        )
+    }
+
+    const CHUNKED_TOKEN_JSON: &str =
+        r#"{"access_token":"TOKEN-SENTINEL-VALUE","token_type":"Bearer","expires_in":1234}"#;
+
+    async fn exchange_cc(response: String) -> Result<(Zeroizing<String>, Duration)> {
+        let (port, server) = serve_once(response);
+        let cache = wr02_cache(&format!("http://127.0.0.1:{port}/token"));
+        let r = exchange_token(&cache.config, &cache.tls_connector).await;
+        server.join().unwrap();
+        r
+    }
+
+    async fn exchange_jwt(response: String) -> Result<(Zeroizing<String>, Duration, String)> {
+        let (port, server) = serve_once(response);
+        let r = exchange_assertion_for_token(
+            Zeroizing::new(ASSERTION.to_string()),
+            "spiffe://x/y".to_string(),
+            &format!("http://127.0.0.1:{port}/token"),
+            &[],
+            &wr02_connector(),
+        )
+        .await;
+        server.join().unwrap();
+        r
+    }
+
+    fn assert_no_leak(msg: &str) {
+        assert!(!msg.contains(TOKEN), "token leaked: {msg}");
+        assert!(!msg.contains(ASSERTION), "assertion leaked: {msg}");
+        assert!(!msg.contains("access_token"), "body leaked: {msg}");
+    }
+
+    #[tokio::test]
+    async fn chunked_client_credentials_token_response_is_decoded() {
+        let (tok, ttl) = exchange_cc(chunked_response(CHUNKED_TOKEN_JSON))
+            .await
+            .expect("chunked response must decode");
+        assert_eq!(tok.as_str(), TOKEN);
+        assert_eq!(ttl, Duration::from_secs(1234));
+    }
+
+    #[tokio::test]
+    async fn chunked_jwt_bearer_token_response_is_decoded() {
+        let (tok, ttl, id) = exchange_jwt(chunked_response(CHUNKED_TOKEN_JSON))
+            .await
+            .expect("chunked response must decode");
+        assert_eq!(tok.as_str(), TOKEN);
+        assert_eq!(ttl, Duration::from_secs(1234));
+        assert_eq!(id, "spiffe://x/y");
+    }
+
+    #[tokio::test]
+    async fn chunked_malformed_and_truncated_token_responses_fail_without_echo() {
+        // Identity JSON body mislabelled as chunked: the "chunk-size line" is
+        // the token JSON itself and must never be echoed.
+        let mislabelled = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{CHUNKED_TOKEN_JSON}\r\n"
+        );
+        // Declares 0x40 bytes but supplies fewer, with no terminator.
+        let truncated = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{}",
+            &CHUNKED_TOKEN_JSON[..20]
+        );
+        for resp in [mislabelled, truncated] {
+            let e1 = exchange_cc(resp.clone()).await.expect_err("must fail");
+            let m1 = e1.to_string();
+            assert!(m1.contains("chunked"), "must be a chunked-class error: {m1}");
+            assert_no_leak(&m1);
+            let e2 = exchange_jwt(resp).await.expect_err("must fail");
+            let m2 = e2.to_string();
+            assert!(m2.contains("chunked"), "must be a chunked-class error: {m2}");
+            assert_no_leak(&m2);
+        }
+    }
+
+    /// Oversize chunked body is rejected on both paths. Characterization:
+    /// the raw-size guard in `read_http_response` already rejects this on the
+    /// pre-change fork; kept so the decoded-size check cannot regress it.
+    #[tokio::test]
+    async fn chunked_oversize_token_response_is_rejected() {
+        let big = "A".repeat(MAX_TOKEN_RESPONSE + 1024);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            big.len(),
+            big
+        );
+        let m1 = exchange_cc(resp.clone())
+            .await
+            .expect_err("oversize must fail")
+            .to_string();
+        assert!(m1.contains("exceeds"), "{m1}");
+        let m2 = exchange_jwt(resp)
+            .await
+            .expect_err("oversize must fail")
+            .to_string();
+        assert!(m2.contains("exceeds"), "{m2}");
+    }
+
+    /// D-26 characterization: green on the pre-change fork by design (already
+    /// present); excepted from RED-first. The jwt-bearer `token_url` query
+    /// string must reach the wire (#1913).
+    #[tokio::test]
+    async fn jwt_bearer_token_url_query_reaches_the_wire() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = conn.read(&mut buf).unwrap();
+            let _ = conn.write_all(http_response("200 OK", CHUNKED_TOKEN_JSON).as_bytes());
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let r = exchange_assertion_for_token(
+            Zeroizing::new(ASSERTION.to_string()),
+            "spiffe://x/y".to_string(),
+            &format!("http://127.0.0.1:{port}/token?tenant=abc"),
+            &[],
+            &wr02_connector(),
+        )
+        .await;
+        let wire = server.join().unwrap();
+        assert!(r.is_ok(), "exchange should succeed: {r:?}");
+        assert!(
+            wire.starts_with("POST /token?tenant=abc HTTP/1.1\r\n"),
+            "query string must reach the wire, got: {wire:?}"
+        );
+    }
 }
