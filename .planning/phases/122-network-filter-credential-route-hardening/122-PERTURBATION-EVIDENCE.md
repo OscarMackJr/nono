@@ -417,3 +417,12 @@ Exception (D-04): `crates/nono/tests/sigstore_golden.rs` is a characterization t
 | 6 | (plan 13) `extract_signer_identity` fail-closed wildcard arm changed from the `TrustVerification` error to `Ok(SignerIdentity::Keyed{..})` | 0 red (194 trust:: lib + 5 golden stayed green) | restored via `git checkout --`, `git status --porcelain crates/` empty |
 
 Row 6 is a SUITE GAP that cannot be closed by a test: `VerificationMaterialContent` is `#[non_exhaustive]` in sigstore-types 0.15 and an unknown material kind cannot be constructed or deserialized from outside that crate (unknown JSON fields fail to parse before reaching the match). The wildcard arm is required by the compiler and is unreachable at 0.15.0; it is a forward-compat guard that only fires if a later sigstore release adds a variant and the arm is not revisited. Reviewed by inspection (it returns an error, never an identity).
+
+## NETH-07 nono-py override golden vector (src/override.rs `golden_vector`, plan 14)
+
+Exception (D-04): the three `golden_vector` tests in `../nono-py/src/override.rs` are characterization tests of a vector minted on sigstore 0.8, green by design on 0.15.0 (D-20(a)).
+
+| # | Scratch edit | Red tests | Restore |
+|---|---|---|---|
+| 7 | (nono-py) `verify_ecdsa_digest` made to discard the `verify_prehashed` result and return `Ok(())` | 2 red of 3: golden_vector_flipped_signature_byte_is_bad_signature, golden_vector_flipped_digest_byte_is_bad_signature (the positive test stays green, as expected) | restored via `git checkout -- src/override.rs`; nono-py tree clean |
+| 8 | the flipped-signature and flipped-digest tests ARE the byte-flip rows requested by the plan: each flips one byte of the committed vector and requires `BadSignature` | n/a (negative controls) | n/a |

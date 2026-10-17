@@ -81,6 +81,24 @@ Host: Windows 11, rustc 1.98.1.
 
 Bars (a) and (b) of D-20 are met on 0.15.0. Bar (c) (nono-py) is plan 14. The `audit_attestation` failures are the pre-existing `/bin/pwd` host baseline.
 
+### Bar (c): nono-py on sigstore 0.15.0 (plan 14, nono-py commit 88978df) - PASSED
+
+nono-py migrated by compiler error, edits limited to the D-02 deltas in `src/override.rs` (`VerificationKey::from_spki` -> `from_spki_with_scheme`, `verify_prehashed(&Sha256Hash)` -> `verify_prehashed(&[u8])`, unused `Sha256Hash` import dropped) and `Cargo.toml` (`sigstore-verify` "0.8" -> "0.15"); `Cargo.lock` re-resolved with `cargo update -p sigstore-verify --precise 0.15.0`. No other nono-py source changed. `sigstore-verify` default features retained; `skip_*` not used.
+
+| Command | Exit | Result | Baseline (plan 12) |
+|---|---|---|---|
+| `cargo build` (nono-py) | 0 | ok | n/a |
+| `maturin build --out <scratch>` | 0 | wheel `nono_sandbox-0.70.0-cp312-cp312-win_amd64.whl` | exit 0 |
+| `cargo test --lib` (nono-py) | 0 | 80 passed (incl. 3 new `golden_vector` tests) | n/a |
+| `cargo test --lib golden_vector` | 0 | 3 passed: vector verifies through production `verify_ecdsa_digest`; flipped signature byte -> BadSignature; flipped digest byte -> BadSignature | new |
+| pytest per file in scratch venv with the new wheel, `--basetemp` in scratchpad, `test_confined_run.py` excluded (hangs) | per-file | 163 passed, 4 failed, 2 skipped; `test_override_apply` 15, `test_override_wiring` 11, `test_live_arm` 16; same 4 uncollectable modules | 163 / 4 / 2; 15 / 11 / 16; same 4 uncollectable |
+
+The 4 failures are exactly the plan-12 Windows-platform baseline set (`test_multiple_paths`, `test_context_reflects_caps_at_creation_time`, `test_validate_deny_overlaps_matches_platform_behavior`, `test_sandbox_init_error_maps_to_runtime_error`); no new failure. The uncollectable modules are the same four (`test_integration_exec`, `test_proxy_only`, `test_sandboxed_exec`, `test_smoke`).
+
+Golden vector placement: `verify_ecdsa_digest` is `pub(crate)` with no Python-visible wrapper, so (per the plan's fallback) the 0.8-minted vector `tests/fixtures/override-vector.json` (byte-identical copy of the core fixture) is exercised by a `#[cfg(test)] mod golden_vector` in `src/override.rs` instead of a Python test file. Perturbation proof: making `verify_ecdsa_digest` ignore the verify result turns both negative tests red (2 red of 3); restored.
+
+`cargo audit` on nono-py: 13 vulnerability advisories (pyo3 x2, quinn-proto x5, rustls x4, h2, crossbeam-epoch), IDENTICAL set before (HEAD~1 lock) and after the bump; none sigstore-related and none introduced by this plan. This lock was never audited by earlier plans and is not covered by the "cargo audit 0" gate on the main workspace; flagged for the operator.
+
 ### Test-code edits forced by the bump (assertions semantically identical)
 
 - `crates/nono/tests/sigstore_golden.rs`: two call sites `VerificationPolicy::default()` -> `VerificationPolicy::any_identity()` (the type has no `Default` in 0.15). No fixture byte and no assertion changed (`git diff c5b4e56e~1 -- crates/nono/tests/fixtures/sigstore-golden` is empty).
@@ -116,6 +134,42 @@ Computed by parsing `Cargo.lock` as TOML at HEAD~1 and HEAD. All from the crates
 
 Removed from the lock: cmpv2 0.2.0, crmf 0.2.0, reqwest 0.12.28, sha1 0.10.6, signature 2.2.0, wasm-streams 0.4.2, x509-tsp 0.1.0, serde_json_canonicalizer 0.3.2, and every sigstore-* 0.8.0/0.9.0 entry. None of the names seen in the research trial (borsh, defmt, jiff-core, zlib-rs, core_detect, toml_edit, pkg-config, rand_pcg, proc-macro-crate, jsonschema-regex) are additions in this resolution.
 
+
+## Lockfile review
+
+Computed by parsing each `Cargo.lock` as TOML before and after (script in session scratch). All sources are the crates.io registry. Registry metadata fetched from the crates.io API on 2026-10-17.
+
+### nono main repo (`Cargo.lock`, plan 13 commit c5b4e56e vs its parent)
+
+Added crate NAMES (only one):
+
+| Crate | Version | Pulled in by | Created | Downloads | Repository |
+|---|---|---|---|---|---|
+| glob | 0.3.4 | sigstore-tuf 0.15.0 | 2014-11-11 | 662,928,606 | https://github.com/rust-lang/glob (rust-lang org) |
+
+New versions of existing names: base64 0.23.1 (0.22.1 remains), pem 4.0.0, serde_json_canonicalizer 0.4.1, sigstore-bundle/-crypto/-fulcio/-merkle/-oidc/-rekor/-sign/-trust-root/-tsa/-tuf/-types/-verify 0.15.0.
+
+Removed crate names: cmpv2 0.2.0, crmf 0.2.0, sha1 0.10.6, signature 2.2.0, wasm-streams 0.4.2, x509-tsp 0.1.0 (plus old versions reqwest 0.12.28, serde_json_canonicalizer 0.3.2 and all sigstore-* 0.8/0.9).
+
+### nono-py (`../nono-py/Cargo.lock`, plan 14 commit 88978df vs its parent)
+
+Added crate NAMES (two):
+
+| Crate | Version | Pulled in by | Source | Created | Downloads | Repository |
+|---|---|---|---|---|---|---|
+| glob | 0.3.4 | sigstore-tuf 0.15.0 | crates.io | 2014-11-11 | 662,928,606 | https://github.com/rust-lang/glob |
+| linux-keyutils | 0.2.5 | keyring 3.6.3 (via nono core) | crates.io | 2022-09-24 | 16,137,900 | https://github.com/landhb/linux-keyutils |
+
+`linux-keyutils` is NOT a sigstore effect: nono-py's lock predated core commit d33e1f44 (`move the Linux keyring to linux-native so binaries stop linking libdbus`), so re-resolving the path dependency picked up the keyring feature change. It is the matching removal of dbus 0.9.11, dbus-secret-service 4.1.0, libdbus-sys 0.2.7 (and parking_lot/lock_api/scopeguard/redox_syscall transitives, futures-executor/-macro, async-recursion).
+
+New versions of existing names: aws-lc-rs 1.17.0 -> 1.18.2, aws-lc-sys 0.41.0 -> 0.46.0, base64 0.23.1 added, pem 3.0.6 -> 4.0.0, serde_json_canonicalizer 0.3.2 -> 0.4.1, sigstore-* -> 0.15.0 (the two-version 0.8/0.9 split collapses to one), reqwest 0.12.28 and rand_core 0.6.4 dropped.
+
+Removed crate names: async-recursion, cmpv2, crmf, dbus, dbus-secret-service, futures-executor, futures-macro, libdbus-sys, lock_api, olpc-cjson, parking_lot, parking_lot_core, redox_syscall, scopeguard, serde_plain, sha1, signature, snafu, snafu-derive, tough, typed-path, unicode-normalization, wasm-streams, x509-tsp.
+
+### Advisory status
+
+- Main workspace: `cargo audit` exit 0, 0 vulnerabilities, 5 unmaintained warnings (none sigstore).
+- nono-py: 13 vulnerability advisories, identical before and after the bump (see bar (c)); not a regression, but a standing exposure in the binding's lock.
 
 ## Decision and reason
 
