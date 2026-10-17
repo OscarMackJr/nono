@@ -1,0 +1,5 @@
+{
+  "spki_der_b64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQMMSnPbv33LOlXU6DX53Oj6yoPJxXh4QXqlvYvBJ+MWUTvP04fAPzVCZvqLc+enG1v611jTshelMxS/IBdysiw==",
+  "digest_hex": "43c655c243da1d5cd9204fa97b9c803e5f5c9c8c848f6bda726cdb230ffc1e43",
+  "signature_b64": "MEYCIQCRuumNhmRE1lFdGnSF8SZ30uTn0fuaiQpfnIqzGIWf8wIhAInAfpyKYFE+c4DvININTnpSA5DrXXmBI/kz7fJZtkiN"
+}

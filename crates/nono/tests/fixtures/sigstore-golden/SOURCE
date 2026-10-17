@@ -1,0 +1,35 @@
+sigstore golden fixtures (phase 122, plan 12, NETH-07 / D-20(a), D-27)
+=====================================================================
+
+Purpose: bundles and vectors produced by the PRE-BUMP sigstore stack so that the
+same assertions can be re-run after the sigstore dependency bump. Committed
+BEFORE any sigstore edit. No private key material is stored here.
+
+Stack used to mint (from Cargo.lock at mint time):
+  sigstore-verify 0.8.0 (re-exports sigstore-crypto 0.8.0 KeyPair/VerificationKey,
+  sigstore-types 0.8.0). nono-sandbox 0.70.0.
+Date minted: 2026-10-17
+
+--- keyed.bundle.json / keyed.artifact / keyed.spki.der ---
+Minted with the production entry point nono::trust::sign_bytes(content,
+"keyed.artifact", &key_pair, "golden-0.8:keyed") (same engine as sign_files /
+sign_instruction_file; DSSE in-toto v1, ECDSA P-256, keyed bundle v0.3).
+Key: nono::trust::generate_signing_key() (ECDSA P-256), run from a scratch
+#[ignore] integration test that was deleted before commit (not in the repo).
+keyed.spki.der = nono::trust::export_public_key(&key_pair) (SPKI DER).
+sha256(keyed.spki.der) = d1e5398f53ad3d372aaac529cec139a799931c41ca327c77bff91c94a1a4103a
+The private key was generated in memory, never written to disk, and discarded.
+
+--- override-vector.json (signed-override path) ---
+Purpose: mirrors ../nono-py/src/override.rs verify_ecdsa_digest
+(VerificationKey::from_spki(SigningScheme::EcdsaP256Sha256) + verify_prehashed
+over a 32-byte SHA-256 digest + base64 DER signature).
+Keys: spki_der_b64, digest_hex, signature_b64.
+Minted with the SAME discarded key as above: KeyPair::sign(msg) (ECDSA P-256 over
+SHA-256(msg)), digest_hex = SHA-256(msg), msg = "nono signed override golden vector v1".
+sigstore 0.8 has no separate prehashed-sign API; sign(msg) is equivalent because
+verify_prehashed checks the signature over the supplied SHA-256 digest.
+sha256(base64-decoded spki_der_b64) = d1e5398f53ad3d372aaac529cec139a799931c41ca327c77bff91c94a1a4103a
+Verified under 0.8 in the scratch harness (from_spki + verify_prehashed): PASS.
+The after-bump verification of this vector lives in plan 14 (nono-py).
+Private key discarded.
