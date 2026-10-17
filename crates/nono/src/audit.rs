@@ -1579,7 +1579,11 @@ mod tests {
     use super::*;
     use crate::supervisor::types::HandleKind;
     use crate::supervisor::{ApprovalDecision, CapabilityRequest};
-    use crate::undo::{ExecutableIdentity, NetworkAuditDecision, NetworkAuditMode};
+    use crate::undo::{
+        CaptureAuditContext, ExecutableIdentity, NetworkAuditAuthMechanism,
+        NetworkAuditAuthOutcome, NetworkAuditDecision, NetworkAuditDenialCategory,
+        NetworkAuditInjectionMode, NetworkAuditMode, SpiffeAuditContext, SpiffeDelegationContext,
+    };
     use crate::AccessMode;
     use std::io::BufReader;
     use std::time::{Duration, UNIX_EPOCH};
@@ -2116,5 +2120,441 @@ mod tests {
                 r#"{"direction":"right","hash":"0505050505050505050505050505050505050505050505050505050505050505"}]}"#
             )
         );
+    }
+
+    // ── Per-variant wire-shape golden vectors (Phase 123 INTEG-05) ──────────────
+
+    /// Stable tag for each payload variant.
+    ///
+    /// The `match` below is deliberately exhaustive with NO wildcard arm: adding
+    /// a ninth `AuditEventPayload` variant is a compile error (E0004) here, which
+    /// forces the author to add golden vectors and bump [`VARIANT_COUNT`].
+    /// A `_ =>` arm would silently absorb the new variant, which is exactly the
+    /// failure this guard exists to prevent (see
+    /// `undo::types::assert_all_variants_covered` for the same pattern).
+    fn payload_tag(p: &AuditEventPayload) -> &'static str {
+        match p {
+            AuditEventPayload::SessionStarted { .. } => "session_started",
+            AuditEventPayload::SessionEnded { .. } => "session_ended",
+            AuditEventPayload::CapabilityDecision { .. } => "capability_decision",
+            AuditEventPayload::UrlOpen { .. } => "url_open",
+            AuditEventPayload::Network { .. } => "network",
+            AuditEventPayload::SandboxRuntime { .. } => "sandbox_runtime",
+            AuditEventPayload::CommandPolicy { .. } => "command_policy",
+            AuditEventPayload::PolicyOverrideApplied { .. } => "policy_override_applied",
+        }
+    }
+
+    /// Number of `AuditEventPayload` variants. Must equal the number of distinct
+    /// tags produced by [`payload_tag`]; the vector table holds two rows each.
+    const VARIANT_COUNT: usize = 8;
+
+    fn sample_cap_request(populated: bool) -> CapabilityRequest {
+        #[allow(deprecated)]
+        let req = CapabilityRequest {
+            request_id: "req-1".to_string(),
+            path: PathBuf::from("/tmp/example"),
+            access: AccessMode::ReadWrite,
+            reason: if populated {
+                Some("need scratch space".to_string())
+            } else {
+                None
+            },
+            child_pid: 42,
+            session_id: "sess-1".to_string(),
+            session_token: String::new(),
+            kind: HandleKind::File,
+            target: if populated {
+                Some(crate::supervisor::types::HandleTarget::FilePath {
+                    path: PathBuf::from("/tmp/example"),
+                })
+            } else {
+                None
+            },
+            access_mask: if populated { 3 } else { 0 },
+        };
+        req
+    }
+
+    fn sample_network_event(populated: bool) -> NetworkAuditEvent {
+        if !populated {
+            return NetworkAuditEvent {
+                timestamp_unix_ms: 123,
+                mode: NetworkAuditMode::Connect,
+                decision: NetworkAuditDecision::Allow,
+                route_id: None,
+                auth_mechanism: None,
+                auth_outcome: None,
+                managed_credential_active: None,
+                injection_mode: None,
+                denial_category: None,
+                spiffe_context: None,
+                capture_context: None,
+                target: "api.example.com".to_string(),
+                port: None,
+                method: None,
+                path: None,
+                status: None,
+                reason: None,
+            };
+        }
+        NetworkAuditEvent {
+            timestamp_unix_ms: 123,
+            mode: NetworkAuditMode::Reverse,
+            decision: NetworkAuditDecision::Deny,
+            route_id: Some("openai".to_string()),
+            auth_mechanism: Some(NetworkAuditAuthMechanism::SpiffeJwtBearer),
+            auth_outcome: Some(NetworkAuditAuthOutcome::Failed),
+            managed_credential_active: Some(true),
+            injection_mode: Some(NetworkAuditInjectionMode::Header),
+            denial_category: Some(NetworkAuditDenialCategory::EndpointPolicy),
+            spiffe_context: Some(SpiffeAuditContext {
+                workload_spiffe_id: "spiffe://example.org/agent".to_string(),
+                trust_domain: "example.org".to_string(),
+                svid_type: "jwt".to_string(),
+                source: "spire-workload-api".to_string(),
+                upstream_spiffe_id: Some("spiffe://example.org/upstream".to_string()),
+                delegation: Some(SpiffeDelegationContext {
+                    authorized_by: "spiffe://example.org/boss".to_string(),
+                    on_behalf_of: Some("spiffe://example.org/user".to_string()),
+                    chain_depth: 2,
+                }),
+            }),
+            capture_context: Some(CaptureAuditContext {
+                route_id: "openai".to_string(),
+                rewritten_fields: vec!["access_token".to_string()],
+                phantom_ids: vec!["ph-1".to_string()],
+            }),
+            target: "api.example.com".to_string(),
+            port: Some(443),
+            method: Some("POST".to_string()),
+            path: Some("/v1/chat".to_string()),
+            status: Some(403),
+            reason: Some("policy".to_string()),
+        }
+    }
+
+    fn sample_command_policy(populated: bool) -> CommandPolicyAuditEvent {
+        let stream = CommandPolicyStdioStreamAudit {
+            total_bytes: 100,
+            forwarded_bytes: 64,
+            max_bytes: if populated { Some(64) } else { None },
+            limit_exceeded: populated,
+            on_limit: if populated {
+                Some("truncate".to_string())
+            } else {
+                None
+            },
+        };
+        CommandPolicyAuditEvent {
+            timestamp: "2026-04-21T00:00:02Z".to_string(),
+            session_id: if populated {
+                Some("sess-1".to_string())
+            } else {
+                None
+            },
+            command: "git".to_string(),
+            caller: "claude".to_string(),
+            caller_kind: if populated {
+                Some("agent".to_string())
+            } else {
+                None
+            },
+            caller_command: if populated {
+                Some("claude --debug".to_string())
+            } else {
+                None
+            },
+            caller_pid: if populated { Some(100) } else { None },
+            shim_pid: if populated { Some(101) } else { None },
+            session_root_pid: if populated { Some(99) } else { None },
+            decision: if populated { "deny" } else { "allow" }.to_string(),
+            reason: if populated {
+                Some("not permitted".to_string())
+            } else {
+                None
+            },
+            stdio_mode: "pipe".to_string(),
+            argv_hash: "aa11".to_string(),
+            env_name_hash: "bb22".to_string(),
+            cwd_hash: "cc33".to_string(),
+            argv_display: vec!["git".to_string(), "status".to_string()],
+            env_names_display: vec!["PATH".to_string()],
+            env_display: if populated {
+                vec![CommandPolicyEnvAuditEntry {
+                    name: "PATH".to_string(),
+                    value_display: "/usr/bin".to_string(),
+                }]
+            } else {
+                Vec::new()
+            },
+            cwd_display: "/work".to_string(),
+            exit_code: if populated { Some(1) } else { None },
+            stdio: if populated {
+                Some(CommandPolicyStdioAudit {
+                    stdout: Some(stream.clone()),
+                    stderr: Some(stream),
+                })
+            } else {
+                None
+            },
+        }
+    }
+
+    /// `(label, payload, expected canonical JSON, expected leaf hash hex)`.
+    ///
+    /// Two rows per variant: `minimal` (every Option None) and `populated`
+    /// (every Option Some / every collection non-empty) so that a newly added
+    /// `skip_serializing_if` field is detected by the populated row.
+    type GoldenRow = (&'static str, AuditEventPayload, &'static str, &'static str);
+
+    fn golden_vectors() -> Vec<GoldenRow> {
+        let scrub_diff = crate::ScrubPolicyDiff {
+            added_flags: vec!["--secret".to_string()],
+            removed_flags: vec!["--password".to_string()],
+            added_headers: vec!["x-api-key".to_string()],
+            removed_headers: vec!["authorization".to_string()],
+            added_query_keys: vec!["sig".to_string()],
+            removed_query_keys: vec!["token".to_string()],
+            added_env_vars: vec!["MY_SECRET".to_string()],
+            removed_env_vars: vec!["API_KEY".to_string()],
+        };
+        let approved = ApprovalDecision::Approved(crate::supervisor::types::ResourceGrant {
+            transfer: crate::supervisor::types::ResourceTransferKind::SocketProtocolInfoBlob,
+            resource_kind: crate::supervisor::types::GrantedResourceKind::Socket,
+            access: AccessMode::Read,
+            raw_handle: Some(1234),
+            protocol_info_blob: Some(vec![1, 2, 3]),
+        });
+        vec![
+            (
+                "session_started/minimal",
+                AuditEventPayload::SessionStarted {
+                    started: "2026-04-21T00:00:00Z".to_string(),
+                    command: vec!["pwd".to_string()],
+                    redaction_policy: None,
+                },
+                "",
+                "",
+            ),
+            (
+                "session_started/populated",
+                AuditEventPayload::SessionStarted {
+                    started: "2026-04-21T00:00:00Z".to_string(),
+                    command: vec!["claude".to_string(), "--debug".to_string()],
+                    redaction_policy: Some(scrub_diff),
+                },
+                "",
+                "",
+            ),
+            (
+                "session_ended/minimal",
+                AuditEventPayload::SessionEnded {
+                    ended: "2026-04-21T00:00:01Z".to_string(),
+                    exit_code: 0,
+                },
+                "",
+                "",
+            ),
+            (
+                "session_ended/populated",
+                AuditEventPayload::SessionEnded {
+                    ended: "2026-04-21T00:00:01Z".to_string(),
+                    exit_code: -1,
+                },
+                "",
+                "",
+            ),
+            (
+                "capability_decision/minimal",
+                AuditEventPayload::CapabilityDecision {
+                    entry: AuditEntry {
+                        timestamp: UNIX_EPOCH + Duration::from_secs(5),
+                        request: sample_cap_request(false),
+                        decision: ApprovalDecision::Timeout,
+                        backend: "terminal".to_string(),
+                        duration_ms: 12,
+                    },
+                    reject_stage: None,
+                },
+                "",
+                "",
+            ),
+            (
+                "capability_decision/populated",
+                AuditEventPayload::CapabilityDecision {
+                    entry: AuditEntry {
+                        timestamp: UNIX_EPOCH + Duration::new(5, 500_000_000),
+                        request: sample_cap_request(true),
+                        decision: approved,
+                        backend: "terminal".to_string(),
+                        duration_ms: 12,
+                    },
+                    reject_stage: Some(RejectStage::AfterPrompt),
+                },
+                "",
+                "",
+            ),
+            (
+                "url_open/minimal",
+                AuditEventPayload::UrlOpen {
+                    request: UrlOpenRequest {
+                        request_id: "open-1".to_string(),
+                        url: "https://example.com/callback".to_string(),
+                        child_pid: 42,
+                        session_id: "sess-1".to_string(),
+                    },
+                    success: true,
+                    error: None,
+                },
+                "",
+                "",
+            ),
+            (
+                "url_open/populated",
+                AuditEventPayload::UrlOpen {
+                    request: UrlOpenRequest {
+                        request_id: "open-2".to_string(),
+                        url: "https://example.com/callback".to_string(),
+                        child_pid: 42,
+                        session_id: "sess-1".to_string(),
+                    },
+                    success: false,
+                    error: Some("blocked".to_string()),
+                },
+                "",
+                "",
+            ),
+            (
+                "network/minimal",
+                AuditEventPayload::Network {
+                    event: Box::new(sample_network_event(false)),
+                },
+                "",
+                "",
+            ),
+            (
+                "network/populated",
+                AuditEventPayload::Network {
+                    event: Box::new(sample_network_event(true)),
+                },
+                "",
+                "",
+            ),
+            (
+                "sandbox_runtime/minimal",
+                AuditEventPayload::SandboxRuntime {
+                    event: SandboxRuntimeAuditEvent {
+                        timestamp: "2026-04-21T00:00:00Z".to_string(),
+                        platform: "windows".to_string(),
+                        landlock_abi: None,
+                        landlock_execute_enforced: None,
+                        tool_sandbox_active: false,
+                    },
+                },
+                "",
+                "",
+            ),
+            (
+                "sandbox_runtime/populated",
+                AuditEventPayload::SandboxRuntime {
+                    event: SandboxRuntimeAuditEvent {
+                        timestamp: "2026-04-21T00:00:00Z".to_string(),
+                        platform: "linux".to_string(),
+                        landlock_abi: Some("V5".to_string()),
+                        landlock_execute_enforced: Some(true),
+                        tool_sandbox_active: true,
+                    },
+                },
+                "",
+                "",
+            ),
+            (
+                "command_policy/minimal",
+                AuditEventPayload::CommandPolicy {
+                    event: Box::new(sample_command_policy(false)),
+                },
+                "",
+                "",
+            ),
+            (
+                "command_policy/populated",
+                AuditEventPayload::CommandPolicy {
+                    event: Box::new(sample_command_policy(true)),
+                },
+                "",
+                "",
+            ),
+            (
+                "policy_override_applied/minimal",
+                AuditEventPayload::PolicyOverrideApplied {
+                    jti: "test-jti".to_string(),
+                    kms_key_id: "arn:aws:kms:test".to_string(),
+                    zt_audit_hash: None,
+                    granted_path_hashes: Vec::new(),
+                    expires_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                "",
+                "",
+            ),
+            (
+                "policy_override_applied/populated",
+                AuditEventPayload::PolicyOverrideApplied {
+                    jti: "test-jti".to_string(),
+                    kms_key_id: "arn:aws:kms:test".to_string(),
+                    zt_audit_hash: Some("abc123".to_string()),
+                    granted_path_hashes: vec!["hash1".to_string(), "hash2".to_string()],
+                    expires_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                "",
+                "",
+            ),
+        ]
+    }
+
+    /// Per-variant wire-shape golden vectors. If this test fails the wire
+    /// format diverged: fix the divergence, never the vector. Vectors are this
+    /// fork's own shapes (upstream's differ: `reject_stage`, struct `request`);
+    /// a binding-side companion in ../nono-py is out of scope.
+    #[test]
+    fn audit_event_payload_golden_vectors() {
+        let mut mismatches = Vec::new();
+        for (label, payload, expected_json, expected_leaf) in golden_vectors() {
+            let json = serde_json::to_string(&payload).unwrap();
+            let leaf = hash_event(json.as_bytes()).to_string();
+            let round_trip =
+                serde_json::to_string(&serde_json::from_str::<AuditEventPayload>(&json).unwrap())
+                    .unwrap();
+            if json != expected_json || leaf != expected_leaf || round_trip != expected_json {
+                mismatches.push(format!(
+                    "{label}\n  json: {json}\n  leaf: {leaf}\n  round_trip_equal: {}",
+                    round_trip == json
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} vector mismatch(es):\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_payload_variant_has_a_vector() {
+        let table = golden_vectors();
+        assert_eq!(table.len(), VARIANT_COUNT * 2);
+        let mut tags: Vec<&str> = table.iter().map(|(_, p, _, _)| payload_tag(p)).collect();
+        tags.sort_unstable();
+        let mut distinct = tags.clone();
+        distinct.dedup();
+        assert_eq!(distinct.len(), VARIANT_COUNT, "distinct variant tags");
+        for tag in distinct {
+            assert_eq!(
+                tags.iter().filter(|t| **t == tag).count(),
+                2,
+                "variant {tag} must have exactly two vectors"
+            );
+        }
     }
 }
