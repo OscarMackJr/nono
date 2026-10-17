@@ -346,3 +346,43 @@ All closed by a test-only commit made alone before the row was redone: d7dedb0e 
 ## End state (plan 17, INTEG-06)
 
 `git diff --quiet -- crates/` is clean and `git status --porcelain crates/` printed nothing after the last row. No perturbation was committed. The only commits under `crates/` in plan 17 are the six gap-test commits listed above, each committed alone.
+
+## Phase gate
+
+Plan 123-17 Task 3, run on the Windows dev host with `SDKROOT` unset and nothing editing `crates/` while a gate ran. `make` is not installed; cargo directly. Phase base for baseline comparison: 44058685 (the parent of the first Phase 123 code commit).
+
+| Gate | Command | Exit | Result |
+|---|---|---|---|
+| fmt | `cargo fmt --all -- --check` | 0 | clean |
+| workspace clippy | `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` | 0 | clean |
+| linux-gnu clippy | `cross clippy --workspace --all-targets --keep-going --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used` (Docker 29.7.2) | 101 | ONLY the 3 pre-existing dead-code errors in `crates/nono-cli/tests/boundary_pointer_banner.rs` (`nono_bin`, `combined_output`, `POINTER_TEXT`, from Phase 119 plan 04). A first run also flagged 2 Unix test-build errors in `profile/mod.rs` (`hook_script_expansion`: unused `EnvVarGuard` import, unused `env_lock`), which were this phase's (plan 12) and are fixed in fd581899; the re-run shows none |
+| linux-gnu clippy, no `--all-targets` | `cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used` | 0 | clean |
+| apple-darwin clippy | `cargo-zigbuild clippy --workspace --all-targets --keep-going --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used` | 101 | same 3 pre-existing `boundary_pointer_banner.rs` errors only |
+| apple-darwin clippy, no `--all-targets` | `cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used` | 0 | clean |
+| build | `cargo build --workspace --all-targets` | 0 | no exhaustive match broke in nono-ffi: `git diff 44058685..HEAD -- crates/nono/src/error.rs` is empty (no `NonoError` variant) and the only `ChangeType` mention in `undo/types.rs` is a doc comment (no variant added) |
+
+Cross-target status: both gates ran locally, no PARTIAL. The `--all-targets` runs are not exit-0 solely because of the pre-existing `boundary_pointer_banner.rs` dead code (not this phase's code); every other crate and target compiled and linted clean under both Unix targets. Unix test code was compiled and linted, never executed.
+
+### Tests
+
+| Command | Exit | Result |
+|---|---|---|
+| `cargo test -p nono-sandbox --lib` | 0 | 937 passed |
+| `cargo test -p nono-sandbox --tests` | 0 | lib 937 passed; `capability_manifest_schema` 40, `manifest_types` 18, `sigstore_golden` 5 passed |
+| `cargo test -p nono-sandbox-proxy` | 0 | all suites passed (476, 4, 6 and a 0-test doc-test suite) |
+| `cargo test -p nono-sandbox-cli --bin nono` | 101 | 1941 passed, 9 failed, 2 ignored |
+| `cross test -p nono-sandbox-cli --bin nono env_sanitization::tests:: --target x86_64-unknown-linux-gnu` | 0 | 44 passed (before the class test was added; Linux execution of the env filter unit tests) |
+
+The 9 failures in `--bin nono` are the documented Windows baseline: `audit_session::tests::discover_sessions_does_not_warn_when_legacy_audit_root_is_empty`, `config::tests::{nono_home_dir_falls_through_when_unset, nono_home_dir_rejects_non_absolute_override, nono_home_dir_returns_override_when_set, test_validated_home_falls_back_to_userprofile, test_validated_home_ignores_non_absolute_home_when_userprofile_exists, user_state_dir_uses_localappdata_on_windows}`, `exec_strategy::labels_guard::tests::non_owned_path_with_a_foreign_label_is_exempt_not_a_coverage_gap`, `profile_cmd::tests::test_init_allowed_when_pack_has_same_short_name`. Compared against the phase-base commit 44058685 in a scratch worktree (since removed): the same 9 tests, run by name there, fail identically (9 failed, 0 passed of the 9 selected), so there are NO new failures. (The 10th baseline failure plan 08 recorded, an output-latency test, did not fail in this run.)
+
+### Integration sweep
+
+`cargo test -p nono-sandbox-cli --test '*' --no-fail-fast`, backgrounded with a hard 1500 s timeout. It did NOT complete: exit 124 (timeout) while inside the `env_vars` binary, where the `windows_run_*` live-run tests stall (supervised runs need a real console and the broker trust gate; this is the documented host behaviour). 12 of the integration binaries had reported results by then. Failures seen: `audit_attestation` (2 tests; the message is `/bin/pwd: cannot find binary path`, a Unix-only command on a Windows host) and nine `windows_run_*` tests in `env_vars`. These were attributed from the failure text and the known host limitation; they were NOT re-run at the phase base. A plain `cargo test -p nono-sandbox-cli --tests` stops at the first failing binary (`--bin nono`, baseline failures above), so it never reaches the integration binaries without `--no-fail-fast`.
+
+### Selector re-run for the validation map (each ran >= 1 test, all green on the final tree)
+
+package::tests:: 13; package_cmd::tests:: 14; state_paths::tests::dir_size 5; rollback_runtime::tests::auto_prune 4; audit_commands::tests::max_total_size 7; undo::snapshot::tests:: 42 (core lib); rollback_preflight::tests 13; supervised_runtime::tests::finalization 5; capability_handler_tests:: 48; audit_event_payload_golden_vectors 1; env_glob::tests:: 7; scrub::tests:: 13; env_sanitization::tests:: 47; profile::tests::extends_ 7; profile::tests::redaction_ 5; hook_script 8; launch_runtime::redaction_tests 2; config::user::tests::redaction 2.
+
+## End state (phase 123)
+
+`git status --porcelain crates/` printed nothing after the last gate and `git diff --quiet -- crates/` is clean. No perturbation was committed. Plan 17 commits under `crates/`: the six gap-test commits listed in the INTEG-06 section (d7dedb0e, 8980f72f, bc5eeaab, 0cdb0bb2, 5622fb98, 6f89a6e8) and one fix, fd581899 (gated the Windows-only helpers in the hook expansion test module so Unix test builds are lint-clean, and repaired a fake-home literal that held a stray newline instead of a backslash-n; row 21 was re-run afterwards and stays red: `21-redo`, 16 run, 1 red: hook_script_home_is_not_taken_from_env_home).
