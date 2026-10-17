@@ -2354,6 +2354,25 @@ mod tests {
     }
 
     #[test]
+    fn restore_target_refuses_a_tracked_root_swapped_for_a_link() {
+        let (dir, tracked, outside, session_dir) = link_layout();
+        let manager = make_manager(&session_dir, &tracked);
+        // The tracked root is replaced by a link to an outside directory.
+        let moved = dir.path().join("project-moved");
+        fs::rename(&tracked, &moved).expect("move tracked root away");
+        make_dir_link(&tracked, &outside);
+        assert_is_link(&tracked);
+
+        let err = manager
+            .validate_restore_target(&tracked.join("file1.txt"))
+            .expect_err("a tracked root that is now a link must be refused");
+        assert!(
+            err.to_string().contains("symlinked tracked path"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn merkle_root_ignores_links() {
         let (_dir, tracked, outside, session_dir) = link_layout();
         let mut manager = make_manager(&session_dir, &tracked);
