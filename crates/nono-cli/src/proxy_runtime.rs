@@ -462,6 +462,19 @@ pub(crate) fn build_proxy_config_from_flags(
                     route.upstream
                 ))
             })?;
+            // Phase 122 WR-01 / D-12: a non-default upstream port must never
+            // be widened into a bare-host allow entry (that would admit
+            // CONNECT to the host on EVERY port, outside the L7 endpoint
+            // rules). Port-scoped allows are deferred, so refuse it loudly.
+            if let Some(port) = parsed.port() {
+                return Err(nono::NonoError::ConfigParse(format!(
+                    "endpoint-scoped allow for {:?} names port {port}; a port-qualified \
+                     endpoint upstream is not supported because it cannot be scoped \
+                     to that port (it would allow host {host:?} on every port). Use the \
+                     default port for the scheme, or remove the port",
+                    route.upstream
+                )));
+            }
             plain_hosts.push(host.to_string());
         }
     }
@@ -1656,11 +1669,11 @@ mod tests {
             err
         );
     }
-    /// Phase 122 NETH-03 / D-12: an endpoint-route upstream carrying a port
-    /// (`https://localhost:8443`) must reach the allowlist as the bare host so
-    /// the fatal host:port-in-allow rule cannot trip on CLI-generated entries.
+    /// Phase 122 WR-01 / D-12: an endpoint-route upstream carrying a
+    /// non-default port (`https://localhost:8443`) must NOT be widened into a
+    /// bare-host allow entry (every port); it is a named, fatal error.
     #[test]
-    fn endpoint_route_upstream_port_is_stripped_from_allowed_hosts() {
+    fn endpoint_route_upstream_port_is_rejected_not_widened() {
         let proxy = ProxyLaunchOptions {
             allow_domain: vec![AllowDomainEntry::WithEndpoints {
                 domain: "localhost:8443".to_string(),
@@ -1671,17 +1684,35 @@ mod tests {
             }],
             ..ProxyLaunchOptions::default()
         };
+        let err = build_proxy_config_from_flags(&proxy)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("8443") && err.contains("every port"),
+            "must be a named port error, got: {err:?}"
+        );
+        assert!(!err.contains("  "), "no embedded space runs: {err:?}");
+    }
+
+    /// The bare-host form still reaches the allowlist as a grammar-valid entry.
+    #[test]
+    fn endpoint_route_upstream_default_port_reaches_allowlist_as_bare_host() {
+        let proxy = ProxyLaunchOptions {
+            allow_domain: vec![AllowDomainEntry::WithEndpoints {
+                domain: "api.example.com".to_string(),
+                endpoints: vec![nono_proxy::config::EndpointRule {
+                    method: "GET".to_string(),
+                    path: "/v1/**".to_string(),
+                }],
+            }],
+            ..ProxyLaunchOptions::default()
+        };
         let config = build_proxy_config_from_flags(&proxy).expect("build");
-        assert!(
-            config.allowed_hosts.contains(&"localhost".to_string()),
-            "allowed_hosts: {:?}",
-            config.allowed_hosts
-        );
-        assert!(
-            config.allowed_hosts.iter().all(|h| !h.contains(':')),
-            "allowed_hosts must be bare hosts: {:?}",
-            config.allowed_hosts
-        );
+        assert!(config
+            .allowed_hosts
+            .contains(&"api.example.com".to_string()));
+        assert!(config.allowed_hosts.iter().all(|h| !h.contains(':')));
         nono_proxy::filter::ProxyFilter::try_new(&config.allowed_hosts)
             .expect("CLI-generated entries must pass the fatal grammar");
     }
