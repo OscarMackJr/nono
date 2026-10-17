@@ -603,6 +603,16 @@ struct OutdatedEntry {
     pinned: bool,
 }
 
+/// Parse a lockfile key through the strict pack grammar. `None` means the key
+/// is unsafe or not a bare `<namespace>/<name>` and must be skipped before any
+/// registry call.
+fn outdated_pack_ref(key: &str) -> Option<package::PackageRef> {
+    match package::parse_package_ref(key) {
+        Ok(r) if r.version.is_none() && r.key() == key => Some(r),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 pub fn run_outdated(args: OutdatedArgs) -> Result<()> {
     let lockfile = package::read_lockfile()?;
 
@@ -632,12 +642,9 @@ pub fn run_outdated(args: OutdatedArgs) -> Result<()> {
 
         // INTEG-01: never build a PackageRef from a lockfile key by struct
         // literal; an unsafe key is reported and skipped (no registry call).
-        let pkg_ref = match package::parse_package_ref(key) {
-            Ok(r) if r.version.is_none() && r.key() == *key => r,
-            Ok(_) | Err(_) => {
-                eprintln!("  warning: skipping invalid lockfile key '{key}' (unsafe pack name)");
-                continue;
-            }
+        let Some(pkg_ref) = outdated_pack_ref(key) else {
+            eprintln!("  warning: skipping invalid lockfile key '{key}' (unsafe pack name)");
+            continue;
         };
 
         match client.fetch_package_status(&pkg_ref, Some(&pkg.version)) {
@@ -2011,6 +2018,25 @@ mod tests {
             "a ParentDir artifact path must not be deleted"
         );
         assert!(logs.contains("WARN"), "a warn must be logged: {logs}");
+    }
+
+    #[test]
+    fn outdated_pack_ref_rejects_unsafe_lockfile_keys() {
+        for bad in [
+            "../evil/x",
+            "acme/..",
+            "acme/.hidden",
+            "acme/nul",
+            "acme/x@1.0.0",
+            "a/b/c",
+        ] {
+            assert!(
+                outdated_pack_ref(bad).is_none(),
+                "unsafe key '{bad}' must be skipped"
+            );
+        }
+        let ok = outdated_pack_ref("acme/widget").expect("valid key parses");
+        assert_eq!(ok.key(), "acme/widget");
     }
 
     #[test]
