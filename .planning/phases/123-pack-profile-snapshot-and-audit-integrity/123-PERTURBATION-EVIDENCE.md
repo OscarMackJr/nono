@@ -190,3 +190,59 @@ Naming note: the plan calls the strict emit `emit_to_ledger_strict`; in the ship
 | 18b | same function: no dedupe (every event kept) | 15 run, 2 red: capability_decisions_deduped_by_request_id_last_wins, capability_decisions_json_adds_deduped_count | restored |
 
 Restored-tree counts after the last INTEG-04 row: `supervised_runtime::tests::` 14 passed (>= 8), `capability_handler_tests::` 48 passed (>= 20). `git diff --quiet -- crates/` clean.
+
+## INTEG-05
+
+Plan 123-16 Tasks 2 and 2b. Selector: `cargo test -p nono-sandbox --lib audit::tests::` (18 tests on the restored tree). Sources: `crates/nono/src/audit.rs`, `crates/nono/src/undo/types.rs` (`NetworkAuditEvent`), `crates/nono/src/scrub.rs` (`ScrubPolicyDiff`). Same protocol as above. "Labels" are the vector-table row labels printed by the failing `audit_event_payload_golden_vectors` run (`<variant>/minimal` or `<variant>/populated`). Renames are `#[serde(rename = "zz_...")]` on one field.
+
+### Rows 1-8: one rename per payload variant (each names a different variant)
+
+| # | Scratch edit (symbol) | Red tests (labels) | Restore |
+|---|---|---|---|
+| 1 | `SessionStarted.started` renamed | 18 run, 1 red: audit_event_payload_golden_vectors (session_started/minimal, session_started/populated) | restored |
+| 2 | `SessionEnded.exit_code` renamed | 18 run, 1 red: audit_event_payload_golden_vectors (session_ended/minimal, session_ended/populated) | restored |
+| 3 | `CapabilityDecision.reject_stage` key renamed | 18 run, 1 red: audit_event_payload_golden_vectors (capability_decision/populated only; the minimal row omits the key, so only the populated row pins it) | restored |
+| 4 | `UrlOpen.success` renamed | 18 run, 1 red: audit_event_payload_golden_vectors (url_open/minimal, url_open/populated) | restored |
+| 5 | `NetworkAuditEvent.route_id` (optional) renamed | 18 run, 1 red: audit_event_payload_golden_vectors (network/populated only) | restored |
+| 6 | `SandboxRuntimeAuditEvent.tool_sandbox_active` renamed | 18 run, 1 red: audit_event_payload_golden_vectors (sandbox_runtime/minimal, sandbox_runtime/populated) | restored |
+| 7 | `CommandPolicyAuditEvent.caller_pid` (optional) renamed | 18 run, 1 red: audit_event_payload_golden_vectors (command_policy/populated only) | restored |
+| 8 | `PolicyOverrideApplied.expires_at` renamed | 18 run, 2 red: audit_event_payload_golden_vectors (policy_override_applied/minimal, policy_override_applied/populated), policy_override_applied_serializes_with_type_tag | restored |
+
+### Plan 14 scrub-pattern routing
+
+| # | Scratch edit (symbol) | Red tests (labels) | Restore |
+|---|---|---|---|
+| 2c | `ScrubPolicyDiff.added_env_vars` renamed (plan 14 routes scrub patterns into this field) | 18 run, 1 red: audit_event_payload_golden_vectors (session_started/populated) | restored |
+
+Scope of that pin: the vector fixes the WIRE KEY `added_env_vars` and its value shape. The vector's `ScrubPolicyDiff` is a hand-built literal, so it does not prove that plan 14's scrub patterns are actually routed into the field; that derivation is covered by plan 14's own config/scrub tests, which this plan did not perturb.
+
+### Rows 9-16 (nested types, compile guard, recorder state)
+
+| # | Scratch edit (symbol) | Red tests (labels) | Restore |
+|---|---|---|---|
+| 9 | `RejectStage`: `rename_all` kebab-case -> snake_case | 18 run, 1 red: audit_event_payload_golden_vectors (capability_decision/populated) | restored |
+| 10 | new `Option<String>` field WITHOUT `skip_serializing_if` added to `UrlOpen` (3 constructor sites patched to `None` so the build compiles) | 18 run, 1 red: audit_event_payload_golden_vectors (url_open/minimal, url_open/populated). The always-present `null` key shows in the MINIMAL row (and the populated row too, since both serialize the key); the minimal vector is the one that cannot be dodged by populating | restored |
+| 11 | new `Option<String>` field WITH `skip_serializing_if` added to `PolicyOverrideApplied`, every constructor site (5) set to `None` | 18 run, 0 red: SURVIVED. A skipped `None` leaves the wire shape unchanged, so no vector can see it; the field is only visible when some vector gives it a value. This is the reason the compiler-forced constructor edit in the populated row matters | restored |
+| 11b | same field as row 11, but the populated vector's constructor sets `Some("x")` (what a reviewer writing a real vector for a new field would do, here without updating the expected JSON) | 18 run, 1 red: audit_event_payload_golden_vectors (policy_override_applied/populated only; the minimal row stays green). Justifies the two-vector design: rows 10 and 11b show a no-skip field is caught by BOTH rows (minimal sufficient), a skipped field only by the populated row, and only when the populated vector exercises it | restored |
+| 12 | a 9th variant `ZzNinth { zz: String }` added to `AuditEventPayload` with no vector | COMPILE ERROR (test build), no test ran: `error[E0004]: non-exhaustive patterns: &audit::AuditEventPayload::ZzNinth { .. } not covered` at crates\nono\src\audit.rs:2140:15 (`match p` in `payload_tag`); `error: could not compile nono-sandbox (lib test) due to 1 previous error`. The non-test lib build compiled. | restored |
+| 13 | `VARIANT_COUNT` 8 -> 9 | 18 run, 1 red: every_payload_variant_has_a_vector | restored |
+| 14a | `append_event`: `next_sequence` advanced BEFORE the write | 18 run, 3 red: append_failure_returns_err_and_leaves_state_unchanged, verifier_round_trips_all_current_audit_event_payload_variants, verifier_rejects_alpha_records_missing_event_json. The green-by-design characterization test now has a recorded bite | restored |
+| 14b | `append_event`: `previous_chain` advanced before the write | 18 run, 1 red: append_failure_returns_err_and_leaves_state_unchanged | restored |
+| 14c | `append_event`: `leaf_hashes.push` before the write | 18 run, 3 red: recorder_produces_integrity_summary, append_failure_returns_err_and_leaves_state_unchanged, verifier_round_trips_all_current_audit_event_payload_variants | restored |
+| 15 | skipped by plan (a wrong `leaf` hash is a vector edit, not a code perturbation) | n/a | n/a |
+| 16 | `CapabilityDecision.reject_stage`: `#[serde(skip_deserializing)]` | 18 run, 1 red: audit_event_payload_golden_vectors (capability_decision/populated; the round-trip comparison inside the vector test) | restored |
+
+Restored-tree count: `cargo test -p nono-sandbox --lib audit::tests::` 18 passed (>= 17). `git diff --quiet -- crates/` clean.
+
+## Residuals added by plan 16
+
+- INTEG-04 row 9: `preserve_child_exit_after_profile_save` and its test are `cfg(not(target_os = "windows"))`; not perturbable on this host.
+- INTEG-04 row 7: the Unix call site is cfg(unix) and not compiled here; its guard (`no_raw_finalize_call_outside_wrapper`) is a source-text scan, proven red on the text, not on a Unix build.
+- INTEG-04 row 11b: SURVIVED. The production `strict_append` closure's `map_err` on a REAL recorder write failure is not exercised through `handle_windows_supervisor_message`; the seam test injects its own closure and the poisoned-lock tests use the other arm. Not closed here (a gap test would need a failing-write recorder constructible outside the `audit` module, whose fields are private).
+- INTEG-05 row 11: SURVIVED as an expected limit (a never-populated skipped field is invisible to any wire vector); 11b shows the populated vector catches it once a vector sets it.
+- INTEG-05 row 2c: pins the wire key only, not the plan 14 routing logic.
+- Vectors have only been executed on Windows; the 100 ns timestamp and forward-slash paths are meant to make them portable but are unproven on Linux/macOS.
+
+## End state (plan 16)
+
+`git status --porcelain crates/` printed nothing after the last row and `git diff --quiet -- crates/` is clean. No source file was committed by plan 16; no suite-gap test was needed (no plan-16 row turned 0 red except the documented SURVIVED/not-reachable rows above, none of which a unit test in-module can close).
