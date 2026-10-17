@@ -189,12 +189,14 @@ pub fn validate_route_rate_limits(config: &ProxyConfig) -> crate::error::Result<
         }
         if limit.requests_per_minute == 0 || limit.requests_per_minute > MAX_RATE_LIMIT_RPM {
             return Err(route_config_error(format!(
-                "route '{label}': route_rate_limits requests_per_minute must be in                  1..={MAX_RATE_LIMIT_RPM}; refusing to start"
+                "route '{label}': route_rate_limits requests_per_minute must be in \
+                 1..={MAX_RATE_LIMIT_RPM}; refusing to start"
             )));
         }
         if limit.burst == 0 || limit.burst > MAX_RATE_LIMIT_BURST {
             return Err(route_config_error(format!(
-                "route '{label}': route_rate_limits burst must be in                  1..={MAX_RATE_LIMIT_BURST}; refusing to start"
+                "route '{label}': route_rate_limits burst must be in \
+                 1..={MAX_RATE_LIMIT_BURST}; refusing to start"
             )));
         }
     }

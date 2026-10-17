@@ -215,7 +215,10 @@ pub(crate) fn prepare_proxy_launch_options(
                 "profile `network.block`"
             };
             return Err(nono::NonoError::ConfigParse(format!(
-                "{block_source} cannot be combined with {upstream_source}: blocking all                  network access makes the upstream proxy unreachable. Remove                  {block_source} to use the upstream proxy, or remove {upstream_source}                  to keep the network blocked."
+                "{block_source} cannot be combined with {upstream_source}: blocking all \
+                 network access makes the upstream proxy unreachable. Remove \
+                 {block_source} to use the upstream proxy, or remove {upstream_source} \
+                 to keep the network blocked."
             )));
         }
     }
@@ -1844,6 +1847,20 @@ mod tests {
         assert!(msg.contains("--block-net"), "{msg}");
         assert!(msg.contains("--upstream-proxy"), "{msg}");
         assert!(msg.contains("remove"), "error must state the fix: {msg}");
+        assert_no_space_runs_d16(&msg);
+    }
+
+    /// The #1392 message is quoted in release notes: a lost `\` line
+    /// continuation embeds runs of spaces (WR-04). Pin the exact sentence.
+    fn assert_no_space_runs_d16(msg: &str) {
+        assert!(!msg.contains("  "), "embedded space run in: {msg:?}");
+        assert!(
+            msg.contains(
+                "blocking all network access makes the upstream proxy unreachable. Remove"
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("to keep the network blocked."), "{msg}");
     }
 
     /// #1392 / D-16: `--block-net` with a profile-declared `upstream_proxy`.
@@ -1876,6 +1893,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("network.block"), "{msg}");
         assert!(msg.contains("upstream_proxy"), "{msg}");
+        assert_no_space_runs_d16(&msg);
     }
 
     /// #1392 / D-16: profile `network.block` with `--upstream-proxy` flag.

@@ -1808,7 +1808,8 @@ fn validate_upstream_bypass_entry(entry: &str) -> Result<()> {
     })?;
     if parsed.port.is_some() {
         return Err(NonoError::ProfileParse(format!(
-            "network.upstream_bypass entry {entry:?} must not include a port;              use the bare host"
+            "network.upstream_bypass entry {entry:?} must not include a port; \
+             use the bare host"
         )));
     }
     Ok(())

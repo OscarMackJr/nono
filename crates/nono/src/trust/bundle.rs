@@ -1188,7 +1188,9 @@ mod tests {
                     ..
                 }
             ),
-            "VerificationPolicy::any_identity() must verify the cert chain and SCT;              sigstore-verify default flipped - audit the security posture              before bumping further (Phase 44 WR-05 P37)."
+            "VerificationPolicy::any_identity() must verify the cert chain and SCT; \
+             sigstore-verify default flipped - audit the security posture \
+             before bumping further (Phase 44 WR-05 P37)."
         );
         assert!(
             policy.verifies_tlog(),

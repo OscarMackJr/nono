@@ -1246,7 +1246,8 @@ mod windows_impl {
     fn validate_wfp_port_range(start: u16, end: u16) -> Result<(), String> {
         if start == 0 || end == 0 || end < start {
             return Err(format!(
-                "refusing ill-formed localhost port range {start}-{end}                  (start and end must be non-zero and end >= start)"
+                "refusing ill-formed localhost port range {start}-{end} \
+                 (start and end must be non-zero and end >= start)"
             ));
         }
         Ok(())
