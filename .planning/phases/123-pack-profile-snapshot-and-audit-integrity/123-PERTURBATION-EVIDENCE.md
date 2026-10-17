@@ -246,3 +246,103 @@ Restored-tree count: `cargo test -p nono-sandbox --lib audit::tests::` 18 passed
 ## End state (plan 16)
 
 `git status --porcelain crates/` printed nothing after the last row and `git diff --quiet -- crates/` is clean. No source file was committed by plan 16; no suite-gap test was needed (no plan-16 row turned 0 red except the documented SURVIVED/not-reachable rows above, none of which a unit test in-module can close).
+
+## INTEG-06
+
+Plan 123-17 Tasks 1, 1b and 1c (appended). Same protocol as above: clean `crates/` before each row (the runner aborts on a dirty tree), one scratch edit, `git checkout -- <file>`, `git status --porcelain crates/` re-checked empty. "compiled" means the mutated Windows-host test build compiled; a row whose edit sits in a `cfg(unix)` file (exec_strategy.rs, hook_runtime.rs) is a TEXT-level edit that the Windows build never compiles, caught by a source-scan test (labelled below). Host: Windows. `run N` is the libtest test count of the selector.
+
+Selectors used (each ran >= 1 test):
+- core: `cargo test -p nono-sandbox --lib env_glob::tests::` (7), `scrub::tests::` (13)
+- env filters: `cargo test -p nono-sandbox-cli --bin nono env_sanitization::tests::` (46, then 47 after the class test), `env_filter_tests` (10), `parse_env_filter_pattern` (8)
+- profile: `cargo test -p nono-sandbox-cli --bin nono -- extends_ draft_` (44, then 46 after the two roots gap tests); credentials `-- env_credentials_child oauth2_client_assertion custom_credential_keyring schema_` (58); hooks `-- hook_script hook_runtime_windows::tests::` (16); redaction `-- redaction` (14, then 15, 16)
+
+Structure note: in the fork `extends_target_within_roots` has ONE `roots.iter().any(starts_with)` check over a roots list built from three sources (user profiles dir, pack store, the extending profile's own canonical dir minus drafts), not three separate branches. Row 10 is therefore written against the three root sources plus the whole check.
+
+### #1692 / #1917 core (plan 04)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `env_var_glob_matches`: `*` honoured only as the LAST pattern character (prefix-only behaviour) | 7 run, 4 red: many_wildcards_long_name_terminates, multiple_wildcards_respect_order, non_ascii_does_not_panic, trailing_leading_and_exact | restored |
+| 2 | `env_var_glob_matches`: case fold `to_ascii_lowercase` removed | 7 run, 1 red: case_insensitive_only_when_requested | restored |
+| 3 | `validate_env_var_glob`: empty-pattern arm disabled (`if false`) | 7 run, 1 red: validate_rejects_malformed_naming_pattern | restored |
+| 4 | `ScrubPolicy::is_sensitive_env_var`: pattern arm replaced by `false` | 13 run, 1 red: scrub_policy_env_var_patterns_redact_matching_names | restored |
+| 5 | `diff_from_secure_default`: `added.extend(patterns)` removed | 13 run, 2 red: scrub_policy_diff_wire_shape_unchanged, scrub_policy_env_var_patterns_appear_in_added_env_vars | restored |
+| 6 | `add_env_var_pattern`: `validate_env_var_glob(..)?` removed | 13 run, 1 red: scrub_policy_rejects_malformed_pattern | restored |
+
+### #1692 CLI env filters (plan 13)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 7 | `matches_env_var_patterns`: `case_insensitive` argument ignored (matcher called with `false`) | 46 run, 2 red: case_insensitive_allow_is_exact_case_when_flag_false, case_insensitive_deny_blocks_differently_cased_name | restored |
+| 8a | `exec_strategy_windows/launch.rs` `build_child_env` deny site: `cfg!(windows)` -> `false`. First run (`env_sanitization::tests::`, 46 tests): 0 red = SUITE GAP (no test drove `build_child_env` with a differently-cased pattern). Gap tests added in d7dedb0e (alone). After: | `env_filter_tests`, 10 run, 1 red: test_windows_deny_pattern_matches_case_insensitively | restored |
+| 8b | same file, allow site: `cfg!(windows)` -> `false`. Same SUITE GAP, same fix. After: | 10 run, 1 red: test_windows_allow_pattern_matches_case_insensitively | restored |
+| 8c-f | `exec_strategy.rs` (cfg(unix), NOT compiled on this host), four sites, one row each: `execute_direct` deny, `execute_direct` allow, supervised-path deny, supervised-path allow, each `cfg!(windows)` -> `true` (which would make Unix matching case-insensitive). First run: no test could see them = SUITE GAP. Closed in 8980f72f (alone) with the source-scan class test `every_env_filter_call_site_passes_cfg_windows`, which requires every production caller in exec_strategy.rs and launch.rs to pass `cfg!(windows)` and counts exactly six. After: | 47 run, 1 red per site: every_env_filter_call_site_passes_cfg_windows (all four). TEXT-level proof only: the mutated Unix file was not compiled and no Unix build executed these rows. A baseline `cross test ... env_sanitization::tests:: --target x86_64-unknown-linux-gnu` ran 44 passed on the unperturbed tree (the runner works) but no row was run under cross | restored (each) |
+| 8g | `profile_runtime.rs` validation sites: the plan expected `cfg!(windows)` call sites there. There are none: profile validation (`validate_env_var_patterns`) takes no case flag. N/A as specified; the validation call is covered by rows 26b/26c | n/a | n/a |
+| 9 | `parse_env_filter_pattern`: empty check removed AND validator result discarded (`.ok()`) | 8 run, 2 red: parse_env_filter_pattern_rejects_empty, parse_env_filter_pattern_rejects_whitespace_and_equals | restored |
+| 9b | `parse_env_filter_pattern`: the explicit empty check removed ONLY | 8 run, 0 red: SURVIVED single-layer. `validate_env_var_glob` rejects the empty string too, so the explicit check is a redundant layer (row 9 removes both) | restored |
+
+### #1536 / #1571 / #1702 extends and drafts (plan 08)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 10a | `extends_target_within_roots`: user-profiles-dir root dropped. First run (44 tests): 0 red = SUITE GAP (every existing fixture also had the user dir as its own dir). Gap test `extends_roots_include_user_profiles_dir_without_own_dir` added in bc5eeaab (alone). After: | 46 run, 1 red: extends_roots_include_user_profiles_dir_without_own_dir | restored |
+| 10b | same function: pack-store root dropped | 44 run, 1 red: user_profile_extends_resolves_siblings_from_own_canonical_dir | restored |
+| 10c | same function: own-directory root dropped (`if false &&`) | 44 run, 4 red: platform_overrides_on_base_survive_extends_resolution, extends_junction_parent_in_root_resolves, test_extends_resolves_sibling_in_same_directory, test_extends_same_name_still_resolves_other_siblings | restored |
+| 10d | same function: whole containment check forced true (`true \|\| ..`) | 44 run, 3 red: extends_error_names_entry_and_profile, extends_referent_outside_roots_is_fatal, extends_sibling_file_link_outside_roots_is_fatal | restored |
+| 11 | same function: canonicalization skipped (lexical candidate compared) | 44 run, 4 red: extends_error_names_entry_and_profile, extends_referent_outside_roots_is_fatal, extends_sibling_file_link_outside_roots_is_fatal, user_profile_extends_resolves_siblings_from_own_canonical_dir | restored |
+| 12 | same function: draft-dir filter on the own-dir root removed. First run (44 tests): 0 red = SUITE GAP (the sibling-context test is stopped earlier by a separate layer). Gap test `extends_roots_never_include_a_draft_own_dir` in bc5eeaab. After: | 46 run, 1 red: extends_roots_never_include_a_draft_own_dir | restored |
+| 13 | `is_under_user_profile_draft_dir`: component `starts_with` replaced by a string-prefix comparison (the first attempt failed to compile on a type-inference error and was redone as a compiling edit) | 46 run, 1 red: draft_dir_prefix_sibling_is_not_under_draft_dir | restored |
+
+### #1533 / #1607 / #1931 credentials (plan 11)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 14 | `merge_profiles`: destination-override `.filter(..)` removed | 58 run, 1 red: env_credentials_child_overrides_base_by_destination_env_var | restored |
+| 15 | `validate_oauth2_auth`: assertion vs client_id/client_secret exclusion forced off | 58 run, 2 red: oauth2_client_assertion_and_client_id_mutually_exclusive, oauth2_client_assertion_and_client_secret_mutually_exclusive | restored |
+| 16 | `validate_credential_key`: keyring branch disabled (`false &&`) | 58 run, 4 red: custom_credential_keyring_uri_malformed_rejected_naming_credential, custom_credential_keyring_uri_requires_env_var, custom_credential_keyring_uri_valid_accepted, custom_credential_keyring_uri_with_env_var_accepted | restored |
+| 17 | custom-credential validation: keyring removed from the env_var-required condition | 58 run, 1 red: custom_credential_keyring_uri_requires_env_var | restored |
+| 18 | `data/nono-profile.schema.json`: OAuth2Config property `client_assertion` renamed (removed from the schema) | 58 run, 2 red: schema_covers_custom_credential_fields, test_schema_validates_oauth2_client_assertion | restored |
+
+### #1749 hooks (plan 12)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 19 | `expand_hook_script_with_home`: a leading `%USERPROFILE%` also expanded | 16 run, 2 red: percent_var_script_fails_closed_naming_script, hook_script_percent_var_stays_literal_and_fails_closed | restored |
+| 20 | `strip_leading_var`: token-boundary arm (`Some(_) => None`) changed to `Some(rest)` | 16 run, 1 red: hook_script_token_boundary | restored |
+| 21 | `hook_home_dir` (Windows, the arm compiled in test builds): `config::nono_home_dir()` replaced by the `USERPROFILE` env var. NOTE: the `cfg(not(test))` production arm (`dirs::home_dir()`) is not compiled in a test build and cannot be perturbed by a unit test; this row covers the test-build arm only | 16 run, 1 red: hook_script_home_is_not_taken_from_env_home | restored |
+| 22a | `hook_runtime_windows::execute_before_hook`: expansion bypassed (`hook.script.clone()`) | 16 run, 1 red: hook_call_sites_expand_before_validating | restored |
+| 22b | `hook_runtime_windows::execute_after_hook`: same | 16 run, 1 red: hook_call_sites_expand_before_validating | restored |
+| 22c | `hook_runtime.rs` (cfg(unix)) `execute_before_hook`: same; TEXT-level, not compiled here | 16 run, 1 red: hook_call_sites_expand_before_validating | restored |
+| 22d | `hook_runtime.rs` (cfg(unix)) `execute_after_hook`: same; TEXT-level, not compiled here | 16 run, 1 red: hook_call_sites_expand_before_validating | restored |
+
+### #1917 redaction wiring (plan 14)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 23 | `RedactionSettings::to_scrub_policy`: `extra_env_vars` loop made empty (`.take(0)`) | 14 run, 2 red: redaction_extra_env_vars_become_scrub_patterns, redaction_extra_env_vars_malformed_is_fatal | restored |
+| 24 | `merge_profiles`: child redaction extras dropped | 14 run, 1 red: redaction_extra_env_vars_merge_unions_and_dedups | restored |
+| 25 | `prepare_run_launch_plan`: `apply_profile_redaction(.., None)` instead of the prepared profile. First run (14 tests): 0 red = SUITE GAP (the existing test calls `apply_profile_redaction` directly, never the launch wiring). Gap test `profile_redaction_is_wired_at_every_policy_construction_site` (source-scan class test) in 0cdb0bb2 (alone). After: | 15 run, 1 red: profile_redaction_is_wired_at_every_policy_construction_site | restored |
+| 25b | `apply_profile_redaction`: the pattern loop removed | 14 run, 1 red: profile_redaction_patterns_reach_run_policy | restored |
+| 25c | `command_runtime.rs`: each of the four `load_redaction_policy_for_profile(prepared.loaded_profile.as_ref())` sites replaced by `(None)`, one row per site (0-3) | 15 run, 1 red per site: profile_redaction_is_wired_at_every_policy_construction_site | restored (each) |
+| 26 | `validate_profile_redaction` call in `parse_profile_bytes` removed | 15 run, 1 red: redaction_extra_env_vars_malformed_fatal_at_load | restored |
+| 26a | same call in `parse_profile_file` removed. First run: 0 red = SUITE GAP (only the bytes loader was tested). Gap test `redaction_extra_env_vars_malformed_fatal_at_file_load` in 5622fb98 (alone). After: | 16 run, 1 red: redaction_extra_env_vars_malformed_fatal_at_file_load | restored |
+| 26-body | `validate_profile_redaction` body: validator call removed | 15 run, 1 red: redaction_extra_env_vars_malformed_fatal_at_load | restored |
+| 26b | `profile_runtime.rs` prepare path: `validate_profile_env_patterns(profile)?` removed. First run (30 tests): 0 red = SUITE GAP (the helper was tested, its call was not). Gap test `prepare_validates_profile_env_patterns_fatally` (source scan) in 6f89a6e8 (alone). After: | 31 run, 1 red: prepare_validates_profile_env_patterns_fatally | restored |
+| 26c | same call turned into `let _ = ..` (error swallowed) | 31 run, 1 red: prepare_validates_profile_env_patterns_fatally | restored |
+
+### Suite gaps found and closed (INTEG-06)
+
+All closed by a test-only commit made alone before the row was redone: d7dedb0e (Windows `build_child_env` case folding), 8980f72f (Unix env filter call sites, source scan), bc5eeaab (extends user-dir root and draft own-dir), 0cdb0bb2 (redaction launch wiring, source scan), 5622fb98 (file-backed redaction validation), 6f89a6e8 (profile env pattern prepare wiring, source scan).
+
+### Residuals (INTEG-06)
+
+- Row 9b SURVIVED: the explicit empty check in `parse_env_filter_pattern` is a redundant layer behind `validate_env_var_glob`; only the combined edit (row 9) is red.
+- Rows 8c-f, 22c, 22d: edits in `cfg(unix)` files that this host does not compile; the proof is a source-scan test going red on the TEXT. They show the guard bites, not that the mutated Unix build compiles or behaves differently. Unix runtime behaviour (exact-case env matching, Unix `$HOME` expansion) was compile-checked by cross clippy only.
+- Rows 25, 25c, 26b and 26c are source scans: they pin the wiring structure, not runtime behaviour.
+- Row 21 covers the test-build arm of `hook_home_dir`; the production arm `dirs::home_dir()` is unreachable from a unit test.
+- Not perturbed here: plan 10 (#1819 audit cleanup) and plan 06 (#1804 exit-code preservation, covered by INTEG-04 rows 1-9) are outside the 26-row INTEG-06 list; the #1692 hostname characterization test (`net_filter::tests::hostname_midlabel_and_multi_wildcard_globs_stay_fatal`) is green-by-design.
+- Env credential destination matching (row 14) is exact-string and case-sensitive; Windows env names are case-insensitive, so `foo` and `FOO` would not collide. Recorded as a residual in the dispositions.
+
+## End state (plan 17, INTEG-06)
+
+`git diff --quiet -- crates/` is clean and `git status --porcelain crates/` printed nothing after the last row. No perturbation was committed. The only commits under `crates/` in plan 17 are the six gap-test commits listed above, each committed alone.
