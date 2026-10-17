@@ -7459,6 +7459,199 @@ mod tests {
         assert!(profile.filesystem.allow.contains(&"/tmp/extra".to_string()));
     }
 
+    // ------------------------------------------------------------------
+    // Phase 123 plan 08 (INTEG-06 / D-13): extends containment
+    // ------------------------------------------------------------------
+
+    const EXT_BASE_JSON: &str =
+        r#"{ "meta": { "name": "ext-base" }, "filesystem": { "allow": ["/tmp/ext-base"] } }"#;
+
+    fn ext_write(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
+
+    fn ext_expect_err(result: Result<Profile>, what: &str) -> String {
+        match result {
+            Ok(_) => panic!("{what}: expected an error but the profile resolved"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn extends_referent_outside_roots_is_fatal() {
+        crate::test_links::with_pack_env(|_root| {
+            let user_dir = user_profile_dir().expect("user dir");
+            std::fs::create_dir_all(&user_dir).expect("mkdir user dir");
+            let outside = tempdir().expect("outside");
+            let real = outside.path().join("real.json");
+            ext_write(&real, EXT_BASE_JSON);
+            let link = user_dir.join("base.json");
+            crate::test_links::make_file_link(&link, &real);
+            crate::test_links::assert_is_link(&link);
+
+            let work = tempdir().expect("work");
+            let child = work.path().join("child.json");
+            ext_write(
+                &child,
+                r#"{ "extends": ["base"], "meta": { "name": "c" } }"#,
+            );
+
+            let text = ext_expect_err(load_profile_from_path(&child), "user link outside roots");
+            assert!(text.contains("base"), "names the entry: {text}");
+            assert!(text.contains("outside allowed roots"), "{text}");
+        });
+    }
+
+    #[test]
+    fn extends_sibling_file_link_outside_roots_is_fatal() {
+        crate::test_links::with_pack_env(|_root| {
+            let outside = tempdir().expect("outside");
+            let real = outside.path().join("real.json");
+            ext_write(&real, EXT_BASE_JSON);
+            let work = tempdir().expect("work");
+            let link = work.path().join("base.json");
+            crate::test_links::make_file_link(&link, &real);
+            crate::test_links::assert_is_link(&link);
+            let child = work.path().join("child.json");
+            ext_write(
+                &child,
+                r#"{ "extends": ["base"], "meta": { "name": "c" } }"#,
+            );
+
+            let text = ext_expect_err(load_profile_from_path(&child), "sibling link outside");
+            assert!(text.contains("base"), "names the entry: {text}");
+            assert!(text.contains("outside allowed roots"), "{text}");
+        });
+    }
+
+    #[test]
+    fn extends_junction_parent_in_root_resolves() {
+        crate::test_links::with_pack_env(|_root| {
+            let outer = tempdir().expect("outer");
+            let real_dir = outer.path().join("real");
+            std::fs::create_dir_all(&real_dir).expect("mkdir real");
+            ext_write(&real_dir.join("base.json"), EXT_BASE_JSON);
+            ext_write(
+                &real_dir.join("child.json"),
+                r#"{ "extends": ["base"], "meta": { "name": "c" } }"#,
+            );
+            let linked = outer.path().join("linked");
+            crate::test_links::make_dir_link(&linked, &real_dir);
+            crate::test_links::assert_is_link(&linked);
+
+            let profile = load_profile_from_path(&linked.join("child.json")).expect("resolves");
+            assert!(profile
+                .filesystem
+                .allow
+                .contains(&"/tmp/ext-base".to_string()));
+        });
+    }
+
+    /// Install a store pack whose `profiles/` dir holds `files`, and return
+    /// that profiles dir.
+    fn ext_store_profiles(files: &[(&str, &str)]) -> PathBuf {
+        let pack = crate::test_links::write_test_pack("ns", "pk", Some("seed"), false);
+        let dir = pack.join("profiles");
+        for (name, body) in files {
+            ext_write(&dir.join(name), body);
+        }
+        dir
+    }
+
+    #[test]
+    fn extends_pack_store_symlink_profile_allowed() {
+        crate::test_links::with_pack_env(|_root| {
+            let store_profiles = ext_store_profiles(&[
+                (
+                    "entry.json",
+                    r#"{ "extends": ["other"], "meta": { "name": "entry" } }"#,
+                ),
+                ("other.json", EXT_BASE_JSON),
+            ]);
+            let user_dir = user_profile_dir().expect("user dir");
+            std::fs::create_dir_all(&user_dir).expect("mkdir user dir");
+            let link = user_dir.join("entry.json");
+            crate::test_links::make_file_link(&link, &store_profiles.join("entry.json"));
+            crate::test_links::assert_is_link(&link);
+
+            let profile = load_profile("entry").expect("pull-style layout resolves");
+            assert!(profile
+                .filesystem
+                .allow
+                .contains(&"/tmp/ext-base".to_string()));
+        });
+    }
+
+    #[test]
+    fn user_profile_extends_resolves_siblings_from_own_canonical_dir() {
+        // #1571: a user-profile link into the store resolves its OWN nested
+        // extends from its canonical directory.
+        crate::test_links::with_pack_env(|_root| {
+            let store_profiles = ext_store_profiles(&[
+                (
+                    "mid.json",
+                    r#"{ "extends": ["leaf"], "meta": { "name": "mid" } }"#,
+                ),
+                ("leaf.json", EXT_BASE_JSON),
+            ]);
+            let user_dir = user_profile_dir().expect("user dir");
+            std::fs::create_dir_all(&user_dir).expect("mkdir user dir");
+            let link = user_dir.join("mid.json");
+            crate::test_links::make_file_link(&link, &store_profiles.join("mid.json"));
+            crate::test_links::assert_is_link(&link);
+
+            let work = tempdir().expect("work");
+            let child = work.path().join("child.json");
+            ext_write(&child, r#"{ "extends": ["mid"], "meta": { "name": "c" } }"#);
+
+            let profile = load_profile_from_path(&child).expect("nested sibling resolves");
+            assert!(profile
+                .filesystem
+                .allow
+                .contains(&"/tmp/ext-base".to_string()));
+        });
+    }
+
+    #[test]
+    fn draft_extends_not_used_as_sibling_context() {
+        // #1702: drafts never supply sibling bases.
+        crate::test_links::with_pack_env(|_root| {
+            let draft_dir = user_profile_draft_dir().expect("draft dir");
+            std::fs::create_dir_all(&draft_dir).expect("mkdir draft dir");
+            ext_write(&draft_dir.join("draftbase.json"), EXT_BASE_JSON);
+            let child = draft_dir.join("draftchild.json");
+            ext_write(
+                &child,
+                r#"{ "extends": ["draftbase"], "meta": { "name": "c" } }"#,
+            );
+
+            let text = ext_expect_err(load_profile_from_path(&child), "draft sibling");
+            assert!(text.contains("draftbase"), "{text}");
+            assert!(text.contains("not found"), "{text}");
+        });
+    }
+
+    #[test]
+    fn extends_error_names_entry_and_profile() {
+        crate::test_links::with_pack_env(|_root| {
+            let outside = tempdir().expect("outside");
+            let real = outside.path().join("real.json");
+            ext_write(&real, EXT_BASE_JSON);
+            let work = tempdir().expect("work");
+            crate::test_links::make_file_link(&work.path().join("entryname.json"), &real);
+            let child = work.path().join("requester.json");
+            ext_write(
+                &child,
+                r#"{ "extends": ["entryname"], "meta": { "name": "c" } }"#,
+            );
+
+            let text = ext_expect_err(load_profile_from_path(&child), "error text");
+            assert!(text.contains("entryname"), "entry named: {text}");
+            assert!(text.contains("requester.json"), "profile named: {text}");
+            assert!(text.contains("outside allowed roots"), "{text}");
+        });
+    }
+
     #[test]
     fn test_network_profile_deserialization_distinguishes_absent_null_and_value() {
         let absent: Profile = serde_json::from_str(r#"{ "meta": { "name": "absent" } }"#)
