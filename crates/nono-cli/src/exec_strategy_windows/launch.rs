@@ -6846,6 +6846,68 @@ mod env_filter_tests {
         );
     }
 
+    /// Windows env names are case-insensitive: a deny pattern written in a
+    /// different case than the inherited variable MUST still strip it.
+    #[test]
+    fn test_windows_deny_pattern_matches_case_insensitively() {
+        let _lock = lock_env();
+        let _guard = EnvVarGuard::set_all(&[("NONO_TEST_CASE_DENY_FIXTURE_A", "stripped")]);
+
+        let command: Vec<String> = vec![];
+        let resolved_program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let current_dir = Path::new(r"C:\workspace");
+        let config = make_minimal_exec_config(
+            &command,
+            resolved_program,
+            &caps,
+            current_dir,
+            /* allowed */ None,
+            /* denied */ Some(vec!["nono_test_case_deny_fixture_*".to_string()]),
+            /* env_vars */ vec![],
+        );
+
+        let env_pairs = build_child_env(&config);
+
+        assert!(
+            !env_pairs
+                .iter()
+                .any(|(k, _)| k == "NONO_TEST_CASE_DENY_FIXTURE_A"),
+            "a differently-cased deny pattern must strip the variable on Windows"
+        );
+    }
+
+    /// Windows env names are case-insensitive: an allow pattern written in a
+    /// different case than the inherited variable MUST still admit it.
+    #[test]
+    fn test_windows_allow_pattern_matches_case_insensitively() {
+        let _lock = lock_env();
+        let _guard = EnvVarGuard::set_all(&[("NONO_TEST_CASE_ALLOW_FIXTURE_A", "kept")]);
+
+        let command: Vec<String> = vec![];
+        let resolved_program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let current_dir = Path::new(r"C:\workspace");
+        let config = make_minimal_exec_config(
+            &command,
+            resolved_program,
+            &caps,
+            current_dir,
+            /* allowed */ Some(vec!["nono_test_case_allow_fixture_*".to_string()]),
+            /* denied */ None,
+            /* env_vars */ vec![],
+        );
+
+        let env_pairs = build_child_env(&config);
+
+        assert!(
+            env_pairs
+                .iter()
+                .any(|(k, _)| k == "NONO_TEST_CASE_ALLOW_FIXTURE_A"),
+            "a differently-cased allow pattern must admit the variable on Windows"
+        );
+    }
+
     /// Plan 35-01 (REQ-PORT-CLOSURE-01 Acceptance Criterion 2): allow-list with
     /// specific keys MUST pass through the matching key and strip unmatched keys.
     #[test]
