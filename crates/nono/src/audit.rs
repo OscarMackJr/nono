@@ -2540,6 +2540,46 @@ mod tests {
         );
     }
 
+    /// A failed append must return `Err` and leave sequence/chain state
+    /// untouched (the property INTEG-04 relies on). Characterization test:
+    /// green by design against the current `append_event`.
+    #[test]
+    fn append_failure_returns_err_and_leaves_state_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readonly.ndjson");
+        std::fs::write(&path, "").unwrap();
+        let mut recorder = AuditRecorder {
+            // Read-only handle: write_all fails on every OS.
+            file: File::open(&path).unwrap(),
+            next_sequence: 3,
+            previous_chain: Some(ContentHash::from_bytes([7; 32])),
+            leaf_hashes: vec![ContentHash::from_bytes([1; 32])],
+            redaction_policy: crate::ScrubPolicy::secure_default(),
+        };
+        let before_chain = recorder.previous_chain;
+
+        let err = recorder
+            .record_capability_decision_with_reject_stage(
+                AuditEntry {
+                    timestamp: UNIX_EPOCH + Duration::from_secs(5),
+                    request: sample_cap_request(false),
+                    decision: ApprovalDecision::Timeout,
+                    backend: "terminal".to_string(),
+                    duration_ms: 1,
+                },
+                Some(RejectStage::BeforePrompt),
+            )
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, NonoError::Snapshot(m) if m.contains("Failed to append audit record")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(recorder.next_sequence, 3);
+        assert_eq!(recorder.previous_chain, before_chain);
+        assert_eq!(recorder.leaf_hashes.len(), 1);
+    }
+
     #[test]
     fn every_payload_variant_has_a_vector() {
         let table = golden_vectors();
