@@ -42,7 +42,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 
 - [x] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 10/10 plans (completed 2026-10-15)
 - [x] **Phase 122: Network Filter + Credential-Route Hardening** — 14/14 plans (completed 2026-10-17)
-- [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/? plans
+- [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/17 plans (planned 2026-10-17)
 - [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
 - [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
 - [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
@@ -553,7 +553,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
   1. `nono pull ../..` is rejected and the install dir is proven inside the store.
   2. Dir-size errors are surfaced, not under-counted; the snapshot walk never leaves the tracked root through a link or junction.
   3. A failed ledger append yields a distinct non-zero exit code; golden vectors fail on any `AuditEventPayload` shape change, including fork-added variants.
-**Plans**: TBD
+**Plans**: 17 plans in 8 waves (W1: 01,02,03,04,06,07 · W2: 05,08 · W3: 09,10,11 · W4: 12 · W5: 13,14 · W6: 15 · W7: 16 · W8: 17; waves 6-8 are solo perturbation waves)
 
 ### Phase 124: Unix-Tier Security Parity
 **Goal**: Linux and macOS tiers close the advisories and Seatbelt/seccomp gaps that Windows does not have.

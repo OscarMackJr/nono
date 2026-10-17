@@ -439,7 +439,7 @@ assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink()); // fixture 
 | A5 | Dispositions SKIP #1703 / ALREADY SAFE #1508 / ALREADY PRESENT #1801 | INTEG-06 table | Operator may want #1703 absorbed anyway |
 | A6 | `dirs::home_dir()` is registry-backed on Windows (dirs crate behaviour, not re-read in this session) | Pitfall 8 | If it consults env, D-15 needs a direct `SHGetKnownFolderPath(FOLDERID_Profile)` call (the core crate already uses `SHGetKnownFolderPath` for ProgramData, sandbox/windows.rs:1260) |
 
-## Open Questions
+## Open Questions (RESOLVED — see "Operator Resolutions" at end)
 
 1. **Two events per flipped Windows capability request?**
    - Known: ledger is append-only; D-07 requires Approved be recorded before brokering; G-04 can flip to Denied after.
