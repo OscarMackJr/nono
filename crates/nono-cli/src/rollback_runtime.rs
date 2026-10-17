@@ -846,6 +846,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_prune_limit_is_inclusive() {
+        let total = DirSize {
+            bytes: 10 * GIB,
+            unreadable: 0,
+        };
+        let sessions = [
+            view(4 * GIB, 0, true),
+            view(2 * GIB, 0, false),
+            view(2 * GIB, 0, false),
+            view(2 * GIB, 0, false),
+        ];
+        // A total exactly at the limit needs no pruning.
+        assert_eq!(
+            plan_size_pruning(&total, 10 * GIB, &sessions),
+            SizePrunePlan::NotNeeded
+        );
+        // 10 -> 8 -> 6: reaching exactly the limit stops the selection.
+        assert_eq!(
+            plan_size_pruning(&total, 6 * GIB, &sessions),
+            SizePrunePlan::Prune(vec![3, 2])
+        );
+    }
+
+    #[test]
     fn auto_prune_never_selects_a_session_with_unreadable_entries_to_satisfy_size() {
         let total = DirSize {
             bytes: 10 * GIB,
