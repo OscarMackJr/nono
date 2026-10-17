@@ -77,6 +77,9 @@ pub struct ReverseProxyCtx<'a> {
     /// behavior byte-for-byte.
     /// Phase 112 SEC-07 (adapted from upstream `2663e990`, #1261).
     pub require_auth: bool,
+    /// Per-route rate limiter (Phase 122 NETH-05, #1428). Consulted after the
+    /// route match and forward-path gate and before `ctx.filter.check_host(`.
+    pub rate_limiter: &'a crate::rate_limit::RouteRateLimiter,
 }
 
 /// Handle a non-CONNECT HTTP request (reverse proxy mode).
@@ -3826,6 +3829,7 @@ mod capture_egress_tests {
             // test's focus is request-body egress resolution, not the
             // (already independently tested) auth boundary.
             require_auth: false,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4558,6 +4562,7 @@ mod tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth: true,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
 
         // Bind a loopback listener so we have a real TcpStream pair (handle_reverse_proxy
@@ -4689,6 +4694,7 @@ mod tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth: true,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4894,6 +4900,7 @@ mod tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth: false,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5442,6 +5449,27 @@ mod wr02_tests {
         endpoint_rules: Vec<EndpointRule>,
         remaining_header: &[u8],
     ) -> Run {
+        drive_with_limiter(
+            mode,
+            request_path,
+            require_auth,
+            endpoint_rules,
+            remaining_header,
+            &crate::rate_limit::RouteRateLimiter::default(),
+        )
+        .await
+    }
+
+    /// Like `drive_with_header`, sharing a caller-owned rate limiter across
+    /// calls so a test can exhaust a route's bucket (NETH-05).
+    async fn drive_with_limiter(
+        mode: Option<InjectMode>,
+        request_path: &str,
+        require_auth: bool,
+        endpoint_rules: Vec<EndpointRule>,
+        remaining_header: &[u8],
+        rate_limiter: &crate::rate_limit::RouteRateLimiter,
+    ) -> Run {
         let (origin_port, cert_der, origin_handle) =
             capture_egress_tests::spawn_hermetic_tls_upstream().await;
 
@@ -5497,6 +5525,7 @@ mod wr02_tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth,
+            rate_limiter,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5564,6 +5593,171 @@ mod wr02_tests {
                     "{n:?} leaked in error: {e}"
                 );
             }
+        }
+    }
+
+    // ---- NETH-05 per-route rate limiting (D-14) ------------------------------
+
+    fn svc_limiter(rpm: u32, burst: u32) -> crate::rate_limit::RouteRateLimiter {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(
+            "svc".to_string(),
+            crate::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: rpm,
+                burst,
+            },
+        );
+        crate::rate_limit::RouteRateLimiter::new(&m)
+    }
+
+    /// Beyond burst on a limited route: 429 + Retry-After, an audit entry whose
+    /// reason is "rate limited" naming the route only, and no upstream contact.
+    #[tokio::test]
+    async fn neth05_limited_route_beyond_burst_gets_429_without_upstream() {
+        // 1 rpm = 60 s per token: far beyond MAX_RATE_LIMIT_DELAY, so Denied.
+        let limiter = svc_limiter(1, 1);
+        let path = format!("/svc/v1/models?api_key={PHANTOM}");
+        let first = drive_with_limiter(
+            Some(InjectMode::QueryParam),
+            &path,
+            true,
+            vec![],
+            DEFAULT_HEADER,
+            &limiter,
+        )
+        .await;
+        first
+            .result
+            .as_ref()
+            .expect("first request is within burst");
+        assert!(
+            !first.response.starts_with("HTTP/1.1 429"),
+            "{}",
+            first.response
+        );
+        let second = drive_with_limiter(
+            Some(InjectMode::QueryParam),
+            &path,
+            true,
+            vec![],
+            DEFAULT_HEADER,
+            &limiter,
+        )
+        .await;
+        assert!(
+            second.response.starts_with("HTTP/1.1 429"),
+            "{}",
+            second.response
+        );
+        assert!(
+            second
+                .response
+                .to_ascii_lowercase()
+                .contains("retry-after: "),
+            "{}",
+            second.response
+        );
+        assert!(
+            second.upstream_received.is_empty(),
+            "no upstream connection on a rate-limited request: {}",
+            second.upstream_received
+        );
+        let reasons: Vec<String> = second
+            .audit
+            .iter()
+            .filter_map(|e| e.reason.clone())
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with("rate limited") && r.contains("svc")),
+            "{reasons:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn neth05_unlimited_route_is_unaffected() {
+        // A limit keyed to a different route must not touch "svc".
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(
+            "other".to_string(),
+            crate::rate_limit::RouteRateLimitConfig {
+                requests_per_minute: 1,
+                burst: 1,
+            },
+        );
+        let other_only = crate::rate_limit::RouteRateLimiter::new(&m);
+        for _ in 0..3 {
+            let run = drive_with_limiter(
+                Some(InjectMode::Header),
+                "/svc/v1/models",
+                true,
+                vec![],
+                DEFAULT_HEADER,
+                &other_only,
+            )
+            .await;
+            assert!(
+                !run.response.starts_with("HTTP/1.1 429"),
+                "{}",
+                run.response
+            );
+        }
+    }
+
+    /// The 429 body, headers and audit entry never carry the credential,
+    /// phantom token or Authorization value, in any inject mode.
+    #[tokio::test]
+    async fn neth05_rate_limited_response_leaks_nothing_in_every_mode() {
+        for (mode, path) in [
+            (InjectMode::Header, "/svc/v1/models".to_string()),
+            (InjectMode::UrlPath, format!("/svc/bot{PHANTOM}/getMe")),
+            (
+                InjectMode::QueryParam,
+                format!("/svc/v1/models?api_key={PHANTOM}"),
+            ),
+            (InjectMode::BasicAuth, "/svc/v1/models".to_string()),
+        ] {
+            let (events, _guard) = cap::install();
+            let limiter = svc_limiter(1, 1);
+            let hdr = format!(
+                "Host: localhost
+Authorization: Bearer {PHANTOM}
+
+"
+            );
+            let _ = drive_with_limiter(
+                Some(mode.clone()),
+                &path,
+                true,
+                vec![],
+                hdr.as_bytes(),
+                &limiter,
+            )
+            .await;
+            let run = drive_with_limiter(
+                Some(mode.clone()),
+                &path,
+                true,
+                vec![],
+                hdr.as_bytes(),
+                &limiter,
+            )
+            .await;
+            assert!(
+                run.response.starts_with("HTTP/1.1 429"),
+                "{mode:?}: {}",
+                run.response
+            );
+            assert!(
+                run.audit.iter().any(|e| e
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("rate limited"))),
+                "{mode:?}: {:?}",
+                run.audit
+            );
+            assert_run_clean(&run, &events, &[REAL, PHANTOM]);
         }
     }
 
@@ -5889,6 +6083,7 @@ mod spiffe_gate_tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth: true,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6499,6 +6694,7 @@ mod s2p_tests {
             audit_log: Some(&audit_log),
             capture_store: &capture_store,
             require_auth: false,
+            rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

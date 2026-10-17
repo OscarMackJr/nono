@@ -287,3 +287,14 @@ Selector on the restored tree: `cargo test -p nono-sandbox-proxy --lib` runs 447
 ### End state (NETH-05 proxy)
 
 `git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; cross clippy x86_64-unknown-linux-gnu (cross) exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo build --workspace --all-targets` ok.
+
+## NETH-05 rate limiting (rate_limit.rs, config.rs, reverse.rs)
+
+### Pre-change RED proof
+
+Stubs: `RouteRateLimiter::new` builds an empty limiter and `acquire_at` always returns `Allowed`; `validate_route_rate_limits` returns `Ok(())`; `ProxyConfig.route_rate_limits` exists (serde default, empty) and `ReverseProxyCtx.rate_limiter` is carried but never consulted.
+
+- `cargo test -p nono-sandbox-proxy --lib rate_limit::`: 9 tests run, 6 FAIL on assertion (request_past_burst_is_delayed_when_token_is_near, request_past_burst_is_denied_when_token_is_far, tokens_refill_as_time_advances, refill_never_exceeds_burst, routes_have_independent_buckets, route_keys_are_normalized_like_route_prefixes). Green by design: burst_requests_are_allowed_immediately, unconfigured_route_is_never_limited, config_burst_defaults_to_rpm_capped.
+- `config::` rate_limits_*: 8 run, 5 FAIL (zero_rpm, zero_burst, over_cap_rpm, over_cap_burst, unknown_route_key). Green by design: default-empty, valid config, normalized key.
+- `reverse::` neth05_*: 3 run, 2 FAIL (neth05_limited_route_beyond_burst_gets_429_without_upstream, neth05_rate_limited_response_leaks_nothing_in_every_mode); neth05_unlimited_route_is_unaffected is green by design (control).
+- `cargo test -p nono-sandbox-proxy --test spiffe_integration`: 6 passed.

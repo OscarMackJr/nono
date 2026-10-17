@@ -29,6 +29,7 @@ pub mod external;
 pub mod filter;
 pub mod oauth2;
 pub mod pool;
+pub mod rate_limit;
 mod redact;
 pub mod reverse;
 pub mod route;

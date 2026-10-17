@@ -543,6 +543,9 @@ struct ProxyState {
     /// nothing when no route declares `capture`. Shared by every
     /// capture-declared reverse-proxy relay site via `ReverseProxyCtx`.
     capture_store: crate::capture::CapturePhantomStore,
+    /// Per-route rate limiter built from `ProxyConfig::route_rate_limits`
+    /// (Phase 122 NETH-05, #1428). Empty = no route limited.
+    rate_limiter: crate::rate_limit::RouteRateLimiter,
     /// Matcher for hosts that bypass the external proxy and route direct.
     /// Built once at startup from `ExternalProxyConfig.bypass_hosts`.
     bypass_matcher: external::BypassMatcher,
@@ -749,6 +752,7 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
         session_token: session_token.clone(),
         route_store,
         credential_store,
+        rate_limiter: crate::rate_limit::RouteRateLimiter::new(&config.route_rate_limits),
         config,
         tls_connector,
         default_tls_config: tls_config_arc,
@@ -1560,6 +1564,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             audit_log: state.audit_log.as_ref(),
             capture_store: &state.capture_store,
             require_auth: state.config.require_auth,
+            rate_limiter: &state.rate_limiter,
         };
         reverse::handle_reverse_proxy(first_line, &mut stream, &header_bytes, &ctx, &buffered).await
     } else {
@@ -3309,6 +3314,7 @@ mod tests {
             session_token,
             route_store,
             credential_store: CredentialStore::empty(),
+            rate_limiter: crate::rate_limit::RouteRateLimiter::default(),
             config,
             tls_connector,
             default_tls_config: tls_config_arc,

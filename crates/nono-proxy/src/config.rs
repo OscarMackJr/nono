@@ -131,6 +131,14 @@ pub struct ProxyConfig {
     /// `nono run --no-audit` (D-26, absorbs upstream #1682).
     #[serde(default = "default_enable_network_audit")]
     pub enable_network_audit: bool,
+
+    /// Per-route rate limits keyed by route prefix (Phase 122 NETH-05,
+    /// absorbs upstream #1428). Lives here rather than on `RouteConfig` so no
+    /// route literal changes. Empty (the default) means no route is limited.
+    /// Validated by [`validate_route_rate_limits`].
+    #[serde(default)]
+    pub route_rate_limits:
+        std::collections::BTreeMap<String, crate::rate_limit::RouteRateLimitConfig>,
 }
 
 impl Default for ProxyConfig {
@@ -150,8 +158,19 @@ impl Default for ProxyConfig {
             require_auth: true,
             strict_connect_auth: false,
             enable_network_audit: true,
+            route_rate_limits: std::collections::BTreeMap::new(),
         }
     }
+}
+
+/// Validate `ProxyConfig::route_rate_limits` (stub).
+///
+/// # Errors
+///
+/// Returns [`crate::error::ProxyError::Config`] on the first violation.
+pub fn validate_route_rate_limits(config: &ProxyConfig) -> crate::error::Result<()> {
+    let _ = config;
+    Ok(())
 }
 
 fn default_enable_network_audit() -> bool {
@@ -3293,5 +3312,94 @@ mod tests {
         let off: ProxyConfig =
             serde_json::from_str(r#"{"enable_network_audit":false}"#).expect("parses");
         assert!(!off.enable_network_audit);
+    }
+
+    // ---- NETH-05 per-route rate limits (D-14) --------------------------------
+
+    fn rl_config(limits: serde_json::Value) -> ProxyConfig {
+        serde_json::from_value(serde_json::json!({
+            "routes": [
+                {"prefix": "openai", "upstream": "https://api.openai.com"},
+                {"prefix": "/anthropic/", "upstream": "https://api.anthropic.com"}
+            ],
+            "route_rate_limits": limits,
+        }))
+        .expect("parses")
+    }
+
+    #[test]
+    fn rate_limits_default_empty_and_validate() {
+        assert!(ProxyConfig::default().route_rate_limits.is_empty());
+        let parsed: ProxyConfig = serde_json::from_str("{}").expect("parses");
+        assert!(parsed.route_rate_limits.is_empty());
+        assert!(validate_route_rate_limits(&parsed).is_ok());
+    }
+
+    #[test]
+    fn rate_limits_valid_config_is_ok() {
+        let c = rl_config(serde_json::json!({
+            "openai": {"requests_per_minute": 60, "burst": 10},
+            "anthropic": {"requests_per_minute": 6000, "burst": 600},
+        }));
+        assert!(validate_route_rate_limits(&c).is_ok());
+    }
+
+    #[test]
+    fn rate_limits_zero_rpm_rejected_naming_route_and_field() {
+        let c = rl_config(serde_json::json!({"openai": {"requests_per_minute": 0, "burst": 1}}));
+        let err = validate_route_rate_limits(&c)
+            .expect_err("zero rpm")
+            .to_string();
+        assert!(err.contains("openai"), "{err}");
+        assert!(err.contains("requests_per_minute"), "{err}");
+    }
+
+    #[test]
+    fn rate_limits_zero_burst_rejected() {
+        let c = rl_config(serde_json::json!({"openai": {"requests_per_minute": 10, "burst": 0}}));
+        let err = validate_route_rate_limits(&c)
+            .expect_err("zero burst")
+            .to_string();
+        assert!(err.contains("openai") && err.contains("burst"), "{err}");
+    }
+
+    #[test]
+    fn rate_limits_over_cap_rpm_rejected() {
+        let c = rl_config(serde_json::json!({
+            "openai": {"requests_per_minute": crate::rate_limit::MAX_RATE_LIMIT_RPM + 1, "burst": 1}
+        }));
+        let err = validate_route_rate_limits(&c)
+            .expect_err("over cap")
+            .to_string();
+        assert!(
+            err.contains("openai") && err.contains("requests_per_minute"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rate_limits_over_cap_burst_rejected() {
+        let c = rl_config(serde_json::json!({
+            "openai": {"requests_per_minute": 10, "burst": crate::rate_limit::MAX_RATE_LIMIT_BURST + 1}
+        }));
+        let err = validate_route_rate_limits(&c)
+            .expect_err("over cap")
+            .to_string();
+        assert!(err.contains("openai") && err.contains("burst"), "{err}");
+    }
+
+    #[test]
+    fn rate_limits_unknown_route_key_rejected() {
+        let c = rl_config(serde_json::json!({"nosuch": {"requests_per_minute": 10, "burst": 1}}));
+        let err = validate_route_rate_limits(&c)
+            .expect_err("unknown route")
+            .to_string();
+        assert!(err.contains("nosuch"), "{err}");
+    }
+
+    #[test]
+    fn rate_limits_key_matches_normalized_route_prefix() {
+        let c = rl_config(serde_json::json!({"/openai/": {"requests_per_minute": 10, "burst": 1}}));
+        assert!(validate_route_rate_limits(&c).is_ok());
     }
 }
