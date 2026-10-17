@@ -150,3 +150,43 @@ Final restored-tree counts: `cargo test -p nono-sandbox --lib undo::` 88 passed 
 ## End state
 
 `git status --porcelain crates/` printed nothing after the last row (empty) and `git diff --quiet -- crates/` is clean. No perturbation was committed; the only commits under `crates/` in this plan are the seven gap-test commits listed above (1e5eb177, 25e11a4e, 57b757d3, 7f85f448, 1251c2ba, 4dc6c7c5, 94809f4e), each committed alone.
+
+## INTEG-04
+
+Plan 123-16 Tasks 1 and 1b (appended; the sections above are plan 15's). Selectors: `cargo test -p nono-sandbox-cli --bin nono supervised_runtime::tests::` (14 tests), `... capability_handler_tests::` (48 tests, not 41: plan 07 added 7), `... audit_commands::tests::` (15 tests). Same protocol as above: clean `crates/` before each row, one scratch edit, `git checkout -- <file>`, status re-checked empty. Sources: `crates/nono-cli/src/{supervised_runtime,output,exec_strategy,audit_commands}.rs`, `exec_strategy_windows/{mod,supervisor}.rs`.
+
+Naming note: the plan calls the strict emit `emit_to_ledger_strict`; in the shipped code it is the `strict_append` closure built in `handle_windows_supervisor_message` and injected into `handle_windows_supervisor_message_inner`. Rows are written against those symbols.
+
+### Exit code (plan 06)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `FINALIZATION_FAILURE_EXIT_CODE` 74 -> 1 | 14 run, 3 red: finalization_failure_downgrades_only_a_clean_exit, finalization_failure_child_zero_returns_74_and_prints_line, real_wrapper_child_zero_with_poisoned_recorder_returns_74 | restored |
+| 2 | `exit_code_after_finalization_failure` always returns 74 | 14 run, 3 red: finalization_failure_downgrades_only_a_clean_exit, finalization_failure_child_three_returns_3_and_prints_line, real_wrapper_child_three_with_poisoned_recorder_returns_3_and_prints_line | restored |
+| 3 | mapper always returns the child code (child 0 stays 0, never 74) | 14 run, 3 red: finalization_failure_downgrades_only_a_clean_exit, finalization_failure_child_zero_returns_74_and_prints_line, real_wrapper_child_zero_with_poisoned_recorder_returns_74 | restored |
+| 4 | `format_session_finalization_failure`: "session unrecorded" dropped | 14 run, 5 red: finalization_line_is_printed_even_when_silent, finalization_failure_child_zero_returns_74_and_prints_line, finalization_failure_child_three_returns_3_and_prints_line, real_wrapper_child_zero_with_poisoned_recorder_returns_74, real_wrapper_child_three_with_poisoned_recorder_returns_3_and_prints_line | restored |
+| 5 | `finalize_reporting_exit_code_to`: writer swapped for a sink when `ctx.silent` (gate added at the wrapper) | 14 run, 2 red: real_wrapper_child_zero_with_poisoned_recorder_returns_74, real_wrapper_child_three_with_poisoned_recorder_returns_3_and_prints_line. The helper-level `finalization_line_is_printed_even_when_silent` stays green (it tests the print helper, not the wrapper); only the real-wrapper tests catch a wrapper-level silent gate | restored |
+| 6 | `finalize_with_reported_exit`: Err swallowed, child code returned, NO line printed | 14 run, 4 red: finalization_failure_child_zero_returns_74_and_prints_line, finalization_failure_child_three_returns_3_and_prints_line, real_wrapper_child_three_with_poisoned_recorder_returns_3_and_prints_line, real_wrapper_child_zero_with_poisoned_recorder_returns_74 | restored |
+| 7 | Unix call site `exec_strategy.rs`: wrapper replaced by raw `rollback_runtime::finalize_supervised_exit(..)` (file is cfg(unix), not compiled here; the guard is a source scan) | 14 run, 1 red: no_raw_finalize_call_outside_wrapper | restored |
+| 8 | Windows call site `exec_strategy_windows/mod.rs`: wrapper replaced by raw `finalize_supervised_exit(..)` with `r?` (mutated build COMPILED) | 14 run, 1 red: no_raw_finalize_call_outside_wrapper | restored |
+| 9 | `preserve_child_exit_after_profile_save`: returns 1 on Err | 14 run, 0 red: NOT LOCALLY REACHABLE. The function and its test `profile_save_failure_preserves_child_exit_code` are `cfg(not(target_os = "windows"))`; neither is compiled on this host. Needs a Unix host | restored |
+
+### Audit-before-act (plan 07)
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 10 | production `strict_append` closure: poisoned-lock arm returns Ok (fail-open) | 48 run, 2 red: audit_write_failure_denies_before_brokering, audit_write_failure_denies_every_handle_kind | restored |
+| 11 | dispatcher inner: `strict_append(..)` Err swallowed (`.or(Ok(()))`) at the approve site | 48 run, 3 red: audit_write_failure_denies_before_brokering, audit_write_failure_denies_every_handle_kind, strict_append_error_denies_before_brokering | restored |
+| 11b | production closure: `record_capability_decision_with_reject_stage(..).map_err(..)` replaced by `.or(Ok(()))` (swallow a REAL append error, keep the poison Err) | 48 run, 0 red: SURVIVED. The seam test injects its own closure and bypasses the production closure; the poisoned-lock tests hit the other arm. A real recorder with a failing write through the wrapper is not exercised. Residual, see below | restored |
+| 12 | strict emit moved AFTER the broker block (pre-act append disabled, late append of the final decision added) | 48 run, 7 red: approved_event_is_recorded_before_broker, compensating_denied_carries_after_prompt_for_pipe_and_socket, audit_write_failure_denies_before_brokering, audit_write_failure_denies_every_handle_kind, strict_append_error_denies_before_brokering, wr01_pipe_rejects_after_prompt_on_readwrite_default_profile, wr01_socket_privileged_port_rejects_after_prompt_empirical | restored |
+| 13-Pipe | strict emit skipped for `HandleKind::Pipe` only | 48 run, 5 red: audit_write_failure_denies_every_handle_kind, strict_append_error_denies_before_brokering, audit_integrity_records_5_handle_kinds_in_ledger, wr01_pipe_rejects_after_prompt_on_readwrite_default_profile, compensating_denied_carries_after_prompt_for_pipe_and_socket | restored |
+| 13-JobObject | strict emit skipped for `HandleKind::JobObject` only | 48 run, 4 red: audit_write_failure_denies_every_handle_kind, strict_append_error_denies_before_brokering, audit_integrity_records_5_handle_kinds_in_ledger, compensating_denied_carries_after_prompt_for_pipe_and_socket | restored |
+| 13-File | strict emit skipped for `HandleKind::File` only | 48 run, 5 red: audit_write_failure_denies_every_handle_kind, audit_write_failure_denies_before_brokering, approved_event_is_recorded_before_broker, strict_append_error_denies_before_brokering, compensating_denied_carries_after_prompt_for_pipe_and_socket | restored |
+| 14 | compensating Denied append deleted | 48 run, 4 red: compensating_denied_carries_after_prompt_for_pipe_and_socket, approved_event_is_recorded_before_broker, wr01_pipe_rejects_after_prompt_on_readwrite_default_profile, wr01_socket_privileged_port_rejects_after_prompt_empirical | restored |
+| 15 | compensating event always `Some(AfterPrompt)` | 48 run, 1 red: compensating_denied_carries_after_prompt_for_pipe_and_socket | restored |
+| 16 | success path appends a second event | 48 run, 3 red: broker_success_adds_no_second_event, audit_integrity_records_5_handle_kinds_in_ledger, recorder_emits_one_capability_decision_per_dispatched_request | restored |
+| 17 | denials made strict (append Err returns Err) | 48 run, 5 red: denials_still_best_effort, audit_write_failure_denies_before_brokering, audit_write_failure_denies_every_handle_kind, recorder_does_not_abort_dispatcher_on_lock_poison, strict_append_error_denies_before_brokering. `denials_still_best_effort` is the dedicated detector | restored |
+| 18a | `dedupe_capability_decisions_by_request_id`: first-wins (`entry().or_insert`) | `audit_commands::tests::` 15 run, 1 red: capability_decisions_deduped_by_request_id_last_wins | restored |
+| 18b | same function: no dedupe (every event kept) | 15 run, 2 red: capability_decisions_deduped_by_request_id_last_wins, capability_decisions_json_adds_deduped_count | restored |
+
+Restored-tree counts after the last INTEG-04 row: `supervised_runtime::tests::` 14 passed (>= 8), `capability_handler_tests::` 48 passed (>= 20). `git diff --quiet -- crates/` clean.
