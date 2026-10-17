@@ -8086,6 +8086,63 @@ mod tests {
         assert!(validate_profile_custom_credentials(&profile).is_err());
     }
 
+    const NETH05_BAD_LIMIT: &str = r#"{ "requests_per_minute": 0, "burst": 5 }"#;
+
+    /// D-15: the bytes (pack-sourced) loader runs the same gate.
+    #[test]
+    fn neth05_profile_rate_limit_rejected_on_bytes_loader() {
+        let json = rate_limit_profile_json(NETH05_BAD_LIMIT);
+        assert!(
+            parse_profile_bytes(json.as_bytes()).is_err(),
+            "parse_profile_bytes must validate rate_limit bounds"
+        );
+    }
+
+    /// D-15: the raw file loader runs the same gate (before extends resolution).
+    #[test]
+    fn neth05_profile_rate_limit_rejected_on_raw_file_loader() {
+        let dir = tempdir().expect("tmpdir");
+        let path = dir.path().join("rl-raw.json");
+        std::fs::write(&path, rate_limit_profile_json(NETH05_BAD_LIMIT)).expect("write");
+        assert!(
+            parse_profile_file(&path).is_err(),
+            "parse_profile_file must validate rate_limit bounds"
+        );
+    }
+
+    /// D-15: finalize re-validates, so a limit introduced after parse
+    /// (platform_overrides / extends merge) cannot bypass the gate.
+    #[test]
+    fn neth05_profile_rate_limit_rejected_by_finalize() {
+        let mut profile = Profile::default();
+        let mut cred = header_cred_builder();
+        cred.rate_limit = Some(nono_proxy::rate_limit::RouteRateLimitConfig {
+            requests_per_minute: 6001,
+            burst: 1,
+        });
+        profile
+            .network
+            .custom_credentials
+            .insert("inventory".to_string(), cred);
+        assert!(finalize_profile(profile).is_err());
+    }
+
+    /// An override that states no limit inherits the base's limit.
+    #[test]
+    fn neth05_merge_inherits_base_rate_limit() {
+        let mut base = header_cred_builder();
+        base.rate_limit = Some(nono_proxy::rate_limit::RouteRateLimitConfig {
+            requests_per_minute: 30,
+            burst: 3,
+        });
+        let child = header_cred_builder();
+        let merged = merge_custom_credential_def(base, child);
+        assert_eq!(
+            merged.rate_limit.map(|l| (l.requests_per_minute, l.burst)),
+            Some((30, 3))
+        );
+    }
+
     #[test]
     fn neth05_schema_accepts_rate_limit_and_rejects_unknown_keys() {
         let ok = rate_limit_profile_json(r#"{ "requests_per_minute": 60, "burst": 10 }"#);
