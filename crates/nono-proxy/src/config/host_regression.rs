@@ -199,7 +199,7 @@ fn no_proxy_verdict(host: &str) -> Verdict {
 fn core_filter_matches_literal_verdicts() {
     for r in corpus() {
         let got = core_filter(&r)
-            .check_name(r.host)
+            .check_name(r.host, None)
             .map_or(Verdict::Permit, |res| classify(&res));
         assert_eq!(got, r.expect, "core HostFilter, row {}", r.name);
     }
@@ -243,7 +243,7 @@ async fn three_consumers_agree_on_the_classification_rule() {
     let mut compared = 0usize;
     for r in corpus() {
         let core = core_filter(&r)
-            .check_name(r.host)
+            .check_name(r.host, None)
             .map_or(Verdict::Permit, |res| classify(&res));
         let proxy = classify(
             &proxy_filter(&r)

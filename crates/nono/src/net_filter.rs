@@ -296,6 +296,50 @@ fn normalize_pattern(entry: &str) -> (bool, String) {
     (false, normalize_entry(entry))
 }
 
+/// Host part of a configured allow or deny entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostPattern {
+    /// Bare `*` (allow lists only).
+    Any,
+    /// Exact canonical host.
+    Exact(String),
+    /// Wildcard suffix stored with the leading dot (`.example.com`).
+    Suffix(String),
+}
+
+/// A parsed deny entry: host pattern plus an optional port scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenyEntry {
+    /// Host part.
+    pub pattern: HostPattern,
+    /// `None` blocks every port.
+    pub port: Option<u16>,
+}
+
+/// Parse an allow-list entry.
+///
+/// # Errors
+///
+/// Returns `NonoError::ConfigParse` for a malformed entry.
+pub fn parse_allow_entry(entry: &str) -> crate::error::Result<HostPattern> {
+    Ok(match normalize_pattern(entry) {
+        (true, s) => HostPattern::Suffix(s),
+        (false, e) => HostPattern::Exact(e),
+    })
+}
+
+/// Parse a deny-list entry.
+///
+/// # Errors
+///
+/// Returns `NonoError::ConfigParse` for a malformed entry.
+pub fn parse_deny_entry(entry: &str) -> crate::error::Result<DenyEntry> {
+    Ok(DenyEntry {
+        pattern: parse_allow_entry(entry)?,
+        port: None,
+    })
+}
+
 /// A filter for host-based network access control.
 ///
 /// Supports exact domain match and wildcard subdomains (`*.googleapis.com`).
@@ -357,6 +401,33 @@ impl HostFilter {
         filter
     }
 
+    /// Fallible constructor (see [`parse_allow_entry`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_new(allowed_hosts: &[String]) -> crate::error::Result<Self> {
+        Ok(Self::new(allowed_hosts))
+    }
+
+    /// Fallible strict constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_new_strict(allowed_hosts: &[String]) -> crate::error::Result<Self> {
+        Ok(Self::new_strict(allowed_hosts))
+    }
+
+    /// Fallible deny-list builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_with_denied_hosts(self, denied: &[String]) -> crate::error::Result<Self> {
+        Ok(self.with_denied_hosts(denied))
+    }
+
     /// Create a host filter that allows everything (no filtering).
     ///
     /// Cloud metadata endpoints are still blocked.
@@ -416,7 +487,7 @@ impl HostFilter {
     /// 4. Resolved IPs: link-local (169.254.0.0/16, fe80::/10) and metadata
     #[must_use]
     pub fn check_host(&self, host: &str, resolved_ips: &[IpAddr]) -> FilterResult {
-        if let Some(denied) = self.check_name(host) {
+        if let Some(denied) = self.check_name(host, None) {
             return denied;
         }
         // check_name succeeded, so normalization succeeded; forward the
@@ -440,7 +511,7 @@ impl HostFilter {
     /// allow-all (D-10). An un-normalizable host is denied with its class
     /// label only (D-05).
     #[must_use]
-    pub fn check_name(&self, host: &str) -> Option<FilterResult> {
+    pub fn check_name(&self, host: &str, _port: Option<u16>) -> Option<FilterResult> {
         let normalized = match normalize_host(host) {
             Ok(n) => n,
             Err(class) => {
@@ -1054,7 +1125,7 @@ mod tests {
         ];
         for f in &filters {
             for v in variants {
-                let r = f.check_name(v);
+                let r = f.check_name(v, None);
                 assert!(
                     matches!(r, Some(FilterResult::DenyHost { .. })),
                     "variant {:?} must be DenyHost, got {:?}",
@@ -1093,7 +1164,7 @@ mod tests {
         ];
         for f in &filters {
             for v in variants {
-                let r = f.check_name(v);
+                let r = f.check_name(v, None);
                 assert!(
                     matches!(r, Some(FilterResult::DenyHost { .. })),
                     "variant {:?} must be DenyHost, got {:?}",
@@ -1108,7 +1179,7 @@ mod tests {
     fn check_name_strict_and_allowlist_verdicts() {
         let strict = HostFilter::new_strict(&[]);
         assert!(matches!(
-            strict.check_name("example.com"),
+            strict.check_name("example.com", None),
             Some(FilterResult::DenyNotAllowed { .. })
         ));
 
@@ -1116,18 +1187,18 @@ mod tests {
             "api.example.com".to_string(),
             "*.googleapis.com".to_string(),
         ]);
-        assert_eq!(f.check_name("API.Example.COM."), None);
-        assert_eq!(f.check_name("storage.GoogleAPIs.com."), None);
+        assert_eq!(f.check_name("API.Example.COM.", None), None);
+        assert_eq!(f.check_name("storage.GoogleAPIs.com.", None), None);
         assert!(matches!(
-            f.check_name("evil.com"),
+            f.check_name("evil.com", None),
             Some(FilterResult::DenyNotAllowed { .. })
         ));
         assert!(matches!(
-            f.check_name("googleapis.com"),
+            f.check_name("googleapis.com", None),
             Some(FilterResult::DenyNotAllowed { .. })
         ));
         assert_eq!(
-            HostFilter::allow_all().check_name("anything.example.org"),
+            HostFilter::allow_all().check_name("anything.example.org", None),
             None
         );
     }
@@ -1146,7 +1217,7 @@ mod tests {
                 "",
                 "example.com..",
             ] {
-                let r = f.check_name(bad);
+                let r = f.check_name(bad, None);
                 match r {
                     Some(FilterResult::DenyMalformed { class }) => {
                         assert!(!class.is_empty());
@@ -1154,7 +1225,7 @@ mod tests {
                     other => panic!("{:?} must be DenyMalformed, got {:?}", bad, other),
                 }
             }
-            let r = f.check_name("secret\0host.example").unwrap();
+            let r = f.check_name("secret\0host.example", None).unwrap();
             assert!(
                 !r.reason().contains("secret"),
                 "reason must not echo the host: {}",
@@ -1206,6 +1277,188 @@ mod tests {
     fn star_without_dot_entry_behaviour_unchanged_here() {
         let f = HostFilter::new(&["*evil.com".to_string()]);
         // Legacy suffix semantics: "evil.com" suffix, strictly longer host.
-        assert_eq!(f.check_name("xevil.com"), None);
+        assert_eq!(f.check_name("xevil.com", None), None);
+    }
+    // ========================================================================
+    // Phase 122 NETH-03: host:port deny, entry grammar, fatal load errors
+    // ========================================================================
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    fn denies(f: &HostFilter, host: &str, port: Option<u16>) -> bool {
+        matches!(
+            f.check_name(host, port),
+            Some(FilterResult::DenyHost { .. })
+        )
+    }
+
+    #[test]
+    fn neth03_port_scoped_exact_deny_blocks_that_port_only() {
+        let f = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["evil.com:443"]))
+            .unwrap();
+        assert!(denies(&f, "evil.com", Some(443)));
+        assert!(!denies(&f, "evil.com", Some(80)));
+        assert!(!denies(&f, "evil.com", None));
+    }
+
+    #[test]
+    fn neth03_port_scoped_wildcard_deny_blocks_subdomains_on_that_port_only() {
+        let f = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["*.evil.com:8443"]))
+            .unwrap();
+        assert!(denies(&f, "a.evil.com", Some(8443)));
+        assert!(!denies(&f, "a.evil.com", Some(443)));
+        assert!(!denies(&f, "evil.com", Some(8443)));
+    }
+
+    #[test]
+    fn neth03_bracketed_ipv6_port_deny() {
+        let f = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["[::1]:8080"]))
+            .unwrap();
+        assert!(denies(&f, "[::1]", Some(8080)));
+        assert!(!denies(&f, "[::1]", Some(80)));
+        let bare = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["[::1]"]))
+            .unwrap();
+        assert!(denies(&bare, "[::1]", Some(1)));
+        assert!(denies(&bare, "[::1]", Some(65535)));
+    }
+
+    #[test]
+    fn neth03_bare_deny_blocks_every_port() {
+        let f = HostFilter::allow_all()
+            .try_with_denied_hosts(&s(&["evil.com"]))
+            .unwrap();
+        for p in [Some(1), Some(80), Some(443), Some(65535), None] {
+            assert!(denies(&f, "evil.com", p), "port {p:?}");
+        }
+    }
+
+    #[test]
+    fn neth03_port_deny_beats_wildcard_allow_and_allow_all() {
+        let deny = s(&["api.good.com:443"]);
+        let allow = HostFilter::try_new(&s(&["*.good.com"]))
+            .unwrap()
+            .try_with_denied_hosts(&deny)
+            .unwrap();
+        assert!(denies(&allow, "api.good.com", Some(443)));
+        assert_eq!(allow.check_name("api.good.com", Some(80)), None);
+        let all = HostFilter::allow_all()
+            .try_with_denied_hosts(&deny)
+            .unwrap();
+        assert!(denies(&all, "api.good.com", Some(443)));
+        assert_eq!(all.check_name("api.good.com", Some(80)), None);
+    }
+
+    #[test]
+    fn neth03_deny_entry_rejections_are_fatal_and_name_the_entry() {
+        for bad in [
+            "evil.com:80-90",
+            "evil.com:0",
+            "evil.com:99999",
+            "evil.com:",
+            "[::1]:abc",
+            "[::1",
+            "*evil.com",
+            "*",
+            "a..b",
+            "bad\0host",
+            "evil.com:8o",
+        ] {
+            let r = HostFilter::allow_all().try_with_denied_hosts(&s(&[bad]));
+            let err = match r {
+                Ok(_) => panic!("deny entry {bad:?} must be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(&bad.escape_debug().to_string()) || err.contains(bad),
+                "error must name the entry {bad:?}: {err}"
+            );
+        }
+        // Valid forms.
+        for ok in [
+            "evil.com",
+            "evil.com:443",
+            "*.evil.com",
+            "*.evil.com:1",
+            "[::1]",
+            "[::1]:65535",
+        ] {
+            assert!(
+                HostFilter::allow_all()
+                    .try_with_denied_hosts(&s(&[ok]))
+                    .is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn neth03_allow_host_port_is_fatal_with_fix_text() {
+        for ctor in [HostFilter::try_new, HostFilter::try_new_strict] {
+            let err = match ctor(&s(&["api.good.com:443"])) {
+                Ok(_) => panic!("host:port allow entry must be rejected"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("api.good.com:443"), "{err}");
+            assert!(err.contains("bare host"), "{err}");
+            assert!(err.contains("port-scoped allow is not supported"), "{err}");
+        }
+        assert!(HostFilter::try_new(&s(&["[::1]:443"])).is_err());
+    }
+
+    #[test]
+    fn neth03_malformed_allow_entries_are_fatal() {
+        for bad in ["*evil.com", "a..b", "bad\0host", "", ".leading.com"] {
+            assert!(HostFilter::try_new(&s(&[bad])).is_err(), "{bad:?}");
+            assert!(HostFilter::try_new_strict(&s(&[bad])).is_err(), "{bad:?}");
+        }
+        assert!(HostFilter::try_new(&s(&["*"])).is_ok());
+        assert!(HostFilter::try_new(&s(&["*.good.com"])).is_ok());
+        assert!(HostFilter::try_new(&s(&["Good.COM."])).is_ok());
+    }
+
+    #[test]
+    fn neth03_parse_allow_and_deny_agree_on_host_normalization() {
+        // Host-part rejection must be identical for the allow and deny
+        // grammar; they must also agree on the canonical host.
+        for host in [
+            "a..b",
+            "bad\0host",
+            "*evil.com",
+            "xn--a",
+            "exa mple.com",
+            "good.com",
+            "GOOD.com.",
+            "*.good.com",
+            "[::1]",
+            "b\u{fc}cher.example",
+        ] {
+            let a = parse_allow_entry(host);
+            let d = parse_deny_entry(host);
+            assert_eq!(a.is_ok(), d.is_ok(), "allow/deny disagree on {host:?}");
+            if let (Ok(a), Ok(d)) = (a, d) {
+                assert_eq!(a, d.pattern, "canonical host differs for {host:?}");
+            }
+        }
+        assert_eq!(
+            parse_deny_entry("EVIL.com:443").unwrap(),
+            DenyEntry {
+                pattern: HostPattern::Exact("evil.com".to_string()),
+                port: Some(443)
+            }
+        );
+        assert_eq!(
+            parse_deny_entry("*.Evil.com").unwrap(),
+            DenyEntry {
+                pattern: HostPattern::Suffix(".evil.com".to_string()),
+                port: None
+            }
+        );
+        assert!(parse_allow_entry("evil.com:443").is_err());
     }
 }

@@ -1480,4 +1480,33 @@ mod tests {
             err
         );
     }
+    /// Phase 122 NETH-03 / D-12: an endpoint-route upstream carrying a port
+    /// (`https://localhost:8443`) must reach the allowlist as the bare host so
+    /// the fatal host:port-in-allow rule cannot trip on CLI-generated entries.
+    #[test]
+    fn endpoint_route_upstream_port_is_stripped_from_allowed_hosts() {
+        let proxy = ProxyLaunchOptions {
+            allow_domain: vec![AllowDomainEntry::WithEndpoints {
+                domain: "localhost:8443".to_string(),
+                endpoints: vec![nono_proxy::config::EndpointRule {
+                    method: "GET".to_string(),
+                    path: "/v1/**".to_string(),
+                }],
+            }],
+            ..ProxyLaunchOptions::default()
+        };
+        let config = build_proxy_config_from_flags(&proxy).expect("build");
+        assert!(
+            config.allowed_hosts.contains(&"localhost".to_string()),
+            "allowed_hosts: {:?}",
+            config.allowed_hosts
+        );
+        assert!(
+            config.allowed_hosts.iter().all(|h| !h.contains(':')),
+            "allowed_hosts must be bare hosts: {:?}",
+            config.allowed_hosts
+        );
+        nono_proxy::filter::ProxyFilter::try_new(&config.allowed_hosts)
+            .expect("CLI-generated entries must pass the fatal grammar");
+    }
 }

@@ -116,3 +116,13 @@ None. Every row turned at least one test red.
 ## End state (NETH-01/02 proxy)
 
 `git status --porcelain crates/` printed nothing after the last row (empty).
+
+## NETH-03 (net_filter.rs, filter.rs, server.rs, proxy_runtime.rs)
+
+### Pre-change RED proof
+
+Stubs only (try_* wrap the infallible constructors, `check_name(host, port)` ignores the port, `parse_*_entry` are legacy). Failing on assertion:
+
+- `cargo test -p nono-sandbox --lib net_filter`: 43 passed, 8 failed: neth03_allow_host_port_is_fatal_with_fix_text, neth03_bracketed_ipv6_port_deny, neth03_deny_entry_rejections_are_fatal_and_name_the_entry, neth03_malformed_allow_entries_are_fatal, neth03_parse_allow_and_deny_agree_on_host_normalization, neth03_port_deny_beats_wildcard_allow_and_allow_all, neth03_port_scoped_exact_deny_blocks_that_port_only, neth03_port_scoped_wildcard_deny_blocks_subdomains_on_that_port_only. (neth03_bare_deny_blocks_every_port passes pre-change by design: it pins that bare deny keeps blocking all ports.)
+- `cargo test -p nono-sandbox-proxy --lib filter::`: 19 passed, 2 failed: neth03_proxy_try_new_rejects_host_port_allow_and_malformed, neth03_proxy_try_with_denied_hosts_rejects_malformed_and_applies_port. `server::tests::start_rejects_host_port_allow_and_malformed_deny_entries` fails (1 failed).
+- `cargo test -p nono-sandbox-cli --bin nono proxy_runtime::`: 31 passed, 1 failed: endpoint_route_upstream_port_is_stripped_from_allowed_hosts.

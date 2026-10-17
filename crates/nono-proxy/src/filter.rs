@@ -44,6 +44,33 @@ impl ProxyFilter {
         }
     }
 
+    /// Fallible constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_new(allowed_hosts: &[String]) -> Result<Self> {
+        Ok(Self::new(allowed_hosts))
+    }
+
+    /// Fallible strict constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_new_strict(allowed_hosts: &[String]) -> Result<Self> {
+        Ok(Self::new_strict(allowed_hosts))
+    }
+
+    /// Fallible deny-list builder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the first malformed entry.
+    pub fn try_with_denied_hosts(self, denied: &[String]) -> Result<Self> {
+        Ok(self.with_denied_hosts(denied))
+    }
+
     /// Create a filter that allows all hosts (except cloud metadata).
     #[must_use]
     pub fn allow_all() -> Self {
@@ -155,7 +182,7 @@ impl ProxyFilter {
 
     /// Pre-DNS name verdict. `Ok(canonical)` to proceed, `Err(deny)` otherwise.
     fn name_gate(&self, host: &str) -> std::result::Result<String, FilterResult> {
-        if let Some(deny) = self.inner.check_name(host) {
+        if let Some(deny) = self.inner.check_name(host, None) {
             return Err(deny);
         }
         // check_name succeeded so normalization succeeded; fail closed anyway.
@@ -513,5 +540,34 @@ mod tests {
         assert!(res.resolved_addrs.is_empty());
         let res = filter.check_name_only("other.test", 443).unwrap();
         assert!(!res.result.is_allowed());
+    }
+    // ---- Phase 122 NETH-03 fallible constructors ------------------------
+
+    #[test]
+    fn neth03_proxy_try_new_rejects_host_port_allow_and_malformed() {
+        let hp = vec!["x.com:443".to_string()];
+        assert!(ProxyFilter::try_new(&hp).is_err());
+        assert!(ProxyFilter::try_new_strict(&hp).is_err());
+        assert!(ProxyFilter::try_new(&["*evil.com".to_string()]).is_err());
+        assert!(ProxyFilter::try_new(&["*.good.com".to_string()]).is_ok());
+        let err = ProxyFilter::try_new(&hp).err().unwrap().to_string();
+        assert!(err.contains("x.com:443"), "{err}");
+    }
+
+    #[test]
+    fn neth03_proxy_try_with_denied_hosts_rejects_malformed_and_applies_port() {
+        assert!(ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com:80-90".to_string()])
+            .is_err());
+        assert!(ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["bad\0host".to_string()])
+            .is_err());
+        let f = ProxyFilter::allow_all()
+            .try_with_denied_hosts(&["evil.com:443".to_string()])
+            .unwrap();
+        let denied = f.check_name_only("evil.com", 443).unwrap();
+        assert!(!denied.result.is_allowed());
+        let other = f.check_name_only("evil.com", 80).unwrap();
+        assert!(other.result.is_allowed());
     }
 }

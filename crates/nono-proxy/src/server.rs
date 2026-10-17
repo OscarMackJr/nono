@@ -2918,6 +2918,40 @@ mod tests {
         }
     }
 
+    /// Phase 122 NETH-03 / D-12 last choke point: `start()` must reject a
+    /// `host:port` allow entry and a malformed deny entry before binding.
+    #[tokio::test]
+    async fn start_rejects_host_port_allow_and_malformed_deny_entries() {
+        for config in [
+            ProxyConfig {
+                allowed_hosts: vec!["x.com:443".to_string()],
+                ..Default::default()
+            },
+            ProxyConfig {
+                allowed_hosts: vec!["*evil.com".to_string()],
+                ..Default::default()
+            },
+            ProxyConfig {
+                denied_hosts: vec!["evil.com:80-90".to_string()],
+                ..Default::default()
+            },
+            ProxyConfig {
+                strict_filter: true,
+                allowed_hosts: vec!["x.com:443".to_string()],
+                ..Default::default()
+            },
+        ] {
+            match start(config).await {
+                Err(ProxyError::Config(_)) => {}
+                Err(other) => panic!("expected ProxyError::Config, got: {other:?}"),
+                Ok(handle) => {
+                    handle.shutdown();
+                    panic!("start() must reject a malformed host entry, not succeed");
+                }
+            }
+        }
+    }
+
     /// D-06 fail-closed proof: `start()` must reject a `no_proxy` entry that
     /// overlaps `allowed_hosts` — without this guard the entry would
     /// silently defeat the allow_domain filter for the overlapping host.
