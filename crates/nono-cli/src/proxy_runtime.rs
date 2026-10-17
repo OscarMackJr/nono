@@ -275,6 +275,8 @@ pub(crate) fn prepare_proxy_launch_options(
         strict_filter,
         enable_h2: prepared.allow_http2_requested || args.allow_http2,
         endpoint_restrictions,
+        // Set to `true` by the run path when `--no-audit` is given.
+        audit_disabled: false,
     })))
 }
 
@@ -469,6 +471,7 @@ pub(crate) fn build_proxy_config_from_flags(
     // decision.
     proxy_config.strict_filter = proxy.strict_filter || proxy_config.strict_filter;
     proxy_config.enable_h2 = proxy.enable_h2;
+    proxy_config.enable_network_audit = !proxy.audit_disabled;
     // D-06: profile-declared no_proxy entries (already overlap-validated
     // above) flow into ProxyConfig.no_proxy, where server.rs's
     // push_no_proxy_entry pipeline (Plan 109-02) emits them into the
@@ -961,6 +964,28 @@ mod tests {
         assert!(
             !config.strict_filter,
             "strict_filter must default off when strict_filter is false on ProxyLaunchOptions"
+        );
+    }
+
+    /// D-26 / #1682: `--no-audit` (audit_disabled) turns the proxy audit log
+    /// off; the default keeps it on.
+    #[test]
+    fn test_build_proxy_config_maps_audit_disabled_to_enable_network_audit() {
+        let on = build_proxy_config_from_flags(&ProxyLaunchOptions {
+            active: true,
+            ..ProxyLaunchOptions::default()
+        })
+        .expect("build_proxy_config_from_flags");
+        assert!(on.enable_network_audit, "audit must default on");
+        let off = build_proxy_config_from_flags(&ProxyLaunchOptions {
+            active: true,
+            audit_disabled: true,
+            ..ProxyLaunchOptions::default()
+        })
+        .expect("build_proxy_config_from_flags");
+        assert!(
+            !off.enable_network_audit,
+            "audit_disabled must set enable_network_audit=false"
         );
     }
 

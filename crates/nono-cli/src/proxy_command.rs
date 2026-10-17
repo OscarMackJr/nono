@@ -221,6 +221,8 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
         strict_filter: profile_network_block,
         enable_h2,
         endpoint_restrictions,
+        // The standalone proxy keeps its network audit trail (WR-12 drain).
+        audit_disabled: false,
     })
 }
 

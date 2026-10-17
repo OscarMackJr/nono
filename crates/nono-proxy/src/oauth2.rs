@@ -262,9 +262,22 @@ async fn exchange_token(
         connect_and_send(&host, port, is_https, request.as_bytes(), tls_connector).await?;
 
     // ── Parse HTTP response ──────────────────────────────────────────────
-    let response_str = String::from_utf8(response_bytes).map_err(|_| {
+    let json_body = token_response_body(response_bytes)?;
+    parse_token_response(&json_body)
+}
+
+/// Shared by [`exchange_token`] and [`exchange_assertion_for_token`]: turn
+/// the raw token endpoint HTTP response into the (de-chunked) JSON body.
+///
+/// Checks the status code, then honours `Transfer-Encoding: chunked` by
+/// delegating to [`crate::reverse::decode_chunked_body`] (#1976). The decoded
+/// body is held to [`MAX_TOKEN_RESPONSE`] as well. Every error here is a fixed
+/// class message: the response body and header values are never echoed, since
+/// token endpoints can return tokens, assertions or client identifiers.
+fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
+    let response_str = Zeroizing::new(String::from_utf8(response_bytes).map_err(|_| {
         ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
-    })?;
+    })?);
 
     // Split headers from body
     let body_start = response_str
@@ -289,8 +302,28 @@ async fn exchange_token(
         )));
     }
 
-    let json_body = &response_str[body_start..];
-    parse_token_response(json_body)
+    let raw_body = &response_str[body_start..];
+    let headers =
+        crate::reverse::parse_capture_response_headers(response_str[..body_start].as_bytes());
+    if !headers.chunked {
+        return Ok(Zeroizing::new(raw_body.to_string()));
+    }
+
+    let decoded = crate::reverse::decode_chunked_body(raw_body.as_bytes()).map_err(|_| {
+        ProxyError::OAuth2Exchange(
+            "malformed chunked token response from token endpoint".to_string(),
+        )
+    })?;
+    if decoded.len() > MAX_TOKEN_RESPONSE {
+        return Err(ProxyError::OAuth2Exchange(format!(
+            "token response exceeds {} bytes",
+            MAX_TOKEN_RESPONSE
+        )));
+    }
+    let decoded_str = String::from_utf8(decoded).map_err(|_| {
+        ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
+    })?;
+    Ok(Zeroizing::new(decoded_str))
 }
 
 /// Validate a token endpoint URL's scheme.
@@ -691,35 +724,11 @@ async fn exchange_assertion_for_token(
     let response_bytes =
         connect_and_send(&host, port, is_https, request.as_bytes(), tls_connector).await?;
 
-    let response_str = String::from_utf8(response_bytes).map_err(|_| {
-        ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
-    })?;
-
-    let body_start = response_str
-        .find("\r\n\r\n")
-        .map(|i| i + 4)
-        .or_else(|| response_str.find("\n\n").map(|i| i + 2))
-        .ok_or_else(|| {
-            ProxyError::OAuth2Exchange(
-                "malformed HTTP response: no header/body separator".to_string(),
-            )
-        })?;
-
-    let status_line = response_str.lines().next().unwrap_or("");
-    let status_code = parse_status_code(status_line);
-    if !(200..300).contains(&status_code) {
-        // The body is deliberately not echoed: error bodies from a token
-        // endpoint can carry tokens, assertions or client identifiers.
-        return Err(ProxyError::OAuth2Exchange(format!(
-            "token endpoint returned HTTP {}",
-            status_code
-        )));
-    }
-
-    // Reuses the same JSON-parse helper as exchange_token; wraps its result
-    // with spiffe_id as the 3rd tuple element.
-    let json_body = &response_str[body_start..];
-    let (access_token, expires_in) = parse_token_response(json_body)?;
+    // Reuses the same response-body helper (status check + chunked decode) and
+    // JSON-parse helper as exchange_token; wraps the result with spiffe_id as
+    // the 3rd tuple element.
+    let json_body = token_response_body(response_bytes)?;
+    let (access_token, expires_in) = parse_token_response(&json_body)?;
     Ok((access_token, expires_in, spiffe_id))
 }
 
@@ -1215,11 +1224,17 @@ mod tests {
         for resp in [mislabelled, truncated] {
             let e1 = exchange_cc(resp.clone()).await.expect_err("must fail");
             let m1 = e1.to_string();
-            assert!(m1.contains("chunked"), "must be a chunked-class error: {m1}");
+            assert!(
+                m1.contains("chunked"),
+                "must be a chunked-class error: {m1}"
+            );
             assert_no_leak(&m1);
             let e2 = exchange_jwt(resp).await.expect_err("must fail");
             let m2 = e2.to_string();
-            assert!(m2.contains("chunked"), "must be a chunked-class error: {m2}");
+            assert!(
+                m2.contains("chunked"),
+                "must be a chunked-class error: {m2}"
+            );
             assert_no_leak(&m2);
         }
     }

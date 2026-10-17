@@ -46,8 +46,9 @@ pub struct ProxyHandle {
     pub port: u16,
     /// Session token for client authentication
     pub token: Zeroizing<String>,
-    /// Shared in-memory network audit log
-    audit_log: audit::SharedAuditLog,
+    /// Shared in-memory network audit log; `None` when
+    /// `ProxyConfig::enable_network_audit` is false.
+    audit_log: Option<audit::SharedAuditLog>,
     /// Send `true` to trigger graceful shutdown
     shutdown_tx: watch::Sender<bool>,
     /// Route prefixes that have credentials actually loaded.
@@ -146,7 +147,10 @@ impl ProxyHandle {
     /// Drain and return collected network audit events.
     #[must_use]
     pub fn drain_audit_events(&self) -> Vec<nono::undo::NetworkAuditEvent> {
-        audit::drain_audit_events(&self.audit_log)
+        self.audit_log
+            .as_ref()
+            .map(audit::drain_audit_events)
+            .unwrap_or_default()
     }
 
     /// Environment variables to inject into the child process.
@@ -533,7 +537,7 @@ struct ProxyState {
     /// Active connection count for connection limiting.
     active_connections: AtomicUsize,
     /// Shared network audit log for this proxy session.
-    audit_log: audit::SharedAuditLog,
+    audit_log: Option<audit::SharedAuditLog>,
     /// In-memory, session-scoped OAuth-capture phantom store (SEC-02,
     /// D-01r/D-08). Always present (no `Option`) — an empty store costs
     /// nothing when no route declares `capture`. Shared by every
@@ -670,7 +674,7 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
 
     // Shutdown channel
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let audit_log = audit::new_audit_log();
+    let audit_log = config.enable_network_audit.then(audit::new_audit_log);
 
     // Compute smart NO_PROXY hosts: allowed_hosts that can be reached via
     // direct TCP connections (i.e. their port is in direct_connect_ports).
@@ -750,7 +754,7 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
         default_tls_config: tls_config_arc,
         upstream_pool,
         active_connections: AtomicUsize::new(0),
-        audit_log: Arc::clone(&audit_log),
+        audit_log: audit_log.clone(),
         capture_store: crate::capture::CapturePhantomStore::new(),
         bypass_matcher,
         bound_port: port,
@@ -1031,7 +1035,7 @@ async fn handle_forward_http(
             let (host, port) =
                 parse_non_connect_target(first_line).unwrap_or_else(|_| ("unknown".to_string(), 0));
             audit::log_denied(
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 audit::ProxyMode::Reverse,
                 nono::undo::NetworkAuditDenialCategory::AuthenticationFailed,
                 &audit::EventContext {
@@ -1071,7 +1075,7 @@ async fn handle_forward_http(
             host_port
         );
         audit::log_denied(
-            Some(&state.audit_log),
+            state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
             nono::undo::NetworkAuditDenialCategory::SpiffeUnsupportedPath,
             &audit::EventContext::default(),
@@ -1102,7 +1106,7 @@ async fn handle_forward_http(
             host_port
         );
         audit::log_denied(
-            Some(&state.audit_log),
+            state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
             nono::undo::NetworkAuditDenialCategory::CaptureUnsupportedPath,
             &audit::EventContext::default(),
@@ -1142,7 +1146,7 @@ async fn handle_forward_http(
     if !check.result.is_allowed() {
         let reason = check.result.reason();
         audit::log_denied(
-            Some(&state.audit_log),
+            state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
             nono::undo::NetworkAuditDenialCategory::HostDenied,
             &audit::EventContext::default(),
@@ -1220,7 +1224,7 @@ async fn handle_forward_http(
         Err(e) => {
             warn!("forward-http upstream connection failed: {}", e);
             audit::log_denied(
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 audit::ProxyMode::Reverse,
                 nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
                 &audit::EventContext::default(),
@@ -1268,7 +1272,7 @@ async fn handle_forward_http(
     // managed_credential_active = false (not merely omitted) — this is the
     // T-109-12 mitigation the plan's threat model requires.
     audit::log_l7_request(
-        Some(&state.audit_log),
+        state.audit_log.as_ref(),
         audit::ProxyMode::Reverse,
         &audit::EventContext {
             auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
@@ -1438,7 +1442,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                         authority
                     );
                     audit::log_denied(
-                        Some(&state.audit_log),
+                        state.audit_log.as_ref(),
                         audit::ProxyMode::Connect,
                         denial_category,
                         &audit::EventContext::default(),
@@ -1484,7 +1488,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             let ext_ctx = external::ExternalProxyCtx {
                 filter: &state.filter,
                 session_token: &state.session_token,
-                audit_log: Some(&state.audit_log),
+                audit_log: state.audit_log.as_ref(),
                 require_auth: state.config.require_auth,
             };
             external::handle_external_proxy(
@@ -1511,7 +1515,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &state.filter,
                 &state.session_token,
                 &header_bytes,
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 state.config.require_auth && state.config.strict_connect_auth,
             )
             .await
@@ -1522,7 +1526,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &state.filter,
                 &state.session_token,
                 &header_bytes,
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 state.config.require_auth && state.config.strict_connect_auth,
             )
             .await
@@ -1553,7 +1557,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             tls_connector: &state.tls_connector,
             default_tls_config: &state.default_tls_config,
             upstream_pool: &state.upstream_pool,
-            audit_log: Some(&state.audit_log),
+            audit_log: state.audit_log.as_ref(),
             capture_store: &state.capture_store,
             require_auth: state.config.require_auth,
         };
@@ -2185,7 +2189,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["openai".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -2244,7 +2248,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["openai".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -2320,7 +2324,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["inventory".to_string()].into_iter().collect(),
             spiffe_routes: ["inventory".to_string()].into_iter().collect(),
@@ -2405,7 +2409,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             // Only "openai" was loaded; "github" credential was unavailable
             loaded_routes: ["openai".to_string()].into_iter().collect(),
@@ -2491,7 +2495,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 58406,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -2587,7 +2591,7 @@ mod tests {
         let handle_no_env_var = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx: shutdown_tx.clone(),
             loaded_routes: ["anthropic".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -2632,7 +2636,7 @@ mod tests {
         let handle_fixed = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx: shutdown_tx2,
             loaded_routes: ["anthropic".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -2678,7 +2682,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: vec![
@@ -2713,7 +2717,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -2748,7 +2752,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -2787,7 +2791,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -2815,7 +2819,7 @@ mod tests {
         let handle = ProxyHandle {
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: vec!["redis".to_string()],
@@ -3310,7 +3314,7 @@ mod tests {
             default_tls_config: tls_config_arc,
             upstream_pool,
             active_connections: AtomicUsize::new(0),
-            audit_log: Arc::clone(&audit_log),
+            audit_log: Some(Arc::clone(&audit_log)),
             capture_store: crate::capture::CapturePhantomStore::new(),
             bypass_matcher,
             bound_port: addr.port(),

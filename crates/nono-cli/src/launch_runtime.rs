@@ -141,6 +141,12 @@ pub(crate) struct ProxyLaunchOptions {
     /// matching credential route's `endpoint_rules` list.
     /// Upstream 46bcfbb9 (#1127): absorbed.
     pub(crate) endpoint_restrictions: Vec<(String, nono_proxy::config::EndpointRule)>,
+
+    /// `true` when `nono run --no-audit` was given: the proxy then allocates
+    /// no in-memory network audit log (`ProxyConfig.enable_network_audit =
+    /// false`, D-26 / upstream #1682). `false` (the `Default`) keeps audit on,
+    /// the fail-secure choice.
+    pub(crate) audit_disabled: bool,
 }
 
 /// Resolved network intent, derived from CLI flags and profile before any
@@ -429,7 +435,12 @@ pub(crate) fn prepare_run_launch_plan(
         prepared.caps.set_extensions_enabled(true);
     }
 
-    let network = prepare_proxy_launch_options(&args, &prepared, silent)?;
+    let mut network = prepare_proxy_launch_options(&args, &prepared, silent)?;
+    if no_audit {
+        if let NetworkIntent::ProxyFiltered(ref mut proxy) = network {
+            proxy.audit_disabled = true;
+        }
+    }
     let rollback_options = prepare_rollback_launch_options(
         &run_args.rollback_exclude,
         run_args.rollback_all,
