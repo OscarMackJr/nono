@@ -2962,7 +2962,16 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
 
     // Pack-store: any installed pack that declares a profile artifact with
     // matching `install_as`.
-    if let Some((profile_path, _)) = find_pack_store_profile(name_or_path).ok().flatten() {
+    let pack_profile = match find_pack_store_profile(name_or_path) {
+        Ok(found) => found,
+        Err(e) => {
+            // Metadata-only preview: report and treat as unresolved. The real
+            // load (load_profile_with_context) fails closed on the same error.
+            tracing::warn!("pack-store lookup for '{name_or_path}' failed: {e}");
+            None
+        }
+    };
+    if let Some((profile_path, _)) = pack_profile {
         return parse_profile_file(&profile_path)
             .ok()
             .and_then(|p| p.extends);
@@ -4427,99 +4436,168 @@ fn current_uid_string() -> String {
 /// `aliases` field (upstream-only addition), so alias enumeration is
 /// structurally absent. Only canonical `install_as` matches are returned.
 pub(crate) fn find_pack_store_profile(name: &str) -> Result<Option<(PathBuf, String)>> {
-    Ok(find_pack_store_profile_legacy(name))
-}
-
-fn find_pack_store_profile_legacy(name: &str) -> Option<(PathBuf, String)> {
-    let store = crate::package::package_store_dir().ok()?;
-    if !store.exists() {
-        return None;
-    }
+    let store = match crate::package::package_store_dir() {
+        Ok(s) if s.exists() => s,
+        _ => return Ok(None),
+    };
 
     // Fast path: if name is in `org/pack-name[@version]` format, look up the
     // pack directly rather than scanning every pack's install_as values.
     // parse_package_ref strips the optional @version so we always look under
     // the installed `packages/org/pack` directory, not `packages/org/pack@ver`.
+    //
+    // INTEG-01 (D-05/D-06): an explicit ref whose pack name is invalid fails
+    // closed (the error names the pack and the rule) and the install dir is
+    // reached only through the containment choke point.
     if is_registry_ref(name) {
-        return (|| {
-            let pkg = crate::package::parse_package_ref(name).ok()?;
-            let pack_path = store.join(&pkg.namespace).join(&pkg.name);
-            if !pack_path.is_dir() {
-                return None;
-            }
-            let manifest_str = std::fs::read_to_string(pack_path.join("package.json")).ok()?;
-            let manifest: crate::package::PackageManifest =
-                serde_json::from_str(&manifest_str).ok()?;
-            manifest
-                .artifacts
-                .iter()
-                .filter(|a| a.artifact_type == crate::package::ArtifactType::Profile)
-                .find_map(|a| {
-                    let install_as = a.install_as.as_deref()?;
-                    let profile_file = pack_path
-                        .join("profiles")
-                        .join(format!("{install_as}.json"));
-                    profile_file.exists().then(|| (profile_file, pkg.key()))
-                })
-        })();
+        let pkg = crate::package::parse_package_ref(name)?;
+        let pack_path = crate::package::package_install_dir(&pkg.namespace, &pkg.name)?;
+        if !pack_path.is_dir() {
+            return Ok(None);
+        }
+        let Ok(manifest_str) = std::fs::read_to_string(pack_path.join("package.json")) else {
+            return Ok(None);
+        };
+        let Ok(manifest) = serde_json::from_str::<crate::package::PackageManifest>(&manifest_str)
+        else {
+            return Ok(None);
+        };
+        return Ok(manifest
+            .artifacts
+            .iter()
+            .filter(|a| a.artifact_type == crate::package::ArtifactType::Profile)
+            .find_map(|a| {
+                let install_as = a.install_as.as_deref()?;
+                let profile_file = pack_path
+                    .join("profiles")
+                    .join(format!("{install_as}.json"));
+                profile_file.exists().then(|| (profile_file, pkg.key()))
+            }));
     }
 
     let mut matches: Vec<(String, PathBuf)> = Vec::new();
-    let ns_entries = std::fs::read_dir(&store).ok()?;
+    for pack in enumerate_store_packs(&store) {
+        let manifest = match read_pack_manifest(&pack.path) {
+            Ok(m) => m,
+            Err(read_err) => {
+                if let Some(rule) = &pack.invalid {
+                    // An invalid-named pack whose manifest cannot be read
+                    // cannot be proven unrelated: say so, never skip silently.
+                    tracing::warn!(
+                        "installed pack '{}' has an invalid name ({rule}) and its manifest \
+                         could not be read ({read_err}); it cannot supply profile '{name}'",
+                        pack.key
+                    );
+                }
+                continue;
+            }
+        };
+        for artifact in &manifest.artifacts {
+            if artifact.artifact_type != crate::package::ArtifactType::Profile {
+                continue;
+            }
+            let Some(install_as) = artifact.install_as.as_deref() else {
+                continue;
+            };
+            if install_as != name {
+                continue;
+            }
+            if let Some(rule) = &pack.invalid {
+                return Err(NonoError::PackageInstall(format!(
+                    "installed pack '{}' would supply profile '{name}' but its name is invalid: \
+                     {rule}. Remove it with `nono remove {}`",
+                    pack.key, pack.key
+                )));
+            }
+            let profile_file = pack
+                .path
+                .join("profiles")
+                .join(format!("{install_as}.json"));
+            if profile_file.exists() {
+                matches.push((pack.key.clone(), profile_file));
+            }
+        }
+        if let Some(rule) = &pack.invalid {
+            tracing::debug!(
+                "skipping invalid-named pack '{}' ({rule}): it does not supply profile '{name}'",
+                pack.key
+            );
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(matches.into_iter().next().map(|(key, path)| (path, key)))
+}
+
+/// A pack directory found while scanning the package store.
+struct StorePack {
+    /// `<namespace>/<name>` as found on disk.
+    key: String,
+    /// Directory proven to sit inside the store (strict or removal-lenient).
+    path: PathBuf,
+    /// `Some(rule)` when the on-disk name fails the strict grammar (D-06).
+    invalid: Option<String>,
+}
+
+/// Enumerate pack directories in the store. Valid names are returned with
+/// `invalid: None`; a name that fails the strict grammar but is structurally
+/// safe is returned with the violated rule; a structurally unsafe entry (or one
+/// that escapes the store) is skipped with a warn. `.staging` is a store-reserved
+/// entry and is skipped silently (`lockfile.json` is a file, not a directory).
+fn enumerate_store_packs(store: &Path) -> Vec<StorePack> {
+    let mut out = Vec::new();
+    let Ok(ns_entries) = fs::read_dir(store) else {
+        return out;
+    };
     for ns_entry in ns_entries.flatten() {
+        let ns_name = ns_entry.file_name().to_string_lossy().into_owned();
+        if ns_name == ".staging" || ns_name == "lockfile.json" {
+            continue;
+        }
         let ns_path = ns_entry.path();
         if !ns_path.is_dir() {
             continue;
         }
-        let pack_entries = match std::fs::read_dir(&ns_path) {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(pack_entries) = fs::read_dir(&ns_path) else {
+            continue;
         };
         for pack_entry in pack_entries.flatten() {
-            let pack_path = pack_entry.path();
-            if !pack_path.is_dir() {
+            if !pack_entry.path().is_dir() {
                 continue;
             }
-            let manifest_path = pack_path.join("package.json");
-            if !manifest_path.exists() {
-                continue;
-            }
-            let manifest_str = match std::fs::read_to_string(&manifest_path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let manifest: crate::package::PackageManifest =
-                match serde_json::from_str(&manifest_str) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-            for artifact in &manifest.artifacts {
-                if artifact.artifact_type != crate::package::ArtifactType::Profile {
-                    continue;
-                }
-                let install_as = match artifact.install_as.as_deref() {
-                    Some(n) => n,
-                    None => continue,
-                };
-                if install_as != name {
-                    continue;
-                }
-                let profile_file = pack_path
-                    .join("profiles")
-                    .join(format!("{install_as}.json"));
-                if profile_file.exists() {
-                    let key = format!(
-                        "{}/{}",
-                        ns_entry.file_name().to_string_lossy(),
-                        pack_entry.file_name().to_string_lossy()
-                    );
-                    matches.push((key, profile_file));
+            let pack_name = pack_entry.file_name().to_string_lossy().into_owned();
+            let key = format!("{ns_name}/{pack_name}");
+            match crate::package::package_install_dir(&ns_name, &pack_name) {
+                Ok(path) => out.push(StorePack {
+                    key,
+                    path,
+                    invalid: None,
+                }),
+                Err(strict_err) => {
+                    match crate::package::package_install_dir_for_removal(&ns_name, &pack_name) {
+                        Ok(path) => out.push(StorePack {
+                            key,
+                            path,
+                            invalid: Some(strict_err.to_string()),
+                        }),
+                        Err(unsafe_err) => tracing::warn!(
+                            "ignoring pack store entry '{key}': {strict_err} ({unsafe_err})"
+                        ),
+                    }
                 }
             }
         }
     }
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
-    matches.into_iter().next().map(|(key, path)| (path, key))
+    out
+}
+
+/// Read and parse `<pack_dir>/package.json`.
+fn read_pack_manifest(
+    pack_dir: &Path,
+) -> std::result::Result<crate::package::PackageManifest, String> {
+    let manifest_path = pack_dir.join("package.json");
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", manifest_path.display()))
 }
 
 /// Enumerate pack-store-installed profiles as `(profile_name, pack_ref)` pairs.
@@ -4545,48 +4623,31 @@ pub fn list_pack_store_profiles() -> Vec<(String, String)> {
         _ => return Vec::new(),
     };
     let mut out: Vec<(String, String)> = Vec::new();
-    let Ok(ns_entries) = fs::read_dir(&store) else {
-        return out;
-    };
-    for ns_entry in ns_entries.flatten() {
-        let ns_path = ns_entry.path();
-        if !ns_path.is_dir() {
+    for pack in enumerate_store_packs(&store) {
+        if let Some(rule) = &pack.invalid {
+            // D-06: reported, never silently skipped, and never fatal to a
+            // listing. `nono remove` can still remove the pack.
+            tracing::warn!(
+                "installed pack '{}' has an invalid name and is ignored: {rule}",
+                pack.key
+            );
+            eprintln!(
+                "warning: installed pack '{}' has an invalid name and is ignored: {rule}",
+                pack.key
+            );
             continue;
         }
-        let Ok(pack_entries) = fs::read_dir(&ns_path) else {
+        let Ok(manifest) = read_pack_manifest(&pack.path) else {
             continue;
         };
-        for pack_entry in pack_entries.flatten() {
-            let pack_path = pack_entry.path();
-            if !pack_path.is_dir() {
+        for artifact in &manifest.artifacts {
+            if artifact.artifact_type != crate::package::ArtifactType::Profile {
                 continue;
             }
-            let manifest_path = pack_path.join("package.json");
-            if !manifest_path.exists() {
-                continue;
-            }
-            let Ok(manifest_str) = fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let Ok(manifest): std::result::Result<crate::package::PackageManifest, _> =
-                serde_json::from_str(&manifest_str)
-            else {
-                continue;
-            };
-            let pack_ref = format!(
-                "{}/{}",
-                ns_entry.file_name().to_string_lossy(),
-                pack_entry.file_name().to_string_lossy()
-            );
-            for artifact in &manifest.artifacts {
-                if artifact.artifact_type != crate::package::ArtifactType::Profile {
-                    continue;
-                }
-                if let Some(name) = artifact.install_as.as_deref() {
-                    let install_path = pack_path.join("profiles").join(format!("{name}.json"));
-                    if install_path.exists() {
-                        out.push((name.to_string(), pack_ref.clone()));
-                    }
+            if let Some(name) = artifact.install_as.as_deref() {
+                let install_path = pack.path.join("profiles").join(format!("{name}.json"));
+                if install_path.exists() {
+                    out.push((name.to_string(), pack.key.clone()));
                 }
             }
         }

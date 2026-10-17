@@ -1486,7 +1486,11 @@ pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
         let (namespace, name) = package_key.split_once('/').ok_or_else(|| {
             NonoError::PackageInstall(format!("invalid lockfile package key '{package_key}'"))
         })?;
-        let groups_path = package::package_groups_path(namespace, name)?;
+        let groups_path = package::package_groups_path(namespace, name).map_err(|e| {
+            NonoError::PackageInstall(format!(
+                "lockfile package key '{package_key}' is invalid: {e}"
+            ))
+        })?;
         if !groups_path.exists() {
             continue;
         }

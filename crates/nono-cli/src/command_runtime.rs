@@ -439,16 +439,23 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
 }
 
 /// True when every declared pack has an install directory.
+///
+/// A pack reference that fails the grammar or the containment proof is an
+/// error (fail closed), never a silent `false`.
 fn packs_all_installed(packs: &[String]) -> Result<bool> {
-    Ok(packs.iter().all(|pack_ref| {
+    for pack_ref in packs {
         let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
         if parts.len() != 2 {
-            return false;
+            return Ok(false);
         }
-        crate::package::package_install_dir(parts[0], parts[1])
-            .map(|dir| dir.exists())
-            .unwrap_or(false)
-    }))
+        let dir = crate::package::package_install_dir(parts[0], parts[1]).map_err(|e| {
+            NonoError::PackageInstall(format!("invalid pack reference '{pack_ref}': {e}"))
+        })?;
+        if !dir.exists() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

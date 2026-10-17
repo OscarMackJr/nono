@@ -65,14 +65,29 @@ pub fn run_pull(args: PullArgs) -> Result<()> {
 }
 
 pub fn run_remove(args: RemoveArgs) -> Result<()> {
-    let package_ref = package::parse_package_ref(&args.package_ref)?;
+    // D-06: parse strictly first; if the name is no longer valid under the
+    // current grammar, fall back to the structural-only removal grammar so an
+    // already-installed pack can still be removed (nothing is auto-deleted).
+    let package_ref = match package::parse_package_ref(&args.package_ref) {
+        Ok(r) => r,
+        Err(strict_err) => match package::parse_package_ref_for_removal(&args.package_ref) {
+            Ok(r) => {
+                tracing::warn!(
+                    "removing '{}' although its name is no longer valid: {strict_err}",
+                    args.package_ref
+                );
+                r
+            }
+            Err(_) => return Err(strict_err),
+        },
+    };
 
-    // Read lockfile before deleting anything — we need external paths and
-    // hook artifact info for cleanup.
+    // Resolve everything that can be fatal BEFORE any teardown, so a failure
+    // here cannot leave a half-removed pack.
+    let install_dir =
+        package::package_install_dir_for_removal(&package_ref.namespace, &package_ref.name)?;
     let lockfile = package::read_lockfile()?;
     let locked_pkg = lockfile.packages.get(&package_ref.key());
-
-    let install_dir = package::package_install_dir(&package_ref.namespace, &package_ref.name)?;
     let install_dir_existed = install_dir.exists();
 
     if locked_pkg.is_none() && !install_dir_existed {
@@ -89,12 +104,14 @@ pub fn run_remove(args: RemoveArgs) -> Result<()> {
         unregister_package_hooks(&package_ref, &install_dir);
     }
 
-    // Remove profile symlinks.
-    let profile_link = package::profile_link_path(&package_ref.name)?;
-    if profile_link.exists()
-        && package::is_profile_symlink_into_package_store(&package_ref.name).is_some()
-    {
-        fs::remove_file(&profile_link).map_err(NonoError::Io)?;
+    // Remove profile symlinks. The link is keyed by PACK name, which may
+    // legitimately contain '_' and '.', so the lenient removal path is used;
+    // structurally unsafe names simply have no link to remove.
+    if let Some(profile_link) = package::profile_link_path_for_removal(&package_ref.name) {
+        if profile_link.exists() && package::link_points_into_package_store(&profile_link).is_some()
+        {
+            fs::remove_file(&profile_link).map_err(NonoError::Io)?;
+        }
     }
 
     // Also check for other profile symlinks from the manifest.
@@ -133,6 +150,20 @@ fn remove_external_artifacts(pkg: &LockedPackage) {
         }
         if let Some(installed_path) = &artifact.installed_path {
             let path = Path::new(installed_path);
+            // The lockfile is untrusted input: only delete absolute paths with
+            // no `..` component, never a relative or traversal path.
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                tracing::warn!(
+                    "Refusing to remove external artifact {}: installed_path '{}' is not an absolute path free of '..'",
+                    name,
+                    installed_path
+                );
+                continue;
+            }
             if path.exists() {
                 if let Err(e) = fs::remove_file(path) {
                     tracing::warn!("Failed to remove external artifact {}: {}", name, e);
@@ -351,7 +382,18 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             eprintln!("  warning: skipping malformed lockfile key '{key}'");
             continue;
         }
-        let (namespace, name) = (parts[0], parts[1]);
+
+        // INTEG-01: the lockfile key is untrusted input. Parse it through the
+        // strict grammar (never build a PackageRef by struct literal) and fail
+        // closed, naming the key and the rule, before any network call.
+        let pkg_ref = package::parse_package_ref(key).map_err(|e| {
+            NonoError::PackageInstall(format!("lockfile package key '{key}' is invalid: {e}"))
+        })?;
+        if pkg_ref.version.is_some() || pkg_ref.key() != *key {
+            return Err(NonoError::PackageInstall(format!(
+                "lockfile package key '{key}' is invalid: expected <namespace>/<name>"
+            )));
+        }
 
         if pkg.pinned && !args.force {
             eprintln!(
@@ -361,12 +403,6 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
             skipped = skipped.saturating_add(1);
             continue;
         }
-
-        let pkg_ref = package::PackageRef {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-            version: None,
-        };
 
         let status = match client.fetch_package_status(&pkg_ref, Some(&pkg.version)) {
             Ok(s) => s,
@@ -589,18 +625,19 @@ pub fn run_outdated(args: OutdatedArgs) -> Result<()> {
         // Phase 44 IN-03 P43 (REQ-REVIEW-FU-01 D-44-B5): defense-in-depth
         // guard mirroring `run_update`. Reject keys whose `splitn(2, '/')`
         // produces an empty namespace or name segment.
-        let (namespace, name) = if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()
-        {
-            (parts[0], parts[1])
-        } else {
+        if !(parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()) {
             eprintln!("  warning: skipping malformed lockfile key '{key}'");
             continue;
-        };
+        }
 
-        let pkg_ref = package::PackageRef {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-            version: None,
+        // INTEG-01: never build a PackageRef from a lockfile key by struct
+        // literal; an unsafe key is reported and skipped (no registry call).
+        let pkg_ref = match package::parse_package_ref(key) {
+            Ok(r) if r.version.is_none() && r.key() == *key => r,
+            Ok(_) | Err(_) => {
+                eprintln!("  warning: skipping invalid lockfile key '{key}' (unsafe pack name)");
+                continue;
+            }
         };
 
         match client.fetch_package_status(&pkg_ref, Some(&pkg.version)) {
@@ -948,10 +985,26 @@ fn install_package(
     })
 }
 
+/// Staging directory for a namespace, proven to sit directly under
+/// `<store>/.staging`. The namespace goes through the strict component grammar
+/// (so `.staging`, `..`, separators and absolute forms are rejected) and the
+/// join is re-proven structurally.
 fn staging_dir_for(namespace: &str) -> Result<PathBuf> {
-    Ok(package::package_store_dir()?
-        .join(".staging")
-        .join(namespace))
+    package::validate_package_component("namespace", namespace)?;
+    let staging_root = package::package_store_dir()?.join(".staging");
+    let dir = staging_root.join(namespace);
+    let rel = dir.strip_prefix(&staging_root).map_err(|_| {
+        NonoError::PackageInstall(format!(
+            "staging namespace '{namespace}' escapes the staging directory"
+        ))
+    })?;
+    let mut components = rel.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(dir),
+        _ => Err(NonoError::PackageInstall(format!(
+            "staging namespace '{namespace}' escapes the staging directory"
+        ))),
+    }
 }
 
 fn write_supporting_artifacts(

@@ -559,11 +559,18 @@ pub fn profile_link_path_for_removal(pack_name: &str) -> Option<PathBuf> {
 
 pub fn is_profile_symlink_into_package_store(profile_name: &str) -> Option<PathBuf> {
     let link_path = profile_link_path(profile_name).ok()?;
+    link_points_into_package_store(&link_path)
+}
+
+/// If `link_path` exists and resolves (canonically) to a location inside the
+/// package store, return the directory containing its target.
+#[must_use]
+pub fn link_points_into_package_store(link_path: &Path) -> Option<PathBuf> {
     if !link_path.exists() {
         return None;
     }
 
-    let target = fs::canonicalize(&link_path).ok()?;
+    let target = fs::canonicalize(link_path).ok()?;
     let store = fs::canonicalize(package_store_dir().ok()?).ok()?;
     if target.starts_with(&store) {
         target.parent().map(Path::to_path_buf)

@@ -131,7 +131,9 @@ pub(crate) fn verify_profile_packs(
         }
         let (namespace, name) = (parts[0], parts[1]);
 
-        let install_dir = package::package_install_dir(namespace, name)?;
+        let install_dir = package::package_install_dir(namespace, name).map_err(|e| {
+            nono::NonoError::PackageInstall(format!("invalid pack reference '{pack_ref}': {e}"))
+        })?;
         if !install_dir.exists() {
             tracing::warn!(
                 "Pack '{}' declared by profile but not installed. \

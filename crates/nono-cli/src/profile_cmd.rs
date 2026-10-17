@@ -464,11 +464,7 @@ fn reserved_profile_source(name: &str) -> nono::Result<Option<&'static str>> {
     }
     // Package-managed check: walk the pack store for a profile artifact
     // matching `name`. Upstream uses find_pack_store_profile directly.
-    if crate::profile::find_pack_store_profile(name)
-        .ok()
-        .flatten()
-        .is_some()
-    {
+    if crate::profile::find_pack_store_profile(name)?.is_some() {
         return Ok(Some("package-managed"));
     }
     Ok(None)
