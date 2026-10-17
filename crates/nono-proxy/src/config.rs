@@ -167,7 +167,8 @@ impl Default for ProxyConfig {
 ///
 /// Every entry must name a configured route prefix (normalized the way routes
 /// are keyed), have `requests_per_minute` in `1..=MAX_RATE_LIMIT_RPM` and
-/// `burst` in `1..=MAX_RATE_LIMIT_BURST`. Errors name the route id and the
+/// `burst` in `1..=MAX_RATE_LIMIT_BURST`. Two keys that normalize to the same
+/// route are rejected (no silent collapse). Errors name the route id and the
 /// field only; no credential or limit value derived from secrets is echoed.
 ///
 /// # Errors
@@ -176,8 +177,18 @@ impl Default for ProxyConfig {
 /// fails proxy start closed.
 pub fn validate_route_rate_limits(config: &ProxyConfig) -> crate::error::Result<()> {
     use crate::rate_limit::{MAX_RATE_LIMIT_BURST, MAX_RATE_LIMIT_RPM};
+    let mut seen = std::collections::HashSet::new();
     for (key, limit) in &config.route_rate_limits {
         let label = key.trim_matches('/');
+        // WR-05: two raw keys that normalize to the same route would collapse
+        // in the limiter (last map entry wins, possibly the looser limit).
+        // Refuse instead of resolving a security limit by sort order.
+        if !seen.insert(label) {
+            return Err(route_config_error(format!(
+                "route '{label}': route_rate_limits declares the route more than once; \
+                 refusing to start"
+            )));
+        }
         if !config
             .routes
             .iter()
@@ -3433,6 +3444,40 @@ mod tests {
             .expect_err("unknown route")
             .to_string();
         assert!(err.contains("nosuch"), "{err}");
+    }
+
+    #[test]
+    fn rate_limits_duplicate_normalized_keys_rejected() {
+        for (a, b) in [
+            ("/openai/", "openai"),
+            ("openai", "openai/"),
+            ("/openai", "openai/"),
+        ] {
+            let c = rl_config(serde_json::json!({
+                a: {"requests_per_minute": 1, "burst": 1},
+                b: {"requests_per_minute": 6000, "burst": 600},
+            }));
+            let err = validate_route_rate_limits(&c)
+                .expect_err("duplicate normalized route must be refused")
+                .to_string();
+            assert!(
+                err.contains("openai") && err.contains("more than once"),
+                "{err}"
+            );
+            assert!(!err.contains("  "), "no embedded space runs: {err}");
+        }
+    }
+
+    #[test]
+    fn rate_limit_error_messages_have_no_embedded_space_runs() {
+        let rpm = rl_config(serde_json::json!({"openai": {"requests_per_minute": 0, "burst": 1}}));
+        let burst =
+            rl_config(serde_json::json!({"openai": {"requests_per_minute": 1, "burst": 0}}));
+        for c in [rpm, burst] {
+            let err = validate_route_rate_limits(&c).expect_err("bad").to_string();
+            assert!(!err.contains("  "), "no embedded space runs: {err}");
+            assert!(err.contains("must be in 1.."), "{err}");
+        }
     }
 
     #[test]
