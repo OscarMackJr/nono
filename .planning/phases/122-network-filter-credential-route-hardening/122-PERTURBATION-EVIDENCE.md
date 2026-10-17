@@ -126,3 +126,33 @@ Stubs only (try_* wrap the infallible constructors, `check_name(host, port)` ign
 - `cargo test -p nono-sandbox --lib net_filter`: 43 passed, 8 failed: neth03_allow_host_port_is_fatal_with_fix_text, neth03_bracketed_ipv6_port_deny, neth03_deny_entry_rejections_are_fatal_and_name_the_entry, neth03_malformed_allow_entries_are_fatal, neth03_parse_allow_and_deny_agree_on_host_normalization, neth03_port_deny_beats_wildcard_allow_and_allow_all, neth03_port_scoped_exact_deny_blocks_that_port_only, neth03_port_scoped_wildcard_deny_blocks_subdomains_on_that_port_only. (neth03_bare_deny_blocks_every_port passes pre-change by design: it pins that bare deny keeps blocking all ports.)
 - `cargo test -p nono-sandbox-proxy --lib filter::`: 19 passed, 2 failed: neth03_proxy_try_new_rejects_host_port_allow_and_malformed, neth03_proxy_try_with_denied_hosts_rejects_malformed_and_applies_port. `server::tests::start_rejects_host_port_allow_and_malformed_deny_entries` fails (1 failed).
 - `cargo test -p nono-sandbox-cli --bin nono proxy_runtime::`: 31 passed, 1 failed: endpoint_route_upstream_port_is_stripped_from_allowed_hosts.
+
+### Perturbation rows (post-implementation, impl commit d3b4c435)
+
+Selectors (counts on the restored tree): `cargo test -p nono-sandbox --lib net_filter` (50 tests), `cargo test -p nono-sandbox-proxy --lib` (440 tests), `cargo test -p nono-sandbox-cli --bin nono -- proxy_runtime:: query_ext::` (57 tests). Each row: scripted exact-string perl edit, run selector, `git checkout -- <file>`; `git status --porcelain crates/` empty before and after every row.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `check_name`: port-scoped deny block never entered (port ignored) | 4 red: neth03_bracketed_ipv6_port_deny, neth03_port_scoped_exact_deny_blocks_that_port_only, neth03_port_scoped_wildcard_deny_blocks_subdomains_on_that_port_only, neth03_port_deny_beats_wildcard_allow_and_allow_all | restored |
+| 2 | `try_with_denied_hosts`: `host:port` pushed to the bare `deny_hosts` (over-block) | 3 red: neth03_bracketed_ipv6_port_deny, neth03_port_scoped_exact_deny_blocks_that_port_only, neth03_port_deny_beats_wildcard_allow_and_allow_all | restored |
+| 3 | `check_name`: port-scoped deny evaluated only when the allowlist is empty (wildcard allow wins) | 1 red: neth03_port_deny_beats_wildcard_allow_and_allow_all | restored |
+| 4 | `check_name`: bare-host deny only honoured on ports 80/443 | 2 red: neth03_bare_deny_blocks_every_port, neth03_bracketed_ipv6_port_deny | restored |
+| 5 | `check_name`: `deny_suffix_ports` never consulted | 1 red: neth03_port_scoped_wildcard_deny_blocks_subdomains_on_that_port_only | restored |
+| 6 | `split_host_port`: bracketed `[v6]` branch disabled | 2 red: neth03_bracketed_ipv6_port_deny, neth03_deny_entry_rejections_are_fatal_and_name_the_entry | restored |
+| 7 | `parse_port`: range `80-90` parsed as 80 | 1 red: neth03_deny_entry_rejections_are_fatal_and_name_the_entry | restored |
+| 8 | `parse_allow_entry`: `host:port` check disabled (port ignored) | 2 red: neth03_allow_host_port_is_fatal_with_fix_text, neth03_parse_allow_and_deny_agree_on_host_normalization | restored |
+| 9 | `HostFilter::try_new`: parse error swallowed (`unwrap_or(Any)`) | 2 red: neth03_allow_host_port_is_fatal_with_fix_text, neth03_malformed_allow_entries_are_fatal | restored |
+| 10 | `parse_host_pattern`: `*evil.com` accepted via `strip_prefix('*')` | 2 red: neth03_malformed_allow_entries_are_fatal, neth03_deny_entry_rejections_are_fatal_and_name_the_entry | restored |
+| 11 | `try_with_denied_hosts`: malformed deny entry skipped (`continue`), the fail-open class | 1 red: neth03_deny_entry_rejections_are_fatal_and_name_the_entry | restored |
+| 12 | server.rs `start`: allow-list constructor Err mapped to `allow_all()` | 1 red: server::tests::start_rejects_host_port_allow_and_malformed_deny_entries | restored |
+| 13 | proxy_runtime.rs: endpoint upstream port strip removed | 1 red: proxy_runtime::tests::endpoint_route_upstream_port_is_stripped_from_allowed_hosts | restored |
+| 14 | query_ext.rs: constructor Err mapped to allow-all | 1 red: query_ext::tests::test_query_network_invalid_allowlist_is_denied_not_allow_all | restored |
+| 15 | server.rs `start`: deny-list constructor Err mapped to `allow_all()` (extra row) | 1 red: server::tests::start_rejects_host_port_allow_and_malformed_deny_entries | restored |
+
+## Suite gaps (NETH-03)
+
+None. Every row turned at least one test red. Note: rows 12 and 15 share one test that loops over four configs; each row was proven independently red.
+
+## End state (NETH-03)
+
+`git status --porcelain crates/` printed nothing after the last row (empty). Gates: `cargo fmt --all -- --check` ok; `cargo build --workspace --all-targets` ok; cross clippy x86_64-unknown-linux-gnu exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0. The 36-binary `--bin nono` sweep is deferred to plan 11.
