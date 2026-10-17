@@ -100,10 +100,21 @@ fn select_by_max_total_size<'a>(
     )
 }
 
-/// Collapse capability-decision ledger events to one per `request_id`
-/// (last event wins, order of the surviving events preserved). A flipped
-/// request is recorded as two events (Approved, then compensating Denied);
-/// events with no `request_id` cannot be correlated and are all kept.
+/// Reason prefix of the supervisor's compensating Denied event (Phase 123
+/// OQ-1): written right after a pre-act Approved event when the broker then
+/// failed, so the child saw Denied.
+pub(crate) const COMPENSATING_DENIED_REASON_PREFIX: &str = "broker failed:";
+
+/// Collapse each Approved-then-compensating-Denied pair (Phase 123 OQ-1) to
+/// its Denied event; every other event is kept, in order.
+///
+/// The `request_id` is chosen by the sandboxed child, so it is never a
+/// dedupe key on its own (WR-05): a child that replays an approved
+/// `request_id` gets a separate "replay detected" Denied event, and both
+/// decisions must stay visible. Only the exact OQ-1 shape is collapsed: an
+/// Approved event immediately followed, for the same `request_id`, by a
+/// Denied event whose supervisor-generated reason starts with
+/// [`COMPENSATING_DENIED_REASON_PREFIX`].
 fn dedupe_capability_decisions_by_request_id(
     decisions: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
@@ -112,18 +123,21 @@ fn dedupe_capability_decisions_by_request_id(
             .and_then(|v| v.as_str())
             .map(str::to_string)
     };
-    let mut last_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, d) in decisions.iter().enumerate() {
-        if let Some(id) = id_of(d) {
-            last_index.insert(id, i);
-        }
-    }
+    let is_approved = |d: &serde_json::Value| d.pointer("/event/entry/decision/Approved").is_some();
+    let is_compensating_denied = |d: &serde_json::Value| {
+        d.pointer("/event/entry/decision/Denied/reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.starts_with(COMPENSATING_DENIED_REASON_PREFIX))
+    };
     decisions
         .iter()
         .enumerate()
-        .filter(|(i, d)| match id_of(d) {
-            Some(id) => last_index.get(&id) == Some(i),
-            None => true,
+        .filter(|(i, d)| {
+            let compensated = is_approved(d)
+                && decisions.get(i.saturating_add(1)).is_some_and(|next| {
+                    is_compensating_denied(next) && id_of(d).is_some() && id_of(d) == id_of(next)
+                });
+            !compensated
         })
         .map(|(_, d)| d.clone())
         .collect()
@@ -1152,10 +1166,25 @@ mod tests {
     }
 
     fn decision(request_id: &str, approved: bool, stage: Option<&str>) -> serde_json::Value {
+        // A Denied built here is the supervisor's compensating event (OQ-1).
+        decision_with_reason(
+            request_id,
+            approved,
+            stage,
+            "broker failed: pipe open error",
+        )
+    }
+
+    fn decision_with_reason(
+        request_id: &str,
+        approved: bool,
+        stage: Option<&str>,
+        reason: &str,
+    ) -> serde_json::Value {
         let decision = if approved {
             serde_json::json!({"Approved": null})
         } else {
-            serde_json::json!({"Denied": {"reason": "x"}})
+            serde_json::json!({"Denied": {"reason": reason}})
         };
         let mut event = serde_json::json!({
             "type": "capability_decision",
@@ -1186,6 +1215,45 @@ mod tests {
         let two = vec![decision("r1", true, None), decision("r2", true, None)];
         assert_eq!(
             super::dedupe_capability_decisions_by_request_id(&two).len(),
+            2
+        );
+    }
+
+    /// WR-05: the child chooses `request_id`. A replay of an approved id gets
+    /// its own "replay detected" Denied event; both decisions must be counted
+    /// and the Approved one must not be hidden.
+    #[test]
+    fn capability_decisions_replayed_request_id_is_not_collapsed() {
+        let replay = "Duplicate request_id rejected (replay detected)";
+        let events = vec![
+            decision("r1", true, None),
+            decision_with_reason("r1", false, None, replay),
+        ];
+        let deduped = super::dedupe_capability_decisions_by_request_id(&events);
+        assert_eq!(deduped.len(), 2, "replayed request collapsed: {deduped:?}");
+        assert!(
+            deduped[0]
+                .pointer("/event/entry/decision/Approved")
+                .is_some(),
+            "the Approved decision was hidden: {deduped:?}"
+        );
+
+        // A compensating Denied that does NOT immediately follow its Approved
+        // event is not the OQ-1 pair either.
+        let apart = vec![
+            decision("r1", true, None),
+            decision("r2", true, None),
+            decision("r1", false, Some("after-prompt")),
+        ];
+        assert_eq!(
+            super::dedupe_capability_decisions_by_request_id(&apart).len(),
+            3
+        );
+
+        // Two Approved events with one id (no compensating event) both stay.
+        let twice = vec![decision("r1", true, None), decision("r1", true, None)];
+        assert_eq!(
+            super::dedupe_capability_decisions_by_request_id(&twice).len(),
             2
         );
     }

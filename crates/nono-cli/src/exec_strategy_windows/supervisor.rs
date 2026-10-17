@@ -2339,7 +2339,12 @@ fn handle_windows_supervisor_message_inner(
                         // 18-CONTEXT D-07); not a security-sensitive
                         // surface.
                         let denied = nono::ApprovalDecision::Denied {
-                            reason: format!("broker failed: {e}"),
+                            // `nono audit show` collapses the pre-act
+                            // Approved + this Denied pair by this prefix.
+                            reason: format!(
+                                "{} {e}",
+                                crate::audit_commands::COMPENSATING_DENIED_REASON_PREFIX
+                            ),
                         };
                         // Phase 23 D-02: AfterPrompt is currently
                         // observable only for Pipe (direction allowlist)
