@@ -298,3 +298,41 @@ Stubs: `RouteRateLimiter::new` builds an empty limiter and `acquire_at` always r
 - `config::` rate_limits_*: 8 run, 5 FAIL (zero_rpm, zero_burst, over_cap_rpm, over_cap_burst, unknown_route_key). Green by design: default-empty, valid config, normalized key.
 - `reverse::` neth05_*: 3 run, 2 FAIL (neth05_limited_route_beyond_burst_gets_429_without_upstream, neth05_rate_limited_response_leaks_nothing_in_every_mode); neth05_unlimited_route_is_unaffected is green by design (control).
 - `cargo test -p nono-sandbox-proxy --test spiffe_integration`: 6 passed.
+
+### Perturbation rows (NETH-05 rate limiting, impl commit 908ec931 plus test commits f02527ce, 4ea9749a, 3618b94f)
+
+Selector on the restored tree: `cargo test -p nono-sandbox-proxy --lib` runs 471 tests (all pass); `--test spiffe_integration` 6 tests. Each row made one scratch edit (driver script, exact-string replace), ran the selector, then `git checkout -- <file>`; `git status --porcelain crates/` was empty after every row. Red loci are `rate_limit::`, `config::`, `reverse::`, `server::`.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `acquire_at` always returns Allowed | 9 red: 6 rate_limit::tests (refill_never_exceeds_burst, request_past_burst_is_delayed_when_token_is_near, ..._denied_when_token_is_far, tokens_refill_as_time_advances, routes_have_independent_buckets, route_keys_are_normalized...) plus reverse::wr02_tests::neth05_delayed_request_waits_then_is_forwarded, neth05_rate_limited_response_leaks_nothing_in_every_mode, neth05_limited_route_beyond_burst_gets_429_without_upstream | restored |
+| 2 | refill rate doubled (`interval_nanos / 2`) | 3 red: request_past_burst_is_delayed_when_token_is_near, request_past_burst_is_denied_when_token_is_far, neth05_delayed_request_waits_then_is_forwarded | restored |
+| 3 | burst capacity ignored (`checked_mul(u32::MAX)`) | 9 red incl. refill_never_exceeds_burst, request_past_burst_is_delayed_when_token_is_near, neth05_limited_route_beyond_burst_gets_429_without_upstream | restored |
+| 4 | Delayed window check removed (`else if true`, never denies) | 6 red: request_past_burst_is_denied_when_token_is_far, tokens_refill_as_time_advances, routes_have_independent_buckets, neth05_limited_route_beyond_burst_gets_429_without_upstream, neth05_rate_limited_response_leaks_nothing_in_every_mode, route_keys_are_normalized_like_route_prefixes | restored |
+| 5 | Denied `retry_after` zero | 1 red: rate_limit::tests::request_past_burst_is_denied_when_token_is_far | restored |
+| 6 | all routes share one bucket (`buckets.values().next()`) | 2 red: routes_have_independent_buckets, unconfigured_route_is_never_limited | restored |
+| 7 | `validate_route_rate_limits` skips zero-rpm check | 1 red: config::tests::rate_limits_zero_rpm_rejected_naming_route_and_field | restored |
+| 7a | skips zero-burst check | 1 red: config::tests::rate_limits_zero_burst_rejected | restored |
+| 7b | skips over-cap rpm check | 1 red: config::tests::rate_limits_over_cap_rpm_rejected | restored |
+| 7b2 | skips over-cap burst check | 1 red: config::tests::rate_limits_over_cap_burst_rejected | restored |
+| 7c | skips unknown-route-key check (`.any(\|_r\| true)`) | 1 red: config::tests::rate_limits_unknown_route_key_rejected | restored |
+| 8 | validator call removed from `server::start` | 1 red: server::tests::start_rejects_bad_route_rate_limits (spiffe_integration 6 pass) | restored |
+| 9 | `handle_reverse_proxy` limiter call removed | 4 red: reverse::spiffe_gate_tests::reverse_handlers_rate_limit_after_gate_before_check_host, neth05_limited_route_beyond_burst_gets_429_without_upstream, neth05_rate_limited_response_leaks_nothing_in_every_mode, neth05_delayed_request_waits_then_is_forwarded | restored |
+| 9b | `handle_spiffe_route` limiter call removed | 1 red: reverse_handlers_rate_limit_after_gate_before_check_host | restored |
+| 9c | `handle_spiffe_assertion_credential` limiter call removed | 1 red: reverse_handlers_rate_limit_after_gate_before_check_host | restored |
+| 10 | 429 audit reason also carries the session/phantom token (no-leak control) | 1 red: neth05_rate_limited_response_leaks_nothing_in_every_mode | restored |
+| 11 | `handle_reverse_proxy` limiter moved AFTER `check_host(` (ordering control) | 1 red: reverse_handlers_rate_limit_after_gate_before_check_host (spiffe_integration stays green, see gaps) | restored |
+| 12 | server ctx passes an empty limiter instead of `state.rate_limiter` | 1 red: server::tests::route_rate_limits_reach_the_reverse_handler_through_start | restored |
+| 13 | server builds the limiter without `config.route_rate_limits` | 1 red: server::tests::route_rate_limits_reach_the_reverse_handler_through_start | restored |
+| 14 | 429 omits the `Retry-After` header | 1 red: neth05_limited_route_beyond_burst_gets_429_without_upstream | restored |
+| 15 | Delayed arm does not sleep | 1 red: neth05_delayed_request_waits_then_is_forwarded | restored |
+
+### Suite gaps (NETH-05 rate limiting)
+
+- Rows 12 and 13 were first GREEN (no test crossed config -> `start` -> handler). Closed by adding `route_rate_limits_reach_the_reverse_handler_through_start` (commit 3618b94f) and re-running both rows red.
+- Rows 9b, 9c, 11: the SPIFFE handlers cannot be driven without a live SPIRE agent, so enforcement at those two sites and the ordering rule are pinned by the source-scan test `reverse_handlers_rate_limit_after_gate_before_check_host` (one gate call per handler, forward-path gate < rate limit < `check_host(`), mirroring the existing spiffe_gate_tests style. spiffe_integration.rs does not enumerate `handle_reverse_proxy`, so row 11 is red only in the new scan; the literal check_host-before-mint ordering it enforces is untouched and stays green.
+- Accepted: the checked-arithmetic fallbacks (`checked_add` overflow, `checked_mul` overflow) are unreachable with validated inputs (interval <= 60 s, burst <= 600) and have no dedicated row.
+
+### End state (NETH-05 rate limiting)
+
+`git status --porcelain crates/` printed nothing after the last row. Gates: `cargo fmt --all -- --check` ok; `cargo test -p nono-sandbox-proxy` 471 + 4 + 6 passed; `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` ok; `cargo build --workspace --all-targets` ok; cross clippy x86_64-unknown-linux-gnu (cross) exit 0; cargo-zigbuild clippy x86_64-apple-darwin (SDKROOT unset) exit 0; `cargo check` in `../nono-py` exit 0.
