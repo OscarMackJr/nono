@@ -2012,4 +2012,36 @@ mod tests {
         );
         assert!(logs.contains("WARN"), "a warn must be logged: {logs}");
     }
+
+    #[test]
+    fn remove_external_artifact_rejects_relative_path() {
+        // A relative installed_path would resolve against the process cwd, so
+        // it must never be deleted even when it exists and has no `..`.
+        let name = format!("nono_relative_artifact_victim_{}.txt", std::process::id());
+        let cwd = std::env::current_dir().expect("cwd");
+        let victim = cwd.join(&name);
+        std::fs::write(&victim, "keep me").expect("victim");
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "x".to_string(),
+            LockedArtifact {
+                sha256: String::new(),
+                artifact_type: ArtifactType::Instruction,
+                installed_path: Some(name.clone()),
+            },
+        );
+        let pkg = LockedPackage {
+            version: "1.0.0".to_string(),
+            artifacts,
+            ..Default::default()
+        };
+
+        let logs = crate::test_links::capture_logs(|| remove_external_artifacts(&pkg));
+        let survived = victim.exists();
+        let _ = std::fs::remove_file(&victim);
+
+        assert!(survived, "a relative artifact path must not be deleted");
+        assert!(logs.contains("WARN"), "a warn must be logged: {logs}");
+    }
 }
