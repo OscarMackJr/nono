@@ -124,13 +124,13 @@ pub(crate) fn parse_cpu_percent(s: &str) -> std::result::Result<u16, String> {
 /// `--env-deny`.
 ///
 /// Accepted shapes (matching upstream v0.37.1 commit 1b412a7 semantics):
-/// - Exact variable name: `PATH`, `HOME` — must be non-empty and contain no `*`
-/// - Trailing-prefix glob: `AWS_*` — `*` must be the last character
+/// - Exact variable name: `PATH`, `HOME` — must be non-empty
+/// - Glob: `AWS_*`, `*_TOKEN`, `A*B*C` — `*` at any position, several allowed
 /// - Bare wildcard: `*` — matches all variables
 ///
 /// Rejected (fails closed at clap parse time, BEFORE any child launch):
 /// - Empty pattern
-/// - `*` used as anything other than a trailing suffix (e.g. `A*B`, `*X`)
+/// - Patterns containing `=`, NUL or whitespace (shared `nono::env_glob` validator)
 ///
 /// Security: fail-closed is mandated by CLAUDE.md § Fail Secure. A malformed
 /// filter that silently admitted everything would let sensitive parent-env
@@ -141,21 +141,7 @@ pub(crate) fn parse_env_filter_pattern(s: &str) -> std::result::Result<String, S
     if s.is_empty() {
         return Err("env filter pattern cannot be empty".to_string());
     }
-    if s == "*" {
-        return Ok(s.to_string());
-    }
-    if s.contains('*') && !s.ends_with('*') {
-        return Err(format!(
-            "invalid env filter pattern '{s}': '*' is only valid as a trailing suffix \
-             (use 'AWS_*' or a bare '*', not 'A*B' or '*X')"
-        ));
-    }
-    if s.starts_with('*') && s.len() > 1 {
-        return Err(format!(
-            "invalid env filter pattern '{s}': use a bare '*' to match all variables, \
-             or a specific prefix like 'AWS_*'"
-        ));
-    }
+    nono::env_glob::validate_env_var_glob(s)?;
     Ok(s.to_string())
 }
 
@@ -2155,8 +2141,8 @@ pub struct SandboxArgs {
 
     // ── Environment filter (upstream v0.37.1 #688 / 1b412a7) ─────────────────────────────────
     /// Allow-list pattern for environment variables inherited by the
-    /// sandboxed child. Accepts an exact name (`PATH`), a trailing-prefix
-    /// glob (`AWS_*`), or a bare `*` to match all variables. Repeatable.
+    /// sandboxed child. Accepts an exact name (`PATH`), a glob with `*` at
+    /// any position (`AWS_*`, `*_TOKEN`), or a bare `*` to match all variables. Repeatable.
     /// Malformed patterns fail closed at parse time with a clap error,
     /// BEFORE the sandbox is launched. When any `--env-allow` is set, only
     /// matching variables (plus nono-injected credentials) reach the child.
@@ -2174,8 +2160,8 @@ pub struct SandboxArgs {
     pub env_allow: Vec<String>,
 
     /// Deny-list pattern for environment variables inherited by the
-    /// sandboxed child. Accepts an exact name or a trailing-prefix glob
-    /// (e.g. `AWS_*`). Repeatable. Malformed patterns fail closed at
+    /// sandboxed child. Accepts an exact name or a glob with `*` at any
+    /// position (e.g. `AWS_*`, `*_TOKEN`). Repeatable. Malformed patterns fail closed at
     /// parse time. When both `--env-allow` and `--env-deny` match, deny
     /// takes precedence — this prevents an overly-broad allow from
     /// accidentally admitting something listed in deny.
@@ -2680,8 +2666,8 @@ pub struct WrapSandboxArgs {
 
     // ── Environment filter (upstream v0.37.1 #688 / 1b412a7) ─────────────────────────────────
     /// Allow-list pattern for environment variables inherited by the
-    /// sandboxed child. Accepts an exact name (`PATH`), a trailing-prefix
-    /// glob (`AWS_*`), or a bare `*` to match all variables. Repeatable.
+    /// sandboxed child. Accepts an exact name (`PATH`), a glob with `*` at
+    /// any position (`AWS_*`, `*_TOKEN`), or a bare `*` to match all variables. Repeatable.
     /// Malformed patterns fail closed at parse time with a clap error,
     /// BEFORE the sandbox is launched. When any `--env-allow` is set, only
     /// matching variables (plus nono-injected credentials) reach the child.
@@ -2699,8 +2685,8 @@ pub struct WrapSandboxArgs {
     pub env_allow: Vec<String>,
 
     /// Deny-list pattern for environment variables inherited by the
-    /// sandboxed child. Accepts an exact name or a trailing-prefix glob
-    /// (e.g. `AWS_*`). Repeatable. Malformed patterns fail closed at
+    /// sandboxed child. Accepts an exact name or a glob with `*` at any
+    /// position (e.g. `AWS_*`, `*_TOKEN`). Repeatable. Malformed patterns fail closed at
     /// parse time. When both `--env-allow` and `--env-deny` match, deny
     /// takes precedence — this prevents an overly-broad allow from
     /// accidentally admitting something listed in deny.
@@ -4413,19 +4399,18 @@ mod parser_tests {
     }
 
     #[test]
-    fn parse_env_filter_pattern_rejects_middle_wildcard() {
-        let err = parse_env_filter_pattern("INVALID*PATTERN")
-            .expect_err("middle wildcard should fail closed");
-        assert!(err.contains("trailing suffix"), "got: {err}");
+    fn parse_env_filter_pattern_middle_wildcard_now_accepted() {
+        assert_eq!(
+            parse_env_filter_pattern("INVALID*PATTERN"),
+            Ok("INVALID*PATTERN".to_string())
+        );
     }
 
     #[test]
-    fn parse_env_filter_pattern_rejects_leading_wildcard() {
-        let err =
-            parse_env_filter_pattern("*SUFFIX").expect_err("leading wildcard should fail closed");
-        assert!(
-            err.contains("bare '*'") || err.contains("trailing suffix"),
-            "got: {err}"
+    fn parse_env_filter_pattern_leading_wildcard_now_accepted() {
+        assert_eq!(
+            parse_env_filter_pattern("*SUFFIX"),
+            Ok("*SUFFIX".to_string())
         );
     }
 
@@ -4486,7 +4471,7 @@ mod parser_tests {
             "nono",
             "run",
             "--env-allow",
-            "MIDDLE*STAR",
+            "BAD=PATTERN*",
             "--allow",
             ".",
             "echo",
@@ -4496,7 +4481,7 @@ mod parser_tests {
             .expect_err("malformed --env-allow must reject at parse")
             .to_string();
         assert!(
-            err.contains("trailing suffix") || err.contains("invalid"),
+            err.contains("BAD=PATTERN*") || err.contains("invalid"),
             "got: {err}"
         );
     }
@@ -4507,7 +4492,7 @@ mod parser_tests {
             "nono",
             "run",
             "--env-deny",
-            "*LEADING_STAR",
+            "BAD NAME",
             "--allow",
             ".",
             "echo",

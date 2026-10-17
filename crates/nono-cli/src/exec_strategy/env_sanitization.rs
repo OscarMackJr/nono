@@ -108,35 +108,24 @@ pub(super) fn should_skip_env_var(
 
 /// Returns true if `key` matches any pattern in `patterns`.
 ///
-/// Supports exact names (`"PATH"`) and prefix patterns ending with `*`
-/// (`"AWS_*"` matches `AWS_REGION`, `AWS_SECRET_ACCESS_KEY`, etc.).
-/// A bare `"*"` matches everything. The `*` wildcard is only valid as a
-/// trailing suffix — patterns like `"A*B"` or `"*X"` are skipped.
+/// Delegates to the shared [`nono::env_glob::env_var_glob_matches`] matcher
+/// (Phase 123 INTEG-06 #1692): `*` is valid at any position and may repeat,
+/// so `"AWS_*"`, `"*_TOKEN"` and `"A*B*C"` all work and a bare `"*"` matches
+/// everything. `case_insensitive` must be `cfg!(windows)` at every call site:
+/// Windows environment names are case-insensitive, while a case-insensitive
+/// match on Unix would widen what an allow-list admits.
 ///
-/// Extracted from `is_env_var_allowed` per upstream v0.52.0 `a022e5c7`
-/// (Plan 34-08a Task 6) so both `is_env_var_allowed` and `is_env_var_denied`
-/// independently delegate to it, avoiding direct coupling.
-fn matches_env_var_patterns(key: &str, patterns: &[String], _case_insensitive: bool) -> bool {
-    for pattern in patterns {
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            if prefix.contains('*') {
-                continue;
-            }
-            if key.starts_with(prefix) {
-                return true;
-            }
-        } else if !pattern.contains('*') && key == *pattern {
-            return true;
-        }
-    }
-    false
+/// Both `is_env_var_allowed` and `is_env_var_denied` delegate to it.
+fn matches_env_var_patterns(key: &str, patterns: &[String], case_insensitive: bool) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| nono::env_glob::env_var_glob_matches(pattern, key, case_insensitive))
 }
 
 /// Returns true if an environment variable matches the allow-list.
 ///
-/// Supports exact names (`"PATH"`) and prefix patterns ending with `*`
-/// (`"AWS_*"` matches `AWS_REGION`, `AWS_SECRET_ACCESS_KEY`, etc.).
-/// A bare `"*"` matches everything.
+/// Supports exact names (`"PATH"`) and `*` globs at any position
+/// (`"AWS_*"`, `"*_TOKEN"`, `"A*B*C"`). A bare `"*"` matches everything.
 ///
 /// Ported from upstream v0.37.0 `1b412a7` per Plan 34-08a Task 3 (D-20
 /// manual replay). Refactored to delegate to `matches_env_var_patterns`
@@ -151,27 +140,20 @@ pub(crate) fn is_env_var_allowed(
     matches_env_var_patterns(key, allowed_env_vars, case_insensitive)
 }
 
-/// Validates that all env var patterns use `*` only as a trailing suffix.
-/// `field_name` is used in the error message (e.g. `"allow_vars"` or `"deny_vars"`).
-/// Returns an error message describing the first invalid pattern, or None if valid.
+/// Validates env var patterns through the shared
+/// [`nono::env_glob::validate_env_var_glob`] (empty, `=`, NUL or whitespace
+/// are rejected; `*` is allowed anywhere). `field_name` is used in the error
+/// message (e.g. `"allow_vars"` or `"deny_vars"`).
+/// Returns an error message naming the first invalid pattern, or None if valid.
 ///
 /// Ported from upstream v0.37.0 `1b412a7` per Plan 34-08a Task 3 (D-20
 /// manual replay); renamed from `validate_allow_vars_pattern` to
 /// `validate_env_var_patterns` with a `field_name` parameter per upstream
-/// v0.52.0 `3657c935` (Plan 34-08a Task 4).
+/// v0.52.0 `3657c935` (Plan 34-08a Task 4). Grammar widened in Phase 123.
 pub(crate) fn validate_env_var_patterns(patterns: &[String], field_name: &str) -> Option<String> {
     for pattern in patterns {
-        if pattern.contains('*') && !pattern.ends_with('*') {
-            return Some(format!(
-                "Invalid {} pattern '{}': '*' is only valid as a trailing suffix",
-                field_name, pattern
-            ));
-        }
-        if pattern.starts_with('*') && pattern.len() > 1 {
-            return Some(format!(
-                "Invalid {} pattern '{}': use a bare '*' to match all variables, or a specific prefix like 'AWS_*'",
-                field_name, pattern
-            ));
+        if let Err(msg) = nono::env_glob::validate_env_var_glob(pattern) {
+            return Some(format!("Invalid {field_name} pattern '{pattern}': {msg}"));
         }
     }
     None
@@ -180,7 +162,7 @@ pub(crate) fn validate_env_var_patterns(patterns: &[String], field_name: &str) -
 /// Returns true if an environment variable matches the deny-list.
 ///
 /// Uses the same pattern syntax as `is_env_var_allowed`: exact names and
-/// trailing-`*` prefix patterns.
+/// `*` globs at any position.
 ///
 /// Ported from upstream v0.52.0 `3657c935` per Plan 34-08a Task 4
 /// (D-20 manual-replay-by-escalation). Refactored to delegate directly to
@@ -457,10 +439,11 @@ mod tests {
     }
 
     #[test]
-    fn test_env_var_allowed_mid_star_ignored() {
+    fn test_env_var_allowed_mid_star_matches() {
         let allowed: Vec<String> = vec!["A*B".into()];
-        assert!(!is_env_var_allowed("AXB", &allowed, false));
-        assert!(!is_env_var_allowed("A*B", &allowed, false));
+        assert!(is_env_var_allowed("AXB", &allowed, false));
+        assert!(is_env_var_allowed("AB", &allowed, false));
+        assert!(!is_env_var_allowed("AXC", &allowed, false));
     }
 
     // ============================================================================
@@ -475,19 +458,21 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_rejects_mid_star() {
+    fn test_validate_accepts_mid_star() {
         let patterns: Vec<String> = vec!["A*B".into()];
-        let err = validate_env_var_patterns(&patterns, "allow_vars");
-        assert!(err.is_some());
-        assert!(err.as_ref().is_some_and(|e| e.contains("A*B")));
+        assert!(validate_env_var_patterns(&patterns, "allow_vars").is_none());
+        let bad: Vec<String> = vec!["A *B".into()];
+        let err = validate_env_var_patterns(&bad, "allow_vars");
+        assert!(err.as_ref().is_some_and(|e| e.contains("A *B")));
     }
 
     #[test]
-    fn test_validate_rejects_leading_star_with_suffix() {
+    fn test_validate_accepts_leading_star_with_suffix() {
         let patterns: Vec<String> = vec!["*X".into()];
-        let err = validate_env_var_patterns(&patterns, "allow_vars");
-        assert!(err.is_some());
-        assert!(err.as_ref().is_some_and(|e| e.contains("*X")));
+        assert!(validate_env_var_patterns(&patterns, "allow_vars").is_none());
+        let bad: Vec<String> = vec!["*X=".into()];
+        let err = validate_env_var_patterns(&bad, "allow_vars");
+        assert!(err.as_ref().is_some_and(|e| e.contains("*X=")));
     }
 
     #[test]
@@ -504,10 +489,10 @@ mod tests {
 
     #[test]
     fn test_validate_deny_vars_field_name_in_error() {
-        let patterns: Vec<String> = vec!["A*B".into()];
+        let patterns: Vec<String> = vec!["A*B C".into()];
         let err = validate_env_var_patterns(&patterns, "deny_vars");
         assert!(err.as_ref().is_some_and(|e| e.contains("deny_vars")));
-        assert!(err.as_ref().is_some_and(|e| e.contains("A*B")));
+        assert!(err.as_ref().is_some_and(|e| e.contains("A*B C")));
     }
 
     // ============================================================================

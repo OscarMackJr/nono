@@ -961,6 +961,25 @@ fn build_listen_ports(profile: &profile::Profile) -> crate::Result<Vec<u16>> {
     Ok(ports)
 }
 
+/// Validate `environment.allow_vars` / `deny_vars` patterns at profile-prepare
+/// time (Phase 123 D-02). A malformed pattern (empty, or containing `=`, NUL
+/// or whitespace) is fatal and names the offending pattern, so a bad filter
+/// can never silently admit or deny everything. Uses the same validator as
+/// the clap `--env-allow` / `--env-deny` value parser.
+fn validate_profile_env_patterns(profile: &profile::Profile) -> crate::Result<()> {
+    if let Some(env_config) = profile.environment.as_ref() {
+        for (field, patterns) in [
+            ("allow_vars", &env_config.allow_vars),
+            ("deny_vars", &env_config.deny_vars),
+        ] {
+            if let Some(err) = crate::exec_strategy::validate_env_var_patterns(patterns, field) {
+                return Err(nono::NonoError::ProfileParse(err));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prepare the profile-derived configuration for sandbox execution.
 ///
 /// Phase 37 D-12: takes a [`profile::ResolveContext`] so callers in the
@@ -1053,6 +1072,7 @@ pub(crate) fn prepare_profile_with_context(
     // late sandbox-apply-time failure (T-110-10 / T-110-11).
     if let Some(profile) = loaded_profile.as_ref() {
         validate_port_ranges(profile)?;
+        validate_profile_env_patterns(profile)?;
     }
 
     Ok(PreparedProfile {
@@ -1187,12 +1207,8 @@ pub(crate) fn prepare_profile_with_context(
         // (b) closes WR-06 (drift risk from byte-identical local copy).
         allowed_env_vars: loaded_profile.as_ref().and_then(|profile| {
             profile.environment.as_ref().map(|env_config| {
-                if let Some(err) = crate::exec_strategy::validate_env_var_patterns(
-                    &env_config.allow_vars,
-                    "allow_vars",
-                ) {
-                    eprintln!("Warning: {}", err);
-                }
+                // Patterns already validated fatally (D-02) by
+                // `validate_profile_env_patterns` before this point.
                 env_config.allow_vars.clone()
             })
         }),
@@ -1200,12 +1216,6 @@ pub(crate) fn prepare_profile_with_context(
             profile.environment.as_ref().and_then(|env_config| {
                 if env_config.deny_vars.is_empty() {
                     return None;
-                }
-                if let Some(err) = crate::exec_strategy::validate_env_var_patterns(
-                    &env_config.deny_vars,
-                    "deny_vars",
-                ) {
-                    eprintln!("Warning: {}", err);
                 }
                 Some(env_config.deny_vars.clone())
             })
@@ -1301,6 +1311,43 @@ mod tests {
             expected.is_dir(),
             "Profiles dir should still exist after second call",
         );
+    }
+
+    #[test]
+    fn malformed_env_patterns_are_fatal_at_profile_prepare() {
+        for (field_allow, bad) in [(true, "A B"), (false, "A=B"), (true, ""), (false, "X Y*")] {
+            let patterns = vec![bad.to_string()];
+            let env = if field_allow {
+                EnvironmentConfig {
+                    allow_vars: patterns,
+                    deny_vars: vec![],
+                    set_vars: Default::default(),
+                }
+            } else {
+                EnvironmentConfig {
+                    allow_vars: vec![],
+                    deny_vars: patterns,
+                    set_vars: Default::default(),
+                }
+            };
+            let profile = Profile {
+                environment: Some(env),
+                ..Default::default()
+            };
+            let err = super::validate_profile_env_patterns(&profile)
+                .expect_err("malformed env pattern must be fatal");
+            let msg = err.to_string();
+            assert!(msg.contains(bad), "{msg}");
+        }
+        let ok = Profile {
+            environment: Some(EnvironmentConfig {
+                allow_vars: vec!["*_TOKEN".into(), "A*B*C".into()],
+                deny_vars: vec!["AWS_*_KEY".into()],
+                set_vars: Default::default(),
+            }),
+            ..Default::default()
+        };
+        assert!(super::validate_profile_env_patterns(&ok).is_ok());
     }
 
     /// Plan 34-08a Task 5 regression test (v0.52.0 `780965d7`):
