@@ -12180,9 +12180,11 @@ mod platform_overrides_tests {
 
     mod hook_script_expansion {
         use super::*;
+        #[cfg(target_os = "windows")]
         use crate::test_env::EnvVarGuard;
         use tempfile::tempdir;
 
+        #[cfg(target_os = "windows")]
         fn env_lock() -> std::sync::MutexGuard<'static, ()> {
             crate::test_env::lock_env()
         }
@@ -12234,8 +12236,7 @@ mod platform_overrides_tests {
         #[test]
         fn hook_script_home_is_not_taken_from_env_home() {
             let _lock = env_lock();
-            let fake = r"C:
-ono-fake-injected-home";
+            let fake = r"C:\nono-fake-injected-home";
             let _env = EnvVarGuard::set_all(&[
                 ("HOME", fake),
                 ("USERPROFILE", fake),
