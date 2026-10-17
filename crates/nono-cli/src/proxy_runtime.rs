@@ -425,6 +425,21 @@ pub(crate) fn build_proxy_config_from_flags(
     )?;
     resolved.routes = routes;
 
+    // Phase 122 NETH-05 (D-14): map profile-declared per-route rate limits
+    // onto ProxyConfig.route_rate_limits, keyed by the route prefix (the
+    // credential name). Only credentials that became active routes are
+    // mapped; the proxy re-validates the whole map at start (fail-closed).
+    let mut route_rate_limits = std::collections::BTreeMap::new();
+    for name in &all_credentials {
+        if let Some(limit) = proxy
+            .custom_credentials
+            .get(name)
+            .and_then(|cred| cred.rate_limit.as_ref())
+        {
+            route_rate_limits.insert(name.clone(), limit.clone());
+        }
+    }
+
     // Partition allow_domain entries into plain hosts and endpoint-scoped routes.
     // C5 rider (22e6c40): also push endpoint route upstreams into plain_hosts so
     // the proxy filter allowlist allows upstream TCP connections for TLS-intercept routes.
@@ -470,6 +485,7 @@ pub(crate) fn build_proxy_config_from_flags(
     // (block-net / profile network.block) must widen, never narrow, that
     // decision.
     proxy_config.strict_filter = proxy.strict_filter || proxy_config.strict_filter;
+    proxy_config.route_rate_limits = route_rate_limits;
     proxy_config.enable_h2 = proxy.enable_h2;
     proxy_config.enable_network_audit = !proxy.audit_disabled;
     // D-06: profile-declared no_proxy entries (already overlap-validated

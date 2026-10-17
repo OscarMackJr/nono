@@ -656,6 +656,13 @@
           ],
           "description": "Declarative sandboxed OAuth capture (SEC-02, Phase 114, D-13 [Phase 114's D-13, distinct from Phase 115's D-13 aws_auth-rejection decision below — same label reused across phases, not the same decision]). When present, the proxy buffers this route's response (up to `max_response_bytes`, fail closed on exceed) and rewrites `response_fields` from real tokens to sandbox-visible phantoms before the response reaches the sandboxed client. Unlike `credential_key`/`auth`/`aws_auth`/`spiffe` (request-direction: inject a credential into outbound requests), `capture` is response-direction — it composes with those fields rather than being mutually exclusive with them, and a route may declare ONLY `capture` with no other auth mechanism set. This schema entry hand-ports only the fields this fork actually implements (`response_fields`, `request_nonce_fields`, `max_response_bytes`); upstream's disk persistence, credential-store detection, and login-flow helper surface is deliberately NOT ported (fork scope decision — see ADR-114, D-13). Reminder: `aws_auth` itself is rejected at validation time in this fork (D-13, Phase 115, DRAIN-04) — see the `aws_auth` property description above."
         },
+        "rate_limit": {
+          "oneOf": [
+            { "$ref": "#/$defs/RouteRateLimitConfig" },
+            { "type": "null" }
+          ],
+          "description": "Optional per-route rate limit (Phase 122 NETH-05, #1428). Requests above the limit are briefly delayed when a token frees within 2 seconds, otherwise refused with HTTP 429 and a Retry-After header. Bounds are validated at profile load and again at proxy start. Omit for no limit."
+        },
         "inject_mode": {
           "oneOf": [
             { "$ref": "#/$defs/InjectMode" },
@@ -829,6 +836,26 @@
             { "type": "null" }
           ],
           "description": "Optional hint narrowing which SVID to select when multiple are available."
+        }
+      }
+    },
+    "RouteRateLimitConfig": {
+      "type": "object",
+      "description": "Per-route token-bucket rate limit.",
+      "additionalProperties": false,
+      "required": ["requests_per_minute"],
+      "properties": {
+        "requests_per_minute": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6000,
+          "description": "Sustained rate in requests per minute (1 to 6000)."
+        },
+        "burst": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "Bucket capacity (1 to 600). Defaults to requests_per_minute capped at 600."
         }
       }
     },

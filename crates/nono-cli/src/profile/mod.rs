@@ -1648,6 +1648,33 @@ fn validate_upstream_url(url: &str, service_name: &str) -> Result<()> {
 fn validate_profile_custom_credentials(profile: &Profile) -> Result<()> {
     for (name, cred) in &profile.network.custom_credentials {
         validate_custom_credential(name, cred)?;
+        if let Some(limit) = &cred.rate_limit {
+            validate_custom_credential_rate_limit(name, limit)?;
+        }
+    }
+    Ok(())
+}
+
+/// NETH-05 (Phase 122, D-14): bound-check a profile-declared per-route rate
+/// limit at load time using the proxy crate's caps (single source of truth).
+///
+/// Errors name the route id and the field only — never the credential
+/// reference, env var, or any limit-derived secret text.
+fn validate_custom_credential_rate_limit(
+    name: &str,
+    limit: &nono_proxy::rate_limit::RouteRateLimitConfig,
+) -> Result<()> {
+    use nono_proxy::rate_limit::{MAX_RATE_LIMIT_BURST, MAX_RATE_LIMIT_RPM};
+    if limit.requests_per_minute == 0 || limit.requests_per_minute > MAX_RATE_LIMIT_RPM {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{name}': rate_limit.requests_per_minute must be in \
+             1..={MAX_RATE_LIMIT_RPM}"
+        )));
+    }
+    if limit.burst == 0 || limit.burst > MAX_RATE_LIMIT_BURST {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{name}': rate_limit.burst must be in 1..={MAX_RATE_LIMIT_BURST}"
+        )));
     }
     Ok(())
 }
