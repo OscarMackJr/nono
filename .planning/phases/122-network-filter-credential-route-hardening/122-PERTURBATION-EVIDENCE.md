@@ -85,3 +85,34 @@ Run on stubs (`check_host_with_resolver` = pre-change DNS-first logic through th
 - `reverse::s2p_tests::connect_upstream_tls_with_no_resolved_addrs_never_dials`: RED (pre-change fallback dials the host).
 - `external::tests::external_path_uses_name_only_gate_not_resolving_check`: RED.
 - `cargo test -p nono-sandbox-proxy --test spiffe_integration`: 6 passed (guard untouched).
+
+### Perturbation rows (post-implementation, impl commit e0973e33)
+
+Selector for every row: `cargo test -p nono-sandbox-proxy --lib` (437 tests on the restored tree). Each row applied by a scripted exact-string replace, then `git checkout -- <file>`; `git status --porcelain crates/` empty after every row.
+
+| # | Scratch edit (symbol) | Red tests | Restore |
+|---|---|---|---|
+| 1 | `check_host_with_resolver`: resolver called BEFORE `name_gate` (DNS-first) | 5 red of 437: allowed_name_resolves_the_canonical_form_exactly_once, bracketed_ipv6_connect_target_is_classified_correctly, denied_and_unnormalizable_names_never_reach_the_resolver, denied_punycode_variant_never_reaches_the_resolver, disallowed_name_in_allowlist_mode_never_reaches_the_resolver | restored |
+| 2 | `name_gate`: `check_name` call removed | 7 named red (proxy_filter_matches_literal_verdicts, three_consumers_agree_on_the_classification_rule, denied_and_unnormalizable_names_never_reach_the_resolver, denied_punycode_variant_never_reaches_the_resolver, disallowed_name_in_allowlist_mode_never_reaches_the_resolver, name_only_allows_an_allowed_unresolvable_name, name_only_denies_denied_and_metadata_variants_without_a_resolver) PLUS a server/connect test hung (denied host now reached real upstream); run killed at timeout, counts as red | restored |
+| 3 | resolver receives RAW `host` instead of canonical | 1 red: allowed_name_resolves_the_canonical_form_exactly_once | restored |
+| 4 | D-09: resolver `Err` mapped to allow | 1 red: resolution_error_on_an_allowed_name_is_denied_with_reason | restored |
+| 5 | D-09: `resolved.is_empty()` deny disabled | 2 red: empty_resolution_on_an_allowed_name_is_denied_with_reason, resolution_error_on_an_allowed_name_is_denied_with_reason | restored |
+| 6 | `resolved_addrs` returned on deny (rebinding guard) | 2 red: resolved_link_local_is_denied_and_loopback_is_allowed, resolved_metadata_ip_is_denied | restored |
+| 7 | `check_resolved` skipped (always Allow) | 2 red: resolved_link_local_is_denied_and_loopback_is_allowed, resolved_metadata_ip_is_denied | restored |
+| 8 | external.rs reverted to `check_host` | 1 red: external::tests::external_path_uses_name_only_gate_not_resolving_check | restored |
+| 9 | `check_name_only` performs a lookup | 1 red: name_only_allows_an_allowed_unresolvable_name | restored |
+| 10 | `normalize_no_proxy_label` (shared by both validators) reverted to lowercase-only | 2 red: no_proxy_validators_agree_with_the_filters_on_unconfigured_rows, three_consumers_agree_on_the_classification_rule | restored |
+| 11 | `validate_no_proxy_host_pattern`: canonical-pattern metadata overlap check removed (raw pattern only) | 2 red: no_proxy_validators_agree_with_the_filters_on_unconfigured_rows, three_consumers_agree_on_the_classification_rule | restored |
+| 12 | no_proxy metadata list reverted to a private copy lacking `fd00:ec2::254` | 3 red: no_proxy_validators_agree_with_the_filters_on_unconfigured_rows, three_consumers_agree_on_the_classification_rule, test_validate_no_proxy_entry_rejects_non_host_values | restored |
+| 13 | un-normalizable class returns allow (`name_gate`) | 4 red: proxy_filter_matches_literal_verdicts, three_consumers_agree_on_the_classification_rule, denied_and_unnormalizable_names_never_reach_the_resolver, name_only_denies_denied_and_metadata_variants_without_a_resolver | restored |
+| 14 | `connect_upstream_tls`: raw `TcpStream::connect(host:port)` fallback restored | 1 red: reverse::s2p_tests::connect_upstream_tls_with_no_resolved_addrs_never_dials | restored |
+
+Note on rows 10/11: `validate_no_proxy_entry` has no normalizer call of its own (it delegates to `validate_no_proxy_host_pattern`), so the "separate control per validator" became two controls on the shared helper and on the pattern-level canonical metadata check.
+
+## Suite gaps (NETH-01/02 proxy)
+
+None. Every row turned at least one test red.
+
+## End state (NETH-01/02 proxy)
+
+`git status --porcelain crates/` printed nothing after the last row (empty).
