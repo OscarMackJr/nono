@@ -438,7 +438,7 @@ fn add_atomic_write_rule(caps: &mut CapabilitySet, cap: &FsCapability) -> Result
                 path.display()
             ))
         })?;
-        let escaped = regex_escape_path(path_str);
+        let escaped = crate::policy::escape_seatbelt_regex_path(path_str)?;
         let rule = format!(
             "(allow file-write* (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9]+$\"))",
             escaped
@@ -456,23 +456,6 @@ fn add_atomic_write_rule(caps: &mut CapabilitySet, cap: &FsCapability) -> Result
 #[cfg(not(target_os = "macos"))]
 fn add_atomic_write_rule(_caps: &mut CapabilitySet, _cap: &FsCapability) -> Result<()> {
     Ok(())
-}
-
-/// Escape a filesystem path for use in a Seatbelt regex.
-/// Only metacharacters that could appear in typical paths need escaping.
-#[cfg(target_os = "macos")]
-fn regex_escape_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 8);
-    for c in path.chars() {
-        match c {
-            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 fn apply_profile_dir_allows(
@@ -2754,7 +2737,7 @@ mod tests {
     #[test]
     fn test_regex_escape_path_dots() {
         assert_eq!(
-            regex_escape_path("/Users/me/.claude.json"),
+            crate::policy::escape_seatbelt_regex_path("/Users/me/.claude.json").expect("escape"),
             "/Users/me/\\.claude\\.json"
         );
     }
@@ -2957,14 +2940,17 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_regex_escape_path_no_metacharacters() {
-        assert_eq!(regex_escape_path("/usr/local/bin"), "/usr/local/bin");
+        assert_eq!(
+            crate::policy::escape_seatbelt_regex_path("/usr/local/bin").expect("escape"),
+            "/usr/local/bin"
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn test_regex_escape_path_special_chars() {
         assert_eq!(
-            regex_escape_path("/path/with+parens(1)[2]"),
+            crate::policy::escape_seatbelt_regex_path("/path/with+parens(1)[2]").expect("escape"),
             "/path/with\\+parens\\(1\\)\\[2\\]"
         );
     }

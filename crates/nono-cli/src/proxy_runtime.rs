@@ -587,6 +587,16 @@ fn collect_spiffe_socket_paths(routes: &[nono_proxy::config::RouteConfig]) -> Ve
     paths
 }
 
+/// Seatbelt rule that denies connecting to a SPIFFE Workload API socket.
+///
+/// D-11 (ALREADY SAFE): the target is a single leaf socket, so this stays an
+/// exact `path` rule. A `subpath` here would over-deny siblings in the socket's
+/// directory. Cfg-free so the rule text is testable on every host.
+fn spiffe_socket_deny_rule(path: &str) -> Result<String> {
+    let escaped = crate::policy::escape_seatbelt_path(path)?;
+    Ok(format!("(deny network-outbound (path \"{}\"))", escaped))
+}
+
 /// Deny the sandboxed child direct access to every configured SPIRE Workload
 /// API socket path (NET-02, Phase 113; T-113-04). The proxy — not the
 /// sandboxed child — holds the workload identity; the entire point of the
@@ -637,8 +647,7 @@ pub(crate) fn enforce_spiffe_socket_isolation(
 
         if cfg!(target_os = "macos") {
             let utf8_path = crate::policy::path_to_utf8(&canonical)?;
-            let escaped = crate::policy::escape_seatbelt_path(utf8_path)?;
-            caps.add_platform_rule(format!("(deny network-outbound (path \"{}\"))", escaped))?;
+            caps.add_platform_rule(spiffe_socket_deny_rule(utf8_path)?)?;
         } else {
             // Linux: deny-by-omission is structural (Landlock allow-list-only,
             // no unix_socket grant issued). Windows: residual risk, not a
@@ -1617,6 +1626,18 @@ mod tests {
             capture: None,
             endpoint_policy: None,
         }
+    }
+
+    /// D-11 characterization (ALREADY SAFE): the SPIFFE socket deny is an exact
+    /// leaf `path` rule, never a `subpath`. Green on the pre-change fork by design.
+    #[test]
+    fn spiffe_deny_is_exact_path() {
+        let rule = spiffe_socket_deny_rule("/run/spire/sockets/agent.sock").expect("rule");
+        assert_eq!(
+            rule,
+            "(deny network-outbound (path \"/run/spire/sockets/agent.sock\"))"
+        );
+        assert!(!rule.contains("subpath"));
     }
 
     #[test]

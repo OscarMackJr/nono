@@ -230,7 +230,7 @@ mod tests {
                     backslashes += 1;
                     j -= 1;
                 }
-                if backslashes % 2 == 0 {
+                if backslashes & 1 == 0 {
                     return true;
                 }
             }

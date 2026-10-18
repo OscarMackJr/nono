@@ -710,7 +710,9 @@ fn resolve_parent_symlinks(path: &Path) -> Result<Option<PathBuf>> {
 /// - `(allow file-read-metadata ...)` — programs can stat/check existence
 /// - `(deny file-read-data ...)` — deny reading content
 /// - `(deny file-write* ...)` — deny writing
-/// - `(deny network-outbound (path ...))` — blocks Unix socket connections
+/// - `(deny network-outbound ...)` — blocks Unix socket connections, recursively
+///   (`subpath`) when the denied target is a directory or does not exist yet,
+///   exactly (`path`) for an existing non-directory leaf
 ///
 /// On Linux, deny paths are collected for overlap validation only —
 /// Landlock has no deny semantics so platform rules would be ignored.
@@ -809,46 +811,192 @@ pub(crate) fn add_deny_access_rules(
 /// Whether a deny/bypass target is an existing non-directory leaf (file,
 /// socket node, ...). Missing targets and directories are NOT leaves.
 ///
-/// Single shared predicate for every Seatbelt deny/bypass emitter (D-07).
+/// Single shared predicate for every Seatbelt deny/bypass emitter (D-07): the
+/// policy.rs deny emitter, `protected_paths::emit_deny_rules_for_path` and
+/// `apply_deny_overrides` all classify a target through this function so the
+/// leaf-versus-subtree rule cannot drift between mirrors.
 pub(crate) fn is_deny_leaf(p: &Path) -> bool {
-    p.exists() && p.is_file()
+    p.exists() && !p.is_dir()
 }
 
 /// Emit macOS Seatbelt denials for file operations and Unix-socket connects.
+///
+/// SECURITY: Seatbelt classifies `connect(2)` on an AF_UNIX pathname as
+/// `network-outbound`, not as file I/O, so the file denials alone never block a
+/// socket connect. Directory file denials are recursive, so the matching
+/// network denial must be a `subpath` too: an exact `path` rule on a directory
+/// does not cover sockets beneath it. Targets that do not exist yet keep the
+/// fail-secure directory interpretation (`subpath`) so a socket created after
+/// sandbox application is still covered. Existing non-directories (including
+/// socket nodes) use exact `literal` / `path` rules.
 pub(crate) fn emit_macos_deny_rules_for_path(p: &Path, caps: &mut CapabilitySet) -> Result<()> {
     let escaped = escape_seatbelt_path(path_to_utf8(p)?)?;
-    let filter = if is_deny_leaf(p) {
+    let leaf = is_deny_leaf(p);
+    let file_filter = if leaf {
         format!("literal \"{}\"", escaped)
     } else {
         format!("subpath \"{}\"", escaped)
     };
-    caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;
-    caps.add_platform_rule(format!("(deny file-read-data ({}))", filter))?;
-    caps.add_platform_rule(format!("(deny file-write* ({}))", filter))?;
-    caps.add_platform_rule(format!("(deny network-outbound (path \"{}\"))", escaped))?;
+    let network_filter = if leaf {
+        format!("path \"{}\"", escaped)
+    } else {
+        format!("subpath \"{}\"", escaped)
+    };
+
+    caps.add_platform_rule(format!("(allow file-read-metadata ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny file-read-data ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny file-write* ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny network-outbound ({}))", network_filter))?;
     Ok(())
 }
 
 /// Escape a path for a Seatbelt `(regex #"...")` literal.
+///
+/// Regex metacharacters are backslash-escaped and the double quote is escaped
+/// so a crafted path cannot terminate the literal and inject profile text.
+/// Control characters (newline, carriage return, NUL, ...) are rejected rather
+/// than stripped, with an error that names the offending entry (D-02).
+///
+/// This is the single CLI definition (D-23); the library keeps its own in
+/// `nono::sandbox::seatbelt_rules`, and both are run against the same corpus.
 pub(crate) fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
-    Ok(path.to_string())
+    let mut out = String::with_capacity(path.len() + 8);
+    for c in path.chars() {
+        if c.is_control() {
+            return Err(NonoError::SandboxInit(format!(
+                "path contains control character 0x{:02X}: {:?}",
+                c as u32, path
+            )));
+        }
+        match c {
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// Seatbelt filter shape used to re-allow a socket under a bypassed deny.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketBypassFilter {
+    /// Exact socket path.
+    Path,
+    /// Direct children of a directory (non-recursive).
+    Children,
+    /// A directory subtree.
+    Subtree,
+}
+
+/// The narrowest filter and path set that re-allows `cap` under `bypass`, or
+/// `None` when the grant and the bypass do not overlap.
+///
+/// Path relationships use `Path` component comparison, never string prefixes.
+fn socket_bypass_targets(
+    cap: &UnixSocketCapability,
+    bypass: &Path,
+) -> Option<(SocketBypassFilter, Vec<PathBuf>)> {
+    use nono::SocketScope;
+
+    if is_deny_leaf(bypass) {
+        return cap
+            .covers(bypass)
+            .then(|| (SocketBypassFilter::Path, vec![bypass.to_path_buf()]));
+    }
+
+    let own_paths = || vec![cap.resolved.clone(), cap.original.clone()];
+    match cap.scope {
+        SocketScope::File if cap.resolved.starts_with(bypass) => {
+            Some((SocketBypassFilter::Path, own_paths()))
+        }
+        SocketScope::DirChildren if cap.resolved.starts_with(bypass) => {
+            Some((SocketBypassFilter::Children, own_paths()))
+        }
+        SocketScope::DirSubtree if cap.resolved.starts_with(bypass) => {
+            Some((SocketBypassFilter::Subtree, own_paths()))
+        }
+        // The bypass is narrower than the grant: re-allow only the bypass.
+        SocketScope::DirSubtree if bypass.starts_with(&cap.resolved) => {
+            Some((SocketBypassFilter::Subtree, vec![bypass.to_path_buf()]))
+        }
+        _ => None,
+    }
 }
 
 /// User-intent Unix-socket grants that overlap a `bypass_protection` path.
+///
+/// Group- and system-sourced socket grants are never returned: a bypass only
+/// re-opens what the user explicitly asked to connect to (D-09).
 pub(crate) fn socket_bypass_intersection(
-    _caps: &CapabilitySet,
-    _bypass_paths: &[PathBuf],
+    caps: &CapabilitySet,
+    bypass_paths: &[PathBuf],
 ) -> Vec<UnixSocketCapability> {
-    Vec::new()
+    caps.unix_socket_capabilities()
+        .iter()
+        .filter(|cap| cap.source.is_user_intent())
+        .filter(|cap| {
+            bypass_paths
+                .iter()
+                .any(|bypass| socket_bypass_targets(cap, bypass).is_some())
+        })
+        .cloned()
+        .collect()
 }
 
 /// Re-allow granted control sockets that sit under a bypassed deny.
+///
+/// Emits `(allow network-outbound ...)` (and `network-bind` only for a
+/// `ConnectBind` grant) for the intersection of the bypass paths and the
+/// user-intent socket grants. Must run after the deny rules are added so the
+/// allow follows the deny in the generated profile.
 pub(crate) fn emit_macos_socket_bypass_rules(
     caps: &mut CapabilitySet,
     bypass_paths: &[PathBuf],
 ) -> Result<()> {
-    let _ = socket_bypass_intersection(caps, bypass_paths);
-    let _ = escape_seatbelt_regex_path("")?;
+    // Only user-intent grants that overlap a bypass path are re-opened.
+    let socket_caps = socket_bypass_intersection(caps, bypass_paths);
+    let mut rules: Vec<String> = Vec::new();
+
+    for bypass in bypass_paths {
+        for cap in &socket_caps {
+            let Some((filter, mut paths)) = socket_bypass_targets(cap, bypass) else {
+                continue;
+            };
+            paths.sort_unstable();
+            paths.dedup();
+
+            for path in paths {
+                let path = path_to_utf8(&path)?;
+                let filter_text = match filter {
+                    SocketBypassFilter::Path => {
+                        format!("path \"{}\"", escape_seatbelt_path(path)?)
+                    }
+                    SocketBypassFilter::Children => {
+                        format!("regex #\"^{}/[^/]+$\"", escape_seatbelt_regex_path(path)?)
+                    }
+                    SocketBypassFilter::Subtree => {
+                        format!("subpath \"{}\"", escape_seatbelt_path(path)?)
+                    }
+                };
+                let mut candidate = vec![format!("(allow network-outbound ({}))", filter_text)];
+                if cap.mode.permits_bind() {
+                    candidate.push(format!("(allow network-bind ({}))", filter_text));
+                }
+                for rule in candidate {
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+            }
+        }
+    }
+
+    for rule in rules {
+        caps.add_platform_rule(rule)?;
+    }
     Ok(())
 }
 
@@ -2074,7 +2222,12 @@ mod tests {
             assert!(rules[0].contains("allow file-read-metadata"));
             assert!(rules[1].contains("deny file-read-data"));
             assert!(rules[2].contains("deny file-write*"));
-            assert!(rules[3].contains("deny network-outbound"));
+            assert!(
+                rules[3].contains("deny network-outbound")
+                    && rules[3].contains("subpath \"/nonexistent/test/deny\""),
+                "missing target must get a recursive subpath network deny, got: {}",
+                rules[3]
+            );
         } else {
             // On Linux, no platform rules generated (Landlock has no deny semantics)
             assert!(caps.platform_rules().is_empty());
@@ -4056,6 +4209,11 @@ mod tests {
         }
     }
 
+    /// Production passes canonical bypass paths (see `apply_deny_overrides`).
+    fn canon(p: &Path) -> PathBuf {
+        p.canonicalize().expect("canonicalize")
+    }
+
     fn user_socket_cap(path: &Path, mode: nono::UnixSocketMode) -> UnixSocketCapability {
         UnixSocketCapability::new_file(path, mode).expect("socket cap")
     }
@@ -4068,9 +4226,9 @@ mod tests {
         let mut caps = CapabilitySet::new();
         caps.add_unix_socket(user_socket_cap(&sock, nono::UnixSocketMode::Connect));
 
-        let by_file = socket_bypass_intersection(&caps, std::slice::from_ref(&sock));
+        let by_file = socket_bypass_intersection(&caps, &[canon(&sock)]);
         assert_eq!(by_file.len(), 1, "bypass on the socket itself");
-        let by_dir = socket_bypass_intersection(&caps, &[dir.path().to_path_buf()]);
+        let by_dir = socket_bypass_intersection(&caps, &[canon(dir.path())]);
         assert_eq!(by_dir.len(), 1, "bypass on the containing directory");
     }
     #[test]
@@ -4089,7 +4247,7 @@ mod tests {
 
         // Positive control: only the grant under the bypassed directory is
         // returned, so an always-empty implementation cannot pass.
-        let result = socket_bypass_intersection(&caps, &[other.path().to_path_buf()]);
+        let result = socket_bypass_intersection(&caps, &[canon(other.path())]);
         assert_eq!(result.len(), 1, "exactly the overlapping grant: {result:?}");
         assert_eq!(result[0].resolved, overlapping_resolved);
     }
@@ -4111,7 +4269,7 @@ mod tests {
 
         // Both grants sit under the bypassed directory; only the user-intent
         // one may be returned.
-        let result = socket_bypass_intersection(&caps, &[dir.path().to_path_buf()]);
+        let result = socket_bypass_intersection(&caps, &[canon(dir.path())]);
         assert_eq!(result.len(), 1, "group-sourced grant excluded: {result:?}");
         assert_eq!(result[0].resolved, user_resolved);
     }
@@ -4126,7 +4284,7 @@ mod tests {
         caps.add_unix_socket(user_socket_cap(&connect, nono::UnixSocketMode::Connect));
         caps.add_unix_socket(user_socket_cap(&bind, nono::UnixSocketMode::ConnectBind));
 
-        emit_macos_socket_bypass_rules(&mut caps, &[connect.clone(), bind.clone()])
+        emit_macos_socket_bypass_rules(&mut caps, &[canon(&connect), canon(&bind)])
             .expect("emit bypass");
         let rules = caps.platform_rules().to_vec();
 
@@ -4149,8 +4307,7 @@ mod tests {
             UnixSocketCapability::new_dir(dir.path(), nono::UnixSocketMode::Connect)
                 .expect("dir cap"),
         );
-        emit_macos_socket_bypass_rules(&mut caps, &[dir.path().to_path_buf()])
-            .expect("emit bypass");
+        emit_macos_socket_bypass_rules(&mut caps, &[canon(dir.path())]).expect("emit bypass");
         let rules = caps.platform_rules().to_vec();
         assert!(
             rules
@@ -4186,7 +4343,7 @@ mod tests {
                     backslashes += 1;
                     j -= 1;
                 }
-                if backslashes % 2 == 0 {
+                if backslashes & 1 == 0 {
                     return true;
                 }
             }

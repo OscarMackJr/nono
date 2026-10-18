@@ -219,14 +219,17 @@ pub(crate) fn emit_protected_root_deny_rules(
 }
 
 /// Emit Seatbelt deny rules for a single path.
+///
+/// Delegates to [`crate::policy::emit_macos_deny_rules_for_path`] so the
+/// leaf-versus-subtree rule (including the recursive `subpath` network deny for
+/// directories) has one definition shared with the live deny path.
+///
+/// NOTE: `emit_protected_root_deny_rules` is still unwired (no caller), so
+/// protected roots do NOT block Unix-socket connects today; the live socket
+/// coverage is `policy::add_deny_access_rules`. Wiring it is recorded as DEFER.
 #[allow(dead_code)]
 pub(crate) fn emit_deny_rules_for_path(path: &Path, caps: &mut CapabilitySet) -> Result<()> {
-    let escaped = crate::policy::escape_seatbelt_path(crate::policy::path_to_utf8(path)?)?;
-    let filter = format!("subpath \"{}\"", escaped);
-    caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;
-    caps.add_platform_rule(format!("(deny file-read-data ({}))", filter))?;
-    caps.add_platform_rule(format!("(deny file-write* ({}))", filter))?;
-    Ok(())
+    crate::policy::emit_macos_deny_rules_for_path(path, caps)
 }
 
 #[cfg(target_os = "windows")]
@@ -413,6 +416,29 @@ mod tests {
             "normalized requested path should stay inside protected root:\nrequested={}\nprotected={}",
             normalized_requested.display(),
             normalized_protected.display()
+        );
+    }
+
+    /// D-16 characterization: the protected-root emitter is delegated to the
+    /// shared policy emitter, so a directory root gets a recursive `subpath`
+    /// network deny. (`emit_protected_root_deny_rules` itself stays unwired.)
+    #[test]
+    fn deny_rules_for_directory_include_recursive_network_deny() {
+        let tmp = TempDir::new().expect("tmpdir");
+        let mut caps = CapabilitySet::new();
+        emit_deny_rules_for_path(tmp.path(), &mut caps).expect("emit");
+        let joined = caps.platform_rules().join("\n");
+        assert!(
+            joined.contains("allow file-read-metadata"),
+            "should allow metadata: {joined}"
+        );
+        assert!(
+            joined.contains("deny network-outbound") && joined.contains("(subpath"),
+            "should recursively deny Unix socket connections: {joined}"
+        );
+        assert!(
+            !joined.contains("deny network-outbound (path"),
+            "directory must not get an exact-path network deny: {joined}"
         );
     }
 }
