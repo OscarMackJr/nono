@@ -2245,6 +2245,36 @@ global\tfile:{0}\tuser.name=Alice
         );
     }
 
+    /// The blanket `GIT_` prefix scrub must remove variables that are NOT in
+    /// the explicit `SCRUBBED_GIT_VARS` list (perturbation gap: removing only
+    /// the prefix loop used to leave every other test green).
+    #[test]
+    fn git_spawn_scrubs_unlisted_git_variables() {
+        const VARS: [&str; 3] = ["GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_NAMESPACE"];
+        let _lock = crate::test_env::lock_env();
+        let pairs: Vec<(&'static str, &str)> = VARS.iter().map(|v| (*v, "/planted")).collect();
+        let _guard = crate::test_env::EnvVarGuard::set_all(&pairs);
+
+        let cmd = git::git_command(None, &HookWriteScope::default()).expect("git_command");
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in VARS {
+            let entry = envs.iter().find(|(k, _)| k == var);
+            assert_eq!(
+                entry.map(|(_, v)| v.clone()),
+                Some(None),
+                "{var} (not in the explicit list) must be removed by the GIT_ prefix scrub"
+            );
+        }
+    }
+
     #[test]
     fn git_spawn_has_single_construction_site() {
         let src = include_str!("dynamic_tokens.rs");
