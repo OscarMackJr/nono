@@ -1189,6 +1189,41 @@ fn apply_with_abi_inner(
         })?;
         info!("Seccomp network block fallback enforced");
     }
+
+    // Static network baseline under Landlock V4+. Landlock AccessNet decides
+    // TCP ports but not UDP, raw or netlink sockets, so Blocked and ProxyOnly
+    // (and AllowAll with TCP port grants) also get a static socket filter.
+    // Pre-V4 kernels never reach here with `landlock_network_active`: their
+    // BlockAll/ProxyOnly seccomp fallback is installed above / by the CLI.
+    // A failed install is a hard error: never run with weaker network
+    // isolation than the policy selected.
+    if landlock_network_active {
+        match static_network_baseline_filter(
+            caps.network_mode(),
+            handle_tcp,
+            baseline_has_port_grants(caps),
+        ) {
+            None => {}
+            Some(StaticNetworkFilter::BlockAll) => {
+                install_seccomp_block_network().map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "Failed to install seccomp full-network block baseline: {}",
+                        e
+                    ))
+                })?;
+                info!("Seccomp full-network block baseline enforced");
+            }
+            Some(StaticNetworkFilter::TcpOnly) => {
+                install_seccomp_tcp_only_network().map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "Failed to install seccomp TCP-only network baseline: {}",
+                        e
+                    ))
+                })?;
+                info!("Seccomp TCP-only network baseline enforced");
+            }
+        }
+    }
     // ProxyOnly is NOT installed here — it requires a notify fd that must
     // be sent to the supervisor parent via SCM_RIGHTS. The caller (CLI)
     // installs it post-fork via install_seccomp_proxy_filter().
@@ -1205,6 +1240,17 @@ fn apply_with_abi_inner(
 /// residual — see `108-DIVERGENCE-LEDGER.md`). This type intentionally only
 /// exposes the narrower TCP-network-handling toggle this phase's threat
 /// model requires, not the full multi-mode policy enum.
+///
+/// # Network baseline semantics
+///
+/// With [`SeccompOpts::network_fallback`] (the default), a restricted network
+/// policy on a Landlock V4+ kernel is enforced by Landlock for TCP ports AND by
+/// a static seccomp baseline for everything Landlock does not cover (UDP, raw
+/// sockets, netlink, `io_uring_setup()`): `Blocked` without ports installs the
+/// full block (Unix-domain sockets only); `Blocked` with ports, `ProxyOnly`,
+/// and `AllowAll` with TCP port grants install the TCP-only baseline.
+/// [`SeccompOpts::external_tcp`] installs neither, because egress is enforced
+/// outside nono. Every baseline filter starts with the arch + x32 guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeccompOpts {
     handle_tcp: bool,
@@ -2096,7 +2142,7 @@ pub fn install_seccomp_block_network() -> Result<()> {
     Ok(())
 }
 
-/// Static network baseline selected for Landlock V4+ (stub).
+/// Static seccomp network baseline layered under Landlock V4+.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaticNetworkFilter {
     BlockAll,
@@ -2281,13 +2327,74 @@ fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 29]> 
     prepend_seccomp_arch_guard(filter, errno_ret)
 }
 
-/// Select the static network baseline (stub).
+/// Select the static seccomp network baseline layered under Landlock V4+.
+///
+/// Landlock `AccessNet` decides TCP ports but does not cover UDP, raw or
+/// netlink sockets, so a restricted network policy also gets a static
+/// socket-creation filter:
+///
+/// - `Blocked` with no port grants: `BlockAll` (only Unix-domain sockets).
+/// - `Blocked` with port grants, and `ProxyOnly`: `TcpOnly` (Internet TCP
+///   streams only; Landlock keeps the port decisions).
+/// - `AllowAll` with TCP port grants: `TcpOnly`.
+/// - `handle_tcp == false` (the [`SeccompOpts::external_tcp`] shape): nothing,
+///   because egress is enforced outside nono.
+///
+/// `has_ports` is computed by [`baseline_has_port_grants`].
 fn static_network_baseline_filter(
-    _mode: &NetworkMode,
-    _handle_tcp: bool,
-    _has_ports: bool,
+    mode: &NetworkMode,
+    handle_tcp: bool,
+    has_ports: bool,
 ) -> Option<StaticNetworkFilter> {
-    None
+    if !handle_tcp {
+        return None;
+    }
+    match mode {
+        NetworkMode::Blocked => Some(if has_ports {
+            StaticNetworkFilter::TcpOnly
+        } else {
+            StaticNetworkFilter::BlockAll
+        }),
+        NetworkMode::ProxyOnly { .. } => Some(StaticNetworkFilter::TcpOnly),
+        NetworkMode::AllowAll => has_ports.then_some(StaticNetworkFilter::TcpOnly),
+    }
+}
+
+/// Whether the capability set grants any TCP port. Localhost grants only count
+/// when the network mode is restrictive: under `AllowAll` Landlock does not
+/// handle localhost rules at all.
+fn baseline_has_port_grants(caps: &CapabilitySet) -> bool {
+    let tcp = !caps.tcp_connect_ports().is_empty() || !caps.tcp_bind_ports().is_empty();
+    match caps.network_mode() {
+        NetworkMode::AllowAll => tcp,
+        NetworkMode::Blocked | NetworkMode::ProxyOnly { .. } => {
+            tcp || !caps.localhost_ports().is_empty() || !caps.localhost_port_ranges().is_empty()
+        }
+    }
+}
+
+/// Install the static TCP-only network baseline (`EPERM` for UDP, raw,
+/// netlink and `io_uring_setup()`).
+fn install_seccomp_tcp_only_network() -> Result<()> {
+    let filter = build_seccomp_tcp_only_network_filter();
+
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS)` is process-local, takes only scalar
+    // arguments here, and does not dereference pointers.
+    let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if ret != 0 {
+        return Err(NonoError::SandboxInit(format!(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    set_mode_filter(&filter, 0).map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "seccomp(SECCOMP_SET_MODE_FILTER) for TCP-only network baseline failed: {}",
+            e
+        ))
+    })?;
+    Ok(())
 }
 
 /// Probe whether the seccomp full-network-block fallback can be installed.
