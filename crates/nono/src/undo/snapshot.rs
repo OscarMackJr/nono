@@ -143,7 +143,11 @@ impl SnapshotManager {
     /// stores each file, builds the manifest with Merkle root, and writes
     /// it atomically to `snapshots/000.json`.
     pub fn create_baseline(&mut self) -> Result<SnapshotManifest> {
-        let WalkResult { files, links } = self.walk_and_store()?;
+        let WalkResult {
+            files,
+            links,
+            unreadable,
+        } = self.walk_and_store()?;
         let merkle = MerkleTree::from_manifest(&files)?;
 
         let manifest = SnapshotManifest {
@@ -153,6 +157,7 @@ impl SnapshotManager {
             files,
             merkle_root: *merkle.root(),
             links,
+            unreadable,
         };
 
         self.save_manifest(&manifest)?;
@@ -172,6 +177,7 @@ impl SnapshotManager {
         let WalkResult {
             files: current_files,
             links,
+            unreadable,
         } = self.walk_and_store()?;
         let changes = compute_changes(&previous.files, &current_files);
         let merkle = MerkleTree::from_manifest(&current_files)?;
@@ -184,6 +190,7 @@ impl SnapshotManager {
             files: current_files,
             merkle_root: *merkle.root(),
             links,
+            unreadable,
         };
 
         self.save_manifest(&manifest)?;
@@ -237,7 +244,7 @@ impl SnapshotManager {
         }
 
         for (path, state) in &current_files {
-            if !manifest.files.contains_key(path) {
+            if !manifest.files.contains_key(path) && !under_unreadable(manifest, path) {
                 changes.push(Change {
                     path: path.clone(),
                     change_type: ChangeType::Deleted,
@@ -274,6 +281,7 @@ impl SnapshotManager {
         let WalkResult {
             files: current_files,
             links: current_links,
+            ..
         } = self.walk_current()?;
         let mut applied_changes = Vec::new();
         let mut restore_failures: Vec<(std::path::PathBuf, String)> = Vec::new();
@@ -403,6 +411,17 @@ impl SnapshotManager {
         // Delete files not in the manifest (created during session)
         for path in current_files.keys() {
             if !manifest.files.contains_key(path) {
+                // WR-07: the snapshot could not read this subtree, so the file
+                // may predate the session. Never delete it; report it instead.
+                if under_unreadable(manifest, path) {
+                    restore_failures.push((
+                        path.clone(),
+                        "not removed: the snapshot could not read this location, \
+                         so the file may predate the session"
+                            .to_string(),
+                    ));
+                    continue;
+                }
                 if let Err(e) = fs::remove_file(path) {
                     tracing::warn!("Failed to remove {}: {}", path.display(), e);
                 } else {
@@ -451,26 +470,34 @@ impl SnapshotManager {
     pub fn collect_atomic_temp_files(&self) -> HashSet<PathBuf> {
         let mut files = HashSet::new();
         let mut entries_visited: usize = 0;
-        // Links found by the scan are not needed here; they are never candidates.
+        // Links and unreadable entries found by the scan are not needed here;
+        // neither is ever a cleanup candidate.
         let mut links = Vec::new();
+        let mut unreadable = Vec::new();
 
         for tracked in &self.tracked_paths {
             let exclusion = self.filter_for_root(tracked);
 
-            let flow = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
-                entries_visited = entries_visited.saturating_add(1);
-                if self.budget.max_entries > 0 && entries_visited > self.budget.max_entries {
-                    tracing::warn!(
-                        "Atomic temp file scan capped at {} entries (budget limit)",
-                        entries_visited
-                    );
-                    return Ok(ControlFlow::Break(()));
-                }
-                if !is_link && meta.is_file() && has_atomic_temp_suffix(path) {
-                    files.insert(path.to_path_buf());
-                }
-                Ok(ControlFlow::Continue(()))
-            });
+            let flow = walk_tracked(
+                tracked,
+                exclusion,
+                &mut links,
+                &mut unreadable,
+                |path, meta, is_link| {
+                    entries_visited = entries_visited.saturating_add(1);
+                    if self.budget.max_entries > 0 && entries_visited > self.budget.max_entries {
+                        tracing::warn!(
+                            "Atomic temp file scan capped at {} entries (budget limit)",
+                            entries_visited
+                        );
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    if !is_link && meta.is_file() && has_atomic_temp_suffix(path) {
+                        files.insert(path.to_path_buf());
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            );
             // The callback never returns Err; a Break is the budget cap.
             if matches!(flow, Ok(ControlFlow::Break(())) | Err(_)) {
                 return files;
@@ -810,50 +837,67 @@ impl SnapshotManager {
     fn walk_and_store(&self) -> Result<WalkResult> {
         let mut files = HashMap::new();
         let mut links = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut unreadable_files = Vec::new();
         let mut entries_visited: usize = 0;
         let mut total_bytes: u64 = 0;
 
         for tracked in &self.tracked_paths {
             let exclusion = self.filter_for_root(tracked);
 
-            let _ = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
-                entries_visited = entries_visited.saturating_add(1);
-                self.check_budget(entries_visited, total_bytes)?;
-                if is_link || !meta.is_file() {
-                    return Ok(ControlFlow::Continue(()));
-                }
+            let _ = walk_tracked(
+                tracked,
+                exclusion,
+                &mut links,
+                &mut unreadable,
+                |path, meta, is_link| {
+                    entries_visited = entries_visited.saturating_add(1);
+                    self.check_budget(entries_visited, total_bytes)?;
+                    if is_link || !meta.is_file() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
 
-                // Pre-check file size against budget before expensive hash+store.
-                // `meta` is lstat-class metadata from the walk.
-                let file_size = meta.len();
-                if self.budget.max_bytes > 0
-                    && total_bytes.saturating_add(file_size) > self.budget.max_bytes
-                {
-                    return Err(NonoError::Snapshot(format!(
-                        "Rollback budget exceeded: {} bytes tracked (limit: {} bytes). \
+                    // Pre-check file size against budget before expensive hash+store.
+                    // `meta` is lstat-class metadata from the walk.
+                    let file_size = meta.len();
+                    if self.budget.max_bytes > 0
+                        && total_bytes.saturating_add(file_size) > self.budget.max_bytes
+                    {
+                        return Err(NonoError::Snapshot(format!(
+                            "Rollback budget exceeded: {} bytes tracked (limit: {} bytes). \
                          Consider adding exclusion patterns for large directories, \
                          or disable rollback with --no-rollback.",
-                        total_bytes.saturating_add(file_size),
-                        self.budget.max_bytes
-                    )));
-                }
+                            total_bytes.saturating_add(file_size),
+                            self.budget.max_bytes
+                        )));
+                    }
 
-                match self.hash_and_store_file(path) {
-                    Ok(state) => {
-                        total_bytes = total_bytes.saturating_add(state.size);
-                        self.check_budget(entries_visited, total_bytes)?;
-                        files.insert(path.to_path_buf(), state);
+                    match self.hash_and_store_file(path) {
+                        Ok(state) => {
+                            total_bytes = total_bytes.saturating_add(state.size);
+                            self.check_budget(entries_visited, total_bytes)?;
+                            files.insert(path.to_path_buf(), state);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Skipping unreadable file {}: {}", path.display(), e);
+                            // WR-07: recorded so restore never deletes it.
+                            unreadable_files.push(path.to_path_buf());
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!("Skipping unreadable file {}: {}", path.display(), e);
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
-            })?;
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
         }
 
         links.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(WalkResult { files, links })
+        unreadable.extend(unreadable_files);
+        unreadable.sort();
+        unreadable.dedup();
+        Ok(WalkResult {
+            files,
+            links,
+            unreadable,
+        })
     }
 
     /// Walk tracked paths to get current file states without storing.
@@ -862,30 +906,41 @@ impl SnapshotManager {
     fn walk_current(&self) -> Result<WalkResult> {
         let mut files = HashMap::new();
         let mut links = Vec::new();
+        let mut unreadable = Vec::new();
         let mut entries_visited: usize = 0;
         let mut total_bytes: u64 = 0;
 
         for tracked in &self.tracked_paths {
             let exclusion = self.filter_for_root(tracked);
 
-            let _ = walk_tracked(tracked, exclusion, &mut links, |path, meta, is_link| {
-                entries_visited = entries_visited.saturating_add(1);
-                self.check_budget(entries_visited, total_bytes)?;
-                if is_link || !meta.is_file() {
-                    return Ok(ControlFlow::Continue(()));
-                }
-
-                if let Ok(state) = file_state_from_metadata(path) {
-                    total_bytes = total_bytes.saturating_add(state.size);
+            let _ = walk_tracked(
+                tracked,
+                exclusion,
+                &mut links,
+                &mut unreadable,
+                |path, meta, is_link| {
+                    entries_visited = entries_visited.saturating_add(1);
                     self.check_budget(entries_visited, total_bytes)?;
-                    files.insert(path.to_path_buf(), state);
-                }
-                Ok(ControlFlow::Continue(()))
-            })?;
+                    if is_link || !meta.is_file() {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+
+                    if let Ok(state) = file_state_from_metadata(path) {
+                        total_bytes = total_bytes.saturating_add(state.size);
+                        self.check_budget(entries_visited, total_bytes)?;
+                        files.insert(path.to_path_buf(), state);
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
         }
 
         links.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(WalkResult { files, links })
+        Ok(WalkResult {
+            files,
+            links,
+            unreadable,
+        })
     }
 
     /// Hash a file, store it in the object store, and return its FileState.
@@ -955,6 +1010,14 @@ impl SnapshotManager {
 struct WalkResult {
     files: HashMap<PathBuf, FileState>,
     links: Vec<LinkEntry>,
+    /// Paths the walk could not read (WR-07); see `SnapshotManifest::unreadable`.
+    unreadable: Vec<PathBuf>,
+}
+
+/// True when `path` is at or below a location `manifest` could not read
+/// (component-wise `Path::starts_with`, never a string prefix).
+fn under_unreadable(manifest: &SnapshotManifest, path: &Path) -> bool {
+    manifest.unreadable.iter().any(|u| path.starts_with(u))
 }
 
 /// Walk one tracked root without ever reading or descending through a link.
@@ -975,6 +1038,7 @@ fn walk_tracked<F>(
     tracked: &Path,
     exclusion: &ExclusionFilter,
     links: &mut Vec<LinkEntry>,
+    unreadable: &mut Vec<PathBuf>,
     mut visit: F,
 ) -> Result<ControlFlow<()>>
 where
@@ -991,6 +1055,7 @@ where
                 tracked.display(),
                 e
             );
+            unreadable.push(tracked.to_path_buf());
             return Ok(ControlFlow::Continue(()));
         }
     };
@@ -1012,7 +1077,15 @@ where
     loop {
         let entry = match walker.next() {
             None => break,
-            Some(Err(_)) => continue,
+            Some(Err(e)) => {
+                // WR-07: never drop an unreadable entry silently. Without a
+                // path the error cannot be localized, so the whole root is
+                // treated as unreadable.
+                let at = e.path().unwrap_or(tracked).to_path_buf();
+                tracing::warn!("Skipping unreadable entry {}: {}", at.display(), e);
+                unreadable.push(at);
+                continue;
+            }
             Some(Ok(entry)) => entry,
         };
 
@@ -1023,9 +1096,22 @@ where
             continue;
         }
 
-        // lstat-class under follow_links(false); an unreadable entry is skipped.
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        // lstat-class under follow_links(false). An unreadable entry is
+        // skipped but recorded (WR-07), and its subtree is not descended.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::warn!(
+                    "Skipping entry with unreadable metadata {}: {}",
+                    entry.path().display(),
+                    e
+                );
+                unreadable.push(entry.path().to_path_buf());
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
         };
 
         if is_link_or_reparse(&meta) {
@@ -1762,6 +1848,7 @@ mod tests {
             merkle_root: ContentHash::from_bytes([0; 32]),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             links: Vec::new(),
+            unreadable: Vec::new(),
         };
 
         let result = manager.validate_manifest_paths(&manifest);
@@ -1799,6 +1886,7 @@ mod tests {
             merkle_root: ContentHash::from_bytes([0; 32]),
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             links: Vec::new(),
+            unreadable: Vec::new(),
         };
 
         let result = manager.validate_manifest_paths(&manifest);
@@ -2232,6 +2320,7 @@ mod tests {
             files: HashMap::new(),
             merkle_root: ContentHash::from_bytes([0; 32]),
             links: Vec::new(),
+            unreadable: Vec::new(),
         };
         let changes = manager.compute_restore_diff(&empty).expect("diff");
         assert!(
@@ -2308,6 +2397,108 @@ mod tests {
             MARKER
         );
         assert!(outside.join("x.tmp.1.2").exists());
+    }
+
+    /// Denies directory listing on `dir` for the current user until dropped.
+    struct DenyListing(PathBuf);
+
+    impl DenyListing {
+        fn new(dir: &Path) -> Self {
+            #[cfg(windows)]
+            {
+                let user = std::env::var("USERNAME").expect("USERNAME is set");
+                let root = std::env::var_os("SystemRoot").expect("SystemRoot is set");
+                let icacls = Path::new(&root).join("System32").join("icacls.exe");
+                let out = std::process::Command::new(icacls)
+                    .arg(dir)
+                    .arg("/deny")
+                    .arg(format!("{user}:(RD)"))
+                    .output()
+                    .expect("spawn icacls");
+                assert!(
+                    out.status.success(),
+                    "icacls /deny failed: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            }
+            Self(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for DenyListing {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            {
+                if let (Ok(user), Some(root)) =
+                    (std::env::var("USERNAME"), std::env::var_os("SystemRoot"))
+                {
+                    let icacls = Path::new(&root).join("System32").join("icacls.exe");
+                    let _ = std::process::Command::new(icacls)
+                        .arg(&self.0)
+                        .arg("/remove:d")
+                        .arg(user)
+                        .output();
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    /// WR-07: a subtree the baseline could not read is absent from
+    /// `manifest.files`; restore must not treat its files as "created during
+    /// the session" and delete them once the subtree is readable again.
+    #[test]
+    fn restore_never_deletes_files_the_baseline_could_not_read() {
+        let (dir, tracked) = setup_test_dir();
+        let session_dir = dir.path().join("session");
+        fs::create_dir_all(&session_dir).expect("session dir");
+        let locked = tracked.join("locked");
+        fs::create_dir_all(&locked).expect("locked dir");
+        let precious = locked.join("precious.txt");
+        fs::write(&precious, b"pre-existing user data").expect("precious");
+
+        let mut manager = make_manager(&session_dir, &tracked);
+        let baseline = {
+            let _deny = DenyListing::new(&locked);
+            assert!(
+                fs::read_dir(&locked).is_err(),
+                "precondition: the directory must be unreadable (running as root?)"
+            );
+            manager.create_baseline().expect("baseline")
+        };
+        assert!(
+            !baseline.files.contains_key(&precious),
+            "precondition: the baseline could not read the file"
+        );
+        assert!(fs::read_dir(&locked).is_ok(), "access restored");
+
+        let diff = manager.compute_restore_diff(&baseline).expect("diff");
+        assert!(
+            !diff
+                .iter()
+                .any(|c| c.path == precious && c.change_type == ChangeType::Deleted),
+            "restore preview would delete a file the baseline could not read: {diff:?}"
+        );
+
+        let result = manager.restore_to(&baseline);
+        assert!(
+            precious.exists(),
+            "restore deleted a file the baseline could not read (result: {result:?})"
+        );
+        assert!(
+            matches!(&result, Err(NonoError::PartialRestore { .. })),
+            "the skipped deletion must be reported, got: {result:?}"
+        );
     }
 
     #[test]

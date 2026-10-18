@@ -643,6 +643,17 @@ pub struct SnapshotManifest {
     /// this field deserialize to an empty list.
     #[serde(default)]
     pub links: Vec<LinkEntry>,
+    /// Paths the snapshot walk could not read (WR-07): a directory whose
+    /// listing failed, an entry whose metadata could not be read, or a file
+    /// whose content could not be stored.
+    ///
+    /// Anything at or below one of these paths may have existed when the
+    /// snapshot was taken without being recorded in `files`, so restore must
+    /// never treat it as "created during the session" and delete it. Older
+    /// manifests without this field deserialize to an empty list, and an
+    /// empty list is not serialized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// Difference in links between a manifest and the live tree.
@@ -760,6 +771,7 @@ mod tests {
             files: HashMap::new(),
             merkle_root: ContentHash::from_bytes([0u8; 32]),
             links: Vec::new(),
+            unreadable: Vec::new(),
         };
         let json = serde_json::to_string(&manifest).expect("should serialize");
         let parsed: SnapshotManifest = serde_json::from_str(&json).expect("should deserialize");
