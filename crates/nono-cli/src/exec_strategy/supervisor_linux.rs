@@ -672,8 +672,13 @@ pub(super) enum NetworkDecision {
 ///    no path to check.
 ///
 /// 2. For `AF_INET`/`AF_INET6`:
-///    - `connect()` is allowed only to `127.0.0.1:proxy_port` (the nono proxy).
-///    - `bind()` is allowed only on ports in `proxy_bind_ports`.
+///    - `connect()`/`sendto()`/`sendmsg()`/`sendmmsg()` are allowed only to a
+///      loopback address, and only on `proxy_port` (the nono proxy), a port in
+///      `proxy_connect_ports`, or inside a `proxy_connect_port_ranges` entry
+///      (explicit localhost open ports; upstream #2042). `is_loopback` is a
+///      mandatory conjunct: an open port never authorizes an external host.
+///    - `bind()` is allowed only on ports in `proxy_bind_ports` or ranges in
+///      `proxy_bind_port_ranges`.
 ///    - Everything else is denied.
 pub(super) fn decide_network_notification(
     child_pid: u32,
@@ -724,10 +729,18 @@ pub(super) fn decide_network_notification(
 
     match syscall {
         SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG => {
-            // Allow connect/sendto/sendmsg/sendmmsg only to loopback + proxy port.
+            // Allow connect/sendto/sendmsg/sendmmsg only to loopback + proxy port
+            // or an explicit localhost open port / range (is_loopback mandatory).
             // sendto/sendmsg/sendmmsg with a destination address is semantically
             // equivalent to connect for network reach-out (issue #1089).
-            if sockaddr.is_loopback && sockaddr.port == config.proxy_port {
+            let port = sockaddr.port;
+            let connect_allowed = port == config.proxy_port
+                || config.proxy_connect_ports.contains(&port)
+                || config
+                    .proxy_connect_port_ranges
+                    .iter()
+                    .any(|&(s, e)| port >= s && port <= e);
+            if sockaddr.is_loopback && connect_allowed {
                 debug!(
                     "Proxy seccomp: allowing network syscall nr={} to loopback:{}",
                     syscall, sockaddr.port
@@ -735,8 +748,14 @@ pub(super) fn decide_network_notification(
                 NetworkDecision::Allow
             } else {
                 debug!(
-                    "Proxy seccomp: denying network syscall nr={} to family={} port={} loopback={}",
-                    syscall, sockaddr.family, sockaddr.port, sockaddr.is_loopback
+                    "Proxy seccomp: denying network syscall nr={} to family={} port={} loopback={} (proxy port {}, allowed connect ports {:?}, ranges {:?})",
+                    syscall,
+                    sockaddr.family,
+                    sockaddr.port,
+                    sockaddr.is_loopback,
+                    config.proxy_port,
+                    config.proxy_connect_ports,
+                    config.proxy_connect_port_ranges
                 );
                 NetworkDecision::Deny
             }

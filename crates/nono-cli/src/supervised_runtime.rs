@@ -644,15 +644,21 @@ struct ProxyPortLists {
 /// Map a [`CapabilitySet`] to the seccomp ProxyOnly bind/connect port lists.
 #[cfg(target_os = "linux")]
 fn proxy_port_lists(caps: &CapabilitySet) -> ProxyPortLists {
-    let bind_ports = match caps.network_mode() {
+    let mut bind_ports = match caps.network_mode() {
         nono::NetworkMode::ProxyOnly { bind_ports, .. } => bind_ports.clone(),
         _ => Vec::new(),
     };
+    // D-21: a discrete --open-port must also be bindable. Order-stable union.
+    for &p in caps.localhost_ports() {
+        if !bind_ports.contains(&p) {
+            bind_ports.push(p);
+        }
+    }
     ProxyPortLists {
         bind_ports,
         bind_ranges: caps.localhost_port_ranges().to_vec(),
-        connect_ports: Vec::new(),
-        connect_ranges: Vec::new(),
+        connect_ports: caps.localhost_ports().to_vec(),
+        connect_ranges: caps.localhost_port_ranges().to_vec(),
     }
 }
 

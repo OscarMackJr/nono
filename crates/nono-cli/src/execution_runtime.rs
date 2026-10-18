@@ -476,12 +476,10 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 }
             }
             false
-        } else if needs_proxy {
-            !Sandbox::detect_abi()
-                .ok()
-                .is_some_and(|abi| abi.has_network())
         } else {
-            false
+            // UNIXP-03 (#1631): on native Linux the ProxyOnly destination
+            // check always runs, even where Landlock V4 can filter TCP ports.
+            seccomp_proxy_fallback_required(needs_proxy, false)
         }
     };
 
@@ -863,8 +861,8 @@ fn write_capability_state_file(
 /// Whether the ProxyOnly seccomp destination check must run. Always true on
 /// native Linux (upstream #1631); WSL2 is handled by its own policy branch.
 #[cfg(target_os = "linux")]
-fn seccomp_proxy_fallback_required(_needs_proxy: bool, _is_wsl2: bool) -> bool {
-    false
+fn seccomp_proxy_fallback_required(needs_proxy: bool, is_wsl2: bool) -> bool {
+    needs_proxy && !is_wsl2
 }
 
 #[cfg(test)]
