@@ -1,7 +1,8 @@
 # cross-rs configuration for cross-compilation
 # https://github.com/cross-rs/cross/wiki/Configuration
 #
-# INTENTIONALLY EMPTY of pre-build steps as of quick task 260907-arx.
+# EMPTY of dbus pre-build steps as of quick task 260907-arx (the only pre-build
+# is the Phase 124 Plan 03 git provisioning at the bottom of this file).
 #
 # This file previously did exactly one thing: install libdbus-1-dev into both
 # Linux images (plus the arm64 multiarch dance and PKG_CONFIG_PATH/LIBRARY_PATH
@@ -23,3 +24,28 @@
 # block here and say which crate needs it and why -- the failure mode this whole
 # episode came from was a provisioning step whose stated reason had quietly
 # stopped being true.
+#
+# --- Phase 124 Plan 03: modern git for the linux-gnu test container ---------
+#
+# The pinned cross base image (ghcr.io/cross-rs/x86_64-unknown-linux-gnu:0.2.5)
+# is Ubuntu 16.04 and ships git 2.7.4. `dynamic_tokens.rs` runs
+# `git config --list --show-origin --show-scope` (--show-scope needs git >=
+# 2.26), so under the stock image every real-git `@git:*` test would see an
+# empty config and report nothing -- a vacuous pass for exactly the origin
+# gate UNIXP-02 adds. This block builds git 2.39.5 from the kernel.org source
+# tarball into /usr/local (ahead of /usr/bin on PATH).
+#
+# The image's CA bundle predates the root that signs mirrors.edge.kernel.org,
+# so the download uses `curl -k`; integrity is enforced instead by the pinned
+# SHA-256 below (matches kernel.org's published sha256sums.asc for
+# git-2.39.5.tar.gz). The last step marks every directory safe for git: the
+# bind-mounted /project is owned by a different uid than the container user, and
+# git >= 2.35 otherwise refuses it ("dubious ownership"), which made existing
+# real-git tests (e.g. the @git:common-dir worktree test) fail. Only this target is affected; the macOS/Windows gates
+# do not use Cross.toml.
+[target.x86_64-unknown-linux-gnu]
+pre-build = [
+    "apt-get update -qq && apt-get install -y -qq zlib1g-dev",
+    "cd /tmp && curl -fsSLk https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.39.5.tar.gz -o git.tgz && echo 'ca0ec03fb2696f552f37135a56a0242fa062bd350cb243dc4a15c86f1cafbc99  git.tgz' | sha256sum -c - && tar xzf git.tgz && cd git-2.39.5 && make -j4 prefix=/usr/local NO_GETTEXT=1 NO_EXPAT=1 NO_CURL=1 NO_OPENSSL=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 install && cd / && rm -rf /tmp/git.tgz /tmp/git-2.39.5",
+    "/usr/local/bin/git config --system --add safe.directory '*'",
+]

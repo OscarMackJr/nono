@@ -19,12 +19,107 @@ use tracing::{debug, info, warn};
 // git-config introspection runs; on non-Unix targets there is no dynamic-token
 // feature at all, so entries pass through unchanged (matches upstream's own
 // documented non-Unix behavior for this cfg split).
+use crate::dynamic_tokens::TokenListKind;
+use crate::hook_integrity::HookWriteScope;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::dynamic_tokens::expand_dynamic_tokens;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn expand_dynamic_tokens(entries: &[String], _workdir: Option<&Path>) -> Result<Vec<String>> {
+fn expand_dynamic_tokens(
+    entries: &[String],
+    _workdir: Option<&Path>,
+    _scope: &HookWriteScope,
+    _kind: TokenListKind,
+) -> Result<Vec<String>> {
     Ok(entries.to_vec())
+}
+
+/// Snapshot the roots the sandboxed agent can write, for judging whether a
+/// value read from a git config file can be trusted (UNIXP-02, D-19).
+///
+/// Covers every source of write access that exists by the time the dynamic
+/// tokens are expanded: group grants and the workdir (via `caps`), literal
+/// profile write grants, the write grants the CLI flags add later in
+/// [`add_cli_overrides`], the implied read-write grants of the `*-bind` unix
+/// socket forms, and the outputs of tokens that sit in write-granting lists
+/// (e.g. `@git:toplevel-parent`), iterated to a bounded fixed point. The
+/// result is deliberately a superset: an extra root can only cause a value to
+/// be withheld, never trusted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn token_write_scope(
+    profile: &Profile,
+    workdir: &Path,
+    args: &SandboxArgs,
+    caps: &CapabilitySet,
+) -> Result<HookWriteScope> {
+    use crate::dynamic_tokens::{is_dynamic_token, resolve_write_scope};
+
+    let fs = &profile.filesystem;
+    let policy_adds = &profile.policy;
+    let token_write_lists: [&[String]; 6] = [
+        &fs.allow,
+        &fs.write,
+        &fs.allow_file,
+        &fs.write_file,
+        &policy_adds.add_allow_readwrite,
+        &policy_adds.add_allow_write,
+    ];
+
+    let mut extra_write_roots: Vec<PathBuf> = Vec::new();
+    // Literal (non-token) entries of the write-granting profile lists. Token
+    // entries are resolved by `resolve_write_scope` itself.
+    for list in token_write_lists {
+        for entry in list.iter().filter(|entry| !is_dynamic_token(entry)) {
+            extra_write_roots.push(expand_profile_path(entry, workdir)?);
+        }
+    }
+    // Profile unix-socket `*-bind` forms grant read-write on the socket path
+    // (and, for a not-yet-existing socket, its parent directory).
+    for entry in fs
+        .unix_socket_bind
+        .iter()
+        .chain(&fs.unix_socket_dir_bind)
+        .chain(&fs.unix_socket_subtree_bind)
+    {
+        let path = expand_profile_path(entry, workdir)?;
+        if let Some(parent) = path.parent() {
+            extra_write_roots.push(parent.to_path_buf());
+        }
+        extra_write_roots.push(path);
+    }
+    // Write grants `add_cli_overrides` will add after the tokens are expanded.
+    for path in args
+        .allow
+        .iter()
+        .chain(&args.write)
+        .chain(&args.allow_file)
+        .chain(&args.write_file)
+        .chain(&args.allow_unix_socket_dir_bind)
+        .chain(&args.allow_unix_socket_subtree_bind)
+    {
+        extra_write_roots.push(path.clone());
+    }
+    for path in &args.allow_unix_socket_bind {
+        if let Some(parent) = path.parent() {
+            extra_write_roots.push(parent.to_path_buf());
+        }
+        extra_write_roots.push(path.clone());
+    }
+
+    resolve_write_scope(workdir, caps, &extra_write_roots, &token_write_lists)
+}
+
+/// Non-Unix twin: there is no dynamic-token feature (entries pass through
+/// unchanged), so the snapshot is just what the capability set already grants.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn token_write_scope(
+    _profile: &Profile,
+    workdir: &Path,
+    _args: &SandboxArgs,
+    caps: &CapabilitySet,
+) -> Result<HookWriteScope> {
+    Ok(HookWriteScope::from_capabilities(workdir, caps))
 }
 
 /// Expand a profile path template: arbitrary `$VAR` tokens from the process
@@ -689,6 +784,11 @@ impl CapabilitySetExt for CapabilitySet {
         let mut resolved = policy::resolve_groups(&loaded_policy, &groups, &mut caps)?;
         debug!("Resolved {} policy groups", resolved.names.len());
 
+        // UNIXP-02 (D-19): snapshot the roots the agent can write ONCE, before any
+        // dynamic token is expanded for real, so a git config file the agent can
+        // write is recognised regardless of list order or token-derived grants.
+        let token_scope = token_write_scope(profile, workdir, args, &caps)?;
+
         // Process profile filesystem config (profile-specific paths on top of groups).
         // These are marked as CapabilitySource::Profile so they are displayed in
         // the banner but NOT tracked for rollback snapshots (only User-sourced paths
@@ -696,7 +796,8 @@ impl CapabilitySetExt for CapabilitySet {
         let fs = &profile.filesystem;
 
         // Directories with read+write access
-        let allow_expanded = expand_dynamic_tokens(&fs.allow, Some(workdir))?;
+        let allow_expanded =
+            expand_dynamic_tokens(&fs.allow, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &allow_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             validate_requested_dir(
@@ -713,7 +814,8 @@ impl CapabilitySetExt for CapabilitySet {
         }
 
         // Read-only filesystem entries (directory or file)
-        let read_expanded = expand_dynamic_tokens(&fs.read, Some(workdir))?;
+        let read_expanded =
+            expand_dynamic_tokens(&fs.read, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &read_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             let label = format!("Profile path '{}' does not exist, skipping", path_template);
@@ -747,7 +849,8 @@ impl CapabilitySetExt for CapabilitySet {
         }
 
         // Directories with write-only access
-        let write_expanded = expand_dynamic_tokens(&fs.write, Some(workdir))?;
+        let write_expanded =
+            expand_dynamic_tokens(&fs.write, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &write_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             validate_requested_dir(
@@ -764,7 +867,12 @@ impl CapabilitySetExt for CapabilitySet {
         }
 
         // Single files with read+write access
-        let allow_file_expanded = expand_dynamic_tokens(&fs.allow_file, Some(workdir))?;
+        let allow_file_expanded = expand_dynamic_tokens(
+            &fs.allow_file,
+            Some(workdir),
+            &token_scope,
+            TokenListKind::Grant,
+        )?;
         for path_template in &allow_file_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
@@ -780,7 +888,12 @@ impl CapabilitySetExt for CapabilitySet {
         }
 
         // Single files with read-only access
-        let read_file_expanded = expand_dynamic_tokens(&fs.read_file, Some(workdir))?;
+        let read_file_expanded = expand_dynamic_tokens(
+            &fs.read_file,
+            Some(workdir),
+            &token_scope,
+            TokenListKind::Grant,
+        )?;
         for path_template in &read_file_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
@@ -793,7 +906,12 @@ impl CapabilitySetExt for CapabilitySet {
         }
 
         // Single files with write-only access
-        let write_file_expanded = expand_dynamic_tokens(&fs.write_file, Some(workdir))?;
+        let write_file_expanded = expand_dynamic_tokens(
+            &fs.write_file,
+            Some(workdir),
+            &token_scope,
+            TokenListKind::Grant,
+        )?;
         for path_template in &write_file_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
@@ -1014,8 +1132,12 @@ impl CapabilitySetExt for CapabilitySet {
         // allow/read/write entries are already applied above — these branches
         // apply the remaining deny and deny-command surfaces.
         // Fork-side note: field is `profile.policy.add_deny_access` per Phase 36-01b rename.
-        let add_deny_access_expanded =
-            expand_dynamic_tokens(&profile.policy.add_deny_access, Some(workdir))?;
+        let add_deny_access_expanded = expand_dynamic_tokens(
+            &profile.policy.add_deny_access,
+            Some(workdir),
+            &token_scope,
+            TokenListKind::Deny,
+        )?;
         for path_template in &add_deny_access_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             let path_str = path.to_str().ok_or_else(|| {
@@ -1115,8 +1237,12 @@ impl CapabilitySetExt for CapabilitySet {
         // skipped here to preserve platform-specific built-in profiles whose
         // grants are intentionally absent on other OSes.
         let mut profile_overrides = Vec::with_capacity(profile.policy.bypass_protection.len());
-        let bypass_protection_expanded =
-            expand_dynamic_tokens(&profile.policy.bypass_protection, Some(workdir))?;
+        let bypass_protection_expanded = expand_dynamic_tokens(
+            &profile.policy.bypass_protection,
+            Some(workdir),
+            &token_scope,
+            TokenListKind::Grant,
+        )?;
         for path_template in &bypass_protection_expanded {
             let path = expand_profile_path(path_template, workdir)?;
             if path.exists() {
@@ -3508,6 +3634,291 @@ mod tests {
                 .iter()
                 .map(|c| (&c.resolved, c.access))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    // ---- UNIXP-02: write-scope snapshot threaded through from_profile -------
+    //
+    // These use a real `git` with GIT_CONFIG_GLOBAL pointing at a fixture, and
+    // are Unix-only like the feature (the non-Unix arm is a pass-through).
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct GitScopeFixture {
+        root: tempfile::TempDir,
+        cfg_dir: PathBuf,
+        cfg: PathBuf,
+        hooks: PathBuf,
+        workdir: PathBuf,
+    }
+
+    /// `root/{cfg/gitconfig, hooks, work}`; the git config sets
+    /// `core.hooksPath` to `root/hooks`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dt_fixture() -> GitScopeFixture {
+        let root = dt_tempdir();
+        let cfg_dir = root.path().join("cfg");
+        let hooks = root.path().join("hooks");
+        let workdir = root.path().join("work");
+        for d in [&cfg_dir, &hooks, &workdir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let cfg = cfg_dir.join("gitconfig");
+        std::fs::write(&cfg, format!("[core]\n\thooksPath = {}\n", hooks.display()))
+            .expect("write gitconfig");
+        GitScopeFixture {
+            root,
+            cfg_dir,
+            cfg,
+            hooks,
+            workdir,
+        }
+    }
+
+    /// A tempdir that is NOT under the system temp dir: Linux group policy grants
+    /// `/tmp` write access, which would (correctly) make every fixture config
+    /// file agent-writable and defeat the keep/drop distinction under test.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dt_tempdir() -> tempfile::TempDir {
+        tempfile::TempDir::new_in(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+        .expect("tempdir under cwd")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dt_profile(root: &Path, filesystem: &str, policy: &str) -> crate::profile::Profile {
+        let path = root.join("profile.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"meta":{{"name":"dt"}},"filesystem":{filesystem},"policy":{policy}}}"#),
+        )
+        .expect("write profile");
+        crate::profile::load_profile_from_path(&path).expect("load profile")
+    }
+
+    /// Build caps with git's only config file set to `cfg`. Holds the env lock
+    /// itself (the helper above is non-reentrant) and restores the variables.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dt_build(
+        profile: &crate::profile::Profile,
+        workdir: &Path,
+        cfg: &Path,
+        args: &SandboxArgs,
+    ) -> Result<PreparedCaps> {
+        let _lock = crate::test_env::lock_env();
+        let cfg_str = cfg.display().to_string();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("GIT_CONFIG_GLOBAL", cfg_str.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        CapabilitySet::from_profile(profile, workdir, args)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dt_has_cap(caps: &CapabilitySet, path: &Path) -> bool {
+        let canonical = path.canonicalize().expect("canonicalize");
+        caps.fs_capabilities()
+            .iter()
+            .any(|c| c.resolved == canonical)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_hooks_path_dropped_when_origin_writable() {
+        let fx = dt_fixture();
+        let profile = dt_profile(
+            fx.root.path(),
+            &format!(
+                r#"{{"write":[{}],"read":["@git:hooks-path"]}}"#,
+                json_string(&fx.cfg_dir)
+            ),
+            "{}",
+        );
+        let prepared =
+            dt_build(&profile, &fx.workdir, &fx.cfg, &sandbox_args()).expect("from_profile");
+        assert!(
+            !dt_has_cap(&prepared.caps, &fx.hooks),
+            "hooksPath from an agent-writable config must not become a grant: {:?}",
+            prepared.caps.fs_capabilities()
+        );
+        assert!(
+            dt_has_cap(&prepared.caps, &fx.cfg_dir),
+            "the explicit write grant itself must remain"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_hooks_path_kept_when_origin_not_writable() {
+        let fx = dt_fixture();
+        let profile = dt_profile(fx.root.path(), r#"{"read":["@git:hooks-path"]}"#, "{}");
+        let prepared =
+            dt_build(&profile, &fx.workdir, &fx.cfg, &sandbox_args()).expect("from_profile");
+        assert!(
+            dt_has_cap(&prepared.caps, &fx.hooks),
+            "hooksPath from a non-writable config must be granted: {:?}",
+            prepared.caps.fs_capabilities()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_snapshot_independent_of_list_order() {
+        let fx = dt_fixture();
+        let cfg_dir = json_string(&fx.cfg_dir);
+        let cfg = json_string(&fx.cfg);
+        // (filesystem, policy, CLI write grant). The token is processed both
+        // before and after the list that makes the origin writable.
+        let cases: Vec<(String, &str, Vec<PathBuf>)> = vec![
+            (
+                format!(r#"{{"allow":["@git:hooks-path"],"write":[{cfg_dir}]}}"#),
+                "{}",
+                vec![],
+            ),
+            (
+                format!(r#"{{"read":["@git:hooks-path"],"allow_file":[{cfg}]}}"#),
+                "{}",
+                vec![],
+            ),
+            (
+                format!(r#"{{"allow":["@git:hooks-path"],"write_file":[{cfg}]}}"#),
+                "{}",
+                vec![],
+            ),
+            (
+                r#"{"read":["@git:hooks-path"]}"#.to_string(),
+                "{}",
+                vec![fx.cfg_dir.clone()],
+            ),
+            (
+                r#"{"read":["@git:hooks-path"]}"#.to_string(),
+                // placeholder replaced below (needs the path)
+                "POLICY_ADD_ALLOW_WRITE",
+                vec![],
+            ),
+        ];
+        for (i, (filesystem, policy, cli_write)) in cases.iter().enumerate() {
+            let policy = if *policy == "POLICY_ADD_ALLOW_WRITE" {
+                format!(r#"{{"add_allow_write":[{cfg_dir}]}}"#)
+            } else {
+                policy.to_string()
+            };
+            let profile = dt_profile(fx.root.path(), filesystem, &policy);
+            let args = SandboxArgs {
+                write: cli_write.clone(),
+                ..sandbox_args()
+            };
+            let prepared = dt_build(&profile, &fx.workdir, &fx.cfg, &args).expect("from_profile");
+            assert!(
+                !dt_has_cap(&prepared.caps, &fx.hooks),
+                "case {i}: hooksPath leaked into grants: {:?}",
+                prepared.caps.fs_capabilities()
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_toplevel_parent_in_write_list_hides_config_origin() {
+        let root = dt_tempdir();
+        let other = dt_tempdir();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .expect("git init");
+        assert!(init.success(), "git init failed");
+        // The config sits in the PARENT of the repo, which is what
+        // `@git:toplevel-parent` makes writable.
+        let cfg = root.path().join("gitconfig");
+        std::fs::write(
+            &cfg,
+            format!("[core]\n\thooksPath = {}\n", other.path().display()),
+        )
+        .expect("write gitconfig");
+        let profile_dir = tempdir().expect("profile tempdir");
+
+        let hidden = dt_profile(
+            profile_dir.path(),
+            r#"{"write":["@git:toplevel-parent"],"read":["@git:hooks-path"]}"#,
+            "{}",
+        );
+        let prepared = dt_build(&hidden, &repo, &cfg, &sandbox_args()).expect("from_profile");
+        assert!(
+            !dt_has_cap(&prepared.caps, other.path()),
+            "token-derived write root must hide the config origin: {:?}",
+            prepared.caps.fs_capabilities()
+        );
+
+        // Control: without the token-derived write grant the value is kept.
+        let control = dt_profile(profile_dir.path(), r#"{"read":["@git:hooks-path"]}"#, "{}");
+        let prepared = dt_build(&control, &repo, &cfg, &sandbox_args()).expect("from_profile");
+        assert!(
+            dt_has_cap(&prepared.caps, other.path()),
+            "control: hooksPath must be granted when the origin is not writable: {:?}",
+            prepared.caps.fs_capabilities()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_deny_list_keeps_dropped_value() {
+        let fx = dt_fixture();
+        let profile = dt_profile(
+            fx.root.path(),
+            &format!(r#"{{"write":[{}]}}"#, json_string(&fx.cfg_dir)),
+            r#"{"add_deny_access":["@git:hooks-path"]}"#,
+        );
+        let prepared =
+            dt_build(&profile, &fx.workdir, &fx.cfg, &sandbox_args()).expect("from_profile");
+        let hooks = fx.hooks.canonicalize().expect("canonicalize");
+        assert!(
+            prepared
+                .deny_paths
+                .iter()
+                .any(|p| p == &fx.hooks || p == &hooks),
+            "a value dropped from a grant list must still be denied: {:?}",
+            prepared.deny_paths
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn dynamic_token_bypass_list_drops_value() {
+        let fx = dt_fixture();
+        let deny_literal = format!(r#"{{"add_deny_access":[{}]}}"#, json_string(&fx.hooks));
+        let bypass = r#""bypass_protection":["@git:hooks-path"]"#;
+        let policy = deny_literal.replacen('}', &format!(",{bypass}}}"), 1);
+
+        // Control: with a non-writable origin the bypass value is applied. It
+        // targets a denied path with no user-intent grant, which
+        // `apply_deny_overrides` rejects, proving the value reached it.
+        let control = dt_profile(fx.root.path(), "{}", &policy);
+        let result = dt_build(&control, &fx.workdir, &fx.cfg, &sandbox_args());
+        assert!(
+            result.is_err(),
+            "control: a kept bypass for a denied, ungranted path must be rejected"
+        );
+
+        // With the origin writable the value is dropped: no override runs, so
+        // the build succeeds and the deny is still in force.
+        let dropped = dt_profile(
+            fx.root.path(),
+            &format!(r#"{{"write":[{}]}}"#, json_string(&fx.cfg_dir)),
+            &policy,
+        );
+        let prepared = dt_build(&dropped, &fx.workdir, &fx.cfg, &sandbox_args())
+            .expect("a dropped bypass value must not be applied");
+        let hooks = fx.hooks.canonicalize().expect("canonicalize");
+        assert!(
+            prepared
+                .deny_paths
+                .iter()
+                .any(|p| p == &fx.hooks || p == &hooks),
+            "deny must remain when the bypass value is dropped: {:?}",
+            prepared.deny_paths
         );
     }
 }

@@ -67,15 +67,14 @@ impl HookWriteScope {
     /// Build the scope from the session workdir and every write grant in the
     /// resolved capability set.
     pub(crate) fn from_capabilities(workdir: &Path, caps: &CapabilitySet) -> Self {
-        let mut roots = Vec::new();
-        push_root(&mut roots, workdir);
+        let mut roots: Vec<&Path> = vec![workdir];
         for cap in caps.fs_capabilities() {
             if matches!(cap.access, AccessMode::Write | AccessMode::ReadWrite) {
-                push_root(&mut roots, &cap.resolved);
-                push_root(&mut roots, &cap.original);
+                roots.push(&cap.resolved);
+                roots.push(&cap.original);
             }
         }
-        Self { roots }
+        Self::from_roots(&roots)
     }
 
     /// Build a scope from explicit roots.

@@ -192,6 +192,11 @@ fn drop_warning(dropped: &DroppedValue) -> String {
     )
 }
 
+/// True when `entry` is a dynamic-provider token (`@<provider>:<query>`).
+pub(crate) fn is_dynamic_token(entry: &str) -> bool {
+    parse_token(entry).is_some()
+}
+
 /// Parse a profile path entry as a dynamic-provider token.
 ///
 /// Returns `Some((provider, query))` for strings of the shape
@@ -521,6 +526,7 @@ pub(super) mod git {
     ///
     /// Only `global` and `system` scopes are kept; `local` and `worktree`
     /// are dropped (attacker-controlled per-repo `.git/config` threat model).
+    #[cfg(test)]
     pub(super) fn parse_paths_from_stdout(stdout: &str, scope: &HookWriteScope) -> GitConfigPaths {
         parse_paths_with_drops(stdout, scope).0
     }
@@ -717,7 +723,7 @@ fn expand_entries(
 /// What "withheld" means depends on `kind` (D-18): for a `Grant` list the
 /// value is omitted; for a `Deny` list it is KEPT, because an extra deny is
 /// safe whereas dropping a deny would fail open.
-pub(crate) fn expand_dynamic_tokens_scoped(
+pub(crate) fn expand_dynamic_tokens(
     entries: &[String],
     workdir: Option<&std::path::Path>,
     scope: &HookWriteScope,
@@ -741,22 +747,6 @@ pub(crate) fn expand_dynamic_tokens_scoped(
         values.extend(dropped.into_iter().map(|d| d.value));
     }
     Ok(values)
-}
-
-/// Expand tokens with an empty write scope (nothing is treated as writable).
-///
-/// Superseded by [`expand_dynamic_tokens_scoped`]; retained only until every
-/// caller threads the write-scope snapshot.
-pub(crate) fn expand_dynamic_tokens(
-    entries: &[String],
-    workdir: Option<&std::path::Path>,
-) -> Result<Vec<String>> {
-    expand_dynamic_tokens_scoped(
-        entries,
-        workdir,
-        &HookWriteScope::default(),
-        TokenListKind::Grant,
-    )
 }
 
 #[cfg(test)]
@@ -811,21 +801,24 @@ mod tests {
     #[test]
     fn expand_dynamic_tokens_passes_literal_paths_through_unchanged() {
         let input = vec!["~/.gitconfig".to_string(), "/etc/static".to_string()];
-        let out = expand_dynamic_tokens(&input, None).expect("literal pass-through");
+        let out = expand_dynamic_tokens(&input, None, &unrelated_scope().1, TokenListKind::Grant)
+            .expect("literal pass-through");
         assert_eq!(out, vec!["~/.gitconfig", "/etc/static"]);
     }
 
     #[test]
     fn expand_dynamic_tokens_errors_on_unknown_provider() {
         let input = vec!["@unknown:query".to_string()];
-        let err = expand_dynamic_tokens(&input, None).expect_err("unknown provider");
+        let err = expand_dynamic_tokens(&input, None, &unrelated_scope().1, TokenListKind::Grant)
+            .expect_err("unknown provider");
         assert!(format!("{err}").contains("unknown"));
     }
 
     #[test]
     fn expand_dynamic_tokens_errors_on_unknown_git_query() {
         let input = vec!["@git:nonsense".to_string()];
-        let err = expand_dynamic_tokens(&input, None).expect_err("unknown git query");
+        let err = expand_dynamic_tokens(&input, None, &unrelated_scope().1, TokenListKind::Grant)
+            .expect_err("unknown git query");
         assert!(format!("{err}").contains("nonsense"));
     }
 
@@ -1768,7 +1761,7 @@ global\tfile:{0}\tuser.name=Alice
         let entries = vec!["@git:hooks-path".to_string()];
 
         let out = with_git_global(&cfg, || {
-            expand_dynamic_tokens_scoped(&entries, Some(dir.path()), &scope, TokenListKind::Grant)
+            expand_dynamic_tokens(&entries, Some(dir.path()), &scope, TokenListKind::Grant)
         })
         .expect("expand");
 
@@ -1792,7 +1785,7 @@ global\tfile:{0}\tuser.name=Alice
         let entries = vec!["@git:hooks-path".to_string()];
 
         let out = with_git_global(&cfg, || {
-            expand_dynamic_tokens_scoped(&entries, Some(dir.path()), &scope, TokenListKind::Deny)
+            expand_dynamic_tokens(&entries, Some(dir.path()), &scope, TokenListKind::Deny)
         })
         .expect("expand");
 
