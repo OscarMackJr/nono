@@ -9,6 +9,7 @@ use crate::capability::{
     merge_port_ranges, AccessMode, CapabilitySet, NetworkMode, MACOS_PORT_RANGE_LIMIT,
 };
 use crate::error::{NonoError, Result};
+use crate::sandbox::seatbelt_rules::regex_escape_path_for_seatbelt;
 use crate::sandbox::SupportInfo;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -303,71 +304,6 @@ fn escape_path(path: &str) -> Result<String> {
                     c as u32, path
                 )));
             }
-            _ => result.push(c),
-        }
-    }
-    Ok(result)
-}
-
-/// Escape a filesystem path for use inside a Seatbelt `regex` clause.
-///
-/// Used for non-recursive directory socket grants: a directory `/d` is
-/// emitted as `(regex "^<escaped>/[^/]+$")` so only direct-child sockets
-/// are matched.
-///
-/// Escaping strategy, by character:
-///
-/// | Char | Rendered Scheme source | Regex engine sees | Matches |
-/// |------|------------------------|-------------------|---------|
-/// | `.`, `+`, `*`, `?`, `(`, `)`, `{`, `}`, `|`, `^`, `$` | `[.]` etc. | char class | literal `.` etc. |
-/// | `[`  | `\\[`  | `\[`  | literal `[` |
-/// | `]`  | `\\]`  | `\]`  | literal `]` |
-/// | `\`  | `\\\\` | `\\`  | literal `\` |
-/// | `"`  | `\"`   | `"`   | literal `"` |
-/// | other | verbatim | verbatim | as written |
-///
-/// The character-class form (`[.]`) is unambiguous across both raw and
-/// cooked Scheme string readers (the §13 spike verified this for `.`).
-/// For the three chars that can't appear literally inside `[ ]` (`[`,
-/// `]`, `\`), we fall back to Scheme-level backslash escaping: the
-/// Scheme reader collapses `\\` → `\`, and the regex engine then
-/// interprets `\<char>` as a literal. Backslash itself needs a second
-/// layer of escaping (`\\\\` → `\\` → literal `\`).
-///
-/// Control characters are rejected outright, matching `escape_path`'s
-/// policy.
-fn regex_escape_path_for_seatbelt(path: &str) -> Result<String> {
-    for c in path.chars() {
-        if c.is_control() {
-            return Err(NonoError::SandboxInit(format!(
-                "path contains control character 0x{:02X}: {}",
-                c as u32, path
-            )));
-        }
-    }
-    let mut result = String::with_capacity(path.len() * 2);
-    for c in path.chars() {
-        match c {
-            '.' | '+' | '*' | '?' | '(' | ')' | '{' | '}' | '|' | '^' | '$' => {
-                result.push('[');
-                result.push(c);
-                result.push(']');
-            }
-            // `[`, `]`: can't appear in a character class literal. Emit
-            // `\\<char>` (3 source chars); Scheme reduces to `\<char>`
-            // which is a regex-literal match.
-            '[' | ']' => {
-                result.push('\\');
-                result.push('\\');
-                result.push(c);
-            }
-            // `\`: needs double escaping — emit `\\\\` (4 source chars).
-            // Scheme reduces to `\\`, which the regex engine interprets
-            // as a literal backslash.
-            '\\' => result.push_str("\\\\\\\\"),
-            // `"`: Scheme string escape only; regex engine sees the
-            // bare quote as a literal character.
-            '"' => result.push_str("\\\""),
             _ => result.push(c),
         }
     }
@@ -748,11 +684,15 @@ fn generate_profile(caps: &CapabilitySet) -> Result<String> {
     // more specific rules always win regardless of order; for equal specificity the
     // last matching rule wins. Emitting platform denies after the user write-allows
     // ensures a targeted deny (e.g. a sensitive path) overrides a broader write-allow.
+    // SEATBELT-ORDER: non-network platform rules
     for rule in caps.platform_rules() {
         profile.push_str(rule);
         profile.push('\n');
     }
 
+    // SEATBELT-ORDER: network platform rules
+
+    // SEATBELT-ORDER: network section
     // Network rules
     //
     // DNS resolution rules for restricted modes (Blocked/ProxyOnly):
@@ -960,6 +900,67 @@ mod tests {
 
         // Must not contain a global (unrestricted) file-map-executable
         assert!(!profile.contains("(allow file-map-executable)\n"));
+    }
+
+    #[test]
+    fn test_generate_profile_socket_deny_and_bypass_follow_socket_grant() {
+        let mut caps = CapabilitySet::new().block_network();
+        caps.add_unix_socket(crate::UnixSocketCapability {
+            original: PathBuf::from("/tmp/sockets"),
+            resolved: PathBuf::from("/private/tmp/sockets"),
+            scope: crate::SocketScope::DirSubtree,
+            mode: crate::UnixSocketMode::Connect,
+            source: CapabilitySource::User,
+        });
+        caps.add_platform_rule("(deny network-outbound (subpath \"/private/tmp/sockets\"))")
+            .unwrap();
+        caps.add_platform_rule(
+            "(allow network-outbound (path \"/private/tmp/sockets/allowed.sock\"))",
+        )
+        .unwrap();
+
+        let profile = generate_profile(&caps).unwrap();
+        let grant = profile
+            .find("(allow network-outbound (subpath \"/private/tmp/sockets\"))")
+            .expect("socket grant");
+        let deny = profile
+            .find("(deny network-outbound (subpath \"/private/tmp/sockets\"))")
+            .expect("socket deny");
+        let bypass = profile
+            .find("(allow network-outbound (path \"/private/tmp/sockets/allowed.sock\"))")
+            .expect("socket bypass");
+
+        assert!(grant < deny, "targeted deny must follow broad socket grant");
+        assert!(deny < bypass, "socket bypass must follow targeted deny");
+    }
+
+    #[test]
+    fn test_generate_profile_non_network_platform_rule_stays_before_network_section() {
+        let mut caps = CapabilitySet::new().block_network();
+        caps.add_platform_rule("(deny file-write* (subpath \"/private/tmp/denied\"))")
+            .unwrap();
+        caps.add_platform_rule("(deny network-outbound (subpath \"/private/tmp/denied\"))")
+            .unwrap();
+
+        let profile = generate_profile(&caps).unwrap();
+        let file_deny = profile
+            .find("(deny file-write* (subpath \"/private/tmp/denied\"))")
+            .expect("file deny");
+        let blanket = profile
+            .find("(deny network*)")
+            .expect("blanket network deny");
+        let net_deny = profile
+            .find("(deny network-outbound (subpath \"/private/tmp/denied\"))")
+            .expect("network deny");
+
+        assert!(
+            file_deny < blanket,
+            "file rule keeps its pre-network position"
+        );
+        assert!(
+            blanket < net_deny,
+            "network platform rule follows the network section"
+        );
     }
 
     #[test]

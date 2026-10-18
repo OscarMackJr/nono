@@ -219,9 +219,8 @@ pub(crate) fn emit_protected_root_deny_rules(
 }
 
 /// Emit Seatbelt deny rules for a single path.
-#[cfg(target_os = "macos")]
 #[allow(dead_code)]
-fn emit_deny_rules_for_path(path: &Path, caps: &mut CapabilitySet) -> Result<()> {
+pub(crate) fn emit_deny_rules_for_path(path: &Path, caps: &mut CapabilitySet) -> Result<()> {
     let escaped = crate::policy::escape_seatbelt_path(crate::policy::path_to_utf8(path)?)?;
     let filter = format!("subpath \"{}\"", escaped);
     caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;

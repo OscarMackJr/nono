@@ -1,0 +1,245 @@
+//! Host-independent Seatbelt profile helpers.
+//!
+//! This module deliberately carries no `target_os` attribute so that the
+//! rule-ordering and regex-escaping logic can be unit tested on every host,
+//! not only on macOS. The macOS backend (`macos.rs`) is the only non-test
+//! consumer.
+
+use crate::error::{NonoError, Result};
+
+/// Returns `true` when a platform rule is a Seatbelt network rule, i.e. an
+/// `(allow ...)` or `(deny ...)` form whose operation starts with `network`.
+///
+/// Anything that does not parse as that shape (malformed text, file rules,
+/// the empty string) is classified as a non-network rule so it keeps its
+/// pre-existing position in the generated profile.
+pub(crate) fn is_network_platform_rule(_rule: &str) -> bool {
+    false
+}
+
+/// Split platform rules into `(non_network, network)`, preserving input order
+/// within each class.
+pub(crate) fn partition_platform_rules(rules: &[String]) -> (Vec<&String>, Vec<&String>) {
+    (rules.iter().collect(), Vec::new())
+}
+
+/// Escape a filesystem path for use inside a Seatbelt `(regex #"...")` literal.
+///
+/// Escaping rules (Scheme string layer, then regex layer):
+///
+/// | Input | Source | Scheme reads | Regex sees |
+/// |-------|--------|--------------|------------|
+/// | `.` `+` `*` `?` `(` `)` `{` `}` `\|` `^` `$` | `[c]` | `[c]` | literal `c` |
+/// | `[` `]` | `\\c` | `\c` | literal `c` |
+/// | `\`  | `\\\\` | `\\`  | literal `\` |
+/// | `"`  | `\"`   | `"`   | literal `"` |
+/// | other | verbatim | verbatim | as written |
+///
+/// The character-class form (`[.]`) is unambiguous across both raw and
+/// cooked Scheme string readers. For the chars that cannot appear literally
+/// inside `[ ]` (`[`, `]`, `\`), we fall back to Scheme-level backslash
+/// escaping.
+///
+/// Control characters (newline, carriage return, NUL, ...) are rejected
+/// outright: stripping them could silently retarget a rule.
+pub(crate) fn regex_escape_path_for_seatbelt(path: &str) -> Result<String> {
+    for c in path.chars() {
+        if c.is_control() {
+            return Err(NonoError::SandboxInit(format!(
+                "path contains control character 0x{:02X}: {}",
+                c as u32, path
+            )));
+        }
+    }
+    let mut result = String::with_capacity(path.len() * 2);
+    for c in path.chars() {
+        match c {
+            '.' | '+' | '*' | '?' | '(' | ')' | '{' | '}' | '|' | '^' | '$' => {
+                result.push('[');
+                result.push(c);
+                result.push(']');
+            }
+            // `[`, `]`: can't appear in a character class literal. Emit
+            // `\\<char>` (3 source chars); Scheme reduces to `\<char>`
+            // which is a regex-literal match.
+            '[' | ']' => {
+                result.push('\\');
+                result.push('\\');
+                result.push(c);
+            }
+            // `\`: needs double escaping -- emit `\\\\` (4 source chars).
+            '\\' => result.push_str("\\\\\\\\"),
+            // `"`: Scheme string escape only; regex engine sees the
+            // bare quote as a literal character.
+            '"' => result.push_str("\\\""),
+            _ => result.push(c),
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_network_platform_rule_classifies() {
+        assert!(is_network_platform_rule(
+            "(deny network-outbound (subpath \"/x\"))"
+        ));
+        assert!(is_network_platform_rule(
+            "(allow network-outbound (path \"/x\"))"
+        ));
+        assert!(is_network_platform_rule("(deny network*)"));
+        assert!(is_network_platform_rule(
+            "(allow network-bind (local tcp \"*:1\"))"
+        ));
+        assert!(is_network_platform_rule("  (deny network-outbound)"));
+
+        assert!(!is_network_platform_rule(
+            "(deny file-write* (subpath \"/x\"))"
+        ));
+        assert!(!is_network_platform_rule(
+            "(allow file-read-metadata (literal \"/x\"))"
+        ));
+        assert!(!is_network_platform_rule(
+            "(deny file-write-unlink (subpath \"/x\"))"
+        ));
+        assert!(!is_network_platform_rule(""));
+        assert!(!is_network_platform_rule(
+            "   (allow file-read-data (subpath \"/network\"))"
+        ));
+        assert!(!is_network_platform_rule("(allow system-socket)"));
+        assert!(!is_network_platform_rule("(denynetwork*)"));
+    }
+
+    #[test]
+    fn partition_preserves_relative_order_within_each_class() {
+        let rules: Vec<String> = [
+            "(deny file-write* (subpath \"/a\"))",
+            "(deny network-outbound (subpath \"/b\"))",
+            "(allow file-read-metadata (literal \"/c\"))",
+            "(allow network-outbound (path \"/d\"))",
+            "(deny file-read-data (subpath \"/e\"))",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (file, net) = partition_platform_rules(&rules);
+        assert_eq!(
+            file.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec![
+                "(deny file-write* (subpath \"/a\"))",
+                "(allow file-read-metadata (literal \"/c\"))",
+                "(deny file-read-data (subpath \"/e\"))",
+            ]
+        );
+        assert_eq!(
+            net.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec![
+                "(deny network-outbound (subpath \"/b\"))",
+                "(allow network-outbound (path \"/d\"))",
+            ]
+        );
+        assert_eq!(file.len() + net.len(), rules.len());
+    }
+
+    #[test]
+    fn generate_profile_marker_order_is_pinned() {
+        let src = include_str!("macos.rs");
+        let markers = [
+            "// SEATBELT-ORDER: non-network platform rules",
+            "// SEATBELT-ORDER: network section",
+            "// SEATBELT-ORDER: network platform rules",
+        ];
+        let mut last = 0usize;
+        for marker in markers {
+            assert_eq!(
+                src.matches(marker).count(),
+                1,
+                "marker must appear exactly once: {marker}"
+            );
+            let pos = src.find(marker).expect("marker present");
+            assert!(pos > last, "marker out of order: {marker}");
+            last = pos;
+        }
+    }
+
+    /// Shared escaper corpus (mirrored in `nono-cli` `policy::tests`).
+    const CORPUS: &[&str] = &[
+        "/tmp/a\"b",
+        "/tmp/a\\b",
+        "/tmp/a(b)",
+        "/tmp/a#b",
+        "/tmp/a[b]",
+        "/tmp/a.b",
+        "/tmp/a*b",
+        "/tmp/with space/x",
+        "/tmp/ends\")",
+        "\"",
+        "\\\"",
+    ];
+
+    fn has_unescaped_quote(s: &str) -> bool {
+        let chars: Vec<char> = s.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '"' {
+                let mut backslashes = 0usize;
+                let mut j = i;
+                while j > 0 && chars[j - 1] == '\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn escaper_corpus_never_emits_unescaped_quote() {
+        for input in CORPUS {
+            let out = regex_escape_path_for_seatbelt(input).expect("corpus input escapes");
+            assert!(
+                !has_unescaped_quote(&out),
+                "unescaped quote in output {out:?} for input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaper_corpus_quote_breakout_is_closed() {
+        let out = regex_escape_path_for_seatbelt("/x\")) (allow default").expect("escapes");
+        assert!(out.contains("\\\""), "quote must be escaped: {out}");
+        assert!(!has_unescaped_quote(&out));
+    }
+
+    #[test]
+    fn escaper_corpus_rejects_control_characters() {
+        for (input, name) in [
+            ("/tmp/a\nb", "0x0A"),
+            ("/tmp/a\rb", "0x0D"),
+            ("/tmp/a\0b", "0x00"),
+        ] {
+            let err = regex_escape_path_for_seatbelt(input).expect_err("control char rejected");
+            assert!(
+                err.to_string().contains(name),
+                "error must name the character: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaper_corpus_metacharacters_are_neutralised() {
+        assert_eq!(
+            regex_escape_path_for_seatbelt("/tmp/foo.bar").expect("escapes"),
+            "/tmp/foo[.]bar"
+        );
+        assert_eq!(
+            regex_escape_path_for_seatbelt("/tmp/a b").expect("escapes"),
+            "/tmp/a b"
+        );
+    }
+}

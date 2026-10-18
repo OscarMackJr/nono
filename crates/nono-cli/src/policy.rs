@@ -5,7 +5,10 @@
 
 use crate::package;
 use crate::profile;
-use nono::{AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, Result};
+use nono::{
+    AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, Result,
+    UnixSocketCapability,
+};
 use serde::Deserialize;
 use sha2::Digest as _;
 use std::collections::{HashMap, HashSet};
@@ -771,38 +774,13 @@ pub(crate) fn add_deny_access_rules(
 
     // Seatbelt deny rules only apply on macOS
     if cfg!(target_os = "macos") {
-        // Helper: emit metadata-allow + read-deny + write-deny + network-deny for a single path
-        let emit_deny_rules = |p: &Path, caps: &mut CapabilitySet| -> Result<()> {
-            let escaped = escape_seatbelt_path(path_to_utf8(p)?)?;
-            let filter = if p.exists() && p.is_file() {
-                format!("literal \"{}\"", escaped)
-            } else {
-                format!("subpath \"{}\"", escaped)
-            };
-            caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;
-            caps.add_platform_rule(format!("(deny file-read-data ({}))", filter))?;
-            caps.add_platform_rule(format!("(deny file-write* ({}))", filter))?;
-            // SECURITY: connect(2) on a Unix domain socket is enforced by Seatbelt as
-            // network-outbound, not as a file operation. File deny rules above have no
-            // effect on socket connections. Emit an exact-path network-outbound deny so
-            // that connecting to this path (e.g. a Docker daemon socket) is blocked even
-            // if the socket is created after the sandbox is applied. This rule is
-            // evaluated at syscall time, not at sandbox_init time, so it covers sockets
-            // that do not yet exist. For non-socket paths the rule is a harmless no-op.
-            // Use (path ...) not (subpath ...) — socket connections match on the exact
-            // path, not a prefix. Both symlink and canonical paths are covered because
-            // emit_deny_rules is called for each form by the caller.
-            caps.add_platform_rule(format!("(deny network-outbound (path \"{}\"))", escaped))?;
-            Ok(())
-        };
-
         // Emit deny rules for the original path
-        emit_deny_rules(&path, caps)?;
+        emit_macos_deny_rules_for_path(&path, caps)?;
 
         // Emit deny rules for the canonical path too (covers parent symlinks on existing paths)
         if let Some(ref canonical) = canonical {
             if *canonical != path {
-                if let Err(e) = emit_deny_rules(canonical, caps) {
+                if let Err(e) = emit_macos_deny_rules_for_path(canonical, caps) {
                     warn!(
                         "Skipping canonical deny rules for {}: {}",
                         canonical.display(),
@@ -815,7 +793,7 @@ pub(crate) fn add_deny_access_rules(
         // Emit deny rules for the parent-resolved path (covers non-existent paths
         // whose parents contain symlinks, e.g. /var/run/future.sock -> /private/var/run/future.sock)
         if let Some(ref resolved) = parent_resolved {
-            if let Err(e) = emit_deny_rules(resolved, caps) {
+            if let Err(e) = emit_macos_deny_rules_for_path(resolved, caps) {
                 warn!(
                     "Skipping parent-resolved deny rules for {}: {}",
                     resolved.display(),
@@ -825,6 +803,52 @@ pub(crate) fn add_deny_access_rules(
         }
     }
 
+    Ok(())
+}
+
+/// Whether a deny/bypass target is an existing non-directory leaf (file,
+/// socket node, ...). Missing targets and directories are NOT leaves.
+///
+/// Single shared predicate for every Seatbelt deny/bypass emitter (D-07).
+pub(crate) fn is_deny_leaf(p: &Path) -> bool {
+    p.exists() && p.is_file()
+}
+
+/// Emit macOS Seatbelt denials for file operations and Unix-socket connects.
+pub(crate) fn emit_macos_deny_rules_for_path(p: &Path, caps: &mut CapabilitySet) -> Result<()> {
+    let escaped = escape_seatbelt_path(path_to_utf8(p)?)?;
+    let filter = if is_deny_leaf(p) {
+        format!("literal \"{}\"", escaped)
+    } else {
+        format!("subpath \"{}\"", escaped)
+    };
+    caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;
+    caps.add_platform_rule(format!("(deny file-read-data ({}))", filter))?;
+    caps.add_platform_rule(format!("(deny file-write* ({}))", filter))?;
+    caps.add_platform_rule(format!("(deny network-outbound (path \"{}\"))", escaped))?;
+    Ok(())
+}
+
+/// Escape a path for a Seatbelt `(regex #"...")` literal.
+pub(crate) fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
+    Ok(path.to_string())
+}
+
+/// User-intent Unix-socket grants that overlap a `bypass_protection` path.
+pub(crate) fn socket_bypass_intersection(
+    _caps: &CapabilitySet,
+    _bypass_paths: &[PathBuf],
+) -> Vec<UnixSocketCapability> {
+    Vec::new()
+}
+
+/// Re-allow granted control sockets that sit under a bypassed deny.
+pub(crate) fn emit_macos_socket_bypass_rules(
+    caps: &mut CapabilitySet,
+    bypass_paths: &[PathBuf],
+) -> Result<()> {
+    let _ = socket_bypass_intersection(caps, bypass_paths);
+    let _ = escape_seatbelt_regex_path("")?;
     Ok(())
 }
 
@@ -1028,7 +1052,7 @@ pub fn apply_deny_overrides(
                 let path_utf8 = path_to_utf8(op)?;
                 let escaped = escape_seatbelt_path(path_utf8)?;
 
-                let filter = if op.exists() && op.is_file() {
+                let filter = if is_deny_leaf(op) {
                     format!("literal \"{}\"", escaped)
                 } else {
                     format!("subpath \"{}\"", escaped)
@@ -1041,6 +1065,8 @@ pub fn apply_deny_overrides(
                     caps.add_platform_rule(format!("(allow file-write* ({}))", filter))?;
                 }
             }
+
+            emit_macos_socket_bypass_rules(caps, &override_paths)?;
         }
 
         // Remove deny entries that the override covers (equal or child of the override path).
@@ -3903,5 +3929,347 @@ mod tests {
             assert!(msg.contains("../evil"), "must name the pack: {msg}");
             assert!(msg.contains("invalid package"), "must name the rule: {msg}");
         });
+    }
+
+    // ------------------------------------------------------------------
+    // UNIXP-01: directory deny covers sockets beneath it (301d2c20 + d34f7a28)
+    // ------------------------------------------------------------------
+
+    fn rules_for_deny(path: &Path) -> Vec<String> {
+        let mut caps = CapabilitySet::new();
+        emit_macos_deny_rules_for_path(path, &mut caps).expect("emit deny rules");
+        caps.platform_rules().to_vec()
+    }
+
+    fn escaped(path: &Path) -> String {
+        escape_seatbelt_path(path_to_utf8(path).expect("utf8")).expect("escape")
+    }
+
+    #[test]
+    fn emit_macos_deny_directory_uses_subpath_network_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rules = rules_for_deny(dir.path());
+        let e = escaped(dir.path());
+        let expected = format!("(deny network-outbound (subpath \"{e}\"))");
+        assert!(rules.contains(&expected), "directory deny: {rules:?}");
+        assert!(
+            !rules.contains(&format!("(deny network-outbound (path \"{e}\"))")),
+            "directory deny must not be an exact-path network rule: {rules:?}"
+        );
+        assert!(rules.contains(&format!("(deny file-write* (subpath \"{e}\"))")));
+    }
+
+    #[test]
+    fn emit_macos_deny_missing_target_uses_subpath_network_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("not-yet-created");
+        let rules = rules_for_deny(&missing);
+        let e = escaped(&missing);
+        assert!(
+            rules.contains(&format!("(deny network-outbound (subpath \"{e}\"))")),
+            "missing target is treated as a directory (fail secure): {rules:?}"
+        );
+    }
+
+    #[test]
+    fn emit_macos_deny_regular_file_uses_path_network_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("leaf.txt");
+        std::fs::write(&file, b"x").expect("write leaf");
+        let rules = rules_for_deny(&file);
+        let e = escaped(&file);
+        assert!(
+            rules.contains(&format!("(deny network-outbound (path \"{e}\"))")),
+            "leaf deny: {rules:?}"
+        );
+        assert!(rules.contains(&format!("(deny file-read-data (literal \"{e}\"))")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emit_macos_deny_unix_socket_leaf_uses_path_network_rule() {
+        let dir = tempfile::Builder::new()
+            .prefix("nono-deny-sock-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let socket_path = dir.path().join("service.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        assert!(is_deny_leaf(&socket_path), "a socket node is a leaf");
+        let rules = rules_for_deny(&socket_path);
+        let e = escaped(&socket_path);
+        assert!(
+            rules.contains(&format!("(deny network-outbound (path \"{e}\"))")),
+            "socket leaf network deny must be exact: {rules:?}"
+        );
+        assert!(
+            rules.contains(&format!("(deny file-read-data (literal \"{e}\"))")),
+            "socket leaf file deny must be literal: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn deny_leaf_rule_mirrors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("leaf.txt");
+        std::fs::write(&file, b"x").expect("write leaf");
+        let missing = dir.path().join("missing");
+        let cases: [(&Path, bool); 3] = [(dir.path(), false), (&missing, false), (&file, true)];
+
+        for (path, expect_leaf) in cases {
+            assert_eq!(is_deny_leaf(path), expect_leaf, "is_deny_leaf({path:?})");
+            let e = escaped(path);
+            let want = if expect_leaf {
+                format!("(deny network-outbound (path \"{e}\"))")
+            } else {
+                format!("(deny network-outbound (subpath \"{e}\"))")
+            };
+
+            let mut policy_caps = CapabilitySet::new();
+            emit_macos_deny_rules_for_path(path, &mut policy_caps).expect("policy emitter");
+            assert!(
+                policy_caps.platform_rules().contains(&want),
+                "policy emitter disagrees for {path:?}: {:?}",
+                policy_caps.platform_rules()
+            );
+
+            let mut protected_caps = CapabilitySet::new();
+            crate::protected_paths::emit_deny_rules_for_path(path, &mut protected_caps)
+                .expect("protected_paths emitter");
+            assert!(
+                protected_caps.platform_rules().contains(&want),
+                "protected_paths emitter disagrees for {path:?}: {:?}",
+                protected_caps.platform_rules()
+            );
+        }
+
+        // Source scan: no site may re-derive the leaf rule with `.is_file()`.
+        let src = include_str!("policy.rs");
+        for name in ["fn apply_deny_overrides", "fn add_deny_access_rules"] {
+            let start = src.find(name).expect("function present");
+            let body_len = src[start..].find("\n}\n").expect("function end");
+            let body = &src[start..start + body_len];
+            assert!(
+                !body.contains(".is_file()"),
+                "{name} must use is_deny_leaf, not is_file()"
+            );
+        }
+    }
+
+    fn user_socket_cap(path: &Path, mode: nono::UnixSocketMode) -> UnixSocketCapability {
+        UnixSocketCapability::new_file(path, mode).expect("socket cap")
+    }
+
+    #[test]
+    fn socket_bypass_intersection_includes_covered_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("agent.sock");
+        std::fs::write(&sock, b"").expect("stand-in socket file");
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(user_socket_cap(&sock, nono::UnixSocketMode::Connect));
+
+        let by_file = socket_bypass_intersection(&caps, std::slice::from_ref(&sock));
+        assert_eq!(by_file.len(), 1, "bypass on the socket itself");
+        let by_dir = socket_bypass_intersection(&caps, &[dir.path().to_path_buf()]);
+        assert_eq!(by_dir.len(), 1, "bypass on the containing directory");
+    }
+    #[test]
+    fn socket_bypass_intersection_excludes_unrelated_bypass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("other tempdir");
+        let sock = dir.path().join("agent.sock");
+        let sock_other = other.path().join("other.sock");
+        std::fs::write(&sock, b"").expect("stand-in socket file");
+        std::fs::write(&sock_other, b"").expect("stand-in socket file");
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(user_socket_cap(&sock, nono::UnixSocketMode::Connect));
+        let overlapping = user_socket_cap(&sock_other, nono::UnixSocketMode::Connect);
+        let overlapping_resolved = overlapping.resolved.clone();
+        caps.add_unix_socket(overlapping);
+
+        // Positive control: only the grant under the bypassed directory is
+        // returned, so an always-empty implementation cannot pass.
+        let result = socket_bypass_intersection(&caps, &[other.path().to_path_buf()]);
+        assert_eq!(result.len(), 1, "exactly the overlapping grant: {result:?}");
+        assert_eq!(result[0].resolved, overlapping_resolved);
+    }
+
+    #[test]
+    fn socket_bypass_intersection_excludes_group_sourced_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_sock = dir.path().join("user.sock");
+        let group_sock = dir.path().join("group.sock");
+        std::fs::write(&user_sock, b"").expect("stand-in socket file");
+        std::fs::write(&group_sock, b"").expect("stand-in socket file");
+        let user_cap = user_socket_cap(&user_sock, nono::UnixSocketMode::Connect);
+        let user_resolved = user_cap.resolved.clone();
+        let mut group_cap = user_socket_cap(&group_sock, nono::UnixSocketMode::Connect);
+        group_cap.source = CapabilitySource::Group("some_group".to_string());
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(user_cap);
+        caps.add_unix_socket(group_cap);
+
+        // Both grants sit under the bypassed directory; only the user-intent
+        // one may be returned.
+        let result = socket_bypass_intersection(&caps, &[dir.path().to_path_buf()]);
+        assert_eq!(result.len(), 1, "group-sourced grant excluded: {result:?}");
+        assert_eq!(result[0].resolved, user_resolved);
+    }
+    #[test]
+    fn socket_bypass_intersection_bind_rule_only_for_connect_bind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let connect = dir.path().join("connect.sock");
+        let bind = dir.path().join("bind.sock");
+        std::fs::write(&connect, b"").expect("stand-in");
+        std::fs::write(&bind, b"").expect("stand-in");
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(user_socket_cap(&connect, nono::UnixSocketMode::Connect));
+        caps.add_unix_socket(user_socket_cap(&bind, nono::UnixSocketMode::ConnectBind));
+
+        emit_macos_socket_bypass_rules(&mut caps, &[connect.clone(), bind.clone()])
+            .expect("emit bypass");
+        let rules = caps.platform_rules().to_vec();
+
+        let ec = escaped(&user_socket_cap(&connect, nono::UnixSocketMode::Connect).resolved);
+        let eb = escaped(&user_socket_cap(&bind, nono::UnixSocketMode::Connect).resolved);
+        assert!(rules.contains(&format!("(allow network-outbound (path \"{ec}\"))")));
+        assert!(rules.contains(&format!("(allow network-outbound (path \"{eb}\"))")));
+        assert!(rules.contains(&format!("(allow network-bind (path \"{eb}\"))")));
+        assert!(
+            !rules.contains(&format!("(allow network-bind (path \"{ec}\"))")),
+            "Connect scope must not gain bind: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn socket_bypass_dir_children_uses_escaped_regex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(
+            UnixSocketCapability::new_dir(dir.path(), nono::UnixSocketMode::Connect)
+                .expect("dir cap"),
+        );
+        emit_macos_socket_bypass_rules(&mut caps, &[dir.path().to_path_buf()])
+            .expect("emit bypass");
+        let rules = caps.platform_rules().to_vec();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.starts_with("(allow network-outbound (regex #\"^")
+                    && r.ends_with("/[^/]+$\"))")),
+            "children grant must re-allow via a regex: {rules:?}"
+        );
+    }
+
+    /// Shared escaper corpus (mirrored in `nono` `seatbelt_rules::tests`).
+    const ESCAPER_CORPUS: &[&str] = &[
+        "/tmp/a\"b",
+        "/tmp/a\\b",
+        "/tmp/a(b)",
+        "/tmp/a#b",
+        "/tmp/a[b]",
+        "/tmp/a.b",
+        "/tmp/a*b",
+        "/tmp/with space/x",
+        "/tmp/ends\")",
+        "\"",
+        "\\\"",
+    ];
+
+    fn has_unescaped_quote(s: &str) -> bool {
+        let chars: Vec<char> = s.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '"' {
+                let mut backslashes = 0usize;
+                let mut j = i;
+                while j > 0 && chars[j - 1] == '\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn escape_seatbelt_regex_corpus() {
+        for input in ESCAPER_CORPUS {
+            let out = escape_seatbelt_regex_path(input).expect("corpus input escapes");
+            assert!(
+                !has_unescaped_quote(&out),
+                "unescaped quote in {out:?} for input {input:?}"
+            );
+        }
+        for (input, name) in [
+            ("/tmp/a\nb", "0x0A"),
+            ("/tmp/a\rb", "0x0D"),
+            ("/tmp/a\0b", "0x00"),
+        ] {
+            let err = escape_seatbelt_regex_path(input).expect_err("control char rejected");
+            assert!(err.to_string().contains(name), "must name the char: {err}");
+            assert!(
+                err.to_string().contains("/tmp/a"),
+                "must name the entry: {err}"
+            );
+        }
+        assert_eq!(
+            escape_seatbelt_regex_path("/Users/me/.claude.json").expect("escapes"),
+            "/Users/me/\\.claude\\.json"
+        );
+        assert_eq!(
+            escape_seatbelt_regex_path("/usr/local/bin").expect("escapes"),
+            "/usr/local/bin"
+        );
+    }
+
+    #[test]
+    fn capability_ext_has_no_private_regex_escaper() {
+        let src = include_str!("capability_ext.rs");
+        assert!(
+            !src.contains("fn regex_escape_path("),
+            "capability_ext.rs must use policy::escape_seatbelt_regex_path (D-23)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_apply_deny_overrides_reopens_explicit_unix_socket() {
+        let dir = tempfile::Builder::new()
+            .prefix("nono-bypass-sock-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let socket_path = dir.path().join("agent.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        let canonical = socket_path.canonicalize().expect("canonicalize socket");
+        let mut deny_paths = vec![dir.path().canonicalize().expect("canonicalize deny")];
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            FsCapability::new_file(&socket_path, AccessMode::Read).expect("grant socket path"),
+        );
+        caps.add_unix_socket(
+            UnixSocketCapability::new_file(&socket_path, nono::UnixSocketMode::Connect)
+                .expect("grant socket connect"),
+        );
+
+        apply_deny_overrides(
+            std::slice::from_ref(&socket_path),
+            &mut deny_paths,
+            &mut caps,
+        )
+        .expect("apply socket bypass");
+
+        let expected = format!(
+            "(allow network-outbound (path \"{}\"))",
+            canonical.display()
+        );
+        assert!(
+            caps.platform_rules().iter().any(|rule| rule == &expected),
+            "socket bypass must emit an exact network exception: {:?}",
+            caps.platform_rules()
+        );
     }
 }

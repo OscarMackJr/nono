@@ -246,6 +246,130 @@ fn filesystem_deny_blocks_unix_socket_connect_on_macos() {
     );
 }
 
+/// UNIXP-01 (upstream 301d2c20): denying the PARENT directory must also block
+/// connects to sockets nested beneath it. Compile-only on non-macOS hosts; the
+/// runtime result is an outstanding macOS HUMAN-UAT item (124 D-06).
+#[test]
+#[cfg(target_os = "macos")]
+fn filesystem_directory_deny_blocks_nested_unix_socket_connect_on_macos() {
+    if !python3_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+
+    let (_tmp, home, workspace) = setup_isolated_home("macos-dir-socket-deny");
+    let sock_tmp = short_tempdir();
+    let socket_path = sock_tmp.path().join("nested.sock");
+    let _listener = UnixListener::bind(&socket_path).expect("bind test socket");
+
+    let dir_arg = sock_tmp.path().to_string_lossy().into_owned();
+    let socket_arg = socket_path.to_string_lossy().into_owned();
+    let profile_path = home.join("macos-dir-socket-deny.json");
+    fs::write(
+        &profile_path,
+        format!(
+            r#"{{"meta":{{"name":"macos-dir-socket-deny"}},"workdir":{{"access":"readwrite"}},"filesystem":{{"deny":["{dir_arg}"]}}}}"#
+        ),
+    )
+    .expect("write profile");
+
+    let py_script = format!(
+        "import socket; s=socket.socket(socket.AF_UNIX); s.connect({socket_arg:?}); print('connected')"
+    );
+
+    let output = run_nono(
+        &[
+            "run",
+            "--profile",
+            &profile_path.to_string_lossy(),
+            "--",
+            "python3",
+            "-c",
+            &py_script,
+        ],
+        &home,
+        &workspace,
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "connect to a socket beneath a denied directory must be blocked\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    assert!(
+        !stdout.contains("connected"),
+        "connect must not complete\nstdout: {stdout}\nstderr: {stderr}",
+    );
+}
+
+/// UNIXP-01 (upstream d34f7a28): a deliberately granted control socket under a
+/// denied directory is re-allowed through `bypass_protection`, while an
+/// unbypassed sibling socket stays blocked. Compile-only on non-macOS hosts.
+#[test]
+#[cfg(target_os = "macos")]
+fn filesystem_deny_bypass_reallows_granted_control_socket_on_macos() {
+    if !python3_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+
+    let (_tmp, home, workspace) = setup_isolated_home("macos-dir-socket-bypass");
+    let sock_tmp = short_tempdir();
+    let allowed_path = sock_tmp.path().join("allowed.sock");
+    let sibling_path = sock_tmp.path().join("sibling.sock");
+    let _allowed = UnixListener::bind(&allowed_path).expect("bind allowed socket");
+    let _sibling = UnixListener::bind(&sibling_path).expect("bind sibling socket");
+
+    let dir_arg = sock_tmp.path().to_string_lossy().into_owned();
+    let allowed_arg = allowed_path.to_string_lossy().into_owned();
+    let sibling_arg = sibling_path.to_string_lossy().into_owned();
+    let profile_path = home.join("macos-dir-socket-bypass.json");
+    fs::write(
+        &profile_path,
+        format!(
+            r#"{{"meta":{{"name":"macos-dir-socket-bypass"}},"workdir":{{"access":"readwrite"}},"filesystem":{{"deny":["{dir_arg}"],"unix_socket":["{allowed_arg}"]}},"policy":{{"bypass_protection":["{allowed_arg}"]}}}}"#
+        ),
+    )
+    .expect("write profile");
+
+    let connect = |target: &str| {
+        let py_script = format!(
+            "import socket; s=socket.socket(socket.AF_UNIX); s.connect({target:?}); print('connected')"
+        );
+        run_nono(
+            &[
+                "run",
+                "--profile",
+                &profile_path.to_string_lossy(),
+                "--",
+                "python3",
+                "-c",
+                &py_script,
+            ],
+            &home,
+            &workspace,
+        )
+    };
+
+    let allowed = connect(&allowed_arg);
+    let allowed_stdout = String::from_utf8_lossy(&allowed.stdout);
+    let allowed_stderr = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        allowed.status.success() && allowed_stdout.contains("connected"),
+        "granted + bypassed control socket must connect\nstdout: {allowed_stdout}\nstderr: {allowed_stderr}",
+    );
+
+    let sibling = connect(&sibling_arg);
+    let sibling_stdout = String::from_utf8_lossy(&sibling.stdout);
+    let sibling_stderr = String::from_utf8_lossy(&sibling.stderr);
+    assert!(
+        !sibling.status.success() && !sibling_stdout.contains("connected"),
+        "unbypassed sibling socket must stay blocked\nstdout: {sibling_stdout}\nstderr: {sibling_stderr}",
+    );
+}
+
 /// Yama `ptrace_scope`, or `None` if it can't be read (non-Yama kernel).
 #[cfg(target_os = "linux")]
 fn yama_ptrace_scope() -> Option<i32> {

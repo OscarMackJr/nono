@@ -16,6 +16,12 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+// Host-independent Seatbelt rule ordering + regex escaping. No `target_os` gate
+// on the module body so its tests run on every host; non-test consumers are
+// macOS only.
+#[cfg(any(target_os = "macos", test))]
+mod seatbelt_rules;
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 
