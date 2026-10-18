@@ -885,15 +885,18 @@ pub(crate) fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
 pub(crate) fn atomic_temp_write_rule(path: &str) -> Result<String> {
     let escaped = escape_seatbelt_regex_path(path)?;
     Ok(format!(
-        "(allow file-write* (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9]+$\"))",
+        "(allow file-write* file-read-metadata (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9a-f]+$\"))",
         escaped
     ))
 }
 
 /// Seatbelt rule permitting unlink of atomic-write temp files next to `path`.
 pub(crate) fn atomic_temp_unlink_rule(path: &str) -> Result<String> {
-    let _ = path;
-    Ok(String::new())
+    let escaped = escape_seatbelt_regex_path(path)?;
+    Ok(format!(
+        "(allow file-write-unlink (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9a-f]+$\"))",
+        escaped
+    ))
 }
 
 /// Returns `true` when `cap` counts as explicit user intent to access the
@@ -901,8 +904,15 @@ pub(crate) fn atomic_temp_unlink_rule(path: &str) -> Result<String> {
 ///
 /// Mirror of `nono::sandbox::seatbelt_rules::fs_cap_counts_as_explicit_keychain_access`.
 pub(crate) fn keychain_exception_cap_matches(cap: &FsCapability, db: &Path) -> bool {
-    let _ = (cap, db);
-    false
+    // Group/System capabilities are never explicit user intent (#1539).
+    if !cap.source.is_user_intent() {
+        return false;
+    }
+    if cap.is_file {
+        return cap.resolved == db || cap.original == db;
+    }
+    // Directory grant covering the DB: component-wise, never string prefix.
+    db.starts_with(&cap.resolved) || db.starts_with(&cap.original)
 }
 
 /// Seatbelt filter shape used to re-allow a socket under a bypassed deny.
@@ -1034,39 +1044,25 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
         return;
     }
 
-    let user_keychain_dbs = std::env::var("HOME").ok().map(|home| {
-        [
-            Path::new(&home).join("Library/Keychains/login.keychain-db"),
-            Path::new(&home).join("Library/Keychains/metadata.keychain-db"),
-        ]
-    });
-    let system_keychain_dbs = [
-        Path::new("/Library/Keychains/login.keychain-db").to_path_buf(),
-        Path::new("/Library/Keychains/metadata.keychain-db").to_path_buf(),
+    let mut keychain_dbs: Vec<PathBuf> = vec![
+        PathBuf::from("/Library/Keychains/login.keychain-db"),
+        PathBuf::from("/Library/Keychains/metadata.keychain-db"),
     ];
+    if let Ok(home) = std::env::var("HOME") {
+        keychain_dbs.push(Path::new(&home).join("Library/Keychains/login.keychain-db"));
+        keychain_dbs.push(Path::new(&home).join("Library/Keychains/metadata.keychain-db"));
+    }
 
-    let is_keychain_db = |path: &Path| -> bool {
-        if system_keychain_dbs
-            .iter()
-            .any(|candidate| path == candidate)
-        {
-            return true;
-        }
-        if let Some(ref user_keychain_dbs) = user_keychain_dbs {
-            if user_keychain_dbs.iter().any(|candidate| path == candidate) {
-                return true;
-            }
-        }
-        false
-    };
-
-    let allow_rules: Vec<String> = caps
-        .fs_capabilities()
-        .iter()
-        .filter(|cap| cap.is_file)
-        .filter(|cap| matches!(cap.access, AccessMode::Read | AccessMode::ReadWrite))
-        .map(|cap| cap.resolved.clone())
-        .filter(|path| is_keychain_db(path))
+    // Only user-intent grants (a file grant of the DB, or a directory grant
+    // covering it) count; group-sourced grants must not reopen the keychain.
+    let allow_rules: Vec<String> = keychain_dbs
+        .into_iter()
+        .filter(|db| {
+            caps.fs_capabilities().iter().any(|cap| {
+                matches!(cap.access, AccessMode::Read | AccessMode::ReadWrite)
+                    && keychain_exception_cap_matches(cap, db)
+            })
+        })
         .filter_map(|path| {
             let path_str = match path_to_utf8(&path) {
                 Ok(s) => s,
@@ -1301,6 +1297,21 @@ pub fn apply_unlink_overrides(caps: &mut CapabilitySet) {
                 format!("subpath \"{}\"", escaped)
             };
             unlink_rules.push(format!("(allow file-write-unlink ({}))", filter));
+
+            // Atomic-write temp files (`file.tmp.PID.HEX`) must be unlinkable
+            // too: the writer creates then renames/removes them (#1657).
+            if cap.is_file {
+                match atomic_temp_unlink_rule(path_str) {
+                    Ok(rule) => unlink_rules.push(rule),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Skipping atomic temp unlink override for {}: {}",
+                            path.display(),
+                            e
+                        );
+                    }
+                }
+            }
         }
     }
 

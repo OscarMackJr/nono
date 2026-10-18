@@ -533,11 +533,7 @@ fn add_atomic_write_rule(caps: &mut CapabilitySet, cap: &FsCapability) -> Result
                 path.display()
             ))
         })?;
-        let escaped = crate::policy::escape_seatbelt_regex_path(path_str)?;
-        let rule = format!(
-            "(allow file-write* (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9]+$\"))",
-            escaped
-        );
+        let rule = crate::policy::atomic_temp_write_rule(path_str)?;
         caps.add_platform_rule(&rule)
     }
 
@@ -698,6 +694,7 @@ impl CapabilitySetExt for CapabilitySet {
             if let Some(cap) =
                 try_new_file(path, AccessMode::ReadWrite, "Skipping non-existent file")?
             {
+                add_atomic_write_rule(&mut caps, &cap)?;
                 caps.add_fs(cap);
             }
         }
@@ -713,6 +710,7 @@ impl CapabilitySetExt for CapabilitySet {
             validate_requested_file(path, "CLI", &protected_roots, false)?;
             if let Some(cap) = try_new_file(path, AccessMode::Write, "Skipping non-existent file")?
             {
+                add_atomic_write_rule(&mut caps, &cap)?;
                 caps.add_fs(cap);
             }
         }
@@ -1364,6 +1362,7 @@ fn add_cli_overrides(
         validate_requested_file(path, "CLI", &protected_roots, allow_parent_of_protected)?;
         if let Some(cap) = try_new_file(path, AccessMode::ReadWrite, "Skipping non-existent file")?
         {
+            add_atomic_write_rule(caps, &cap)?;
             caps.add_fs(cap);
         }
     }
@@ -1378,6 +1377,7 @@ fn add_cli_overrides(
     for path in &args.write_file {
         validate_requested_file(path, "CLI", &protected_roots, allow_parent_of_protected)?;
         if let Some(cap) = try_new_file(path, AccessMode::Write, "Skipping non-existent file")? {
+            add_atomic_write_rule(caps, &cap)?;
             caps.add_fs(cap);
         }
     }
@@ -3096,7 +3096,12 @@ mod tests {
             "should contain file-write rule"
         );
         assert!(
-            rules.contains(r"\.tmp\.[0-9]+\.[0-9]+"),
+            rules.contains("file-read-metadata"),
+            "should grant metadata read for the temp file, got: {}",
+            rules
+        );
+        assert!(
+            rules.contains(r"\.tmp\.[0-9]+\.[0-9a-f]+"),
             "should contain temp file pattern, got: {}",
             rules
         );

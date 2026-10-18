@@ -9,7 +9,10 @@ use crate::capability::{
     merge_port_ranges, AccessMode, CapabilitySet, NetworkMode, MACOS_PORT_RANGE_LIMIT,
 };
 use crate::error::{NonoError, Result};
-use crate::sandbox::seatbelt_rules::{partition_platform_rules, regex_escape_path_for_seatbelt};
+use crate::sandbox::seatbelt_rules::{
+    fs_cap_counts_as_explicit_keychain_access, partition_platform_rules,
+    regex_escape_path_for_seatbelt,
+};
 use crate::sandbox::SupportInfo;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -266,24 +269,16 @@ fn has_explicit_keychain_db_access(caps: &CapabilitySet) -> bool {
         Path::new("/Library/Keychains/metadata.keychain-db").to_path_buf(),
     ];
 
-    let is_keychain_db = |path: &Path| -> bool {
-        if system_keychain_dbs
-            .iter()
-            .any(|candidate| path == candidate)
-        {
-            return true;
-        }
-        if let Some(ref user_keychain_dbs) = user_keychain_dbs {
-            if user_keychain_dbs.iter().any(|candidate| path == candidate) {
-                return true;
-            }
-        }
-        false
-    };
-
-    caps.fs_capabilities()
+    // Only user-intent grants count (#1539); mirrored by the CLI's
+    // `policy::keychain_exception_cap_matches`.
+    system_keychain_dbs
         .iter()
-        .any(|cap| is_keychain_db(&cap.original) || is_keychain_db(&cap.resolved))
+        .chain(user_keychain_dbs.iter().flatten())
+        .any(|db| {
+            caps.fs_capabilities()
+                .iter()
+                .any(|cap| fs_cap_counts_as_explicit_keychain_access(cap, db))
+        })
 }
 
 /// Escape a path for use in Seatbelt profile strings.

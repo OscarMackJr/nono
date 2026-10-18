@@ -48,8 +48,15 @@ pub(crate) fn partition_platform_rules(rules: &[String]) -> (Vec<&String>, Vec<&
 /// Mirrored by `nono-cli` `policy::keychain_exception_cap_matches`; both
 /// sites share one table of test cases.
 pub(crate) fn fs_cap_counts_as_explicit_keychain_access(cap: &FsCapability, db: &Path) -> bool {
-    let _ = (cap, db);
-    false
+    // Group/System capabilities are never explicit user intent (#1539).
+    if !cap.source.is_user_intent() {
+        return false;
+    }
+    if cap.is_file {
+        return cap.resolved == db || cap.original == db;
+    }
+    // Directory grant covering the DB: component-wise, never string prefix.
+    db.starts_with(&cap.resolved) || db.starts_with(&cap.original)
 }
 
 /// Escape a filesystem path for use inside a Seatbelt `(regex #"...")` literal.
