@@ -15,6 +15,19 @@
 //! module's implementation as the shared one, or replace it and delete `dynamic_tokens.rs`)
 //! rather than silently introducing a second, divergent copy of the same git-token logic.
 //!
+//! **Phase 124 (UNIXP-02, upstream `1a089f84`, GHSA-222m) write-scope gate:** a path value
+//! read out of a git config file (`@git:hooks-path`, `@git:config-files` and the include
+//! targets they follow) is attacker-chosen if the sandboxed agent can write that file. Such a
+//! value is withheld (a `warn`, never fatal): omitted from grant lists, kept in deny lists.
+//! "Agent-writable" is decided by exactly one predicate, `HookWriteScope::pin_requirement`
+//! (per symlink hop, component-wise, an undeterminable origin counts as writable) - the same
+//! one that decides session-hook pinning. `resolve_write_scope` computes the write-root
+//! snapshot once, before any token is expanded for real, and iterates it to a bounded fixed
+//! point so list order and token-derived grants (e.g. `@git:toplevel-parent`) cannot hide a
+//! writable origin. Upstream's `resolve_git_dir` / `verify_worktree_backlink` are
+//! intentionally not ported here; the worktree/common-dir redirect check is plan 124-04.
+//! `unquote_origin_path` stays (needed on Windows) and the v3.7 note above still applies.
+//!
 //! Profile authors can place a sentinel like `@<provider>:<query>` in any top-level
 //! `filesystem.allow`/`read`/`write`/etc. path list. At launch time, the token is replaced with
 //! one or more concrete paths produced by the named provider — letting profiles cover
@@ -37,7 +50,7 @@
 // `#![cfg_attr(target_os = "windows", allow(dead_code))]`.
 #![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 
-use crate::hook_integrity::HookWriteScope;
+use crate::hook_integrity::{HookWriteScope, PinRequirement};
 use nono::{CapabilitySet, NonoError, Result};
 use std::path::{Path, PathBuf};
 
@@ -74,27 +87,63 @@ const MAX_SCOPE_PASSES: usize = 4;
 
 /// The single "is this config origin agent-writable" decision for this module.
 ///
-/// Returns the reason when the origin is writable by the agent.
+/// Delegates entirely to [`HookWriteScope::pin_requirement`], the same
+/// predicate that decides session-hook pinning, so the two trust decisions
+/// cannot drift apart. `NotRequired` is the only non-writable answer: both
+/// `UnderWritableRoot` and `Undetermined` (a missing, relative or
+/// unresolvable origin) count as writable. Returns the reason when writable.
 fn origin_is_agent_writable(scope: &HookWriteScope, origin: &Path) -> Option<String> {
-    let _ = (scope, origin);
-    None
+    match scope.pin_requirement(origin) {
+        PinRequirement::NotRequired => None,
+        PinRequirement::UnderWritableRoot(root) => Some(format!(
+            "the config file is under the agent-writable root {}",
+            root.display()
+        )),
+        PinRequirement::Undetermined(why) => Some(format!(
+            "whether the config file is agent-writable could not be determined, \
+             so it is treated as writable ({why})"
+        )),
+    }
 }
 
 /// Compute the agent write-scope snapshot (D-19).
+///
+/// The snapshot is the set of roots the agent can write: group and workdir
+/// grants already in `base_caps`, `extra_write_roots` (literal profile and CLI
+/// write grants), and the outputs of every dynamic token that appears in a
+/// write-granting list (`token_write_lists`). It is computed ONCE, before any
+/// token is expanded for real, so list order cannot hide a writable origin.
 pub(crate) fn resolve_write_scope(
     workdir: &Path,
     base_caps: &CapabilitySet,
     extra_write_roots: &[PathBuf],
     token_write_lists: &[&[String]],
 ) -> Result<HookWriteScope> {
-    let _ = (MAX_SCOPE_PASSES, token_write_lists);
-    let mut scope = HookWriteScope::from_capabilities(workdir, base_caps);
-    scope.extend(extra_write_roots);
-    Ok(scope)
+    let mut seed = HookWriteScope::from_capabilities(workdir, base_caps);
+    seed.extend(extra_write_roots);
+    resolve_write_scope_with(seed, workdir, token_write_lists, |entries, scope| {
+        Ok(expand_entries(entries, Some(workdir), scope)?.values)
+    })
+}
+
+/// Resolve a token output (which may be relative or use `~`/`$VAR`) to a
+/// scope root, the same way profile path entries are resolved.
+fn snapshot_root_path(entry: &str, workdir: &Path) -> Result<PathBuf> {
+    let expanded = crate::profile::expand_vars(&crate::policy::expand_env_vars(entry), workdir)?;
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        Ok(workdir.join(expanded))
+    }
 }
 
 /// Seam for [`resolve_write_scope`]: iterate `expand` over the token entries
 /// of `token_write_lists` to a bounded fixed point.
+///
+/// Each pass expands against a copy of the scope as it stood at the start of
+/// the pass, so within a pass the result does not depend on list order; the
+/// loop stops when a pass adds no new root. Passes that keep growing past
+/// [`MAX_SCOPE_PASSES`] fail closed.
 fn resolve_write_scope_with<F>(
     seed: HookWriteScope,
     workdir: &Path,
@@ -104,14 +153,43 @@ fn resolve_write_scope_with<F>(
 where
     F: FnMut(&[String], &HookWriteScope) -> Result<Vec<String>>,
 {
-    let _ = (workdir, token_write_lists, &mut expand);
-    Ok(seed)
+    let mut scope = seed;
+    for _ in 0..MAX_SCOPE_PASSES {
+        let pass_scope = scope.clone();
+        let mut grew = false;
+        for list in token_write_lists {
+            let tokens: Vec<String> = list
+                .iter()
+                .filter(|entry| parse_token(entry).is_some())
+                .cloned()
+                .collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let mut roots = Vec::new();
+            for entry in expand(&tokens, &pass_scope)? {
+                roots.push(snapshot_root_path(&entry, workdir)?);
+            }
+            if scope.extend(&roots) {
+                grew = true;
+            }
+        }
+        if !grew {
+            return Ok(scope);
+        }
+    }
+    Err(NonoError::ProfileParse(format!(
+        "the agent write-scope for dynamic tokens did not settle after {MAX_SCOPE_PASSES} \
+         passes; refusing to trust any git config file origin"
+    )))
 }
 
 /// Render the warning emitted for a dropped value (D-12d).
 fn drop_warning(dropped: &DroppedValue) -> String {
-    let _ = dropped;
-    String::new()
+    format!(
+        "dynamic token '@{}' value '{}' from git config file '{}' withheld: {}",
+        dropped.token, dropped.value, dropped.origin, dropped.reason
+    )
 }
 
 /// Parse a profile path entry as a dynamic-provider token.
@@ -126,7 +204,7 @@ fn parse_token(s: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) mod git {
-    use super::{DroppedValue, HookWriteScope};
+    use super::{origin_is_agent_writable, DroppedValue, HookWriteScope, TokenOutcome};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -183,9 +261,19 @@ pub(super) mod git {
     /// See [`read_hooks_path`] for directory-typed paths.
     ///
     /// Returns an empty list if `git` is absent or exits non-zero.
-    pub(crate) fn read_files(workdir: Option<&Path>) -> Result<Vec<String>> {
+    ///
+    /// Values read from a config file the agent can write (per `scope`) are
+    /// withheld and reported in [`TokenOutcome::dropped`].
+    pub(crate) fn read_files(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
         let cwd = git_toplevel(workdir);
-        Ok(run(cwd.as_deref(), None)?.files)
+        let (paths, dropped) = run(cwd.as_deref(), None, scope)?;
+        Ok(TokenOutcome {
+            values: paths.files,
+            dropped,
+        })
     }
 
     /// Invoke `git config --list --show-origin --show-scope` and return
@@ -195,9 +283,16 @@ pub(super) mod git {
     /// `workdir` is used as the git working directory when provided.
     ///
     /// Returned paths are intended for `fs_read` lists.
-    pub(crate) fn read_hooks_path(workdir: Option<&Path>) -> Result<Vec<String>> {
+    pub(crate) fn read_hooks_path(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
         let cwd = git_toplevel(workdir);
-        Ok(run(cwd.as_deref(), None)?.dirs)
+        let (paths, dropped) = run(cwd.as_deref(), None, scope)?;
+        Ok(TokenOutcome {
+            values: paths.dirs,
+            dropped,
+        })
     }
 
     /// Return the path to the git common directory (`.git` or the main repo's
@@ -351,7 +446,7 @@ pub(super) mod git {
     /// files+dirs split.
     #[cfg(test)]
     pub(super) fn read_paths_with_global(global_config: &Path) -> Result<GitConfigPaths> {
-        run(None, Some(global_config))
+        Ok(run(None, Some(global_config), &HookWriteScope::default())?.0)
     }
 
     /// Test seam: run the provider with both a specific cwd and a fixed
@@ -361,10 +456,14 @@ pub(super) mod git {
         cwd: &Path,
         global_config: Option<&Path>,
     ) -> Result<GitConfigPaths> {
-        run(Some(cwd), global_config)
+        Ok(run(Some(cwd), global_config, &HookWriteScope::default())?.0)
     }
 
-    fn run(cwd: Option<&Path>, global_config_override: Option<&Path>) -> Result<GitConfigPaths> {
+    fn run(
+        cwd: Option<&Path>,
+        global_config_override: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<(GitConfigPaths, Vec<DroppedValue>)> {
         let mut cmd = Command::new("git");
         cmd.args(["config", "--list", "--show-origin", "--show-scope"]);
         if let Some(d) = cwd {
@@ -376,14 +475,14 @@ pub(super) mod git {
         }
         let output = match cmd.output() {
             Ok(o) => o,
-            Err(_) => return Ok(GitConfigPaths::default()),
+            Err(_) => return Ok((GitConfigPaths::default(), Vec::new())),
         };
         if !output.status.success() {
-            return Ok(GitConfigPaths::default());
+            return Ok((GitConfigPaths::default(), Vec::new()));
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| NonoError::ProfileParse(format!("git config produced non-UTF-8: {e}")))?;
-        Ok(parse_paths_from_stdout(&stdout, &HookWriteScope::default()))
+        Ok(parse_paths_with_drops(&stdout, scope))
     }
 
     /// Unquote a `--show-origin` path if git wrapped it in its C-style quoting
@@ -432,9 +531,7 @@ pub(super) mod git {
         stdout: &str,
         scope: &HookWriteScope,
     ) -> (GitConfigPaths, Vec<DroppedValue>) {
-        let _ = scope;
-        let dropped = Vec::new();
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeSet, HashMap};
 
         const FILE_PATH_KEYS: &[&str] = &[
             "core.attributesfile",
@@ -447,21 +544,31 @@ pub(super) mod git {
         let mut files_seen = BTreeSet::new();
         let mut dirs_seen = BTreeSet::new();
         let mut out = GitConfigPaths::default();
+        let mut dropped = Vec::new();
+        // Origin path -> writability reason, so each origin hits the
+        // filesystem once rather than once per config line.
+        let mut origin_verdicts: HashMap<String, Option<String>> = HashMap::new();
 
         for line in stdout.lines() {
-            let Some((scope, after_scope)) = line.split_once('\t') else {
+            let Some((line_scope, after_scope)) = line.split_once('\t') else {
                 continue;
             };
-            if !TRUSTED_SCOPES.contains(&scope) {
+            if !TRUSTED_SCOPES.contains(&line_scope) {
                 continue;
             }
             let Some((origin, rest)) = after_scope.split_once('\t') else {
                 continue;
             };
+            // The origin file itself is always recorded: git must be able to
+            // read it. Whether its VALUES are trusted is decided below.
+            let mut origin_path: Option<String> = None;
             if let Some(raw_path) = origin.strip_prefix("file:") {
                 let path = unquote_origin_path(raw_path);
-                if !path.is_empty() && files_seen.insert(path.clone()) {
-                    out.files.push(path);
+                if !path.is_empty() {
+                    if files_seen.insert(path.clone()) {
+                        out.files.push(path.clone());
+                    }
+                    origin_path = Some(path);
                 }
             }
 
@@ -472,6 +579,42 @@ pub(super) mod git {
             if value.is_empty() {
                 continue;
             }
+
+            let token = if FILE_PATH_KEYS.contains(&key_lower.as_str())
+                || is_include_path_key(&key_lower)
+            {
+                "git:config-files"
+            } else if DIR_PATH_KEYS.contains(&key_lower.as_str()) {
+                "git:hooks-path"
+            } else {
+                continue;
+            };
+
+            // UNIXP-02 / GHSA-222m: a path-valued key read from a config file
+            // the agent can write is attacker-chosen. Withhold the value (and
+            // do not follow include targets from that file). A value whose
+            // origin is not a regular config file cannot be assessed and is
+            // withheld too (fail closed).
+            let verdict = match &origin_path {
+                Some(path) => origin_verdicts
+                    .entry(path.clone())
+                    .or_insert_with(|| origin_is_agent_writable(scope, Path::new(path)))
+                    .clone(),
+                None => Some(format!(
+                    "the value's origin '{origin}' is not a config file, so its writability \
+                     cannot be assessed"
+                )),
+            };
+            if let Some(reason) = verdict {
+                dropped.push(DroppedValue {
+                    token: token.to_string(),
+                    value: value.to_string(),
+                    origin: origin_path.unwrap_or_else(|| origin.to_string()),
+                    reason,
+                });
+                continue;
+            }
+
             if FILE_PATH_KEYS.contains(&key_lower.as_str()) && files_seen.insert(value.to_string())
             {
                 out.files.push(value.to_string());
@@ -506,19 +649,29 @@ pub(super) mod git {
 /// provider implementation. Returns an error for unknown providers so
 /// typos and stale profile entries surface at launch rather than silently
 /// producing no paths.
+///
+/// Only the config-derived queries (`config-files`, `hooks-path`) read values
+/// out of git config files, so only they consult `scope`.
 fn dispatch_token(
     provider: &str,
     query: &str,
     workdir: Option<&std::path::Path>,
-) -> Result<Vec<String>> {
+    scope: &HookWriteScope,
+) -> Result<TokenOutcome> {
+    let plain = |values: Result<Vec<String>>| -> Result<TokenOutcome> {
+        Ok(TokenOutcome {
+            values: values?,
+            dropped: Vec::new(),
+        })
+    };
     match provider {
         "git" => match query {
-            "config-files" => git::read_files(workdir),
-            "hooks-path" => git::read_hooks_path(workdir),
-            "common-dir" => git::read_common_dir(workdir),
-            "worktree" => git::read_main_worktree(workdir),
-            "toplevel" => git::read_toplevel(workdir),
-            "toplevel-parent" => git::read_toplevel_parent(workdir),
+            "config-files" => git::read_files(workdir, scope),
+            "hooks-path" => git::read_hooks_path(workdir, scope),
+            "common-dir" => plain(git::read_common_dir(workdir)),
+            "worktree" => plain(git::read_main_worktree(workdir)),
+            "toplevel" => plain(git::read_toplevel(workdir)),
+            "toplevel-parent" => plain(git::read_toplevel_parent(workdir)),
             other => Err(NonoError::ProfileParse(format!(
                 "unknown git provider query '{other}'"
             ))),
@@ -529,34 +682,81 @@ fn dispatch_token(
     }
 }
 
-/// Expand every dynamic-provider token in a path list in place, returning
-/// the expanded list. Literal paths pass through unchanged.
-///
-/// `workdir` is forwarded to git providers so that `@git:*` tokens resolve
-/// relative to the intended working directory rather than the process cwd.
-pub(crate) fn expand_dynamic_tokens(
+/// Expand every token in `entries`, collecting the withheld values separately.
+/// Emits no diagnostics; callers decide how to surface drops.
+fn expand_entries(
     entries: &[String],
     workdir: Option<&std::path::Path>,
-) -> Result<Vec<String>> {
-    let mut out = Vec::with_capacity(entries.len());
+    scope: &HookWriteScope,
+) -> Result<TokenOutcome> {
+    let mut out = TokenOutcome {
+        values: Vec::with_capacity(entries.len()),
+        dropped: Vec::new(),
+    };
     for entry in entries {
         match parse_token(entry) {
-            Some((provider, query)) => out.extend(dispatch_token(provider, query, workdir)?),
-            None => out.push(entry.clone()),
+            Some((provider, query)) => {
+                let outcome = dispatch_token(provider, query, workdir, scope)?;
+                out.values.extend(outcome.values);
+                out.dropped.extend(outcome.dropped);
+            }
+            None => out.values.push(entry.clone()),
         }
     }
     Ok(out)
 }
 
-/// Scope-aware expansion (D-18/D-19).
+/// Expand every dynamic-provider token in a path list, returning the expanded
+/// list. Literal paths pass through unchanged.
+///
+/// `workdir` is forwarded to git providers so that `@git:*` tokens resolve
+/// relative to the intended working directory rather than the process cwd.
+///
+/// A value read from a git config file the agent can write (per `scope`) is
+/// attacker-controlled and is withheld with a warning (D-12d, never fatal).
+/// What "withheld" means depends on `kind` (D-18): for a `Grant` list the
+/// value is omitted; for a `Deny` list it is KEPT, because an extra deny is
+/// safe whereas dropping a deny would fail open.
 pub(crate) fn expand_dynamic_tokens_scoped(
     entries: &[String],
     workdir: Option<&std::path::Path>,
     scope: &HookWriteScope,
     kind: TokenListKind,
 ) -> Result<Vec<String>> {
-    let _ = (scope, kind);
-    expand_dynamic_tokens(entries, workdir)
+    let TokenOutcome {
+        mut values,
+        dropped,
+    } = expand_entries(entries, workdir, scope)?;
+    for d in &dropped {
+        match kind {
+            TokenListKind::Grant => {
+                tracing::warn!("{}; omitted from the grant list", drop_warning(d))
+            }
+            TokenListKind::Deny => {
+                tracing::warn!("{}; kept in the deny list", drop_warning(d))
+            }
+        }
+    }
+    if kind == TokenListKind::Deny {
+        values.extend(dropped.into_iter().map(|d| d.value));
+    }
+    Ok(values)
+}
+
+/// Expand tokens with an empty write scope (nothing is treated as writable).
+///
+/// Superseded by [`expand_dynamic_tokens_scoped`]; retained only until every
+/// caller threads the write-scope snapshot.
+pub(crate) fn expand_dynamic_tokens(
+    entries: &[String],
+    workdir: Option<&std::path::Path>,
+) -> Result<Vec<String>> {
+    expand_dynamic_tokens_scoped(
+        entries,
+        workdir,
+        &HookWriteScope::default(),
+        TokenListKind::Grant,
+    )
 }
 
 #[cfg(test)]
