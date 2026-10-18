@@ -140,6 +140,18 @@ fn finalize_prepared_sandbox(
     args: &SandboxArgs,
     silent: bool,
 ) -> Result<PreparedSandbox> {
+    // WR-04: a session hook under the workdir or any write grant runs outside
+    // the sandbox but can be rewritten by the agent, so it must carry a
+    // pinned sha256. Fail closed at preparation; launch and each execution
+    // re-check the same policy.
+    if prepared.session_hooks.before.is_some() || prepared.session_hooks.after.is_some() {
+        let workdir = resolved_workdir(args);
+        let hook_workdir = crate::execution_runtime::execution_start_dir(&workdir, &prepared.caps)?;
+        let scope =
+            crate::hook_integrity::HookWriteScope::from_capabilities(&workdir, &prepared.caps);
+        crate::hook_integrity::enforce_hook_pins(&prepared.session_hooks, &hook_workdir, &scope)?;
+    }
+
     output::print_skipped_requested_paths(&collect_missing_cli_requested_paths(args), silent);
     // Compute proxy_pending before print_capabilities so the display shows
     // yellow "proxy" when AllowAll caps but a proxy will start, or when

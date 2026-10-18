@@ -3471,6 +3471,7 @@ mod tests {
                 before: Some(profile::SessionHook {
                     script: std::path::PathBuf::from("/usr/local/bin/pre.sh"),
                     timeout_secs: Some(30),
+                    sha256: None,
                     source_pack: None,
                 }),
                 after: None,

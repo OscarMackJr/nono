@@ -1691,6 +1691,7 @@ mod tests {
                 profile.session_hooks.before = Some(crate::profile::SessionHook {
                     script: install_dir.join(rel),
                     timeout_secs: None,
+                    sha256: None,
                     source_pack: Some(crate::package::PackageRef {
                         namespace: "acme".to_string(),
                         name: "widget".to_string(),

@@ -25,7 +25,7 @@
 //! - NONO_ENV_FILE is used for env var export (not stdout parsing)
 //! - Dangerous env vars are filtered before injection
 
-use crate::{exec_strategy, profile, session};
+use crate::{exec_strategy, hook_integrity, profile, session};
 use nono::{NonoError, Result};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -79,12 +79,24 @@ pub(crate) fn execute_before_hook(
     hook: &profile::SessionHook,
     session_id: &str,
     workdir: &Path,
+    scope: &hook_integrity::HookWriteScope,
 ) -> Result<Vec<(String, String)>> {
     let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
     let script_path = validate_hook_script(&expanded)?;
+    // WR-04: enforce the pin policy and, for a pinned hook, run only the
+    // verified bytes (never re-open the agent-writable original).
+    let runnable = hook_integrity::prepare_hook_script(
+        "before",
+        hook,
+        &expanded,
+        &script_path,
+        scope,
+        session_id,
+    )?;
     let env_file = EnvFileGuard::create(session_id)?;
 
     let mut cmd = build_hook_command(
+        runnable.path(),
         &script_path,
         session_id,
         workdir,
@@ -145,10 +157,22 @@ pub(crate) fn execute_after_hook(
     session_id: &str,
     workdir: &Path,
     child_exit_code: i32,
+    scope: &hook_integrity::HookWriteScope,
 ) -> Result<()> {
     let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
     let script_path = validate_hook_script(&expanded)?;
+    // WR-04: re-verify the pin before EVERY execution; the agent has had the
+    // whole session to rewrite the script.
+    let runnable = hook_integrity::prepare_hook_script(
+        "after",
+        hook,
+        &expanded,
+        &script_path,
+        scope,
+        session_id,
+    )?;
     let mut cmd = build_hook_command(
+        runnable.path(),
         &script_path,
         session_id,
         workdir,
@@ -185,16 +209,24 @@ pub(crate) fn execute_after_hook(
 
 /// Build a `Command` configured for a hook execution.
 ///
+/// `script` is what runs (for a pinned hook, the verified private copy);
+/// `original_script` is the configured, validated path exported as
+/// `NONO_HOOK_SCRIPT`.
+///
 /// Sets `NONO_SESSION_ID` / `NONO_WORKDIR` / `NONO_HOOK_TYPE` plus the
 /// kind-specific env vars and stdio. Installs the `setpgid` pre-exec hook so
 /// the child can be killed as a process group on timeout.
 fn build_hook_command(
     script: &Path,
+    original_script: &Path,
     session_id: &str,
     workdir: &Path,
     kind: &HookKind<'_>,
 ) -> Command {
     let mut cmd = Command::new(script);
+    // WR-04: a pinned hook executes from a private copy, so `$0` is not the
+    // configured path; expose the configured (validated) path explicitly.
+    cmd.env("NONO_HOOK_SCRIPT", original_script);
     cmd.env("NONO_SESSION_ID", session_id);
     cmd.env("NONO_WORKDIR", workdir);
     cmd.env("NONO_HOOK_TYPE", kind.type_env());
@@ -474,6 +506,11 @@ mod tests {
         (lock, env, home)
     }
 
+    /// Tests that are not about WR-04 pinning run with an empty write scope.
+    fn no_scope() -> hook_integrity::HookWriteScope {
+        hook_integrity::HookWriteScope::default()
+    }
+
     // ---- Path validation ----
 
     #[test]
@@ -577,10 +614,11 @@ mod tests {
         let hook = profile::SessionHook {
             script,
             timeout_secs: Some(5),
+            sha256: None,
             source_pack: None,
         };
 
-        let result = execute_before_hook(&hook, "test-fail-closed", Path::new("/tmp"));
+        let result = execute_before_hook(&hook, "test-fail-closed", Path::new("/tmp"), &no_scope());
         assert!(
             result.is_err(),
             "fail-closed: before-hook exit 1 must return Err"
@@ -601,11 +639,17 @@ mod tests {
         let hook = profile::SessionHook {
             script,
             timeout_secs: Some(1),
+            sha256: None,
             source_pack: None,
         };
 
         let start = std::time::Instant::now();
-        let result = execute_before_hook(&hook, "test-timeout-fail-closed", Path::new("/tmp"));
+        let result = execute_before_hook(
+            &hook,
+            "test-timeout-fail-closed",
+            Path::new("/tmp"),
+            &no_scope(),
+        );
         let elapsed = start.elapsed();
 
         assert!(elapsed < Duration::from_secs(10), "timeout took too long");
@@ -629,10 +673,17 @@ mod tests {
         let hook = profile::SessionHook {
             script,
             timeout_secs: Some(5),
+            sha256: None,
             source_pack: None,
         };
 
-        let result = execute_after_hook(&hook, "test-after-fail-closed", Path::new("/tmp"), 0);
+        let result = execute_after_hook(
+            &hook,
+            "test-after-fail-closed",
+            Path::new("/tmp"),
+            0,
+            &no_scope(),
+        );
         assert!(
             result.is_err(),
             "fail-closed: after-hook exit 1 must return Err"
@@ -656,10 +707,12 @@ mod tests {
         let hook = profile::SessionHook {
             script: script.clone(),
             timeout_secs: Some(5),
+            sha256: None,
             source_pack: None,
         };
 
-        let result = execute_before_hook(&hook, "test-basic", Path::new("/tmp")).unwrap();
+        let result =
+            execute_before_hook(&hook, "test-basic", Path::new("/tmp"), &no_scope()).unwrap();
 
         // TMPDIR and CUSTOM_VAR should be exported.
         assert!(result.contains(&("TMPDIR".into(), "/tmp/nono-test".into())));
@@ -682,5 +735,100 @@ mod tests {
             assert!(path.exists(), "env file should exist while guard is alive");
         }
         assert!(!path.exists(), "env file must be removed when guard drops");
+    }
+
+    // ---- WR-04: sha256-pinned hooks ----
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn write_exec(path: &Path, body: &[u8]) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A pinned before-hook under the (writable) workdir runs the verified
+    /// bytes; the configured path is exported as NONO_HOOK_SCRIPT.
+    #[test]
+    fn test_wr04_pinned_workdir_before_hook_runs() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let script = workdir.path().join("pinned.sh");
+        let body: &[u8] = b"#!/bin/sh\nprintf 'HOOK_OK=yes\\nSCRIPT=%s\\n' \"$NONO_HOOK_SCRIPT\" > \"$NONO_ENV_FILE\"\n";
+        write_exec(&script, body);
+
+        let hook = profile::SessionHook {
+            script: PathBuf::from("$WORKDIR/pinned.sh"),
+            timeout_secs: Some(10),
+            sha256: Some(sha256_hex(body)),
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let vars = execute_before_hook(&hook, "wr04-pinned-runs", workdir.path(), &scope)
+            .expect("a correctly pinned workdir hook must run");
+        assert!(vars.contains(&("HOOK_OK".into(), "yes".into())), "{vars:?}");
+        let canonical = script.canonicalize().unwrap();
+        assert!(
+            vars.contains(&("SCRIPT".into(), canonical.display().to_string())),
+            "{vars:?}"
+        );
+    }
+
+    /// An unpinned hook under the workdir is refused at execution time.
+    #[test]
+    fn test_wr04_unpinned_workdir_hook_refused_at_execution() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let marker = workdir.path().join("ran.marker");
+        let script = workdir.path().join("unpinned.sh");
+        write_exec(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        );
+
+        let hook = profile::SessionHook {
+            script: PathBuf::from("$WORKDIR/unpinned.sh"),
+            timeout_secs: Some(10),
+            sha256: None,
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let err = execute_before_hook(&hook, "wr04-unpinned", workdir.path(), &scope)
+            .expect_err("an unpinned workdir hook must be refused");
+        assert!(err.to_string().contains("must be pinned"), "got: {err}");
+        assert!(!marker.exists(), "the unpinned hook must not have run");
+    }
+
+    /// An after-hook whose content no longer matches its pin is refused.
+    #[test]
+    fn test_wr04_wrong_digest_after_hook_refused() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let marker = workdir.path().join("ran.marker");
+        let script = workdir.path().join("after.sh");
+        write_exec(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        );
+
+        let hook = profile::SessionHook {
+            script: script.clone(),
+            timeout_secs: Some(10),
+            sha256: Some(sha256_hex(b"#!/bin/sh\nexit 0\n")),
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let err = execute_after_hook(&hook, "wr04-mismatch", workdir.path(), 0, &scope)
+            .expect_err("a digest mismatch must refuse to run");
+        assert!(
+            err.to_string().contains("does not match its pinned sha256"),
+            "got: {err}"
+        );
+        assert!(!marker.exists(), "the mismatched hook must not have run");
     }
 }

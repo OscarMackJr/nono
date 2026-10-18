@@ -1,3 +1,4 @@
+use crate::hook_integrity;
 #[cfg(unix)]
 use crate::hook_runtime;
 #[cfg(windows)]
@@ -313,6 +314,16 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         None
     };
 
+    // WR-04: session hooks run outside the sandbox. Compute the set of roots
+    // the sandboxed agent can write to (session workdir + every write grant)
+    // BEFORE the sandbox is applied, and fail closed at launch when a hook
+    // under one of them carries no pinned sha256. The same scope is
+    // re-checked before each hook execution.
+    let hook_scope = hook_integrity::HookWriteScope::from_capabilities(&flags.workdir, &caps);
+    if flags.session_hooks.before.is_some() || flags.session_hooks.after.is_some() {
+        hook_integrity::enforce_hook_pins(&flags.session_hooks, &current_dir, &hook_scope)?;
+    }
+
     apply_pre_fork_sandbox(strategy, &caps, flags.silent)?;
 
     // Session id shared across before- and after-hook so paired setup/teardown
@@ -338,12 +349,17 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         #[cfg(unix)]
         {
             // FORK DIVERGENCE (D-01/D-03): ? propagates Err, not warn-and-continue
-            hook_runtime::execute_before_hook(before, session_id, &current_dir)?
+            hook_runtime::execute_before_hook(before, session_id, &current_dir, &hook_scope)?
         }
         #[cfg(windows)]
         {
             // FORK DIVERGENCE (D-01/D-03): ? propagates Err, not warn-and-continue
-            hook_runtime_windows::execute_before_hook(before, session_id, &current_dir)?
+            hook_runtime_windows::execute_before_hook(
+                before,
+                session_id,
+                &current_dir,
+                &hook_scope,
+            )?
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -668,6 +684,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                         session_id,
                         &current_dir,
                         exit_code,
+                        &hook_scope,
                     )?;
                 }
 
@@ -751,7 +768,13 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             {
                 #[cfg(unix)]
                 // FORK DIVERGENCE (D-01/D-03): ? propagates Err, not warn-and-continue
-                hook_runtime::execute_after_hook(after, session_id, &current_dir, exit_code)?;
+                hook_runtime::execute_after_hook(
+                    after,
+                    session_id,
+                    &current_dir,
+                    exit_code,
+                    &hook_scope,
+                )?;
                 #[cfg(windows)]
                 // FORK DIVERGENCE (D-01/D-03): ? propagates Err, not warn-and-continue
                 hook_runtime_windows::execute_after_hook(
@@ -759,6 +782,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                     session_id,
                     &current_dir,
                     exit_code,
+                    &hook_scope,
                 )?;
                 #[cfg(not(any(unix, windows)))]
                 {
@@ -882,13 +906,19 @@ mod tests {
         let hook = profile::SessionHook {
             script: script.clone(),
             timeout_secs: Some(5),
+            sha256: None,
             source_pack: None,
         };
 
         // D-03: before-hook Err propagates to the caller (session aborts).
         // The execute_sandboxed dispatch uses ? — this test verifies the Err is
         // returned by the hook, confirming the ? will propagate it.
-        let result = hook_runtime::execute_before_hook(&hook, "d03-test", Path::new("/tmp"));
+        let result = hook_runtime::execute_before_hook(
+            &hook,
+            "d03-test",
+            Path::new("/tmp"),
+            &crate::hook_integrity::HookWriteScope::default(),
+        );
         assert!(
             result.is_err(),
             "D-03 fail-closed: before-hook exit 1 must return Err (session aborts)"

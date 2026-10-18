@@ -46,7 +46,7 @@
 //! - Hook env-var values are zeroized after injection
 #![cfg(windows)]
 
-use crate::{exec_strategy, profile, session};
+use crate::{exec_strategy, hook_integrity, profile, session};
 use nono::{
     path_is_owned_by_current_user, try_set_mandatory_label, NonoError, OwnedHandle, Result,
 };
@@ -96,13 +96,25 @@ pub(crate) fn execute_before_hook(
     hook: &profile::SessionHook,
     session_id: &str,
     workdir: &Path,
+    scope: &hook_integrity::HookWriteScope,
 ) -> Result<Vec<(String, String)>> {
     let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
     let script_path = validate_hook_script_windows(&expanded)?;
+    // WR-04: enforce the pin policy and, for a pinned hook, run only the
+    // verified bytes (never re-open the agent-writable original).
+    let runnable = hook_integrity::prepare_hook_script(
+        "before",
+        hook,
+        &expanded,
+        &script_path,
+        scope,
+        session_id,
+    )?;
     let env_file = WindowsEnvFileGuard::create(session_id)?;
 
-    let mut cmd = build_windows_hook_command(&script_path)?;
+    let mut cmd = build_windows_hook_command(runnable.path())?;
     // Set hook environment variables
+    cmd.env("NONO_HOOK_SCRIPT", strip_verbatim_prefix(&script_path));
     cmd.env("NONO_SESSION_ID", session_id);
     cmd.env("NONO_WORKDIR", workdir);
     cmd.env("NONO_HOOK_TYPE", "before");
@@ -164,12 +176,24 @@ pub(crate) fn execute_after_hook(
     session_id: &str,
     workdir: &Path,
     child_exit_code: i32,
+    scope: &hook_integrity::HookWriteScope,
 ) -> Result<()> {
     let expanded = profile::expand_hook_script_path(&hook.script, workdir)?;
     let script_path = validate_hook_script_windows(&expanded)?;
+    // WR-04: re-verify the pin before EVERY execution; the agent has had the
+    // whole session to rewrite the script.
+    let runnable = hook_integrity::prepare_hook_script(
+        "after",
+        hook,
+        &expanded,
+        &script_path,
+        scope,
+        session_id,
+    )?;
 
-    let mut cmd = build_windows_hook_command(&script_path)?;
+    let mut cmd = build_windows_hook_command(runnable.path())?;
     // Set hook environment variables
+    cmd.env("NONO_HOOK_SCRIPT", strip_verbatim_prefix(&script_path));
     cmd.env("NONO_SESSION_ID", session_id);
     cmd.env("NONO_WORKDIR", workdir);
     cmd.env("NONO_HOOK_TYPE", "after");
@@ -1180,13 +1204,19 @@ mod tests {
         let hook = profile::SessionHook {
             script: script_path.clone(),
             timeout_secs: Some(120),
+            sha256: None,
             source_pack: None,
         };
 
         let workdir = script_dir.path();
         let session_id = "test-clr-regression-session";
 
-        let result = execute_before_hook(&hook, session_id, workdir);
+        let result = execute_before_hook(
+            &hook,
+            session_id,
+            workdir,
+            &hook_integrity::HookWriteScope::default(),
+        );
 
         match &result {
             Ok(vars) => {
@@ -1266,13 +1296,19 @@ mod tests {
         let hook = profile::SessionHook {
             script: script_path.clone(),
             timeout_secs: Some(30), // timeout configured — this is the CR-02 scenario
+            sha256: None,
             source_pack: None,
         };
 
         let workdir = script_dir.path();
         let session_id = "test-cr02-timeout-session";
 
-        let result = execute_before_hook(&hook, session_id, workdir);
+        let result = execute_before_hook(
+            &hook,
+            session_id,
+            workdir,
+            &hook_integrity::HookWriteScope::default(),
+        );
 
         match &result {
             Ok(_vars) => {
@@ -1299,5 +1335,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- WR-04: sha256-pinned hooks ----
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A pinned before-hook under the (writable) workdir runs the verified
+    /// bytes; the configured path is exported as NONO_HOOK_SCRIPT.
+    #[test]
+    fn test_wr04_pinned_workdir_before_hook_runs() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let script_path = workdir.path().join("pinned.cmd");
+        let body: &[u8] = b"@echo HOOK_OK=yes>> \"%NONO_ENV_FILE%\"\r\n@echo SCRIPT=%NONO_HOOK_SCRIPT%>> \"%NONO_ENV_FILE%\"\r\n";
+        std::fs::write(&script_path, body).unwrap();
+        take_ownership_of_script_and_parent(&script_path);
+
+        let hook = profile::SessionHook {
+            script: PathBuf::from("$WORKDIR/pinned.cmd"),
+            timeout_secs: Some(60),
+            sha256: Some(sha256_hex(body)),
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let vars = execute_before_hook(&hook, "wr04-pinned-runs", workdir.path(), &scope)
+            .expect("a correctly pinned workdir hook must run");
+        assert!(
+            vars.iter().any(|(k, v)| k == "HOOK_OK" && v == "yes"),
+            "pinned hook did not run; got {vars:?}"
+        );
+        let expected_script = strip_verbatim_prefix(&script_path.canonicalize().unwrap());
+        assert!(
+            vars.iter().any(|(k, v)| k == "SCRIPT"
+                && v.eq_ignore_ascii_case(&expected_script.display().to_string())),
+            "NONO_HOOK_SCRIPT must name the configured script; got {vars:?}"
+        );
+    }
+
+    /// An unpinned hook under the workdir is refused at execution time, before
+    /// anything is spawned.
+    #[test]
+    fn test_wr04_unpinned_workdir_hook_refused_at_execution() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let marker = workdir.path().join("ran.marker");
+        let script_path = workdir.path().join("unpinned.cmd");
+        std::fs::write(
+            &script_path,
+            format!("@echo ran> \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        take_ownership_of_script_and_parent(&script_path);
+
+        let hook = profile::SessionHook {
+            script: PathBuf::from("$WORKDIR/unpinned.cmd"),
+            timeout_secs: Some(60),
+            sha256: None,
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let err = execute_before_hook(&hook, "wr04-unpinned", workdir.path(), &scope)
+            .expect_err("an unpinned workdir hook must be refused");
+        assert!(err.to_string().contains("must be pinned"), "got: {err}");
+        assert!(!marker.exists(), "the unpinned hook must not have run");
+    }
+
+    /// An after-hook whose content no longer matches its pin is refused and
+    /// does not run.
+    #[test]
+    fn test_wr04_wrong_digest_after_hook_refused() {
+        let (_lock, _env, _home) = isolated_home();
+        let workdir = TempDir::new().unwrap();
+        let marker = workdir.path().join("ran.marker");
+        let script_path = workdir.path().join("after.cmd");
+        std::fs::write(
+            &script_path,
+            format!("@echo ran> \"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        take_ownership_of_script_and_parent(&script_path);
+
+        let hook = profile::SessionHook {
+            script: script_path.clone(),
+            timeout_secs: Some(60),
+            sha256: Some(sha256_hex(b"@exit /b 0\r\n")),
+            source_pack: None,
+        };
+        let scope = hook_integrity::HookWriteScope::from_roots(&[workdir.path()]);
+        let err = execute_after_hook(&hook, "wr04-mismatch", workdir.path(), 0, &scope)
+            .expect_err("a digest mismatch must refuse to run");
+        assert!(
+            err.to_string().contains("does not match its pinned sha256"),
+            "got: {err}"
+        );
+        assert!(!marker.exists(), "the mismatched hook must not have run");
     }
 }

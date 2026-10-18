@@ -342,6 +342,49 @@ The `hooks` section defines hooks that nono will automatically install for speci
 
 Hook installation is idempotent - nono only installs or updates when needed.
 
+### Session Hooks
+
+The `session_hooks` section runs a script before the sandboxed process starts (`before`) and after it exits (`after`). Session hooks run **outside the sandbox** with your privileges, and any hook failure aborts the session (fail-closed).
+
+```json
+{
+  "session_hooks": {
+    "before": {
+      "script": "$WORKDIR/.nono/hooks/setup.sh",
+      "timeout_secs": 30,
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    },
+    "after": { "script": "$HOME/.local/bin/teardown.sh" }
+  }
+}
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `script` | Yes | Absolute path to the script. A leading `$WORKDIR` or `$HOME` component is expanded on every platform. |
+| `timeout_secs` | No | Kill the hook after this many seconds. |
+| `sha256` | See below | Pinned SHA-256 digest of the script content: 64 lowercase hex characters. |
+
+The before-hook can export variables to the sandboxed process by writing `KEY=VALUE` lines to the file named by `NONO_ENV_FILE`. Hooks also receive `NONO_SESSION_ID`, `NONO_WORKDIR`, `NONO_HOOK_TYPE`, and `NONO_HOOK_SCRIPT` (the configured script path). The after-hook receives the child's exit code in `NONO_EXIT_CODE`.
+
+<Warning>
+**A hook in a sandbox-writable location must be pinned.** A script under the session workdir (for example any `$WORKDIR/...` path) or under any path the sandbox can write to could be rewritten by the sandboxed agent, and nono would then run it unsandboxed. Such a hook must carry a `sha256` pin. If the pin is missing, nono refuses to prepare or launch the session and names the hook in the error. If nono cannot determine whether the location is writable, it treats it as writable.
+</Warning>
+
+Compute the digest with `sha256sum <script>` (Linux), `shasum -a 256 <script>` (macOS), or `(Get-FileHash -Algorithm SHA256 <script>).Hash.ToLower()` (Windows), and update the pin whenever you change the script.
+
+When a hook has a pin, nono checks it before **every** execution, including the after-hook at the end of a long session:
+
+- nono reads the script once, hashes those bytes, and runs exactly those bytes from a private copy in its session directory (`~/.nono/sessions/<id>/`). It does not re-open the original path after the check, so replacing the file after it has been hashed has no effect.
+- The copy keeps the original file extension, so Windows interpreter selection (`.ps1`, `.cmd`, `.bat`) is unchanged, and the hook runs in the same working directory. Because the script runs from the copy, `$0` (or `$PSCommandPath`) names the copy. Use `NONO_HOOK_SCRIPT` to locate files next to the configured script.
+- If the digest does not match, the hook does not run and the session fails. nono logs both the expected and the actual digest.
+
+A pin is also enforced on hooks outside writable paths. Hooks outside every writable path can omit the pin. Pack-provided hooks keep their existing protection: they must be a locked, signature-verified artifact inside the pack install directory.
+
+<Note>
+Existing profiles that use an unpinned `$WORKDIR/...` hook (or any unpinned hook inside a write grant) stop working until you add a `sha256` pin.
+</Note>
+
 ### Interactive Mode (deprecated)
 
 The `interactive` field is parsed for backward compatibility but ignored. Supervised mode (the default) preserves the TTY, making this field unnecessary.

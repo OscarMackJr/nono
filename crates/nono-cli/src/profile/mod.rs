@@ -2232,6 +2232,19 @@ pub struct SessionHook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 
+    /// Optional pinned SHA-256 digest of the script content: 64 lowercase hex
+    /// characters (WR-04).
+    ///
+    /// REQUIRED when the resolved script lies under the session workdir or
+    /// under any path the sandbox grants write access to. Such a script can
+    /// be rewritten by the sandboxed agent, but it runs outside the sandbox.
+    /// When set, nono reads the script once, checks the digest, and runs
+    /// exactly the verified bytes from a supervisor-private copy. A mismatch
+    /// refuses to run the hook (fail-closed). A pin is enforced wherever it
+    /// is present, including on scripts outside writable paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+
     /// Internal state to track which pack (from a registry) the session hook originated
     /// If set, the value is namespace/pack
     /// If absent, the key was set by a local (non-registry based) pack
@@ -11236,11 +11249,13 @@ mod session_hooks_tests {
                 before: Some(SessionHook {
                     script: std::path::PathBuf::from("/base/pre.sh"),
                     timeout_secs: None,
+                    sha256: None,
                     source_pack: None,
                 }),
                 after: Some(SessionHook {
                     script: std::path::PathBuf::from("/base/post.sh"),
                     timeout_secs: Some(60),
+                    sha256: None,
                     source_pack: None,
                 }),
             },
@@ -11251,6 +11266,7 @@ mod session_hooks_tests {
                 before: Some(SessionHook {
                     script: std::path::PathBuf::from("/child/pre.sh"),
                     timeout_secs: None,
+                    sha256: None,
                     source_pack: None,
                 }),
                 after: None, // child does not set after → inherits from base
@@ -11284,6 +11300,7 @@ mod session_hooks_tests {
                 before: Some(SessionHook {
                     script: std::path::PathBuf::from("/base/pre.sh"),
                     timeout_secs: Some(10),
+                    sha256: None,
                     source_pack: None,
                 }),
                 after: None,

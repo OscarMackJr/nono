@@ -40,6 +40,8 @@ mod exec_strategy;
 mod execution_runtime;
 mod format_util;
 mod hooks;
+// WR-04: session-hook script pinning (sha256) and verified-bytes execution.
+mod hook_integrity;
 // Session lifecycle hook runtime (Phase 58).
 // Unix runtime (cfg(unix)) — gated unix-only per upstream daa55c8.
 #[cfg(unix)]

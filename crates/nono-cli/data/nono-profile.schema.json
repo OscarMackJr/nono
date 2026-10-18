@@ -1115,6 +1115,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Optional timeout in seconds. If set, the hook is killed after this duration. If absent, no timeout is enforced."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Pinned SHA-256 digest of the script content (64 lowercase hex characters). REQUIRED when the resolved script is under the session workdir (for example a $WORKDIR/... path) or under any path the sandbox can write to, because hooks run outside the sandbox; a missing pin fails closed. When set, nono reads the script once, checks the digest, and runs exactly the verified bytes from a supervisor-private copy; a mismatch refuses to run the hook. Enforced wherever present."
         }
       }
     },
