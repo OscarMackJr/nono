@@ -41,6 +41,11 @@ const MAX_PINNED_HOOK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// The set of filesystem roots the sandboxed agent can write to.
+///
+/// This is the shared "agent-writable path" classifier: it decides both
+/// whether a session-hook script must be pinned and whether a value read from
+/// a git config file (`@git:*` dynamic tokens) can be trusted. Keeping one
+/// predicate means the two decisions cannot drift apart.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HookWriteScope {
     roots: Vec<PathBuf>,
@@ -73,14 +78,29 @@ impl HookWriteScope {
         Self { roots }
     }
 
-    /// Test-only constructor from explicit roots.
-    #[cfg(test)]
+    /// Build a scope from explicit roots.
     pub(crate) fn from_roots(roots: &[&Path]) -> Self {
         let mut out = Vec::new();
         for root in roots {
             push_root(&mut out, root);
         }
         Self { roots: out }
+    }
+
+    /// Add roots to the scope (canonical form, deduplicated). Returns `true`
+    /// when the root set grew, so a caller can iterate to a fixed point.
+    pub(crate) fn extend(&mut self, roots: &[PathBuf]) -> bool {
+        let before = self.roots.len();
+        for root in roots {
+            push_root(&mut self.roots, root);
+        }
+        self.roots.len() > before
+    }
+
+    /// The current root set (test inspection only).
+    #[cfg(test)]
+    pub(crate) fn roots(&self) -> &[PathBuf] {
+        &self.roots
     }
 
     /// Decide whether `script` needs a pinned digest.

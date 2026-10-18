@@ -37,7 +37,82 @@
 // `#![cfg_attr(target_os = "windows", allow(dead_code))]`.
 #![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 
-use nono::{NonoError, Result};
+use crate::hook_integrity::HookWriteScope;
+use nono::{CapabilitySet, NonoError, Result};
+use std::path::{Path, PathBuf};
+
+/// Which kind of list a token expansion feeds (D-18).
+///
+/// A value dropped because its origin config file is agent-writable is
+/// omitted from grant lists, but KEPT in deny lists: an extra deny is safe,
+/// dropping a deny would fail open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenListKind {
+    Grant,
+    Deny,
+}
+
+/// A value that was withheld because its origin config file is writable by
+/// the sandboxed agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DroppedValue {
+    pub token: String,
+    pub value: String,
+    pub origin: String,
+    pub reason: String,
+}
+
+/// The values a token expanded to, plus the values withheld from them.
+#[derive(Debug, Default)]
+pub(crate) struct TokenOutcome {
+    pub values: Vec<String>,
+    pub dropped: Vec<DroppedValue>,
+}
+
+/// Maximum number of passes `resolve_write_scope` makes before failing closed.
+const MAX_SCOPE_PASSES: usize = 4;
+
+/// The single "is this config origin agent-writable" decision for this module.
+///
+/// Returns the reason when the origin is writable by the agent.
+fn origin_is_agent_writable(scope: &HookWriteScope, origin: &Path) -> Option<String> {
+    let _ = (scope, origin);
+    None
+}
+
+/// Compute the agent write-scope snapshot (D-19).
+pub(crate) fn resolve_write_scope(
+    workdir: &Path,
+    base_caps: &CapabilitySet,
+    extra_write_roots: &[PathBuf],
+    token_write_lists: &[&[String]],
+) -> Result<HookWriteScope> {
+    let _ = (MAX_SCOPE_PASSES, token_write_lists);
+    let mut scope = HookWriteScope::from_capabilities(workdir, base_caps);
+    scope.extend(extra_write_roots);
+    Ok(scope)
+}
+
+/// Seam for [`resolve_write_scope`]: iterate `expand` over the token entries
+/// of `token_write_lists` to a bounded fixed point.
+fn resolve_write_scope_with<F>(
+    seed: HookWriteScope,
+    workdir: &Path,
+    token_write_lists: &[&[String]],
+    mut expand: F,
+) -> Result<HookWriteScope>
+where
+    F: FnMut(&[String], &HookWriteScope) -> Result<Vec<String>>,
+{
+    let _ = (workdir, token_write_lists, &mut expand);
+    Ok(seed)
+}
+
+/// Render the warning emitted for a dropped value (D-12d).
+fn drop_warning(dropped: &DroppedValue) -> String {
+    let _ = dropped;
+    String::new()
+}
 
 /// Parse a profile path entry as a dynamic-provider token.
 ///
@@ -51,6 +126,7 @@ fn parse_token(s: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) mod git {
+    use super::{DroppedValue, HookWriteScope};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -307,7 +383,7 @@ pub(super) mod git {
         }
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| NonoError::ProfileParse(format!("git config produced non-UTF-8: {e}")))?;
-        Ok(parse_paths_from_stdout(&stdout))
+        Ok(parse_paths_from_stdout(&stdout, &HookWriteScope::default()))
     }
 
     /// Unquote a `--show-origin` path if git wrapped it in its C-style quoting
@@ -346,7 +422,18 @@ pub(super) mod git {
     ///
     /// Only `global` and `system` scopes are kept; `local` and `worktree`
     /// are dropped (attacker-controlled per-repo `.git/config` threat model).
-    pub(super) fn parse_paths_from_stdout(stdout: &str) -> GitConfigPaths {
+    pub(super) fn parse_paths_from_stdout(stdout: &str, scope: &HookWriteScope) -> GitConfigPaths {
+        parse_paths_with_drops(stdout, scope).0
+    }
+
+    /// Like [`parse_paths_from_stdout`], also returning the values withheld
+    /// because their origin config file is writable by the agent.
+    pub(super) fn parse_paths_with_drops(
+        stdout: &str,
+        scope: &HookWriteScope,
+    ) -> (GitConfigPaths, Vec<DroppedValue>) {
+        let _ = scope;
+        let dropped = Vec::new();
         use std::collections::BTreeSet;
 
         const FILE_PATH_KEYS: &[&str] = &[
@@ -401,7 +488,7 @@ pub(super) mod git {
                 out.files.push(value.to_string());
             }
         }
-        out
+        (out, dropped)
     }
 
     /// True for the keys that declare a git config include target:
@@ -459,6 +546,17 @@ pub(crate) fn expand_dynamic_tokens(
         }
     }
     Ok(out)
+}
+
+/// Scope-aware expansion (D-18/D-19).
+pub(crate) fn expand_dynamic_tokens_scoped(
+    entries: &[String],
+    workdir: Option<&std::path::Path>,
+    scope: &HookWriteScope,
+    kind: TokenListKind,
+) -> Result<Vec<String>> {
+    let _ = (scope, kind);
+    expand_dynamic_tokens(entries, workdir)
 }
 
 #[cfg(test)]
@@ -533,32 +631,38 @@ mod tests {
 
     #[test]
     fn parse_paths_from_stdout_extracts_config_file_paths_into_files() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tuser.name=Alice
-global\tfile:/home/u/.gitconfig\tuser.email=alice@example.com
-global\tfile:/home/u/.gitconfig-work\tcommit.template=/tmp/template
+        let (_dir, o) = origins(&[".gitconfig", ".gitconfig-work"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tuser.name=Alice
+global\tfile:{0}\tuser.email=alice@example.com
+global\tfile:{1}\tcommit.template=/tmp/template
 command\tcmdline:\tcore.editor=vim
-global\tfile:/home/u/.gitconfig\tinclude.path=~/.gitconfig-work
-";
-        let out = git::parse_paths_from_stdout(stdout);
-        assert!(out.files.contains(&"/home/u/.gitconfig".to_string()));
-        assert!(out.files.contains(&"/home/u/.gitconfig-work".to_string()));
+global\tfile:{0}\tinclude.path=~/.gitconfig-work
+",
+            o[0], o[1]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
+        assert!(out.files.contains(&o[0]));
+        assert!(out.files.contains(&o[1]));
         assert!(out.dirs.is_empty(), "dirs should be empty: {:?}", out.dirs);
     }
 
     #[test]
     fn parse_paths_from_stdout_dedupes_repeated_file_origins() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tuser.name=Alice
-global\tfile:/home/u/.gitconfig\tuser.email=alice@example.com
-global\tfile:/home/u/.gitconfig\tcore.editor=vim
-";
-        let out = git::parse_paths_from_stdout(stdout);
-        let count = out
-            .files
-            .iter()
-            .filter(|p| *p == "/home/u/.gitconfig")
-            .count();
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tuser.name=Alice
+global\tfile:{0}\tuser.email=alice@example.com
+global\tfile:{0}\tcore.editor=vim
+",
+            o[0]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
+        let count = out.files.iter().filter(|p| **p == o[0]).count();
         assert_eq!(count, 1, "got {:?}", out.files);
     }
 
@@ -569,24 +673,30 @@ command\tcmdline:\tcore.editor=vim
 local\tblob:HEAD:.gitmodules\tsubmodule.foo.url=x
 global\tstandard input:\tuser.name=Alice
 ";
-        let out = git::parse_paths_from_stdout(stdout);
+        let (_scope_dir, scope) = unrelated_scope();
+        let out = git::parse_paths_from_stdout(stdout, &scope);
         assert!(out.files.is_empty(), "got files {:?}", out.files);
         assert!(out.dirs.is_empty(), "got dirs {:?}", out.dirs);
     }
 
     #[test]
     fn parse_paths_from_stdout_drops_local_and_worktree_scopes() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tcore.attributesFile=/home/u/.gitattributes
+        let (_dir, o) = origins(&[".gitconfig", "etc-gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tcore.attributesFile=/home/u/.gitattributes
 local\tfile:/repo/.git/config\tcore.attributesFile=/etc/passwd
 worktree\tfile:/repo/.git/config.worktree\tcore.hooksPath=/etc/sudoers.d
-system\tfile:/etc/gitconfig\tcommit.template=/etc/git-template
-";
-        let out = git::parse_paths_from_stdout(stdout);
+system\tfile:{1}\tcommit.template=/etc/git-template
+",
+            o[0], o[1]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
         assert!(out.files.contains(&"/home/u/.gitattributes".to_string()));
         assert!(out.files.contains(&"/etc/git-template".to_string()));
-        assert!(out.files.contains(&"/home/u/.gitconfig".to_string()));
-        assert!(out.files.contains(&"/etc/gitconfig".to_string()));
+        assert!(out.files.contains(&o[0]));
+        assert!(out.files.contains(&o[1]));
         for leaked in ["/etc/passwd", "/etc/sudoers.d", "/repo/.git/config"] {
             assert!(
                 !out.files.iter().any(|p| p == leaked) && !out.dirs.iter().any(|p| p == leaked),
@@ -597,13 +707,18 @@ system\tfile:/etc/gitconfig\tcommit.template=/etc/git-template
 
     #[test]
     fn parse_paths_from_stdout_extracts_include_and_includeif_targets() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tinclude.path=~/.gitconfig-common
-global\tfile:/home/u/.gitconfig\tincludeif.hasconfig:remote.*.url:git@github.com:ddoghq/**.path=~/.gitconfig-ddoghq
-global\tfile:/home/u/.gitconfig\tincludeif.gitdir:~/work/.path=/home/u/.gitconfig-work
-global\tfile:/home/u/.gitconfig\tuser.name=Alice
-";
-        let out = git::parse_paths_from_stdout(stdout);
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tinclude.path=~/.gitconfig-common
+global\tfile:{0}\tincludeif.hasconfig:remote.*.url:git@github.com:ddoghq/**.path=~/.gitconfig-ddoghq
+global\tfile:{0}\tincludeif.gitdir:~/work/.path=/home/u/.gitconfig-work
+global\tfile:{0}\tuser.name=Alice
+",
+            o[0]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
         assert!(
             out.files.contains(&"~/.gitconfig-common".to_string()),
             "include.path target missing from files: {:?}",
@@ -627,7 +742,8 @@ global\tfile:/home/u/.gitconfig\tuser.name=Alice
 local\tfile:/repo/.git/config\tinclude.path=/etc/evil-include
 worktree\tfile:/repo/.git/config.worktree\tincludeif.gitdir:/**.path=/etc/evil-worktree
 ";
-        let out = git::parse_paths_from_stdout(stdout);
+        let (_scope_dir, scope) = unrelated_scope();
+        let out = git::parse_paths_from_stdout(stdout, &scope);
         for leaked in ["/etc/evil-include", "/etc/evil-worktree"] {
             assert!(
                 !out.files.iter().any(|p| p == leaked),
@@ -682,11 +798,16 @@ worktree\tfile:/repo/.git/config.worktree\tincludeif.gitdir:/**.path=/etc/evil-w
 
     #[test]
     fn parse_paths_from_stdout_routes_hooks_path_to_dirs() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tcore.hooksPath=/home/u/.githooks
-global\tfile:/home/u/.gitconfig\tcore.attributesFile=/home/u/.gitattributes
-";
-        let out = git::parse_paths_from_stdout(stdout);
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tcore.hooksPath=/home/u/.githooks
+global\tfile:{0}\tcore.attributesFile=/home/u/.gitattributes
+",
+            o[0]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
         assert_eq!(out.dirs, vec!["/home/u/.githooks".to_string()]);
         assert!(out.files.contains(&"/home/u/.gitattributes".to_string()));
         assert!(
@@ -856,14 +977,19 @@ global\tfile:/home/u/.gitconfig\tcore.attributesFile=/home/u/.gitattributes
 
     #[test]
     fn parse_paths_from_stdout_extracts_path_valued_keys() {
-        let stdout = "\
-global\tfile:/home/u/.gitconfig\tcore.attributesFile=~/.gitattributes
-global\tfile:/home/u/.gitconfig\tcore.excludesFile=~/.gitexcludes
-global\tfile:/home/u/.gitconfig\tcore.hooksPath=~/.githooks
-global\tfile:/home/u/.gitconfig\tcommit.template=~/.gitmessage
-global\tfile:/home/u/.gitconfig\tuser.name=Alice
-";
-        let out = git::parse_paths_from_stdout(stdout);
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "\
+global\tfile:{0}\tcore.attributesFile=~/.gitattributes
+global\tfile:{0}\tcore.excludesFile=~/.gitexcludes
+global\tfile:{0}\tcore.hooksPath=~/.githooks
+global\tfile:{0}\tcommit.template=~/.gitmessage
+global\tfile:{0}\tuser.name=Alice
+",
+            o[0]
+        );
+        let out = git::parse_paths_from_stdout(&stdout, &scope);
         assert!(out.files.contains(&"~/.gitattributes".to_string()));
         assert!(out.files.contains(&"~/.gitexcludes".to_string()));
         assert!(out.files.contains(&"~/.gitmessage".to_string()));
@@ -1141,5 +1267,390 @@ global\tfile:/home/u/.gitconfig\tuser.name=Alice
             "expected empty outside repo, got {:?}",
             result
         );
+    }
+
+    // ---- UNIXP-02: agent-writable origin gate -------------------------------
+
+    /// Create empty files named `names` in a fresh tempdir and return their
+    /// display paths (the form git prints after `file:`).
+    fn origins(names: &[&str]) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = names
+            .iter()
+            .map(|n| {
+                let p = dir.path().join(n);
+                std::fs::write(&p, "").expect("write origin");
+                p.display().to_string()
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    /// A scope whose only root is an unrelated tempdir (nothing is writable).
+    fn unrelated_scope() -> (tempfile::TempDir, HookWriteScope) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scope = HookWriteScope::from_roots(&[dir.path()]);
+        (dir, scope)
+    }
+
+    fn sorted_roots(scope: &HookWriteScope) -> Vec<PathBuf> {
+        let mut roots = scope.roots().to_vec();
+        roots.sort();
+        roots
+    }
+
+    fn writable_origin_stdout(origin: &str) -> String {
+        format!(
+            "global\tfile:{origin}\tcore.hooksPath=/h/hooks\n\
+             global\tfile:{origin}\tcore.excludesFile=/h/excludes\n"
+        )
+    }
+
+    #[test]
+    fn drops_values_from_agent_writable_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join(".gitconfig");
+        std::fs::write(&cfg, "").expect("write cfg");
+        let origin = cfg.display().to_string();
+        let scope = HookWriteScope::from_roots(&[dir.path()]);
+
+        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&origin), &scope);
+
+        assert!(out.dirs.is_empty(), "hooksPath kept: {:?}", out.dirs);
+        assert!(
+            !out.files.iter().any(|p| p == "/h/excludes"),
+            "excludesFile kept: {:?}",
+            out.files
+        );
+        assert!(
+            out.files.contains(&origin),
+            "origin file must still be recorded: {:?}",
+            out.files
+        );
+        assert_eq!(dropped.len(), 2, "got {dropped:?}");
+        let hooks = dropped
+            .iter()
+            .find(|d| d.value == "/h/hooks")
+            .expect("hooks drop");
+        assert_eq!(hooks.token, "git:hooks-path");
+        assert_eq!(hooks.origin, origin);
+        assert!(!hooks.reason.is_empty());
+        let excludes = dropped
+            .iter()
+            .find(|d| d.value == "/h/excludes")
+            .expect("excludes drop");
+        assert_eq!(excludes.token, "git:config-files");
+        assert_eq!(excludes.origin, origin);
+    }
+
+    #[test]
+    fn keeps_values_from_non_writable_origin() {
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+
+        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&o[0]), &scope);
+
+        assert_eq!(out.dirs, vec!["/h/hooks".to_string()]);
+        assert!(out.files.contains(&"/h/excludes".to_string()));
+        assert!(dropped.is_empty(), "got {dropped:?}");
+    }
+
+    #[test]
+    fn writable_origin_does_not_follow_include_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join(".gitconfig");
+        std::fs::write(&cfg, "").expect("write cfg");
+        let origin = cfg.display().to_string();
+        let scope = HookWriteScope::from_roots(&[dir.path()]);
+        let stdout = format!("global\tfile:{origin}\tinclude.path=/h/included\n");
+
+        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+
+        assert!(
+            !out.files.iter().any(|p| p == "/h/included"),
+            "include target from a writable origin followed: {:?}",
+            out.files
+        );
+        assert_eq!(dropped.len(), 1, "got {dropped:?}");
+    }
+
+    #[test]
+    fn unresolvable_origin_is_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist").display().to_string();
+        let (_scope_dir, scope) = unrelated_scope();
+
+        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&missing), &scope);
+        assert!(out.dirs.is_empty(), "missing origin kept hooksPath");
+        assert_eq!(dropped.len(), 2, "missing origin: {dropped:?}");
+
+        let (out, dropped) =
+            git::parse_paths_with_drops(&writable_origin_stdout("rel/.gitconfig"), &scope);
+        assert!(out.dirs.is_empty(), "relative origin kept hooksPath");
+        assert_eq!(dropped.len(), 2, "relative origin: {dropped:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_origin_hop_is_writable() {
+        let writable = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let real = writable.path().join("real-gitconfig");
+        std::fs::write(&real, "").expect("write real");
+        let link = elsewhere.path().join(".gitconfig");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let scope = HookWriteScope::from_roots(&[writable.path()]);
+
+        let (out, dropped) = git::parse_paths_with_drops(
+            &writable_origin_stdout(&link.display().to_string()),
+            &scope,
+        );
+
+        assert!(out.dirs.is_empty(), "symlinked writable origin kept values");
+        assert_eq!(dropped.len(), 2, "got {dropped:?}");
+    }
+
+    #[test]
+    fn token_derived_write_grant_hides_origin() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let work = parent.path().join("work");
+        std::fs::create_dir(&work).expect("mkdir work");
+        let cfg = parent.path().join(".gitconfig");
+        std::fs::write(&cfg, "").expect("write cfg");
+        let stdout = writable_origin_stdout(&cfg.display().to_string());
+
+        // Control: with only the workdir as a root the parent's config is not
+        // writable, so the value is kept.
+        let seed = HookWriteScope::from_roots(&[work.as_path()]);
+        let (out, _) = git::parse_paths_with_drops(&stdout, &seed);
+        assert_eq!(out.dirs, vec!["/h/hooks".to_string()], "control");
+
+        // `@git:toplevel-parent` in a write list makes the parent writable.
+        let tokens = vec!["@git:toplevel-parent".to_string()];
+        let parent_str = parent.path().display().to_string();
+        let scope = resolve_write_scope_with(seed, &work, &[tokens.as_slice()], |_, _| {
+            Ok(vec![parent_str.clone()])
+        })
+        .expect("scope");
+        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+        assert!(out.dirs.is_empty(), "token-derived root not honoured");
+        assert_eq!(dropped.len(), 2, "got {dropped:?}");
+    }
+
+    #[test]
+    fn snapshot_is_order_independent() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let work = base.path().join("work");
+        std::fs::create_dir(&work).expect("mkdir work");
+        let mut dirs = Vec::new();
+        for name in ["a", "b", "c"] {
+            let d = base.path().join(name);
+            std::fs::create_dir(&d).expect("mkdir");
+            dirs.push(d);
+        }
+        let list_a = vec!["@git:a".to_string()];
+        let list_b = vec!["@git:b".to_string()];
+        let list_c = vec!["@git:c".to_string(), "/literal/ignored".to_string()];
+        let lists = [list_a, list_b, list_c];
+        let expand = |entries: &[String], _: &HookWriteScope| -> Result<Vec<String>> {
+            Ok(entries
+                .iter()
+                .filter_map(|e| parse_token(e))
+                .filter_map(|(_, q)| match q {
+                    "a" => Some(dirs[0].display().to_string()),
+                    "b" => Some(dirs[1].display().to_string()),
+                    "c" => Some(dirs[2].display().to_string()),
+                    _ => None,
+                })
+                .collect())
+        };
+
+        let orders: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut reference: Option<Vec<PathBuf>> = None;
+        for order in orders {
+            let ordered: Vec<&[String]> = order.iter().map(|i| lists[*i].as_slice()).collect();
+            let seed = HookWriteScope::from_roots(&[work.as_path()]);
+            let scope = resolve_write_scope_with(seed, &work, &ordered, expand).expect("scope");
+            let roots = sorted_roots(&scope);
+            for d in &dirs {
+                let canonical = d.canonicalize().expect("canonicalize");
+                assert!(
+                    roots.contains(&canonical),
+                    "{canonical:?} missing: {roots:?}"
+                );
+            }
+            match &reference {
+                None => reference = Some(roots),
+                Some(r) => assert_eq!(&roots, r, "order {order:?} changed the root set"),
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_point_follows_chain_and_stops() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let work = base.path().join("work");
+        std::fs::create_dir(&work).expect("mkdir work");
+        let x = base.path().join("x");
+        let y = base.path().join("y");
+        std::fs::create_dir(&x).expect("mkdir x");
+        std::fs::create_dir(&y).expect("mkdir y");
+        let x_canon = x.canonicalize().expect("canon");
+        let y_canon = y.canonicalize().expect("canon");
+        let tokens = vec!["@git:chain".to_string()];
+        let seed = HookWriteScope::from_roots(&[work.as_path()]);
+        let scope = resolve_write_scope_with(seed, &work, &[tokens.as_slice()], |_, scope| {
+            // Once x is writable the "provider" additionally yields y.
+            if scope.roots().contains(&x_canon) {
+                Ok(vec![x.display().to_string(), y.display().to_string()])
+            } else {
+                Ok(vec![x.display().to_string()])
+            }
+        })
+        .expect("converges");
+        assert!(scope.roots().contains(&x_canon));
+        assert!(scope.roots().contains(&y_canon));
+    }
+
+    #[test]
+    fn fixed_point_cap_fails_closed() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let work = base.path().join("work");
+        std::fs::create_dir(&work).expect("mkdir work");
+        let tokens = vec!["@git:grow".to_string()];
+        let seed = HookWriteScope::from_roots(&[work.as_path()]);
+        let mut calls = 0usize;
+        let err = resolve_write_scope_with(seed, &work, &[tokens.as_slice()], |_, _| {
+            calls += 1;
+            Ok(vec![base
+                .path()
+                .join(format!("r{calls}"))
+                .display()
+                .to_string()])
+        })
+        .expect_err("a chain that never settles must fail closed");
+        assert_eq!(calls, MAX_SCOPE_PASSES, "must stop at the cap");
+        assert!(
+            format!("{err}").contains(&MAX_SCOPE_PASSES.to_string()),
+            "error must name the cap: {err}"
+        );
+    }
+
+    /// Run `f` with git pointed at `global` as its only config file.
+    fn with_git_global<T>(global: &Path, f: impl FnOnce() -> T) -> T {
+        let _lock = crate::test_env::lock_env();
+        let value = global.display().to_string();
+        let _guard = crate::test_env::EnvVarGuard::set_all(&[
+            ("GIT_CONFIG_GLOBAL", value.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        f()
+    }
+
+    fn global_config_with_hooks_path(dir: &Path) -> PathBuf {
+        let cfg = dir.join("gitconfig");
+        std::fs::write(&cfg, "[core]\n\thooksPath = /h/hooks\n").expect("write gitconfig");
+        cfg
+    }
+
+    #[test]
+    fn grant_list_omits_value_and_warns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = global_config_with_hooks_path(dir.path());
+        let scope = HookWriteScope::from_roots(&[dir.path()]);
+        let entries = vec!["@git:hooks-path".to_string()];
+
+        let out = with_git_global(&cfg, || {
+            expand_dynamic_tokens_scoped(&entries, Some(dir.path()), &scope, TokenListKind::Grant)
+        })
+        .expect("expand");
+
+        assert!(out.is_empty(), "grant list kept a dropped value: {out:?}");
+        let msg = drop_warning(&DroppedValue {
+            token: "git:hooks-path".into(),
+            value: "/h/hooks".into(),
+            origin: "/o/.gitconfig".into(),
+            reason: "writable".into(),
+        });
+        for needle in ["git:hooks-path", "/h/hooks", "/o/.gitconfig", "writable"] {
+            assert!(msg.contains(needle), "warning lacks {needle}: {msg}");
+        }
+    }
+
+    #[test]
+    fn deny_list_keeps_value_and_warns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = global_config_with_hooks_path(dir.path());
+        let scope = HookWriteScope::from_roots(&[dir.path()]);
+        let entries = vec!["@git:hooks-path".to_string()];
+
+        let out = with_git_global(&cfg, || {
+            expand_dynamic_tokens_scoped(&entries, Some(dir.path()), &scope, TokenListKind::Deny)
+        })
+        .expect("expand");
+
+        assert_eq!(out, vec!["/h/hooks".to_string()], "deny list lost a deny");
+    }
+
+    #[test]
+    fn write_scope_agrees_with_hook_integrity() {
+        use crate::hook_integrity::PinRequirement;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let inside_file = root.path().join("inside");
+        let outside_file = outside.path().join("outside");
+        std::fs::write(&inside_file, "").expect("write");
+        std::fs::write(&outside_file, "").expect("write");
+        #[allow(unused_mut)]
+        let mut paths = vec![
+            inside_file,
+            outside_file,
+            root.path().join("missing"),
+            PathBuf::from("relative/.gitconfig"),
+        ];
+        #[cfg(unix)]
+        {
+            let link = outside.path().join("link");
+            std::os::unix::fs::symlink(root.path().join("inside"), &link).expect("symlink");
+            paths.push(link);
+        }
+        let scope = HookWriteScope::from_roots(&[root.path()]);
+        for p in &paths {
+            let expected = scope.pin_requirement(p) != PinRequirement::NotRequired;
+            assert_eq!(
+                origin_is_agent_writable(&scope, p).is_some(),
+                expected,
+                "disagreement for {}",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn write_scope_check_has_a_single_predicate_in_production_text() {
+        let src = include_str!("dynamic_tokens.rs");
+        let production = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production text");
+        assert_eq!(
+            production.matches("pin_requirement(").count(),
+            1,
+            "exactly one pin_requirement call expected in production text"
+        );
+        for line in production.lines() {
+            assert!(
+                !(line.contains("starts_with(") && line.to_lowercase().contains("origin")),
+                "string/path prefix test on an origin path: {line}"
+            );
+        }
     }
 }
