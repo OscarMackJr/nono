@@ -3698,6 +3698,76 @@ fn extends_target_within_roots(
     )))
 }
 
+/// Strict grammar for a registry-ref `extends` name (WR-06).
+fn validate_registry_ref_extends_name(name: &str) -> Result<()> {
+    let invalid = |e: NonoError| {
+        NonoError::ProfileInheritance(format!("invalid base profile name '{name}': {e}"))
+    };
+    let pkg = crate::package::parse_package_ref(name).map_err(invalid)?;
+    if let Some(version) = &pkg.version {
+        crate::package::validate_package_component("version", version).map_err(invalid)?;
+    }
+    Ok(())
+}
+
+/// If `canonical` lies inside the package store, return the key of the pack
+/// that holds it, after checking that pack's name against the strict grammar.
+///
+/// WR-06: a sibling or user-profile base can resolve into the pack store
+/// (through a link, or the `nono pull` user-profile links of #1571). Such a
+/// base must not skip what the pack-store resolver applies: the D-06
+/// invalid-name fail-closed check, hook provenance, and the pack key that
+/// drives `verify_profile_packs`.
+fn pack_store_owner(canonical: &Path) -> Result<Option<String>> {
+    let Some(store) = crate::package::package_store_dir()
+        .ok()
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+    else {
+        return Ok(None);
+    };
+    let Ok(rel) = canonical.strip_prefix(&store) else {
+        return Ok(None);
+    };
+    let not_in_pack = || {
+        NonoError::ProfileInheritance(format!(
+            "base profile {} is inside the package store but not inside an installed pack",
+            canonical.display()
+        ))
+    };
+    let mut parts = rel.components();
+    let (
+        Some(std::path::Component::Normal(namespace)),
+        Some(std::path::Component::Normal(pack)),
+        Some(_),
+    ) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(not_in_pack());
+    };
+    let namespace = namespace.to_str().ok_or_else(not_in_pack)?;
+    let pack = pack.to_str().ok_or_else(not_in_pack)?;
+    let invalid = |e: NonoError| {
+        NonoError::ProfileInheritance(format!(
+            "base profile {} belongs to pack '{namespace}/{pack}', whose name is invalid: {e}",
+            canonical.display()
+        ))
+    };
+    crate::package::validate_package_component("namespace", namespace).map_err(invalid)?;
+    crate::package::validate_package_component("name", pack).map_err(invalid)?;
+    Ok(Some(format!("{namespace}/{pack}")))
+}
+
+/// Give a pack-store-located base the same provenance as one resolved by
+/// `find_pack_store_profile`: hook provenance plus the pack key in `packs`.
+fn attach_pack_store_provenance(profile: &mut Profile, canonical: &Path) -> Result<()> {
+    if let Some(pack_key) = pack_store_owner(canonical)? {
+        resolve_store_pack_session_hooks(profile, &pack_key)?;
+        if !profile.packs.contains(&pack_key) {
+            profile.packs.push(pack_key);
+        }
+    }
+    Ok(())
+}
+
 /// Load a base profile by name WITHOUT applying implicit default-group merging.
 ///
 /// Checks sibling profiles in `context_dir` first (so project-local profiles
@@ -3725,6 +3795,13 @@ fn load_base_profile_raw(
             name
         )));
     }
+    // WR-06: `name` is joined into filesystem paths below (`{name}.json`).
+    // `is_registry_ref` only splits on '/', so on Windows a part such as
+    // `..\..\packages\x` would traverse. Every part of a registry-ref name
+    // must pass the strict pack grammar (no '\', '..', leading '.', drive).
+    if !is_valid_profile_name(name) {
+        validate_registry_ref_extends_name(name)?;
+    }
 
     // 0. Sibling in the same directory as the child profile.
     //    Skip if the sibling path is the source file itself to avoid
@@ -3737,10 +3814,9 @@ fn load_base_profile_raw(
         if !is_self && path_entry_is_file_or_link(&sibling_path) {
             let canonical = extends_target_within_roots(name, source_file, &sibling_path, dir)?;
             tracing::debug!("Resolved '{}' from sibling: {}", name, canonical.display());
-            return Ok(ResolvedBase::Sibling(
-                parse_profile_file(&canonical)?,
-                canonical,
-            ));
+            let mut parsed = parse_profile_file(&canonical)?;
+            attach_pack_store_provenance(&mut parsed, &canonical)?;
+            return Ok(ResolvedBase::Sibling(parsed, canonical));
         }
     }
 
@@ -3752,7 +3828,8 @@ fn load_base_profile_raw(
         let user_dir = user_profile_dir()
             .ok()
             .and_then(|d| std::fs::canonicalize(d).ok());
-        let parsed = parse_profile_file(&canonical)?;
+        let mut parsed = parse_profile_file(&canonical)?;
+        attach_pack_store_provenance(&mut parsed, &canonical)?;
         // A link-backed user profile (what `nono pull` creates) keeps its own
         // canonical directory as sibling context for nested extends (#1571).
         if canonical.parent() != user_dir.as_deref() {
@@ -10133,6 +10210,108 @@ mod tests {
                 .expect("lookup must not fail")
                 .expect("pack must be found");
             assert_eq!(found.1, "acme/good");
+        });
+    }
+
+    fn resolved_profile(base: ResolvedBase) -> Profile {
+        match base {
+            ResolvedBase::Sibling(p, _) | ResolvedBase::Global(p) => p,
+        }
+    }
+
+    /// WR-06: on Windows a registry-ref `extends` name such as
+    /// `a/..\..\<store>\acme\.hidden\profiles\p` passes `is_registry_ref`
+    /// and the `\` parts traverse into an invalid-named pack, which the roots
+    /// check allows because the whole store is a root.
+    #[cfg(windows)]
+    #[test]
+    fn extends_registry_ref_with_backslash_traversal_is_rejected() {
+        crate::test_links::with_pack_env(|root| {
+            crate::test_links::write_test_pack("acme", ".hidden", Some("hid-prof"), false);
+            let store = crate::package::package_store_dir().expect("store");
+            let rel_store = store.strip_prefix(root).expect("store under root");
+            let proj = root.join("proj");
+            std::fs::create_dir_all(&proj).expect("mkdir proj");
+            let name = format!(
+                r"a/..\..\{}\acme\.hidden\profiles\hid-prof",
+                rel_store.display()
+            );
+            assert!(is_registry_ref(&name), "precondition: {name}");
+            // Precondition: the traversal really reaches the hidden pack file.
+            assert!(
+                path_entry_is_file_or_link(&proj.join(format!("{name}.json"))),
+                "precondition: traversal does not reach the pack profile"
+            );
+            let res = load_base_profile_raw(&name, Some(&proj), None);
+            assert!(
+                matches!(&res, Err(e) if e.to_string().contains("invalid base profile name")),
+                "a traversing registry-ref extends name must be refused: {:?}",
+                res.as_ref()
+                    .map(|_| "resolved")
+                    .map_err(ToString::to_string)
+            );
+        });
+    }
+
+    #[test]
+    fn extends_registry_ref_with_unsafe_version_is_rejected() {
+        crate::test_links::with_pack_env(|root| {
+            let proj = root.join("proj");
+            std::fs::create_dir_all(&proj).expect("mkdir proj");
+            for bad in [
+                r"acme/good@..\x",
+                "acme/good@../x",
+                "acme/.hidden",
+                "acme/a\\b",
+            ] {
+                let res = load_base_profile_raw(bad, Some(&proj), None);
+                assert!(
+                    matches!(&res, Err(e) if e.to_string().contains("invalid base profile name")),
+                    "'{bad}' must be refused: {:?}",
+                    res.as_ref()
+                        .map(|_| "resolved")
+                        .map_err(ToString::to_string)
+                );
+            }
+        });
+    }
+
+    /// WR-06: a sibling base that resolves into the pack store through a link
+    /// must get the D-06 invalid-name check, and a valid pack's key must be
+    /// injected so `verify_profile_packs` runs.
+    #[test]
+    fn sibling_base_linked_into_pack_store_gets_pack_checks() {
+        crate::test_links::with_pack_env(|root| {
+            let hidden = crate::test_links::write_test_pack("acme", ".hidden", Some("hid"), false);
+            let good = crate::test_links::write_test_pack("acme", "good", Some("good-prof"), false);
+            let proj = root.join("proj");
+            std::fs::create_dir_all(&proj).expect("mkdir proj");
+            crate::test_links::make_file_link(
+                &proj.join("evil.json"),
+                &hidden.join("profiles").join("hid.json"),
+            );
+            crate::test_links::make_file_link(
+                &proj.join("fine.json"),
+                &good.join("profiles").join("good-prof.json"),
+            );
+
+            let res = load_base_profile_raw("evil", Some(&proj), None);
+            assert!(
+                matches!(&res, Err(e) if e.to_string().contains("whose name is invalid")),
+                "a base inside an invalid-named pack must fail closed: {:?}",
+                res.as_ref()
+                    .map(|_| "resolved")
+                    .map_err(ToString::to_string)
+            );
+
+            let res = load_base_profile_raw("fine", Some(&proj), None);
+            assert!(res.is_ok(), "valid pack base must resolve");
+            let profile = res.map(resolved_profile).unwrap_or_default();
+            assert!(
+                profile.packs.iter().any(|p| p == "acme/good"),
+                "pack key not injected for verification: {:?}",
+                profile.packs
+            );
         });
     }
 
