@@ -40,11 +40,32 @@ Every selector must report at least 1 test run, so check the "N passed" line. A 
 
 ## Per-Task Verification Map
 
-The planner fills this in, one row per task. It follows the RESEARCH "Phase Requirements to Test Map".
+One row per task, filled by the planner from the RESEARCH "Phase Requirements to Test Map". Plan 08 Task 3 updates the Status column.
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| _(planner)_ | | | | | | | | | ⬜ pending |
+| 01-T1 | 01 | 1 | UNIXP-01 | T-124-01-01..03 | RED tests + stubs for partition, escaper corpus, deny emitter, bypass | unit (host) + macOS compile-only | `cargo test -p nono-sandbox --lib sandbox::seatbelt_rules::tests::is_network_platform_rule_classifies` | W0 creates | ⬜ pending |
+| 01-T2 | 01 | 1 | UNIXP-01 | T-124-01-03 | network platform rules after the network section; single lib escaper | unit (host) | `cargo test -p nono-sandbox --lib sandbox::seatbelt_rules::` | W0 creates | ⬜ pending |
+| 01-T3 | 01 | 1 | UNIXP-01 / UNIXP-03 #1637 escape | T-124-01-01,02,04,06 | dir deny emits subpath net deny; shared leaf rule; bypass; one CLI escaper; D-11 characterization; both cross gates | unit (host) + cross clippy x2 | `cargo test -p nono-sandbox-cli --bin nono policy::tests::emit_macos_deny` | W0 creates | ⬜ pending |
+| 01-UAT | 01 | 1 | UNIXP-01 SC1 | T-124-01-02 | connect under a denied directory refused; bypass control socket allowed | integration (macOS only) | `cargo test -p nono-sandbox-cli --test socket_access_run filesystem_directory_deny` (macOS; compile-only here, HUMAN-UAT 1-2) | W0 creates | ⬜ pending |
+| 02-T1 | 02 | 1 | UNIXP-03 #1590/#1636 | T-124-02-01,03 | BPF interpreter + RED arch-guard/tcp-only tests | unit (container) | `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu sandbox::linux::tests::arch_guard` | W0 creates | ⬜ pending |
+| 02-T2 | 02 | 1 | UNIXP-03 #1636 | T-124-02-01,02,03,05 | all five builders guarded; typed installers; per-builder mismatch table | unit (container) | `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu sandbox::linux::tests::arch_guard` | W0 creates | ⬜ pending |
+| 02-T2b | 02 | 1 | UNIXP-03 #1636 | T-124-02-02 | only set_mode_filter(&ArchGuarded) holds SYS_seccomp (source-scan) | unit (container) | `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu sandbox::linux::tests::seccomp_syscall_only` | W0 creates | ⬜ pending |
+| 02-T3 | 02 | 1 | UNIXP-03 #1590 | T-124-02-04,06 | TcpOnly/BlockAll baseline under Landlock V4+; both cross gates | unit (container) + cross clippy x2 | `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu sandbox::linux::tests::tcp_only_baseline` | W0 creates | ⬜ pending |
+| 03-T1 | 03 | 2 | UNIXP-02 | T-124-03-01..04 | non-test HookWriteScope ctor, real-file fixtures, RED drop tests | unit (host + container) | `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::drops_values_from_agent_writable_origin` | W0 creates | ⬜ pending |
+| 03-T2 | 03 | 2 | UNIXP-02 SC2 | T-124-03-01..03,06 | scope-gated parser, per-kind drop policy, fixed-point snapshot | unit (host) | `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::` | W0 creates | ⬜ pending |
+| 03-T3 | 03 | 2 | UNIXP-02 SC2 | T-124-03-02,03,05,07 | one snapshot threaded through all 8 callers on both cfg arms; container git preflight; deny keeps, bypass drops; both cross gates | unit (container) + cross clippy x2 | `cross test -p nono-sandbox-cli --bin nono capability_ext::tests::dynamic_token --target x86_64-unknown-linux-gnu` | W0 creates | ⬜ pending |
+| 04-T1 | 04 | 3 | UNIXP-02 | T-124-04-01..04 | RED spawn/PATH/GIT_* scrub and redirect-check tests | unit (host + container) | `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::post_resolution_check` | W0 creates | ⬜ pending |
+| 04-T2 | 04 | 3 | UNIXP-02 | T-124-04-01..05 | single git constructor, absolute non-writable git, GIT_* scrubbed, planted worktree redirect dropped; both cross gates | unit + real git (host + container) + cross clippy x2 | `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::git_spawn` | W0 creates | ⬜ pending |
+| 05-T1 | 05 | 2 | UNIXP-03 #1631/#2042 | T-124-05-01,02,04 | SupervisorConfig connect fields at all 11 Linux sites (compile-based check); RED decision tests | unit (container) | `cross test -p nono-sandbox-cli --bin nono exec_strategy::supervisor_linux::tests::proxy_only --target x86_64-unknown-linux-gnu` | W0 creates | ⬜ pending |
+| 05-T2 | 05 | 2 | UNIXP-03 #1631/#2042 | T-124-05-01..05 | ProxyOnly check always runs; open ports/ranges honoured with loopback conjunct; WSL2 untouched; stale test rewritten; both cross gates | unit (container) + cross clippy x2 | `cross test -p nono-sandbox-cli --bin nono execution_runtime::tests::proxy_fallback --target x86_64-unknown-linux-gnu` | W0 creates | ⬜ pending |
+| 06-T1 | 06 | 3 | UNIXP-03 #1539/#1637/#1657 | T-124-06-01..05 | RED keychain, atomic temp and call-site tests | unit (host) + macOS compile-only | `cargo test -p nono-sandbox --lib sandbox::seatbelt_rules::tests::keychain_predicate` | W0 creates | ⬜ pending |
+| 06-T2 | 06 | 3 | UNIXP-03 #1539/#1637/#1657 | T-124-06-01..05 | group caps ignored, hex-suffix temp rules, 4 call sites, unlink rule; both cross gates | unit (host) + cross clippy x2 | `cargo test -p nono-sandbox-cli --bin nono policy::tests::atomic_temp` | W0 creates | ⬜ pending |
+| 07-T1 | 07 | 4 | UNIXP-01/02/03 | T-124-07-01..03 | host perturbation rows, each restored | perturbation (host) | `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::` | W0 creates | ⬜ pending |
+| 07-T2 | 07 | 4 | UNIXP-03/02 | T-124-07-01..03 | container perturbation rows, each restored; macOS rows compile-only | perturbation (container) | `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu sandbox::linux::tests::arch_guard` | W0 creates | ⬜ pending |
+| 08-T1 | 08 | 5 | UNIXP-01/02/03 | T-124-08-01,02 | dispositions + HUMAN-UAT docs | doc checks | `grep -c "^| " .planning/phases/124-unix-tier-security-parity/124-UNIXP03-DISPOSITIONS.md` | W0 creates | ⬜ pending |
+| 08-T2 | 08 | 5 | UNIXP-03 SC3 | T-124-08-03,04 | full host + container suites; both cross clippy gates; fmt; bindings/c untouched | gate | `cargo fmt --all -- --check` + both cross clippy gates | n/a | ⬜ pending |
+| 08-T3 | 08 | 5 | UNIXP-01/02/03 | T-124-08-01 | VALIDATION sign-off; macOS rows labelled compile-only | doc checks | `grep -c "nyquist_compliant: true" .planning/phases/124-unix-tier-security-parity/124-VALIDATION.md` | n/a | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 

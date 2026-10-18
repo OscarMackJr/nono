@@ -318,14 +318,14 @@ Keychain tests read `HOME` (`macos.rs:253`); any new test must save/restore.
 | A4 | Operator agrees to treat UDP-closing via TcpOnly stacking on ProxyOnly (Open Question 4) | UNIXP-03 | If not, proxy filter's own socket-type check must be edited |
 | A5 | macOS `x86_64-apple-darwin` zigbuild clippy `--all-targets` builds macOS test modules (it compiles cfg(macos) tests but does not run them) | Validation | If `--all-targets` fails to link tests, tests are unchecked until macOS CI |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **Wire `emit_protected_root_deny_rules`?** It has no caller; D-07's "becomes live" is only true for the leaf fn. Recommendation: keep dead, keep its `allow(dead_code)`, state it in the disposition, add a characterization test that it emits `subpath` network deny so a future wiring is safe. Operator can request wiring separately.
-2. **D-13 vs upstream for openat notify** (ALLOW vs deny): recommend the per-builder table above; this changes D-13's wording ("killed or denied ... ALL builders") for one builder. Flagged, not silently changed.
-3. **Token drops in `add_deny_access` (:1035):** dropping removes a deny (fail-open). Recommend warn-but-keep for deny lists, drop for allow/read/write/bypass lists.
-4. **ProxyOnly UDP:** the fork's proxy filter still allows UDP `AF_INET` sockets (upstream tightened them to TCP). Recommend applying the TcpOnly baseline in ProxyOnly (upstream maps `ProxyOnly => TcpOnly`) rather than editing the proxy filter.
-5. **Fixed-point snapshot (D-12a):** recommend adopting it; locked text only requires the literal snapshot. Needs operator ack only if the planner treats it as a decision change.
-6. **PATH writability filter for `git`:** ship the absolute-entries filter now; the `HookWriteScope`-based PATH filter is a small addition; planner picks.
+1. **(RESOLVED D-16) Wire `emit_protected_root_deny_rules`?** It has no caller; D-07's "becomes live" is only true for the leaf fn. Recommendation: keep dead, keep its `allow(dead_code)`, state it in the disposition, add a characterization test that it emits `subpath` network deny so a future wiring is safe. Operator can request wiring separately.
+2. **(RESOLVED D-17) D-13 vs upstream for openat notify** (ALLOW vs deny): recommend the per-builder table above; this changes D-13's wording ("killed or denied ... ALL builders") for one builder. Flagged, not silently changed.
+3. **(RESOLVED D-18) Token drops in `add_deny_access` (:1035):** dropping removes a deny (fail-open). Recommend warn-but-keep for deny lists, drop for allow/read/write/bypass lists.
+4. **(RESOLVED D-21) ProxyOnly UDP:** the fork's proxy filter still allows UDP `AF_INET` sockets (upstream tightened them to TCP). Recommend applying the TcpOnly baseline in ProxyOnly (upstream maps `ProxyOnly => TcpOnly`) rather than editing the proxy filter.
+5. **(RESOLVED D-19) Fixed-point snapshot (D-12a):** recommend adopting it; locked text only requires the literal snapshot. Needs operator ack only if the planner treats it as a decision change.
+6. **(RESOLVED D-20) PATH writability filter for `git`:** ship the absolute-entries filter now; the `HookWriteScope`-based PATH filter is a small addition; planner picks.
 
 ## Environment Availability
 

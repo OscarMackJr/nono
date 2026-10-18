@@ -43,7 +43,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 10/10 plans (completed 2026-10-15)
 - [x] **Phase 122: Network Filter + Credential-Route Hardening** — 14/14 plans (completed 2026-10-17)
 - [x] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 17/17 plans (completed 2026-10-18)
-- [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
+- [ ] **Phase 124: Unix-Tier Security Parity** — 0/8 plans (planned 2026-10-18)
 - [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
 - [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
@@ -563,7 +563,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
   1. A macOS integration test connects to a socket under a denied directory and is refused.
   2. An `@git:hooks-path` value from an agent-writable origin is dropped.
   3. Both cross-target clippy gates (`cross` linux-gnu, `cargo-zigbuild` apple-darwin) pass.
-**Plans**: TBD
+**Plans**: 8 plans in 5 waves (W1: 01,02 · W2: 03,05 · W3: 04,06 · W4: 07 perturbation evidence · W5: 08 dispositions, HUMAN-UAT, gates). macOS runtime proof of SC1 is compile-only locally and tracked in 124-HUMAN-UAT.md (push hold).
 
 ### Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows
 **Goal**: Capability-approval prompts are robust against accidental confirmation and lost output, and denial guidance never steers users to over-broad grants.

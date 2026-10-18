@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); next: Phase 124 (discuss)
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); Phase 124 PLANNED 2026-10-18 (8 plans / 5 waves, auto-mode context D-01..D-23 not yet operator-reviewed; plan-check passed iteration 2); next: execute Phase 124
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -541,7 +541,11 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 
 ## Session Continuity
 
-Last session: 2026-10-18 - **v3.8 Phase 123 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (human_needed; operator approved close with UAT tracked). RESUME WITH `/gsd:discuss-phase 124`.**
+Last session: 2026-10-18 (later) - **v3.8 Phase 124 CONTEXT (auto mode) + RESEARCH + PATTERNS + 8 PLANS written; plan-check PASSED (iteration 2). RESUME WITH `/gsd:execute-phase 124`** - after the operator reviews the auto-selected decisions in `124-CONTEXT.md` (D-01..D-23, esp. D-08 Seatbelt ordering change, D-17 openat-notify ALLOW on foreign arch, D-18 deny-list keep, D-20 git resolution).
+- macOS runtime proof (SC1, `"`-escape, keychain) is compile-only here; tracked for 124-HUMAN-UAT.md (push hold blocks macOS CI).
+- Plan 03 may add a `Cross.toml` pre-build to install git in the cross container.
+
+Previously: 2026-10-18 - **v3.8 Phase 123 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (human_needed; operator approved close with UAT tracked). RESUME WITH `/gsd:discuss-phase 124`.**
 - 17/17 plans (123-01..17 SUMMARYs), sequential on the main tree, base 44058685. Perturbation evidence in `123-PERTURBATION-EVIDENCE.md`; INTEG-06 dispositions in `123-INTEG06-DISPOSITIONS.md`.
 - Code review `36a62e00` (1 Critical CR-01 rollback deleted a restored file, 7 Warning); fixes 96d9dc0f CR-01, c5fa7a91 WR-01, 083f5810 WR-02, 8f0d3e40 WR-03, dd610fa1 WR-04 (operator: sha256 pin, fail closed), 33aa71af WR-05, b8a114ca WR-06, 037d2595 WR-07; REVIEW-FIX 99f0d3bf. Verification ee5b8573.
 - Behaviour changes: unpinned hooks in sandbox-writable paths now fatal (WR-04; `NONO_HOOK_SCRIPT` replaces `$0`); malformed env allow/deny patterns fatal; exit 74 also on rollback-finalization failure (WR-02).
