@@ -2183,6 +2183,45 @@ global\tfile:{0}\tuser.name=Alice
         assert!(res.is_err(), "relative-only PATH must fail closed: {res:?}");
     }
 
+    /// A relative PATH entry that really does reach a `git` binary (through
+    /// the process cwd) must still be refused. The earlier relative test used
+    /// directories that contain no `git`, so it failed closed even when the
+    /// absolute-entry filter was removed (perturbation gap).
+    #[test]
+    fn git_spawn_refuses_relative_entry_that_reaches_a_git_binary() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let evil = fake_git_dir(root.path(), "relgit");
+        let cwd = std::env::current_dir().expect("cwd");
+        if cwd.components().next() != evil.components().next() {
+            return; // different drive/prefix: no relative route exists
+        }
+        let mut rel = PathBuf::new();
+        for c in cwd.components() {
+            if matches!(c, std::path::Component::Normal(_)) {
+                rel.push("..");
+            }
+        }
+        for c in evil.components() {
+            if let std::path::Component::Normal(n) = c {
+                rel.push(n);
+            }
+        }
+        assert!(rel.is_relative(), "{rel:?}");
+        let reached = cwd.join(&rel).canonicalize().ok();
+        if reached != evil.canonicalize().ok() {
+            return; // route does not resolve to the fixture; nothing to assert
+        }
+        let path_var = join_path_var(&[std::ffi::OsStr::new("."), rel.as_os_str()]);
+        let (_keep, scope) = unrelated_scope();
+
+        let res = git::resolve_git_binary(&path_var, &scope);
+
+        assert!(
+            res.is_err(),
+            "a relative entry reaching a git binary must not be used: {res:?}"
+        );
+    }
+
     #[test]
     fn git_spawn_skips_agent_writable_path_dir() {
         let writable = tempfile::tempdir().expect("tempdir");
