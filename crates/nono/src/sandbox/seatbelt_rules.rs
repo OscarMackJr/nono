@@ -311,6 +311,24 @@ mod tests {
         assert!(!fs_cap_counts_as_explicit_keychain_access(&table[6].0, db));
     }
 
+    /// A directory grant whose text is a string prefix of the DB path but not a
+    /// path ancestor must not count (perturbation gap: the shared table only
+    /// held the reverse-direction sibling, which a string `starts_with` also
+    /// rejects).
+    #[test]
+    fn keychain_predicate_string_prefix_directory_is_not_an_ancestor() {
+        let db = Path::new(KC_DB);
+        let cap = kc_cap(
+            "/Users/x/Library/Keychain",
+            false,
+            crate::capability::CapabilitySource::User,
+        );
+        assert!(db
+            .to_string_lossy()
+            .starts_with("/Users/x/Library/Keychain"));
+        assert!(!fs_cap_counts_as_explicit_keychain_access(&cap, db));
+    }
+
     #[test]
     fn keychain_predicate_table_matches_expectations() {
         let db = Path::new(KC_DB);

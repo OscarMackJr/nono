@@ -4538,6 +4538,24 @@ mod tests {
         }
     }
 
+    /// A directory grant whose text is a string prefix of the DB path but not a
+    /// path ancestor must not count (perturbation gap for row 20d).
+    #[test]
+    fn keychain_exception_string_prefix_directory_is_not_an_ancestor() {
+        let db = Path::new("/Users/x/Library/Keychains/login.keychain-db");
+        let cap = FsCapability {
+            original: PathBuf::from("/Users/x/Library/Keychain"),
+            resolved: PathBuf::from("/Users/x/Library/Keychain"),
+            access: AccessMode::Read,
+            is_file: false,
+            source: nono::CapabilitySource::User,
+        };
+        assert!(db
+            .to_string_lossy()
+            .starts_with("/Users/x/Library/Keychain"));
+        assert!(!keychain_exception_cap_matches(&cap, db));
+    }
+
     #[test]
     fn keychain_sites_reference_is_user_intent() {
         let policy_full = include_str!("policy.rs");
