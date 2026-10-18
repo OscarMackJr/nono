@@ -4,9 +4,9 @@ fixed_at: 2026-10-17T00:00:00Z
 review_path: .planning/phases/123-pack-profile-snapshot-and-audit-integrity/123-REVIEW.md
 iteration: 1
 findings_in_scope: 8
-fixed: 7
-skipped: 1
-status: partial
+fixed: 8
+skipped: 0
+status: all_fixed
 ---
 
 # Phase 123: Code Review Fix Report
@@ -17,8 +17,8 @@ status: partial
 
 **Summary:**
 - Findings in scope: 8 (CR-01, WR-01 to WR-07; fix_scope `critical_warning`)
-- Fixed: 7
-- Skipped: 1 (WR-04, needs a design decision)
+- Fixed: 8 (WR-04 in a second pass, after the operator chose "pin a hash, fail closed")
+- Skipped: 0
 
 **How each fix was verified:**
 - **Regression test and perturbation.** Each fix has a regression test. I reverted the fix's logic, confirmed the test failed on an assertion (not a compile error or setup panic), then restored the fix.
@@ -59,6 +59,64 @@ status: partial
 **Status:** fixed
 **Applied fix:** Took the review's first option: `AuditRecorder` now has a `write_failure` latch, set by the first failed write and never cleared, and every later `append_event` returns `Err`. The production `strict_append` closure propagates that error, so every later approved request is denied for the rest of the session, and `record_session_ended` fails so finalization reports the session as unrecorded (exit 74). The record and its newline are now written from one buffer. I did not add truncation via `set_len`: on Windows, Rust's `append(true)` handle lacks `FILE_WRITE_DATA`, so the truncate would silently fail there. A partial tail line is still rejected by `audit verify` (fail closed). Tests: `append_failure_latches_and_refuses_later_appends` and `appended_records_are_newline_terminated`. Perturbation: disabling the latch fails the first test on its `must be refused, got: Ok(())` assertion.
 
+### WR-04: `$WORKDIR`-anchored hook scripts sit in an agent-writable directory and run unsandboxed
+
+**Files modified:** `crates/nono-cli/src/hook_integrity.rs` (new), `crates/nono-cli/src/hook_runtime.rs`, `crates/nono-cli/src/hook_runtime_windows.rs`, `crates/nono-cli/src/execution_runtime.rs`, `crates/nono-cli/src/sandbox_prepare.rs`, `crates/nono-cli/src/main.rs`, `crates/nono-cli/src/profile/mod.rs`, `crates/nono-cli/src/policy.rs`, `crates/nono-cli/src/profile_runtime.rs`, `crates/nono-cli/data/nono-profile.schema.json`, `docs/cli/features/profiles-groups.mdx`
+**Commit:** dd610fa1
+**Status:** fixed: requires human verification (new fail-closed policy; breaks unpinned `$WORKDIR` hooks)
+**Applied fix:** The operator chose "pin a hash, fail closed".
+1. **New field.** `SessionHook` gains an optional `sha256`: the script digest as 64 lowercase hex characters. It is also in the profile schema (`pattern ^[0-9a-f]{64}$`).
+2. **Pin required in writable locations.** `HookWriteScope` is built from the canonical session workdir plus every `Write`/`ReadWrite` grant (`resolved` and `original`, canonicalized). If a hook's script resolves under one of these roots, it must be pinned. The check runs at three points, and each fails closed with an error that names `session_hooks.<kind>` and gives the pin recipe:
+   - profile preparation (`finalize_prepared_sandbox`);
+   - launch (`execute_sandboxed`, before the sandbox is applied);
+   - again before each execution.
+
+   How containment is decided:
+   - Paths are compared component by component on canonical paths, using `Path::starts_with` on Unix. On Windows the comparison is case-insensitive and treats `\\?\C:` and `C:` as the same prefix.
+   - Every directory entry on the resolution path is checked, following each symlink hop, so a symlink inside a writable directory cannot redirect an unpinned hook.
+   - If the location cannot be resolved, it is treated as writable.
+3. **Run only the verified bytes.** Before every before-hook and after-hook run, a pinned script is read once (64 MiB cap) and hashed. Those bytes are then written with `create_new` (0700 on Unix) to `~/.nono/sessions/<id>/hook-<kind>-<random><ext>`, and that copy is what runs.
+   - That directory is itself checked against the write scope.
+   - The copy keeps the original extension, so Windows interpreter dispatch is unchanged. The working directory is also unchanged.
+   - The copy is deleted on drop.
+   - On a mismatch, the hook does not run. A `tracing::error!` and the returned error both carry the expected and actual digests.
+   - Because `$0` is now the copy, the configured path is exported as `NONO_HOOK_SCRIPT`.
+4. **Pins enforced everywhere; packs unchanged.** A pin is enforced wherever it is present. Pack hooks keep the locked-artifact check in `verify_profile_packs`, and they are not exempt from the writable-location rule.
+
+**Tests:**
+- `hook_integrity::tests::`
+  - `missing_pin_under_workdir_is_rejected`
+  - `missing_pin_under_write_grant_is_rejected`
+  - `wrong_digest_is_refused`
+  - `correct_digest_runs_verified_copy_that_ignores_later_swap`
+  - `hook_outside_writable_paths_works_without_pin`
+  - `read_only_grant_does_not_require_pin`
+  - `unresolvable_hook_path_is_treated_as_writable`
+  - `malformed_pin_is_rejected`
+  - `sha256_hex_matches_known_vector`
+  - `symlink_in_writable_dir_requires_pin` (Unix)
+- `hook_runtime_windows::tests::` and `hook_runtime::tests::` (the same three tests on each platform):
+  - `test_wr04_pinned_workdir_before_hook_runs`
+  - `test_wr04_unpinned_workdir_hook_refused_at_execution`
+  - `test_wr04_wrong_digest_after_hook_refused`
+
+The Unix tests ran green in the linux-gnu `cross test` container: 29/29 hook tests passed.
+
+**Perturbation** (Windows host; each perturbation failed on an assertion, then the code was restored):
+- P1. Missing-pin check returns `Ok`. Fails: `missing_pin_under_workdir_is_rejected`, `missing_pin_under_write_grant_is_rejected`, `test_wr04_unpinned_workdir_hook_refused_at_execution`.
+- P2. Digest comparison disabled. Fails: `wrong_digest_is_refused`, `test_wr04_wrong_digest_after_hook_refused`.
+- P3. Correct digest rejected. Fails: `correct_digest_runs_verified_copy_that_ignores_later_swap`, `test_wr04_pinned_workdir_before_hook_runs`.
+- P4. Hash-then-reopen (the pinned hook runs the original path). Fails: `correct_digest_runs_verified_copy_that_ignores_later_swap`, on `assert_ne` "must not execute the agent-writable original path".
+- P5. Every location treated as writable. Fails: `hook_outside_writable_paths_works_without_pin`, `read_only_grant_does_not_require_pin`, and both pinned-run tests.
+
+`symlink_in_writable_dir_requires_pin` was not perturbed.
+
+**Behavior change:** profiles that use an unpinned `$WORKDIR/...` hook, or any unpinned hook inside a write grant, now fail at preparation.
+
+**Residual gaps:**
+- Write access that the supervisor grants mid-session (runtime capability expansion) is not added to the scope.
+- On Windows, Low-IL-writable locations outside the capability set (such as `LocalLow`) are not modeled.
+
 ### WR-05: The audit summary dedupes on a `request_id` the child controls, so it can hide an Approved decision
 
 **Files modified:** `crates/nono-cli/src/audit_commands.rs`, `crates/nono-cli/src/exec_strategy_windows/supervisor.rs`
@@ -97,19 +155,6 @@ Perturbation: removing both checks fails all three tests. Before the fix, the ba
 
 Test: `restore_never_deletes_files_the_baseline_could_not_read`. It uses `icacls /deny (RD)` on Windows and `chmod 000` on Unix, asserts the precondition, and restores access with an RAII guard. Perturbation: disabling the guard in the preview, or in restore only, fails the test on the preview assertion or on the `restore deleted a file the baseline could not read` assertion. On a Unix host that runs tests as root, the precondition assertion fails loudly rather than skipping.
 
-## Skipped Issues
-
-### WR-04: `$WORKDIR`-anchored hook scripts sit in an agent-writable directory and run unsandboxed
-
-**File:** `crates/nono-cli/src/profile/mod.rs:4587-4660` (call sites in `hook_runtime.rs`, `hook_runtime_windows.rs`, `execution_runtime.rs`)
-**Reason:** Skipped: this needs a design decision. Each fix the review offers changes the D-15 contract in a different way, and none is a narrow correctness fix:
-1. **Reject any hook script under a writable capability path.** This removes the `$WORKDIR/...` form that D-15 made the idiomatic portable form, so every profile that uses it breaks.
-2. **Hash at session start and compare before the after-hook.** This closes the after-hook path but not the next session's before-hook, which runs whatever the agent left behind. Closing that too needs a persisted trust record, such as a pinned hash in the profile or a per-user trust store.
-3. **Warn only.** This leaves the vulnerability in place.
-
-The choice between them (drop `$WORKDIR` hooks, require a pinned `sha256` on workdir-anchored hooks, or restrict them to before-hooks plus pinning) belongs to the operator. My recommendation, as the most restrictive option that keeps D-15 usable: require a profile-pinned content hash for any hook that resolves under a writable grant, and fail closed when the hash is missing or does not match.
-**Original issue:** A file written or modified by the sandboxed child is owned by the same user, so it passes every `validate_hook_script` check. The before-hook runs before the sandbox is applied, and the after-hook runs in the unsandboxed supervisor. A profile using `$WORKDIR/.nono/hooks/x.sh` therefore lets the agent rewrite code that nono then runs unsandboxed.
-
 ## Cross-target verification
 
 Both gates ran against the final tree, at commit `037d2595`:
@@ -117,6 +162,11 @@ Both gates ran against the final tree, at commit `037d2595`:
 - **linux-gnu:** `cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used` finished with exit 0 and no warnings.
 - **apple-darwin:** `cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used` finished with exit 0, SDKROOT unset. `cargo-zigbuild clippy -p nono-sandbox --all-targets --target x86_64-apple-darwin` also finished clean; it covers the `cfg(unix)` branch of the new WR-07 test helper.
 - **Not covered:** the gates were not repeated for each intermediate commit, and linux-gnu ran without `--all-targets`.
+- **WR-04 (commit `dd610fa1`):**
+  - Windows host: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used` are clean.
+  - linux-gnu: `cross clippy --workspace --all-targets` reports only the 3 known dead-code errors in `crates/nono-cli/tests/boundary_pointer_banner.rs`. Because that build stops at those errors, I also ran two further linux-gnu checks, and both exit 0: `cross clippy -p nono-sandbox-cli --bin nono --profile test` (it covers the bin's unit-test code, including the new Unix tests) and `cross clippy --workspace`.
+  - apple-darwin: `cargo-zigbuild clippy --workspace` exits 0 with SDKROOT unset.
+  - Full `nono-sandbox-cli --bin nono` suite on Windows: 1961 passed, 9 failed. All 9 failures are documented baseline failures: audit_session, the 6 config::tests, labels_guard, and profile_cmd same_short_name.
 
 ---
 
