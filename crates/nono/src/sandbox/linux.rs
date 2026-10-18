@@ -1730,12 +1730,30 @@ struct SockFprog {
     filter: *const SockFilterInsn,
 }
 
-/// Architecture guard for fork seccomp filters (stub: guard not yet applied).
+/// Architecture guard for every fork seccomp filter.
+///
+/// A seccomp filter keyed on syscall numbers assumes the native ABI. Two
+/// aliasing paths break that assumption: a 32-bit (i386) process on an x86_64
+/// kernel reaches every socket operation through the single `socketcall`
+/// number, and the x32 ABI reports the x86_64 audit architecture while
+/// setting a marker bit in the syscall number. The six-instruction prologue
+/// built here sends both to a per-filter mismatch action before any
+/// number-keyed rule runs.
+///
+/// [`ArchGuarded`] can only be constructed by the prepend functions in this
+/// module, and the only function that hands a program to the kernel
+/// (`set_mode_filter`) accepts nothing else, so an unguarded filter is a
+/// compile error rather than a review item.
 mod arch_guard {
-    use super::SockFilterInsn;
+    use super::{
+        SockFilterInsn, BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
+        NATIVE_AUDIT_ARCH, SECCOMP_DATA_ARCH_OFFSET, SECCOMP_DATA_NR_OFFSET, X32_SYSCALL_BIT,
+    };
 
-    /// A seccomp program that has been through the arch guard. Constructible
-    /// only inside this module.
+    /// Number of instructions the prologue adds.
+    const GUARD_LEN: usize = 6;
+
+    /// A seccomp program that has been through the arch guard.
     pub(super) struct ArchGuarded<T>(T);
 
     impl<T: AsRef<[SockFilterInsn]>> ArchGuarded<T> {
@@ -1750,22 +1768,130 @@ mod arch_guard {
         }
     }
 
-    pub(super) fn prepend_seccomp_arch_guard<const N: usize>(
+    /// The prologue: reject a foreign audit architecture, then reject the x32
+    /// marker bit. BPF jumps are relative, so the builder tails that follow
+    /// need no edits.
+    fn guard_prologue(mismatch: u32) -> [SockFilterInsn; GUARD_LEN] {
+        let ret_mismatch = SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: mismatch,
+        };
+        [
+            // 0: ld [arch]
+            SockFilterInsn {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_DATA_ARCH_OFFSET,
+            },
+            // 1: native arch -> skip the mismatch return
+            SockFilterInsn {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: NATIVE_AUDIT_ARCH,
+            },
+            // 2: foreign arch -> mismatch action
+            ret_mismatch,
+            // 3: ld [nr]
+            SockFilterInsn {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_DATA_NR_OFFSET,
+            },
+            // 4: x32 bit clear -> skip the mismatch return. Unconditional on
+            // both architectures: on aarch64 the bit can never name a valid
+            // syscall, so rejecting it is harmless.
+            SockFilterInsn {
+                code: BPF_JMP | BPF_JSET | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: X32_SYSCALL_BIT,
+            },
+            // 5: x32 syscall -> mismatch action
+            ret_mismatch,
+        ]
+    }
+
+    /// Prefix a fixed-size filter with the arch guard. `M` must be `N + 6`;
+    /// anything else fails to compile.
+    pub(super) fn prepend_seccomp_arch_guard<const N: usize, const M: usize>(
         tail: [SockFilterInsn; N],
-        _mismatch: u32,
-    ) -> ArchGuarded<[SockFilterInsn; N]> {
-        ArchGuarded(tail)
+        mismatch: u32,
+    ) -> ArchGuarded<[SockFilterInsn; M]> {
+        const {
+            assert!(M == N + GUARD_LEN, "guarded length must be tail + 6");
+        }
+        let mut guarded = [SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: mismatch,
+        }; M];
+        let prefix = guard_prologue(mismatch);
+        for (dst, src) in guarded.iter_mut().zip(prefix.iter().chain(tail.iter())) {
+            *dst = *src;
+        }
+        ArchGuarded(guarded)
+    }
+
+    /// Prefix a `Vec` filter with the arch guard.
+    pub(super) fn prepend_seccomp_arch_guard_vec(
+        tail: Vec<SockFilterInsn>,
+        mismatch: u32,
+    ) -> ArchGuarded<Vec<SockFilterInsn>> {
+        let prefix = guard_prologue(mismatch);
+        let mut guarded = Vec::with_capacity(prefix.len().saturating_add(tail.len()));
+        guarded.extend_from_slice(&prefix);
+        guarded.extend(tail);
+        ArchGuarded(guarded)
     }
 }
 
-use arch_guard::{prepend_seccomp_arch_guard, ArchGuarded};
+use arch_guard::{prepend_seccomp_arch_guard, prepend_seccomp_arch_guard_vec, ArchGuarded};
+
+/// Hand a guarded program to the kernel with `seccomp(SECCOMP_SET_MODE_FILTER)`.
+///
+/// This is the ONLY place a filter reaches the kernel. It accepts only an
+/// [`ArchGuarded`] program, so every installer is forced through the arch
+/// guard. Returns the raw `seccomp()` return value (the notify fd when
+/// `flags` contains `NEW_LISTENER`).
+fn set_mode_filter<T: AsRef<[SockFilterInsn]>>(
+    filter: &ArchGuarded<T>,
+    flags: libc::c_uint,
+) -> std::io::Result<i32> {
+    let program = filter.as_slice();
+    let prog = SockFprog {
+        len: program.len() as u16,
+        filter: program.as_ptr(),
+    };
+    // SAFETY: seccomp() with SECCOMP_SET_MODE_FILTER reads the BPF program
+    // during the call. `prog` points at `program`, which is borrowed from
+    // `filter` and outlives the syscall.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            flags,
+            &prog as *const SockFprog,
+        )
+    };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(ret as i32)
+    }
+}
 
 /// Build the openat/openat2 notify filter.
 ///
 /// Mismatch action is `ALLOW`: this filter only expands access (the
 /// supervisor opens on the child's behalf) and Landlock still enforces the
 /// floor, so a foreign-ABI syscall must keep working exactly as before.
-fn build_seccomp_openat_notify_filter() -> ArchGuarded<[SockFilterInsn; 5]> {
+fn build_seccomp_openat_notify_filter() -> ArchGuarded<[SockFilterInsn; 11]> {
     // BPF program:
     //   ld  [nr]                     ; load syscall number
     //   jeq SYS_OPENAT, notify       ; if openat -> notify
@@ -1832,11 +1958,6 @@ pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
 
     let filter = build_seccomp_openat_notify_filter();
 
-    let prog = SockFprog {
-        len: filter.as_slice().len() as u16,
-        filter: filter.as_slice().as_ptr(),
-    };
-
     // seccomp(SET_MODE_FILTER) requires either CAP_SYS_ADMIN or no_new_privs.
     // We use no_new_privs (unprivileged) which prevents gaining privileges via
     // setuid/setgid binaries. This is a one-way flag that cannot be unset, and
@@ -1855,43 +1976,16 @@ pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
     // Try with WAIT_KILLABLE_RECV first (kernel 5.19+) for Go runtime compatibility.
     // Falls back without it if the kernel doesn't support it.
     let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
-
-    // SAFETY: seccomp() with SECCOMP_SET_MODE_FILTER installs a BPF filter.
-    // The prog pointer is valid for the duration of the syscall. The filter
-    // array is stack-allocated and outlives the syscall.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            flags,
-            &prog as *const SockFprog,
-        )
-    };
-
-    let notify_fd = if ret < 0 {
+    let notify_fd = match set_mode_filter(&filter, flags) {
+        Ok(fd) => fd,
         // Retry without WAIT_KILLABLE_RECV (kernel < 5.19)
-        let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER;
-
-        // SAFETY: Same as above, retrying with fewer flags.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                SECCOMP_SET_MODE_FILTER,
-                flags,
-                &prog as *const SockFprog,
-            )
-        };
-
-        if ret < 0 {
-            return Err(NonoError::SandboxInit(format!(
+        Err(_) => set_mode_filter(&filter, SECCOMP_FILTER_FLAG_NEW_LISTENER).map_err(|e| {
+            NonoError::SandboxInit(format!(
                 "seccomp(SECCOMP_SET_MODE_FILTER) failed: {}. \
                  Requires kernel >= 5.0 with SECCOMP_FILTER_FLAG_NEW_LISTENER.",
-                std::io::Error::last_os_error()
-            )));
-        }
-        ret as i32
-    } else {
-        ret as i32
+                e
+            ))
+        })?,
     };
 
     // SAFETY: The fd returned by seccomp() with NEW_LISTENER is a valid,
@@ -1905,10 +1999,10 @@ pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
 /// `AccessNet`. It enforces a fail-closed `--block-net` policy by allowing
 /// only Unix-domain sockets and denying `socket()`, `socketpair()`, and
 /// `io_uring_setup()` attempts that could drive network I/O.
-fn build_seccomp_block_network_filter() -> [SockFilterInsn; 10] {
+fn build_seccomp_block_network_filter() -> ArchGuarded<[SockFilterInsn; 16]> {
     let errno_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 
-    [
+    let filter = [
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
@@ -1969,7 +2063,8 @@ fn build_seccomp_block_network_filter() -> [SockFilterInsn; 10] {
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-    ]
+    ];
+    prepend_seccomp_arch_guard(filter, errno_ret)
 }
 
 /// Install a seccomp filter that blocks non-Unix socket creation.
@@ -1981,11 +2076,6 @@ fn build_seccomp_block_network_filter() -> [SockFilterInsn; 10] {
 pub fn install_seccomp_block_network() -> Result<()> {
     let filter = build_seccomp_block_network_filter();
 
-    let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
-    };
-
     // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS)` is process-local, takes only scalar
     // arguments here, and does not dereference pointers.
     let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -1996,24 +2086,12 @@ pub fn install_seccomp_block_network() -> Result<()> {
         )));
     }
 
-    // SAFETY: `seccomp(SECCOMP_SET_MODE_FILTER)` reads the provided BPF program
-    // during the syscall. `prog` points to a stack-allocated filter array that
-    // remains alive for the duration of the call.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            0,
-            &prog as *const SockFprog,
-        )
-    };
-
-    if ret < 0 {
-        return Err(NonoError::SandboxInit(format!(
+    set_mode_filter(&filter, 0).map_err(|e| {
+        NonoError::SandboxInit(format!(
             "seccomp(SECCOMP_SET_MODE_FILTER) for network block failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
+            e
+        ))
+    })?;
 
     Ok(())
 }
@@ -2025,17 +2103,182 @@ enum StaticNetworkFilter {
     TcpOnly,
 }
 
-/// Build the TCP-only static baseline (stub).
-fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 1]> {
-    prepend_seccomp_arch_guard(
-        [SockFilterInsn {
+/// Build the static TCP-only baseline used when Landlock supplies the TCP
+/// port decisions (V4+).
+///
+/// Unix-domain sockets stay available for local IPC. Internet sockets must be
+/// TCP streams (`SOCK_STREAM` with protocol 0 or `IPPROTO_TCP`, ignoring the
+/// `CLOEXEC`/`NONBLOCK` type flags); UDP, raw, SCTP, netlink and every other
+/// family are denied with `EPERM`, as is `io_uring_setup()` (io_uring can
+/// create and drive sockets without a visible syscall per operation). The
+/// arch guard mismatch action is also `EPERM`.
+fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 29]> {
+    let errno_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+
+    let filter = [
+        // 0: ld syscall number
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_NR_OFFSET,
+        },
+        // 1: socket() -> family/type/protocol checks at 6
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 4,
+            jf: 0,
+            k: SYS_SOCKET as u32,
+        },
+        // 2: socketpair() -> AF_UNIX check at 19
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 16,
+            jf: 0,
+            k: SYS_SOCKETPAIR as u32,
+        },
+        // 3: io_uring_setup() -> deny at 5
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: SYS_IO_URING_SETUP as u32,
+        },
+        // 4: unrelated syscall -> allow
+        SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
-        }],
-        SECCOMP_RET_ERRNO | (libc::EPERM as u32),
-    )
+        },
+        // 5: deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 6: socket family
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG0_OFFSET,
+        },
+        // 7: AF_UNIX -> allow at 22
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 14,
+            jf: 0,
+            k: libc::AF_UNIX as u32,
+        },
+        // 8: AF_INET -> type check at 11
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 2,
+            jf: 0,
+            k: libc::AF_INET as u32,
+        },
+        // 9: AF_INET6 -> type check at 11
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: libc::AF_INET6 as u32,
+        },
+        // 10: other socket family (netlink, packet, ...) -> deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 11: socket type (possibly ORed with CLOEXEC/NONBLOCK)
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG1_OFFSET,
+        },
+        // 12: keep the base socket type
+        SockFilterInsn {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SOCK_TYPE_MASK,
+        },
+        // 13: SOCK_STREAM -> protocol check at 15
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: libc::SOCK_STREAM as u32,
+        },
+        // 14: non-stream Internet socket (UDP, raw) -> deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 15: protocol
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG2_OFFSET,
+        },
+        // 16: protocol 0 lets the kernel select TCP -> allow at 22
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 5,
+            jf: 0,
+            k: 0,
+        },
+        // 17: explicit TCP -> allow at 22
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 4,
+            jf: 0,
+            k: libc::IPPROTO_TCP as u32,
+        },
+        // 18: non-TCP stream protocol -> deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 19: socketpair family
+        SockFilterInsn {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG0_OFFSET,
+        },
+        // 20: only AF_UNIX socketpairs -> allow at 22
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: libc::AF_UNIX as u32,
+        },
+        // 21: non-Unix socketpair -> deny
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: errno_ret,
+        },
+        // 22: allow validated socket/socketpair
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ];
+    prepend_seccomp_arch_guard(filter, errno_ret)
 }
 
 /// Select the static network baseline (stub).
@@ -2579,7 +2822,7 @@ pub fn seccomp_network_fallback_mode(caps: &CapabilitySet) -> SeccompNetFallback
 /// `socket()` is allowed only for `AF_UNIX`, `AF_INET`, `AF_INET6`.
 /// `socketpair()` is allowed only for `AF_UNIX`.
 /// `io_uring_setup()` is denied.
-fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> Vec<SockFilterInsn> {
+fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilterInsn>> {
     let errno_ret = SECCOMP_RET_ERRNO | (libc::EACCES as u32);
 
     // bind() always routes to USER_NOTIF so the supervisor can make the
@@ -2624,7 +2867,7 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> Vec<SockFilterInsn> {
     // 21: ret USER_NOTIF       (sendto/sendmsg/sendmmsg)
     // 22: ret ALLOW            (good socket/socketpair)
 
-    vec![
+    let filter = vec![
         // 0: ld [nr]
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -2786,7 +3029,8 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> Vec<SockFilterInsn> {
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-    ]
+    ];
+    prepend_seccomp_arch_guard_vec(filter, errno_ret)
 }
 
 /// Build a BPF filter for opt-in pathname AF_UNIX mediation (Linux-only).
@@ -2815,8 +3059,8 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> Vec<SockFilterInsn> {
 ///  6: ret ALLOW
 ///  7: ret USER_NOTIF
 /// ```
-fn build_seccomp_af_unix_filter() -> Vec<SockFilterInsn> {
-    vec![
+fn build_seccomp_af_unix_filter() -> ArchGuarded<Vec<SockFilterInsn>> {
+    let filter = vec![
         // 0: ld [nr]
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -2873,7 +3117,8 @@ fn build_seccomp_af_unix_filter() -> Vec<SockFilterInsn> {
             jf: 0,
             k: SECCOMP_RET_USER_NOTIF,
         },
-    ]
+    ];
+    prepend_seccomp_arch_guard_vec(filter, SECCOMP_RET_ERRNO | (libc::EACCES as u32))
 }
 
 /// Install a seccomp-notify BPF filter for proxy-only network mode (Linux-only).
@@ -2933,10 +3178,10 @@ pub fn install_seccomp_af_unix_filter() -> Result<std::os::fd::OwnedFd> {
 ///  4: ret ALLOW
 ///  5: ret SECCOMP_RET_ERRNO(EPERM)
 /// ```
-fn build_seccomp_af_unix_nogrant_filter() -> Vec<SockFilterInsn> {
+fn build_seccomp_af_unix_nogrant_filter() -> ArchGuarded<Vec<SockFilterInsn>> {
     let eperm_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 
-    vec![
+    let filter = vec![
         // 0: ld [nr]
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -2979,7 +3224,8 @@ fn build_seccomp_af_unix_nogrant_filter() -> Vec<SockFilterInsn> {
             jf: 0,
             k: eperm_ret,
         },
-    ]
+    ];
+    prepend_seccomp_arch_guard_vec(filter, eperm_ret)
 }
 
 /// Installs a static seccomp filter that denies sendto/sendmsg/sendmmsg with EPERM
@@ -2998,11 +3244,6 @@ fn build_seccomp_af_unix_nogrant_filter() -> Vec<SockFilterInsn> {
 pub fn install_seccomp_af_unix_nogrant_filter() -> Result<()> {
     let filter = build_seccomp_af_unix_nogrant_filter();
 
-    let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
-    };
-
     // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS)` is process-local, takes only scalar
     // arguments here, and does not dereference pointers.
     let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -3013,37 +3254,21 @@ pub fn install_seccomp_af_unix_nogrant_filter() -> Result<()> {
         )));
     }
 
-    // SAFETY: seccomp() with SECCOMP_SET_MODE_FILTER installs a BPF filter.
-    // The prog pointer is valid for the duration of the syscall.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            0,
-            &prog as *const SockFprog,
-        )
-    };
-
-    if ret < 0 {
-        return Err(NonoError::SandboxInit(format!(
+    set_mode_filter(&filter, 0).map_err(|e| {
+        NonoError::SandboxInit(format!(
             "seccomp(SECCOMP_SET_MODE_FILTER) for AF_UNIX no-grant filter failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
+            e
+        ))
+    })?;
 
     Ok(())
 }
 
 fn install_seccomp_notify_filter(
-    filter: &[SockFilterInsn],
+    filter: &ArchGuarded<Vec<SockFilterInsn>>,
     label: &str,
 ) -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
-
-    let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
-    };
 
     // PR_SET_NO_NEW_PRIVS should already be set by the openat-notify filter
     // or by Landlock restrict_self(). Set it again defensively (idempotent).
@@ -3058,42 +3283,15 @@ fn install_seccomp_notify_filter(
 
     // Try with WAIT_KILLABLE_RECV first (kernel 5.19+).
     let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
-
-    // SAFETY: seccomp() with SECCOMP_SET_MODE_FILTER installs a BPF filter.
-    // The prog pointer is valid for the duration of the syscall.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            flags,
-            &prog as *const SockFprog,
-        )
-    };
-
-    let notify_fd = if ret < 0 {
-        let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER;
-
-        // SAFETY: Same as above, retrying with fewer flags.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_seccomp,
-                SECCOMP_SET_MODE_FILTER,
-                flags,
-                &prog as *const SockFprog,
-            )
-        };
-
-        if ret < 0 {
-            return Err(NonoError::SandboxInit(format!(
+    let notify_fd = match set_mode_filter(filter, flags) {
+        Ok(fd) => fd,
+        Err(_) => set_mode_filter(filter, SECCOMP_FILTER_FLAG_NEW_LISTENER).map_err(|e| {
+            NonoError::SandboxInit(format!(
                 "seccomp(SECCOMP_SET_MODE_FILTER) for {} failed: {}. \
                  Requires kernel >= 5.0 with SECCOMP_FILTER_FLAG_NEW_LISTENER.",
-                label,
-                std::io::Error::last_os_error()
-            )));
-        }
-        ret as i32
-    } else {
-        ret as i32
+                label, e
+            ))
+        })?,
     };
 
     // SAFETY: The fd returned by seccomp() with NEW_LISTENER is a valid,
@@ -4145,28 +4343,39 @@ mod tests {
     #[test]
     fn test_build_seccomp_block_network_filter() {
         let filter = build_seccomp_block_network_filter();
+        let denied = eperm();
+        let filter = filter.as_slice();
 
-        assert_eq!(filter.len(), 10);
-        assert_eq!(filter[0].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter.len(), 16);
+        // Arch guard prologue (6 instructions) precedes the tail.
+        assert_eq!(filter[0].k, SECCOMP_DATA_ARCH_OFFSET);
+        assert_eq!(filter[1].k, NATIVE_AUDIT_ARCH);
+        assert_eq!(filter[2].k, denied);
+        assert_eq!(filter[3].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter[4].code, BPF_JMP | BPF_JSET | BPF_K);
+        assert_eq!(filter[4].k, X32_SYSCALL_BIT);
+        assert_eq!(filter[5].k, denied);
 
-        assert_eq!(filter[1].k, SYS_SOCKET as u32);
-        assert_eq!(filter[1].jt, 4);
+        assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
-        assert_eq!(filter[2].k, SYS_SOCKETPAIR as u32);
-        assert_eq!(filter[2].jt, 3);
+        assert_eq!(filter[7].k, SYS_SOCKET as u32);
+        assert_eq!(filter[7].jt, 4);
 
-        assert_eq!(filter[3].k, SYS_IO_URING_SETUP as u32);
-        assert_eq!(filter[3].jt, 1);
+        assert_eq!(filter[8].k, SYS_SOCKETPAIR as u32);
+        assert_eq!(filter[8].jt, 3);
 
-        assert_eq!(filter[4].k, SECCOMP_RET_ALLOW);
-        assert_eq!(filter[5].k, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
+        assert_eq!(filter[9].k, SYS_IO_URING_SETUP as u32);
+        assert_eq!(filter[9].jt, 1);
 
-        assert_eq!(filter[6].k, SECCOMP_DATA_ARG0_OFFSET);
-        assert_eq!(filter[7].k, libc::AF_UNIX as u32);
-        assert_eq!(filter[7].jt, 1);
+        assert_eq!(filter[10].k, SECCOMP_RET_ALLOW);
+        assert_eq!(filter[11].k, denied);
 
-        assert_eq!(filter[8].k, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
-        assert_eq!(filter[9].k, SECCOMP_RET_ALLOW);
+        assert_eq!(filter[12].k, SECCOMP_DATA_ARG0_OFFSET);
+        assert_eq!(filter[13].k, libc::AF_UNIX as u32);
+        assert_eq!(filter[13].jt, 1);
+
+        assert_eq!(filter[14].k, denied);
+        assert_eq!(filter[15].k, SECCOMP_RET_ALLOW);
     }
 
     // ---------------------------------------------------------------------
@@ -5124,31 +5333,40 @@ mod tests {
     #[test]
     fn test_build_seccomp_proxy_filter_with_bind() {
         let filter = build_seccomp_proxy_filter(true);
-        // 23 instructions: no check_fd block
-        assert_eq!(filter.len(), 23);
+        let filter = filter.as_slice();
+        // 23 tail instructions (no check_fd block) + 6 arch guard
+        assert_eq!(filter.len(), 29);
+        // Arch guard prologue (6 instructions) precedes the tail.
+        assert_eq!(filter[0].k, SECCOMP_DATA_ARCH_OFFSET);
+        assert_eq!(filter[1].k, NATIVE_AUDIT_ARCH);
+        assert_eq!(filter[2].k, eacces());
+        assert_eq!(filter[3].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter[4].code, BPF_JMP | BPF_JSET | BPF_K);
+        assert_eq!(filter[4].k, X32_SYSCALL_BIT);
+        assert_eq!(filter[5].k, eacces());
 
-        assert_eq!(filter[0].code, BPF_LD | BPF_W | BPF_ABS);
-        assert_eq!(filter[0].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter[6].code, BPF_LD | BPF_W | BPF_ABS);
+        assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
-        // insn 6: jeq SENDMSG -> 21 (jt = 21-6-1 = 14)
-        assert_eq!(filter[6].k, SYS_SENDMSG as u32);
-        assert_eq!(filter[6].jt, 14);
+        // insn 12: jeq SENDMSG -> 27 (jt = 27-12-1 = 14)
+        assert_eq!(filter[12].k, SYS_SENDMSG as u32);
+        assert_eq!(filter[12].jt, 14);
 
-        // insn 19: USER_NOTIF (connect)
-        assert_eq!(filter[19].code, BPF_RET | BPF_K);
-        assert_eq!(filter[19].k, SECCOMP_RET_USER_NOTIF);
+        // insn 25: USER_NOTIF (connect)
+        assert_eq!(filter[25].code, BPF_RET | BPF_K);
+        assert_eq!(filter[25].k, SECCOMP_RET_USER_NOTIF);
 
-        // insn 20: USER_NOTIF (bind)
-        assert_eq!(filter[20].code, BPF_RET | BPF_K);
-        assert_eq!(filter[20].k, SECCOMP_RET_USER_NOTIF);
+        // insn 26: USER_NOTIF (bind)
+        assert_eq!(filter[26].code, BPF_RET | BPF_K);
+        assert_eq!(filter[26].k, SECCOMP_RET_USER_NOTIF);
 
-        // insn 21: USER_NOTIF (sendto/sendmsg/sendmmsg)
-        assert_eq!(filter[21].code, BPF_RET | BPF_K);
-        assert_eq!(filter[21].k, SECCOMP_RET_USER_NOTIF);
+        // insn 27: USER_NOTIF (sendto/sendmsg/sendmmsg)
+        assert_eq!(filter[27].code, BPF_RET | BPF_K);
+        assert_eq!(filter[27].k, SECCOMP_RET_USER_NOTIF);
 
-        // insn 22: ALLOW (good socket/socketpair family)
-        assert_eq!(filter[22].code, BPF_RET | BPF_K);
-        assert_eq!(filter[22].k, SECCOMP_RET_ALLOW);
+        // insn 28: ALLOW (good socket/socketpair family)
+        assert_eq!(filter[28].code, BPF_RET | BPF_K);
+        assert_eq!(filter[28].k, SECCOMP_RET_ALLOW);
     }
 
     /// Regression test for the Landlock V2 + `has_bind_ports=false`
@@ -5158,84 +5376,119 @@ mod tests {
     #[test]
     fn test_build_seccomp_proxy_filter_without_bind() {
         let filter = build_seccomp_proxy_filter(false);
-        assert_eq!(filter.len(), 23);
+        let filter = filter.as_slice();
+        assert_eq!(filter.len(), 29);
 
-        assert_eq!(filter[20].code, BPF_RET | BPF_K);
+        assert_eq!(filter[26].code, BPF_RET | BPF_K);
         assert_eq!(
-            filter[20].k, SECCOMP_RET_USER_NOTIF,
+            filter[26].k, SECCOMP_RET_USER_NOTIF,
             "bind must route to USER_NOTIF regardless of has_bind_ports so \
              the supervisor can permit AF_UNIX pathname bind (#685)"
+        );
+        // Verdict check independent of slot numbers.
+        assert_eq!(
+            eval_native(filter, SYS_BIND as u32, [0; 6]),
+            SECCOMP_RET_USER_NOTIF
         );
     }
 
     #[test]
     fn test_build_seccomp_af_unix_filter_notifies_all_syscalls() {
         let filter = build_seccomp_af_unix_filter();
-        // 8 instructions: 0 ld-nr, 1-5 jeq dispatch, 6 ALLOW, 7 USER_NOTIF
-        // No check_fd block — the IPC handshake completes before the filter
-        // is installed, so no fd-based exemption is needed.
-        assert_eq!(filter.len(), 8);
-        assert_eq!(filter[0].code, BPF_LD | BPF_W | BPF_ABS);
-        assert_eq!(filter[0].k, SECCOMP_DATA_NR_OFFSET);
+        let filter = filter.as_slice();
+        // 8 tail instructions (0 ld-nr, 1-5 jeq dispatch, 6 ALLOW, 7 USER_NOTIF)
+        // + 6 arch guard. No check_fd block: the IPC handshake completes before
+        // the filter is installed, so no fd-based exemption is needed.
+        assert_eq!(filter.len(), 14);
+        // Arch guard prologue (6 instructions) precedes the tail.
+        assert_eq!(filter[0].k, SECCOMP_DATA_ARCH_OFFSET);
+        assert_eq!(filter[1].k, NATIVE_AUDIT_ARCH);
+        assert_eq!(filter[2].k, eacces());
+        assert_eq!(filter[3].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter[4].code, BPF_JMP | BPF_JSET | BPF_K);
+        assert_eq!(filter[4].k, X32_SYSCALL_BIT);
+        assert_eq!(filter[5].k, eacces());
 
-        assert_eq!(filter[1].k, SYS_CONNECT as u32);
-        assert_eq!(filter[1].jt, 5); // -> insn 7 (USER_NOTIF)
-        assert_eq!(filter[2].k, SYS_BIND as u32);
-        assert_eq!(filter[2].jt, 4); // -> insn 7
-        assert_eq!(filter[3].k, SYS_SENDTO as u32);
-        assert_eq!(filter[3].jt, 3); // -> insn 7
-        assert_eq!(filter[4].k, SYS_SENDMSG as u32);
-        assert_eq!(filter[4].jt, 2); // -> insn 7 (no special exemption)
-        assert_eq!(filter[5].k, SYS_SENDMMSG as u32);
-        assert_eq!(filter[5].jt, 1); // -> insn 7
+        assert_eq!(filter[6].code, BPF_LD | BPF_W | BPF_ABS);
+        assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
-        assert_eq!(filter[6].k, SECCOMP_RET_ALLOW);
-        assert_eq!(filter[7].k, SECCOMP_RET_USER_NOTIF);
+        assert_eq!(filter[7].k, SYS_CONNECT as u32);
+        assert_eq!(filter[7].jt, 5); // -> USER_NOTIF
+        assert_eq!(filter[8].k, SYS_BIND as u32);
+        assert_eq!(filter[8].jt, 4);
+        assert_eq!(filter[9].k, SYS_SENDTO as u32);
+        assert_eq!(filter[9].jt, 3);
+        assert_eq!(filter[10].k, SYS_SENDMSG as u32);
+        assert_eq!(filter[10].jt, 2); // no special exemption
+        assert_eq!(filter[11].k, SYS_SENDMMSG as u32);
+        assert_eq!(filter[11].jt, 1);
+
+        assert_eq!(filter[12].k, SECCOMP_RET_ALLOW);
+        assert_eq!(filter[13].k, SECCOMP_RET_USER_NOTIF);
+
+        for nr in [
+            SYS_CONNECT as u32,
+            SYS_BIND as u32,
+            SYS_SENDTO as u32,
+            SYS_SENDMSG as u32,
+            SYS_SENDMMSG as u32,
+        ] {
+            assert_eq!(eval_native(filter, nr, [0; 6]), SECCOMP_RET_USER_NOTIF);
+        }
     }
 
     #[test]
     fn test_build_seccomp_af_unix_nogrant_filter_denies_send_family() {
         let filter = build_seccomp_af_unix_nogrant_filter();
-        let eperm_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+        let filter = filter.as_slice();
+        let eperm_ret = eperm();
 
-        // Must be exactly 6 instructions: ld + 3 JEQ + ALLOW + EPERM
+        // 6 tail instructions (ld + 3 JEQ + ALLOW + EPERM) + 6 arch guard
         assert_eq!(
             filter.len(),
-            6,
-            "no-grant filter must have exactly 6 instructions"
+            12,
+            "no-grant filter must have exactly 12 instructions"
         );
+        // Arch guard prologue (6 instructions) precedes the tail.
+        assert_eq!(filter[0].k, SECCOMP_DATA_ARCH_OFFSET);
+        assert_eq!(filter[1].k, NATIVE_AUDIT_ARCH);
+        assert_eq!(filter[2].k, eperm_ret);
+        assert_eq!(filter[3].k, SECCOMP_DATA_NR_OFFSET);
+        assert_eq!(filter[4].code, BPF_JMP | BPF_JSET | BPF_K);
+        assert_eq!(filter[4].k, X32_SYSCALL_BIT);
+        assert_eq!(filter[5].k, eperm_ret);
 
-        // 0: ld [nr]
-        assert_eq!(filter[0].code, BPF_LD | BPF_W | BPF_ABS);
-        assert_eq!(filter[0].k, SECCOMP_DATA_NR_OFFSET);
+        // 6: ld [nr]
+        assert_eq!(filter[6].code, BPF_LD | BPF_W | BPF_ABS);
+        assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
-        // 1: jeq SYS_SENDTO -> 5 (jt = 3)
-        assert_eq!(filter[1].k, SYS_SENDTO as u32);
+        // 7: jeq SYS_SENDTO -> 11 (jt = 3)
+        assert_eq!(filter[7].k, SYS_SENDTO as u32);
         assert_eq!(
-            filter[1].jt, 3,
+            filter[7].jt, 3,
             "SYS_SENDTO jt must target EPERM instruction"
         );
 
-        // 2: jeq SYS_SENDMSG -> 5 (jt = 2)
-        assert_eq!(filter[2].k, SYS_SENDMSG as u32);
+        // 8: jeq SYS_SENDMSG -> 11 (jt = 2)
+        assert_eq!(filter[8].k, SYS_SENDMSG as u32);
         assert_eq!(
-            filter[2].jt, 2,
+            filter[8].jt, 2,
             "SYS_SENDMSG jt must target EPERM instruction"
         );
 
-        // 3: jeq SYS_SENDMMSG -> 5 (jt = 1)
-        assert_eq!(filter[3].k, SYS_SENDMMSG as u32);
+        // 9: jeq SYS_SENDMMSG -> 11 (jt = 1)
+        assert_eq!(filter[9].k, SYS_SENDMMSG as u32);
         assert_eq!(
-            filter[3].jt, 1,
+            filter[9].jt, 1,
             "SYS_SENDMMSG jt must target EPERM instruction"
         );
 
-        // 4: ret ALLOW (non-send-family syscalls fall through)
-        assert_eq!(filter[4].k, SECCOMP_RET_ALLOW);
+        // 10: ret ALLOW (non-send-family syscalls fall through)
+        assert_eq!(filter[10].k, SECCOMP_RET_ALLOW);
 
-        // 5: ret SECCOMP_RET_ERRNO(EPERM)
+        // 11: ret SECCOMP_RET_ERRNO(EPERM)
         assert_eq!(
-            filter[5].k, eperm_ret,
+            filter[11].k, eperm_ret,
             "no-grant filter must return EPERM for send-family"
         );
     }
