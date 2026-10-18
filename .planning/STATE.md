@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); next: Phase 123 (discuss)
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); next: Phase 124 (discuss)
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -541,7 +541,14 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 
 ## Session Continuity
 
-Last session: 2026-10-17 - **v3.8 Phase 122 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (passed). RESUME WITH `/gsd:discuss-phase 123`.**
+Last session: 2026-10-18 - **v3.8 Phase 123 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (human_needed; operator approved close with UAT tracked). RESUME WITH `/gsd:discuss-phase 124`.**
+- 17/17 plans (123-01..17 SUMMARYs), sequential on the main tree, base 44058685. Perturbation evidence in `123-PERTURBATION-EVIDENCE.md`; INTEG-06 dispositions in `123-INTEG06-DISPOSITIONS.md`.
+- Code review `36a62e00` (1 Critical CR-01 rollback deleted a restored file, 7 Warning); fixes 96d9dc0f CR-01, c5fa7a91 WR-01, 083f5810 WR-02, 8f0d3e40 WR-03, dd610fa1 WR-04 (operator: sha256 pin, fail closed), 33aa71af WR-05, b8a114ca WR-06, 037d2595 WR-07; REVIEW-FIX 99f0d3bf. Verification ee5b8573.
+- Behaviour changes: unpinned hooks in sandbox-writable paths now fatal (WR-04; `NONO_HOOK_SCRIPT` replaces `$0`); malformed env allow/deny patterns fatal; exit 74 also on rollback-finalization failure (WR-02).
+- Open: `123-HUMAN-UAT.md` (6 checks, Unix-host runs); todo `20261017-windows-redaction-policy-gap`; WR-04 residuals (mid-session write grants, Windows Low-IL-writable dirs outside caps).
+- Nothing pushed.
+
+Previously: 2026-10-17 - **v3.8 Phase 122 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (passed). RESUME WITH `/gsd:discuss-phase 123`.**
 - 14/14 plans (122-01..14 SUMMARYs), sequential on the main tree. Operator approved new lockfile crates pkg-config + rand_pcg (122-01) and glob + linux-keyutils (122-14). sigstore 0.8 -> 0.15.0 (bars a/b/c passed). nono-py commits on `44-broker-ffi-lockstep`: 8ba17c8, 55c9509, 88978df (not pushed).
 - Code review `b2e81594` (1 Critical CR-01 IPv4-mapped IPv6 deny bypass, 5 Warning, 7 Info); fixes 46f95749 CR-01, 271f8fd9 WR-01, 2023982e WR-02, e6447678 WR-03, a6434123 WR-04, 5e4f3756 WR-05; REVIEW-FIX 8a861783. Orchestrator fix e4f22321 (raw NUL byte in a test literal).
 - Nothing pushed. See Pending Todos for the Phase 122 follow-ups (nono-ts NASM build break is the most urgent).

@@ -42,7 +42,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 
 - [x] **Phase 121: Proxy Path-Policy + Pack-Trust Fail-Closed** — 10/10 plans (completed 2026-10-15)
 - [x] **Phase 122: Network Filter + Credential-Route Hardening** — 14/14 plans (completed 2026-10-17)
-- [ ] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 0/17 plans (planned 2026-10-17)
+- [x] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 17/17 plans (completed 2026-10-18)
 - [ ] **Phase 124: Unix-Tier Security Parity** — 0/? plans
 - [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
 - [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
@@ -636,7 +636,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
 | 120. Tool-Sandbox Verdict Execution | v3.7 | 0/? | Not started | - |
 | 121. Proxy Path-Policy + Pack-Trust Fail-Closed | v3.8 | 10/10 | Complete | 2026-10-15 |
 | 122. Network Filter + Credential-Route Hardening | v3.8 | 14/14 | Complete | 2026-10-17 |
-| 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 0/? | Not started | - |
+| 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 17/17 | Complete | 2026-10-18 |
 | 124. Unix-Tier Security Parity | v3.8 | 0/? | Not started | - |
 | 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 0/? | Not started | - |
 | 126. Path-Semantics Adaptations | v3.8 | 0/? | Not started | - |
