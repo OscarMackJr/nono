@@ -1640,6 +1640,8 @@ mod tests {
                 proxy_port,
                 proxy_bind_ports,
                 proxy_bind_port_ranges: Vec::new(),
+                proxy_connect_ports: Vec::new(),
+                proxy_connect_port_ranges: Vec::new(),
                 unix_socket_allowlist,
                 linux_network_notify_mode: LinuxNetworkNotifyMode::ProxyOnly,
                 proc_comm_notify: false,
@@ -1971,6 +1973,114 @@ mod tests {
             // Neither list nor range covers this port.
             assert_eq!(
                 decide_network_notification(test_pid(), SYS_BIND, &inet_loopback(4000), &config),
+                NetworkDecision::Deny
+            );
+        }
+
+        // --- ProxyOnly explicit localhost connect ports (UNIXP-03, #2042) ----
+
+        fn make_connect_config<'a>(
+            backend: &'a DenyAllBackend,
+            proxy_port: u16,
+            bind_ports: Vec<u16>,
+            connect_ports: Vec<u16>,
+            connect_ranges: Vec<(u16, u16)>,
+        ) -> SupervisorConfig<'a> {
+            let mut config = make_config(backend, proxy_port, bind_ports, &[]);
+            config.proxy_connect_ports = connect_ports;
+            config.proxy_connect_port_ranges = connect_ranges;
+            config
+        }
+
+        #[test]
+        fn proxy_only_allows_explicit_localhost_connect_port() {
+            let backend = DenyAllBackend;
+            let config = make_connect_config(&backend, 8080, Vec::new(), vec![5432], Vec::new());
+            for syscall in [SYS_CONNECT, SYS_SENDTO, SYS_SENDMSG, SYS_SENDMMSG] {
+                assert_eq!(
+                    decide_network_notification(test_pid(), syscall, &inet_loopback(5432), &config),
+                    NetworkDecision::Allow,
+                    "syscall {syscall}"
+                );
+            }
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(5433), &config),
+                NetworkDecision::Deny
+            );
+        }
+
+        #[test]
+        fn proxy_only_allows_explicit_localhost_connect_range() {
+            let backend = DenyAllBackend;
+            let config =
+                make_connect_config(&backend, 8080, Vec::new(), Vec::new(), vec![(3000, 3010)]);
+            for port in [3000, 3005, 3010] {
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_CONNECT,
+                        &inet_loopback(port),
+                        &config
+                    ),
+                    NetworkDecision::Allow,
+                    "port {port}"
+                );
+            }
+            for port in [2999, 3011] {
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_CONNECT,
+                        &inet_loopback(port),
+                        &config
+                    ),
+                    NetworkDecision::Deny,
+                    "port {port}"
+                );
+            }
+        }
+
+        /// The `is_loopback` conjunct: an open port or range never authorizes
+        /// an external destination.
+        #[test]
+        fn proxy_only_denies_external_destination_for_open_port() {
+            let backend = DenyAllBackend;
+            let config =
+                make_connect_config(&backend, 8080, Vec::new(), vec![5432], vec![(3000, 3010)]);
+            for port in [5432, 3005, 8080] {
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_CONNECT,
+                        &inet_external(port),
+                        &config
+                    ),
+                    NetworkDecision::Deny,
+                    "external port {port}"
+                );
+            }
+        }
+
+        #[test]
+        fn proxy_only_keeps_proxy_port_allowed() {
+            let backend = DenyAllBackend;
+            let config = make_connect_config(&backend, 8080, Vec::new(), vec![5432], Vec::new());
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(8080), &config),
+                NetworkDecision::Allow
+            );
+        }
+
+        #[test]
+        fn proxy_only_allows_bind_on_discrete_localhost_port() {
+            let backend = DenyAllBackend;
+            let config = make_connect_config(&backend, 8080, vec![5432], vec![5432], Vec::new());
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &inet_loopback(5432), &config),
+                NetworkDecision::Allow
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &inet_loopback(5433), &config),
                 NetworkDecision::Deny
             );
         }

@@ -860,6 +860,13 @@ fn write_capability_state_file(
     None
 }
 
+/// Whether the ProxyOnly seccomp destination check must run. Always true on
+/// native Linux (upstream #1631); WSL2 is handled by its own policy branch.
+#[cfg(target_os = "linux")]
+fn seccomp_proxy_fallback_required(_needs_proxy: bool, _is_wsl2: bool) -> bool {
+    false
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -867,6 +874,26 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_fallback_required_for_proxy_only_on_native_linux() {
+        assert!(super::seccomp_proxy_fallback_required(true, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_fallback_not_required_when_not_proxy_only() {
+        assert!(!super::seccomp_proxy_fallback_required(false, false));
+        assert!(!super::seccomp_proxy_fallback_required(false, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_fallback_not_required_on_wsl2() {
+        // WSL2 cannot use seccomp notify (EBUSY); its policy branch is separate.
+        assert!(!super::seccomp_proxy_fallback_required(true, true));
+    }
 
     /// D-03 behavioral test: before-hook returning Err must propagate to the caller.
     ///

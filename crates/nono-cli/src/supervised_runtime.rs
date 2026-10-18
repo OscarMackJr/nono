@@ -425,6 +425,8 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
     let proxy_opts: Option<&ProxyLaunchOptions> = network.proxy_options();
     #[cfg(not(target_os = "windows"))]
     let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
+    #[cfg(target_os = "linux")]
+    let proxy_ports = proxy_port_lists(caps);
     #[cfg(not(target_os = "windows"))]
     let supervisor_cfg = exec_strategy::SupervisorConfig {
         protected_roots: protected_roots.as_paths(),
@@ -450,12 +452,13 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
             _ => 0,
         },
         #[cfg(target_os = "linux")]
-        proxy_bind_ports: match caps.network_mode() {
-            nono::NetworkMode::ProxyOnly { bind_ports, .. } => bind_ports.clone(),
-            _ => Vec::new(),
-        },
+        proxy_bind_ports: proxy_ports.bind_ports,
         #[cfg(target_os = "linux")]
-        proxy_bind_port_ranges: caps.localhost_port_ranges().to_vec(),
+        proxy_bind_port_ranges: proxy_ports.bind_ranges,
+        #[cfg(target_os = "linux")]
+        proxy_connect_ports: proxy_ports.connect_ports,
+        #[cfg(target_os = "linux")]
+        proxy_connect_port_ranges: proxy_ports.connect_ranges,
         #[cfg(target_os = "linux")]
         unix_socket_allowlist: caps.unix_socket_capabilities(),
         #[cfg(target_os = "linux")]
@@ -628,12 +631,63 @@ pub(crate) fn execute_supervised_runtime(ctx: SupervisedRuntimeContext<'_>) -> R
     Ok(exit_code)
 }
 
+/// The four seccomp ProxyOnly port lists derived from a [`CapabilitySet`].
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct ProxyPortLists {
+    bind_ports: Vec<u16>,
+    bind_ranges: Vec<(u16, u16)>,
+    connect_ports: Vec<u16>,
+    connect_ranges: Vec<(u16, u16)>,
+}
+
+/// Map a [`CapabilitySet`] to the seccomp ProxyOnly bind/connect port lists.
+#[cfg(target_os = "linux")]
+fn proxy_port_lists(caps: &CapabilitySet) -> ProxyPortLists {
+    let bind_ports = match caps.network_mode() {
+        nono::NetworkMode::ProxyOnly { bind_ports, .. } => bind_ports.clone(),
+        _ => Vec::new(),
+    };
+    ProxyPortLists {
+        bind_ports,
+        bind_ranges: caps.localhost_port_ranges().to_vec(),
+        connect_ports: Vec::new(),
+        connect_ranges: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::rollback_runtime::{FinalizeError, FinalizeStage};
     use nono::NonoError;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_port_lists_extend_bind_with_discrete_localhost_ports() {
+        let caps = CapabilitySet::new()
+            .proxy_only_with_bind(8080, vec![3000, 5432])
+            .allow_localhost_port(5432)
+            .allow_localhost_port(6379);
+        let lists = proxy_port_lists(&caps);
+        // Order-stable union, deduplicated.
+        assert_eq!(lists.bind_ports, vec![3000, 5432, 6379]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_port_lists_fill_connect_fields() {
+        let caps = CapabilitySet::new()
+            .proxy_only(8080)
+            .allow_localhost_port(5432)
+            .allow_localhost_port_range(7000, 7010)
+            .unwrap();
+        let lists = proxy_port_lists(&caps);
+        assert_eq!(lists.connect_ports, vec![5432]);
+        assert_eq!(lists.connect_ranges, vec![(7000, 7010)]);
+        assert_eq!(lists.bind_ranges, vec![(7000, 7010)]);
+    }
 
     fn audit_failure(msg: &str) -> FinalizeFailures {
         vec![FinalizeError::new(

@@ -426,6 +426,15 @@ pub struct SupervisorConfig<'a> {
     /// EITHER the discrete list OR a range is allowed).
     #[cfg(target_os = "linux")]
     pub proxy_bind_port_ranges: Vec<(u16, u16)>,
+    /// Loopback ports the child may `connect`/`sendto`/`sendmsg`/`sendmmsg` to
+    /// under the seccomp ProxyOnly check, in addition to `proxy_port`
+    /// (explicit localhost open ports; upstream #2042). Loopback-only: the
+    /// decision function keeps `is_loopback` as a mandatory conjunct.
+    #[cfg(target_os = "linux")]
+    pub proxy_connect_ports: Vec<u16>,
+    /// Inclusive loopback connect port ranges, additive to `proxy_connect_ports`.
+    #[cfg(target_os = "linux")]
+    pub proxy_connect_port_ranges: Vec<(u16, u16)>,
     /// Pathname AF_UNIX socket grants allowed for seccomp proxy-only fallback.
     #[cfg(target_os = "linux")]
     pub unix_socket_allowlist: &'a [nono::UnixSocketCapability],
@@ -769,6 +778,9 @@ pub fn execute_supervised(
     // and diagnostics come from the parent wait path. On Linux, avoiding a raw
     // inherited supervisor socket for the common "plain supervised run" path
     // improves compatibility with CLIs that abort on unexpected inherited fds.
+    // UNIXP-03 (#1631): on native Linux ProxyOnly always sets
+    // `seccomp_proxy_fallback`, including on Landlock V4+, so the V4+ ProxyOnly
+    // path now takes the notify route and needs the child IPC socket.
     #[cfg(target_os = "linux")]
     let needs_child_ipc = supervisor.is_some()
         && (config.capability_elevation
@@ -5460,7 +5472,7 @@ mod tests {
         // Isolated: reaches run_supervisor_loop -> waitpid(-1). See
         // run_isolated_in_subprocess. This one was MISSED in the first pass and
         // the Linux run caught it: it reaped the isolated subprocess belonging to
-        // test_supervisor_loop_proxy_only_v4_no_deadlock, so ECHILD reappeared at
+        // test_supervisor_loop_proxy_only_notify_no_deadlock, so ECHILD reappeared at
         // that test's own launcher. Isolating a subset of this class is worse than
         // useless -- it moves the failure rather than removing it.
         if !run_isolated_in_subprocess(
@@ -5510,6 +5522,10 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5684,6 +5700,10 @@ mod tests {
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
             linux_network_notify_mode: LinuxNetworkNotifyMode::ProxyOnly,
@@ -5791,16 +5811,18 @@ mod tests {
         }
     }
 
-    /// Verify that ProxyOnly mode on V4+ kernels does NOT deadlock.
+    /// Verify that the supervisor loop does not deadlock for a ProxyOnly config
+    /// when no proxy notify fd ever arrives.
     ///
-    /// On Landlock V4+ kernels, ProxyOnly is handled by Landlock natively.
-    /// The seccomp_proxy_fallback flag should be false, so the parent must
-    /// NOT attempt to recv a proxy notify fd. This test verifies the
-    /// supervisor loop starts and exits cleanly with ProxyOnly caps but
-    /// no proxy seccomp filter.
+    /// Contract (UNIXP-03, upstream #1631): on native Linux, ProxyOnly ALWAYS
+    /// installs the seccomp notify filter (`seccomp_proxy_fallback` is true),
+    /// including on Landlock V4+ kernels, so the supervisor normally receives a
+    /// proxy notify fd. The loop must still start and exit cleanly when the
+    /// child exits before that fd is delivered (it must never block in an
+    /// unconditional recv). The child here exits without sending one.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_supervisor_loop_proxy_only_v4_no_deadlock() {
+    fn test_supervisor_loop_proxy_only_notify_no_deadlock() {
         // Isolated: run_supervisor_loop reaches reap_reparented_orphans and so
         // waitpid(-1). This test was BOTH victim and perpetrator -- its own child
         // was reaped by the concurrent reaper test (its CI failure was
@@ -5809,7 +5831,7 @@ mod tests {
         // (dynamic_tokens' `git worktree add`) still exposed.
         if !run_isolated_in_subprocess(
             "NONO_TEST_ISOLATED_SUPERVISOR_LOOP",
-            "exec_strategy::tests::test_supervisor_loop_proxy_only_v4_no_deadlock",
+            "exec_strategy::tests::test_supervisor_loop_proxy_only_notify_no_deadlock",
         ) {
             return;
         }
@@ -5836,8 +5858,8 @@ mod tests {
             .expect("socketpair failed in test");
 
         let backend = DenyAll;
-        // ProxyOnly mode with proxy_port set, but seccomp_proxy_fallback is false
-        // (simulating V4+ where Landlock handles networking).
+        // ProxyOnly mode with proxy_port set; the child exits before delivering a
+        // proxy notify fd (post-#1631 V4+ ProxyOnly installs the notify filter).
         let sup_cfg = SupervisorConfig {
             protected_roots: &[],
             approval_backend: &backend,
@@ -5856,6 +5878,10 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5884,7 +5910,7 @@ mod tests {
                     &sup_cfg,
                     None, // no startup timeout
                     None, // no openat seccomp
-                    None, // no proxy seccomp — V4+ Landlock handles it
+                    None, // no proxy notify fd was delivered
                     &[],  // no initial caps
                     None, // no trust interceptor
                     None, // no PTY relay
@@ -5944,6 +5970,10 @@ mod tests {
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
             linux_network_notify_mode: LinuxNetworkNotifyMode::ProxyOnly,
@@ -5987,6 +6017,10 @@ mod tests {
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
             linux_network_notify_mode: LinuxNetworkNotifyMode::ProxyOnly,
@@ -6028,6 +6062,10 @@ mod tests {
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
             linux_network_notify_mode: LinuxNetworkNotifyMode::ProxyOnly,
@@ -6052,6 +6090,10 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -6098,6 +6140,10 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -6247,6 +6293,10 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_ports: Vec::new(),
+            #[cfg(target_os = "linux")]
+            proxy_connect_port_ranges: Vec::new(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
