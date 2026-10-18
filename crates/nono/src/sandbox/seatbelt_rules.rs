@@ -5,7 +5,9 @@
 //! not only on macOS. The macOS backend (`macos.rs`) is the only non-test
 //! consumer.
 
+use crate::capability::FsCapability;
 use crate::error::{NonoError, Result};
+use std::path::Path;
 
 /// Returns `true` when a platform rule is a Seatbelt network rule, i.e. an
 /// `(allow ...)` or `(deny ...)` form whose operation starts with `network`.
@@ -38,6 +40,16 @@ pub(crate) fn partition_platform_rules(rules: &[String]) -> (Vec<&String>, Vec<&
     rules
         .iter()
         .partition(|rule| !is_network_platform_rule(rule))
+}
+
+/// Returns `true` when `cap` counts as explicit user intent to access the
+/// keychain database at `db`.
+///
+/// Mirrored by `nono-cli` `policy::keychain_exception_cap_matches`; both
+/// sites share one table of test cases.
+pub(crate) fn fs_cap_counts_as_explicit_keychain_access(cap: &FsCapability, db: &Path) -> bool {
+    let _ = (cap, db);
+    false
 }
 
 /// Escape a filesystem path for use inside a Seatbelt `(regex #"...")` literal.
@@ -202,6 +214,105 @@ mod tests {
             let pos = src.find(marker).expect("marker present");
             assert!(pos > last, "marker out of order: {marker}");
             last = pos;
+        }
+    }
+
+    fn kc_cap(
+        path: &str,
+        is_file: bool,
+        source: crate::capability::CapabilitySource,
+    ) -> FsCapability {
+        FsCapability {
+            original: std::path::PathBuf::from(path),
+            resolved: std::path::PathBuf::from(path),
+            access: crate::capability::AccessMode::Read,
+            is_file,
+            source,
+        }
+    }
+
+    // Shared table: the identical cases are asserted in `nono-cli`
+    // `policy::tests::keychain_exception_predicate_agrees_with_lib`.
+    const KC_DB: &str = "/Users/x/Library/Keychains/login.keychain-db";
+
+    fn kc_table() -> Vec<(FsCapability, bool, &'static str)> {
+        use crate::capability::CapabilitySource as S;
+        vec![
+            (kc_cap(KC_DB, true, S::User), true, "user exact file"),
+            (kc_cap(KC_DB, true, S::Profile), true, "profile exact file"),
+            (
+                kc_cap(KC_DB, true, S::Group("claude_code_macos".into())),
+                false,
+                "group exact file",
+            ),
+            (
+                kc_cap("/Users/x/Library/Keychains", false, S::User),
+                true,
+                "user directory ancestor",
+            ),
+            (
+                kc_cap("/Users/x/Library/Keychains", false, S::Group("g".into())),
+                false,
+                "group directory ancestor",
+            ),
+            (
+                kc_cap("/Users/x/Library/Keychains", false, S::System),
+                false,
+                "system dir",
+            ),
+            (
+                kc_cap("/Users/x/Library/KeychainsEvil", false, S::User),
+                false,
+                "sibling with shared string prefix",
+            ),
+            (
+                kc_cap(
+                    "/Users/x/Library/Keychains/other.keychain-db",
+                    true,
+                    S::User,
+                ),
+                false,
+                "different file",
+            ),
+        ]
+    }
+
+    #[test]
+    fn keychain_predicate_user_exact_file_counts() {
+        let db = Path::new(KC_DB);
+        let table = kc_table();
+        assert!(fs_cap_counts_as_explicit_keychain_access(&table[0].0, db));
+        assert!(fs_cap_counts_as_explicit_keychain_access(&table[1].0, db));
+    }
+
+    #[test]
+    fn keychain_predicate_group_source_never_counts() {
+        let db = Path::new(KC_DB);
+        let table = kc_table();
+        // positive control: the user-source twin counts
+        assert!(fs_cap_counts_as_explicit_keychain_access(&table[0].0, db));
+        assert!(!fs_cap_counts_as_explicit_keychain_access(&table[2].0, db));
+        assert!(!fs_cap_counts_as_explicit_keychain_access(&table[4].0, db));
+        assert!(!fs_cap_counts_as_explicit_keychain_access(&table[5].0, db));
+    }
+
+    #[test]
+    fn keychain_predicate_directory_cover_counts_by_component() {
+        let db = Path::new(KC_DB);
+        let table = kc_table();
+        assert!(fs_cap_counts_as_explicit_keychain_access(&table[3].0, db));
+        assert!(!fs_cap_counts_as_explicit_keychain_access(&table[6].0, db));
+    }
+
+    #[test]
+    fn keychain_predicate_table_matches_expectations() {
+        let db = Path::new(KC_DB);
+        for (cap, expected, name) in kc_table() {
+            assert_eq!(
+                fs_cap_counts_as_explicit_keychain_access(&cap, db),
+                expected,
+                "case: {name}"
+            );
         }
     }
 

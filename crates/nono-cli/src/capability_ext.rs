@@ -3117,6 +3117,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn atomic_write_rule_sites_are_all_wired() {
+        let full = include_str!("capability_ext.rs");
+        let prod = full
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("production slice");
+        let calls = prod.matches("add_atomic_write_rule(").count();
+        let defs = prod.matches("fn add_atomic_write_rule(").count();
+        // 2 profile sites + 4 CLI sites (allow_file, write_file in from_args
+        // and in add_cli_overrides).
+        assert_eq!(defs, 2, "one definition per cfg variant");
+        assert!(
+            calls - defs >= 6,
+            "expected >= 6 call sites, found {}",
+            calls - defs
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_file_grant_sites_register_atomic_write_rule() {
+        let tmp = tempdir().expect("tempdir");
+        let rw = tmp.path().join("rw.json");
+        let wo = tmp.path().join("wo.json");
+        std::fs::write(&rw, "{}").expect("write");
+        std::fs::write(&wo, "{}").expect("write");
+        let args = SandboxArgs {
+            allow_file: vec![rw.clone()],
+            write_file: vec![wo.clone()],
+            ..sandbox_args()
+        };
+
+        let (caps, _) = from_args_locked(&args).expect("from_args");
+        let rules = caps.platform_rules().join("\n");
+        assert!(
+            rules.contains("rw[.]json") || rules.contains("rw\\.json"),
+            "{rules}"
+        );
+        assert!(
+            rules.contains("wo[.]json") || rules.contains("wo\\.json"),
+            "{rules}"
+        );
+
+        let mut caps2 = CapabilitySet::new();
+        add_cli_overrides(&mut caps2, &args, false).expect("overrides");
+        let rules2 = caps2.platform_rules().join("\n");
+        assert!(rules2.contains("rw\\.json"), "{rules2}");
+        assert!(rules2.contains("wo\\.json"), "{rules2}");
+    }
+
     // --- --allow-unix-socket* flag tests (issue #685 / #696) -----------------
 
     #[test]

@@ -880,6 +880,31 @@ pub(crate) fn escape_seatbelt_regex_path(path: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Seatbelt rule permitting atomic-write temp files next to `path`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn atomic_temp_write_rule(path: &str) -> Result<String> {
+    let escaped = escape_seatbelt_regex_path(path)?;
+    Ok(format!(
+        "(allow file-write* (regex #\"^{}\\.tmp\\.[0-9]+\\.[0-9]+$\"))",
+        escaped
+    ))
+}
+
+/// Seatbelt rule permitting unlink of atomic-write temp files next to `path`.
+pub(crate) fn atomic_temp_unlink_rule(path: &str) -> Result<String> {
+    let _ = path;
+    Ok(String::new())
+}
+
+/// Returns `true` when `cap` counts as explicit user intent to access the
+/// keychain database at `db`.
+///
+/// Mirror of `nono::sandbox::seatbelt_rules::fs_cap_counts_as_explicit_keychain_access`.
+pub(crate) fn keychain_exception_cap_matches(cap: &FsCapability, db: &Path) -> bool {
+    let _ = (cap, db);
+    false
+}
+
 /// Seatbelt filter shape used to re-allow a socket under a bypassed deny.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SocketBypassFilter {
@@ -4380,6 +4405,171 @@ mod tests {
             escape_seatbelt_regex_path("/usr/local/bin").expect("escapes"),
             "/usr/local/bin"
         );
+    }
+
+    /// Test-local model of the temp-name regex
+    /// `^<base>\.tmp\.[0-9]+\.[0-9a-f]+$` (no `regex` dev-dependency exists).
+    fn temp_name_matches(base: &str, candidate: &str) -> bool {
+        let Some(rest) = candidate.strip_prefix(base) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(".tmp.") else {
+            return false;
+        };
+        let Some((pid, suffix)) = rest.split_once('.') else {
+            return false;
+        };
+        !pid.is_empty()
+            && pid.chars().all(|c| c.is_ascii_digit())
+            && !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    }
+
+    #[test]
+    fn atomic_temp_write_rule_matches_hex_suffix() {
+        let rule = atomic_temp_write_rule("/Users/me/.claude.json").expect("rule");
+        assert!(rule.contains("file-write*"), "{rule}");
+        assert!(rule.contains("file-read-metadata"), "{rule}");
+        assert!(rule.contains("regex #\""), "{rule}");
+        assert!(rule.contains(r"\.tmp\.[0-9]+\.[0-9a-f]+$"), "{rule}");
+        let base = "/Users/me/.claude.json";
+        assert!(temp_name_matches(
+            base,
+            "/Users/me/.claude.json.tmp.10121.9d049ca368db"
+        ));
+        assert!(temp_name_matches("f", "f.tmp.1.2"));
+        assert!(!temp_name_matches("f", "f.tmp.1.zz"));
+        assert!(!temp_name_matches("f", "f.tmp.1."));
+        assert!(!temp_name_matches("f", "f.tmpx.1.2"));
+    }
+
+    #[test]
+    fn atomic_temp_write_rule_escapes_quote_and_rejects_control() {
+        let rule = atomic_temp_write_rule("/tmp/a\"b").expect("rule");
+        assert!(rule.contains("a\\\"b"), "{rule}");
+        assert!(atomic_temp_write_rule("/tmp/a\nb").is_err());
+    }
+
+    #[test]
+    fn atomic_temp_unlink_rule_covers_temp_names() {
+        let rule = atomic_temp_unlink_rule("/Users/me/.claude.json").expect("rule");
+        assert!(
+            rule.starts_with("(allow file-write-unlink (regex #\"^"),
+            "{rule}"
+        );
+        assert!(rule.contains(r"\.tmp\.[0-9]+\.[0-9a-f]+$"), "{rule}");
+        let quoted = atomic_temp_unlink_rule("/tmp/a\"b").expect("rule");
+        assert!(quoted.contains("a\\\"b"), "{quoted}");
+        assert!(atomic_temp_unlink_rule("/tmp/a\nb").is_err());
+        assert!(atomic_temp_unlink_rule("/tmp/a\0b").is_err());
+    }
+
+    // Shared table: identical cases are asserted in `nono`
+    // `sandbox::seatbelt_rules::tests::keychain_predicate_table_matches_expectations`.
+    #[test]
+    fn keychain_exception_predicate_agrees_with_lib() {
+        use nono::CapabilitySource as S;
+        let db_str = "/Users/x/Library/Keychains/login.keychain-db";
+        let db = Path::new(db_str);
+        let mk = |p: &str, is_file: bool, source: S| FsCapability {
+            original: PathBuf::from(p),
+            resolved: PathBuf::from(p),
+            access: AccessMode::Read,
+            is_file,
+            source,
+        };
+        let table = vec![
+            (mk(db_str, true, S::User), true, "user exact file"),
+            (mk(db_str, true, S::Profile), true, "profile exact file"),
+            (
+                mk(db_str, true, S::Group("claude_code_macos".into())),
+                false,
+                "group exact file",
+            ),
+            (
+                mk("/Users/x/Library/Keychains", false, S::User),
+                true,
+                "user directory ancestor",
+            ),
+            (
+                mk("/Users/x/Library/Keychains", false, S::Group("g".into())),
+                false,
+                "group directory ancestor",
+            ),
+            (
+                mk("/Users/x/Library/Keychains", false, S::System),
+                false,
+                "system dir",
+            ),
+            (
+                mk("/Users/x/Library/KeychainsEvil", false, S::User),
+                false,
+                "sibling with shared string prefix",
+            ),
+            (
+                mk(
+                    "/Users/x/Library/Keychains/other.keychain-db",
+                    true,
+                    S::User,
+                ),
+                false,
+                "different file",
+            ),
+        ];
+        for (cap, expected, name) in table {
+            assert_eq!(
+                keychain_exception_cap_matches(&cap, db),
+                expected,
+                "case: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn keychain_sites_reference_is_user_intent() {
+        let policy_full = include_str!("policy.rs");
+        let policy_src = policy_full
+            .split("\nmod tests {")
+            .next()
+            .expect("production slice");
+        let start = policy_src
+            .find("fn keychain_exception_cap_matches")
+            .expect("cli predicate present");
+        assert!(
+            policy_src[start..(start + 900).min(policy_src.len())].contains("is_user_intent"),
+            "CLI predicate must gate on is_user_intent"
+        );
+        let lib_src = include_str!("../../nono/src/sandbox/seatbelt_rules.rs");
+        let start = lib_src
+            .find("fn fs_cap_counts_as_explicit_keychain_access")
+            .expect("lib predicate present");
+        assert!(
+            lib_src[start..(start + 900).min(lib_src.len())].contains("is_user_intent"),
+            "lib predicate must gate on is_user_intent"
+        );
+        let macos_src = include_str!("../../nono/src/sandbox/macos.rs");
+        let start = macos_src
+            .find("fn has_explicit_keychain_db_access")
+            .expect("macos site present");
+        assert!(
+            macos_src[start..(start + 1500).min(macos_src.len())]
+                .contains("fs_cap_counts_as_explicit_keychain_access"),
+            "macos.rs must call the shared predicate"
+        );
+        assert!(
+            policy_src.contains("keychain_exception_cap_matches(cap"),
+            "apply_macos_keychain_db_exception must call the CLI predicate"
+        );
+    }
+
+    #[test]
+    fn no_second_private_regex_escaper() {
+        for src in [include_str!("policy.rs"), include_str!("capability_ext.rs")] {
+            let prod = src.split("\nmod tests {").next().expect("production slice");
+            assert_eq!(prod.matches("fn regex_escape_path").count(), 0);
+        }
     }
 
     #[test]
