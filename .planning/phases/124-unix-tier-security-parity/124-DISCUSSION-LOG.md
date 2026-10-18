@@ -35,3 +35,14 @@
 - The #1657 claude-json half.
 - The upstream #1780 git resolver.
 - `sanitize_broker_path_for_binary`.
+
+## Research follow-ups (auto-resolved after 124-RESEARCH.md)
+
+| Question | Options | Selected |
+|---|---|---|
+| Should the dead `emit_protected_root_deny_rules` be wired? | (a) Leave it dead and don't claim coverage (recommended); (b) wire it | (a) → D-16 |
+| What does the openat-notify filter do on an arch mismatch? | (a) ALLOW, per upstream, with deny on the network filters (recommended); (b) deny on every filter | (a) → D-17 |
+| What happens to a dropped value in a deny list? | (a) Keep it, with a warning (recommended, fail closed); (b) drop it | (a) → D-18 |
+| How wide is the write snapshot? | (a) A fixed point over every write source (recommended); (b) literal entries only | (a) → D-19 |
+| How is `git` resolved? | (a) Absolute PATH entries, plus a filter on agent-writable entries, plus a `GIT_*` scrub (recommended, most restrictive); (b) absolute PATH entries only | (a) → D-20 |
+| Where does the TcpOnly baseline apply? | (a) Stacked on ProxyOnly as well (recommended); (b) edit the proxy filter | (a) → D-21 |

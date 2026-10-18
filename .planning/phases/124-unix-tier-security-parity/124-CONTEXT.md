@@ -71,6 +71,31 @@ Out of scope:
 - **D-14b:** #1657 (optional) is ABSORBED for the policy.rs unlink-of-atomic-temp half only, if the D-09 escaper is present. The `prepare_claude_json_redirect` half is SKIPPED as unrelated.
 - **D-15:** #1876 (optional) is DEFERRED. It changes `bindings/c` and would force nono-py and nono-ts rebuilds, which is out of proportion for an optional item. Because no plan changes `bindings/c`, the UNIXP-03 rebuild clause does not trigger. If any plan does end up touching `bindings/c`, it must rebuild both bindings.
 
+### Research follow-ups (auto-resolved 2026-10-18 after 124-RESEARCH.md; operator has not reviewed)
+- **D-16 (refines D-07):** `protected_paths::emit_protected_root_deny_rules` has no caller. Port the socket deny into `emit_deny_rules_for_path` so the mirror stays consistent, but leave the root chain unwired.
+  - Keep its `allow(dead_code)`, and do NOT claim that protected roots block sockets.
+  - The live path is `add_deny_access_rules` (policy.rs:~723), and UNIXP-01 is proven there.
+  - Wiring protected roots is recorded as DEFER.
+- **D-17 (refines D-13):** the response to a foreign-arch syscall is set per builder, following upstream 5be192ad.
+  - The network and af_unix filters (block-network, proxy, af_unix, af_unix_nogrant) KILL or deny on an arch mismatch.
+  - The openat-notify filter ALLOWs on a mismatch, as upstream does, so 32-bit processes under capability elevation are not broken. Landlock still enforces the filesystem for those processes.
+  - The fork-only `build_seccomp_af_unix_nogrant_filter` is included.
+  - The install functions accept only an `ArchGuarded` wrapper type, so an unguarded filter is a compile error. The per-builder test asserts the mismatch response from the research table.
+- **D-18 (refines D-12d):** a dropped value is handled according to the list it would land in.
+  - Allow, read and write lists: the value is dropped, with a warning.
+  - Deny lists (`add_deny_access` and the other deny lists): the value is KEPT, with a warning. Dropping it would remove a deny and fail open, and an extra deny is safe.
+- **D-19 (strengthens D-12a):** the write-grant snapshot covers every write source:
+  - the workdir
+  - the CLI grants from `add_cli_overrides`
+  - `policy.add_allow_*`
+  - the non-config dynamic-token outputs in write lists, such as `@git:toplevel-parent`
+
+  Iterate to a bounded fixed point (cap the passes; fail closed if the cap is hit). Reuse `hook_integrity::HookWriteScope::from_capabilities` plus `pin_requirement` with a non-test constructor, and assert one rule at both sites (D-04). Move the fake-path dynamic_tokens tests to real tempfiles.
+- **D-20 (refines D-12c):** to resolve `git`, filter PATH to absolute entries only, and drop any entry that `HookWriteScope` says is agent-writable. Resolve with `which::which_in`, scrub `GIT_*` from the environment, and only then apply the test seam's `.env()` calls. An agent-writable PATH directory holding a `git` binary would otherwise run agent code unsandboxed in the supervisor.
+- **D-21 (refines D-12):** stack the #1590 static TcpOnly baseline on both Blocked and ProxyOnly under Landlock V4+. This closes UDP without editing the proxy filter's socket-type logic. #2042 also extends `proxy_bind_ports` with the discrete `localhost_ports`, in addition to the new connect fields.
+- **D-22 (refines D-08):** `is_network_platform_rule` and the partition helper go in a module without `cfg(target_os)`, so the ordering unit test runs on every host. In addition, a source-scan test pins `generate_profile`'s emit order, following the Phase 123 precedent. The macOS runtime proof stays in HUMAN-UAT (D-06).
+- **D-23:** the three Seatbelt regex escapers share one test corpus, which includes `"`, `\`, regex metacharacters and newlines. UNIXP-01's escaper lands in an earlier wave than #1657.
+
 ### Claude's Discretion
 - Wave layout and plan count. The constraint: UNIXP-01 is one plan, and the #1590 + #1636 arch guard is one plan, since #1636 depends on it.
 - Whether the macOS profile-text unit tests sit in policy.rs or macos.rs.
