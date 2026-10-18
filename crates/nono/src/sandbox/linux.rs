@@ -1599,10 +1599,13 @@ const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
 
 // BPF constants
 const BPF_LD: u16 = 0x00;
+const BPF_ALU: u16 = 0x04;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
+const BPF_AND: u16 = 0x50;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -1691,7 +1694,24 @@ pub fn validate_openat2_size(how_size: usize) -> bool {
 
 // Offset of `nr` field in seccomp_data (used by BPF)
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
+const SECCOMP_DATA_ARG1_OFFSET: u32 = 24;
+const SECCOMP_DATA_ARG2_OFFSET: u32 = 32;
+/// Mask that keeps the base socket type and drops `SOCK_CLOEXEC`/`SOCK_NONBLOCK`.
+const SOCK_TYPE_MASK: u32 = 0xf;
+/// Marker bit the x32 ABI sets in the syscall number while still reporting the
+/// x86_64 audit architecture.
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Audit architecture of the compiled target. An unsupported architecture is a
+/// compile error: there is no safe default for a seccomp arch check.
+#[cfg(target_arch = "x86_64")]
+const NATIVE_AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const NATIVE_AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("seccomp arch guard: unsupported target architecture (x86_64 and aarch64 only)");
 
 /// A single BPF instruction.
 #[repr(C)]
@@ -1710,24 +1730,42 @@ struct SockFprog {
     filter: *const SockFilterInsn,
 }
 
-/// Install a seccomp-notify BPF filter for openat/openat2.
-///
-/// Returns the notify fd. Must be called BEFORE `Sandbox::apply()` (Landlock
-/// `restrict_self()`), so the supervisor can still receive notifications for
-/// paths that Landlock would block.
-///
-/// The BPF filter routes openat/openat2 to `SECCOMP_RET_USER_NOTIF` and
-/// allows all other syscalls with `SECCOMP_RET_ALLOW`.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - The kernel doesn't support seccomp user notifications (< 5.0)
-/// - The `seccomp()` syscall fails
-/// - `SECCOMP_FILTER_FLAG_NEW_LISTENER` is not available
-pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
+/// Architecture guard for fork seccomp filters (stub: guard not yet applied).
+mod arch_guard {
+    use super::SockFilterInsn;
 
+    /// A seccomp program that has been through the arch guard. Constructible
+    /// only inside this module.
+    pub(super) struct ArchGuarded<T>(T);
+
+    impl<T: AsRef<[SockFilterInsn]>> ArchGuarded<T> {
+        pub(super) fn as_slice(&self) -> &[SockFilterInsn] {
+            self.0.as_ref()
+        }
+    }
+
+    impl<T: AsRef<[SockFilterInsn]>> AsRef<[SockFilterInsn]> for ArchGuarded<T> {
+        fn as_ref(&self) -> &[SockFilterInsn] {
+            self.0.as_ref()
+        }
+    }
+
+    pub(super) fn prepend_seccomp_arch_guard<const N: usize>(
+        tail: [SockFilterInsn; N],
+        _mismatch: u32,
+    ) -> ArchGuarded<[SockFilterInsn; N]> {
+        ArchGuarded(tail)
+    }
+}
+
+use arch_guard::{prepend_seccomp_arch_guard, ArchGuarded};
+
+/// Build the openat/openat2 notify filter.
+///
+/// Mismatch action is `ALLOW`: this filter only expands access (the
+/// supervisor opens on the child's behalf) and Landlock still enforces the
+/// floor, so a foreign-ABI syscall must keep working exactly as before.
+fn build_seccomp_openat_notify_filter() -> ArchGuarded<[SockFilterInsn; 5]> {
     // BPF program:
     //   ld  [nr]                     ; load syscall number
     //   jeq SYS_OPENAT, notify       ; if openat -> notify
@@ -1771,10 +1809,32 @@ pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
             k: SECCOMP_RET_USER_NOTIF,
         },
     ];
+    prepend_seccomp_arch_guard(filter, SECCOMP_RET_ALLOW)
+}
+
+/// Install a seccomp-notify BPF filter for openat/openat2.
+///
+/// Returns the notify fd. Must be called BEFORE `Sandbox::apply()` (Landlock
+/// `restrict_self()`), so the supervisor can still receive notifications for
+/// paths that Landlock would block.
+///
+/// The BPF filter routes openat/openat2 to `SECCOMP_RET_USER_NOTIF` and
+/// allows all other syscalls with `SECCOMP_RET_ALLOW`.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The kernel doesn't support seccomp user notifications (< 5.0)
+/// - The `seccomp()` syscall fails
+/// - `SECCOMP_FILTER_FLAG_NEW_LISTENER` is not available
+pub fn install_seccomp_notify() -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let filter = build_seccomp_openat_notify_filter();
 
     let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
+        len: filter.as_slice().len() as u16,
+        filter: filter.as_slice().as_ptr(),
     };
 
     // seccomp(SET_MODE_FILTER) requires either CAP_SYS_ADMIN or no_new_privs.
@@ -1956,6 +2016,35 @@ pub fn install_seccomp_block_network() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Static network baseline selected for Landlock V4+ (stub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticNetworkFilter {
+    BlockAll,
+    TcpOnly,
+}
+
+/// Build the TCP-only static baseline (stub).
+fn build_seccomp_tcp_only_network_filter() -> ArchGuarded<[SockFilterInsn; 1]> {
+    prepend_seccomp_arch_guard(
+        [SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        }],
+        SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+    )
+}
+
+/// Select the static network baseline (stub).
+fn static_network_baseline_filter(
+    _mode: &NetworkMode,
+    _handle_tcp: bool,
+    _has_ports: bool,
+) -> Option<StaticNetworkFilter> {
+    None
 }
 
 /// Probe whether the seccomp full-network-block fallback can be installed.
@@ -4054,45 +4143,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bpf_filter_instruction_count() {
-        // The BPF filter should have exactly 5 instructions:
-        // ld, jeq openat, jeq openat2, ret allow, ret notify
-        let filter = [
-            SockFilterInsn {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_DATA_NR_OFFSET,
-            },
-            SockFilterInsn {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 2,
-                jf: 0,
-                k: SYS_OPENAT as u32,
-            },
-            SockFilterInsn {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: SYS_OPENAT2 as u32,
-            },
-            SockFilterInsn {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-            SockFilterInsn {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_USER_NOTIF,
-            },
-        ];
-        assert_eq!(filter.len(), 5);
-    }
-
-    #[test]
     fn test_build_seccomp_block_network_filter() {
         let filter = build_seccomp_block_network_filter();
 
@@ -4117,6 +4167,447 @@ mod tests {
 
         assert_eq!(filter[8].k, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
         assert_eq!(filter[9].k, SECCOMP_RET_ALLOW);
+    }
+
+    // ---------------------------------------------------------------------
+    // Test-only classic-BPF interpreter (needs no seccomp privilege) and the
+    // seccomp arch-guard / TCP-only baseline tests (Phase 124 UNIXP-03).
+    // ---------------------------------------------------------------------
+
+    const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+    /// `socketcall` on i386, the compat-ABI entry that aliases every socket
+    /// operation behind one syscall number.
+    const I386_SYS_SOCKETCALL: u32 = 102;
+
+    fn evaluate_static_bpf_with_arch(
+        filter: &[SockFilterInsn],
+        arch: u32,
+        nr: u32,
+        args: [u64; 6],
+    ) -> u32 {
+        let mut accumulator = 0_u32;
+        let mut pc = 0_usize;
+        // A valid classic-BPF program only jumps forward, so it terminates in
+        // at most `len` steps. Bound the loop so a malformed filter fails the
+        // test instead of hanging it.
+        for _ in 0..=filter.len() {
+            let Some(insn) = filter.get(pc) else {
+                panic!("BPF jump left the program at pc {pc}");
+            };
+            match insn.code {
+                code if code == BPF_LD | BPF_W | BPF_ABS => {
+                    accumulator = match insn.k {
+                        SECCOMP_DATA_NR_OFFSET => nr,
+                        SECCOMP_DATA_ARCH_OFFSET => arch,
+                        SECCOMP_DATA_ARG0_OFFSET => args[0] as u32,
+                        SECCOMP_DATA_ARG1_OFFSET => args[1] as u32,
+                        SECCOMP_DATA_ARG2_OFFSET => args[2] as u32,
+                        offset => panic!("unexpected seccomp_data offset {offset}"),
+                    };
+                    pc += 1;
+                }
+                code if code == BPF_ALU | BPF_AND | BPF_K => {
+                    accumulator &= insn.k;
+                    pc += 1;
+                }
+                code if code == BPF_JMP | BPF_JEQ | BPF_K => {
+                    let off = if accumulator == insn.k {
+                        insn.jt
+                    } else {
+                        insn.jf
+                    };
+                    pc += usize::from(off) + 1;
+                }
+                code if code == BPF_JMP | BPF_JSET | BPF_K => {
+                    let off = if accumulator & insn.k != 0 {
+                        insn.jt
+                    } else {
+                        insn.jf
+                    };
+                    pc += usize::from(off) + 1;
+                }
+                code if code == BPF_RET | BPF_K => return insn.k,
+                code => panic!("unexpected BPF opcode {code:#x}"),
+            }
+        }
+        panic!("BPF program did not terminate");
+    }
+
+    fn eval_native(filter: &[SockFilterInsn], nr: u32, args: [u64; 6]) -> u32 {
+        evaluate_static_bpf_with_arch(filter, NATIVE_AUDIT_ARCH, nr, args)
+    }
+
+    fn eperm() -> u32 {
+        SECCOMP_RET_ERRNO | (libc::EPERM as u32)
+    }
+
+    fn eacces() -> u32 {
+        SECCOMP_RET_ERRNO | (libc::EACCES as u32)
+    }
+
+    fn insns(filter: &impl AsRef<[SockFilterInsn]>) -> Vec<SockFilterInsn> {
+        filter.as_ref().to_vec()
+    }
+
+    /// Every `build_seccomp_*` builder in this file. The completeness test
+    /// fails when a builder exists in production text but not here.
+    const ARCH_GUARD_BUILDER_NAMES: [&str; 6] = [
+        "build_seccomp_openat_notify_filter",
+        "build_seccomp_block_network_filter",
+        "build_seccomp_tcp_only_network_filter",
+        "build_seccomp_proxy_filter",
+        "build_seccomp_af_unix_filter",
+        "build_seccomp_af_unix_nogrant_filter",
+    ];
+
+    /// (builder name, built filter, mismatch action).
+    fn arch_guard_table() -> Vec<(&'static str, Vec<SockFilterInsn>, u32)> {
+        vec![
+            (
+                ARCH_GUARD_BUILDER_NAMES[0],
+                insns(&build_seccomp_openat_notify_filter()),
+                SECCOMP_RET_ALLOW,
+            ),
+            (
+                ARCH_GUARD_BUILDER_NAMES[1],
+                insns(&build_seccomp_block_network_filter()),
+                eperm(),
+            ),
+            (
+                ARCH_GUARD_BUILDER_NAMES[2],
+                insns(&build_seccomp_tcp_only_network_filter()),
+                eperm(),
+            ),
+            (
+                ARCH_GUARD_BUILDER_NAMES[3],
+                insns(&build_seccomp_proxy_filter(true)),
+                eacces(),
+            ),
+            (
+                ARCH_GUARD_BUILDER_NAMES[4],
+                insns(&build_seccomp_af_unix_filter()),
+                eacces(),
+            ),
+            (
+                ARCH_GUARD_BUILDER_NAMES[5],
+                insns(&build_seccomp_af_unix_nogrant_filter()),
+                eperm(),
+            ),
+        ]
+    }
+
+    /// Production text of this file: everything before the test module.
+    fn production_source() -> &'static str {
+        let source = include_str!("linux.rs");
+        let needle = concat!("#[cfg(", "test)]\nmod tests {");
+        let end = source.find(needle).unwrap_or(source.len());
+        &source[..end]
+    }
+
+    #[test]
+    fn arch_guard_table_covers_every_builder() {
+        for (name, filter, mismatch) in arch_guard_table() {
+            let got = evaluate_static_bpf_with_arch(
+                &filter,
+                AUDIT_ARCH_I386,
+                I386_SYS_SOCKETCALL,
+                [0; 6],
+            );
+            assert_eq!(
+                got, mismatch,
+                "{name}: i386 socketcall must get the table mismatch action"
+            );
+        }
+    }
+
+    #[test]
+    fn arch_guard_x32_bit_gets_mismatch_action() {
+        let probes = [
+            SYS_SOCKET as u32,
+            SYS_CONNECT as u32,
+            SYS_OPENAT as u32,
+            SYS_IO_URING_SETUP as u32,
+        ];
+        for (name, filter, mismatch) in arch_guard_table() {
+            for nr in probes {
+                let got = eval_native(&filter, nr | X32_SYSCALL_BIT, [0; 6]);
+                assert_eq!(
+                    got, mismatch,
+                    "{name}: x32 syscall {nr} must get the table mismatch action"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arch_guard_native_syscalls_unchanged() {
+        let af_unix = libc::AF_UNIX as u64;
+        let af_inet = libc::AF_INET as u64;
+        let af_netlink = libc::AF_NETLINK as u64;
+        let stream = libc::SOCK_STREAM as u64;
+        let dgram = libc::SOCK_DGRAM as u64;
+        let read = libc::SYS_read as u32;
+        let a = |x: u64, y: u64| [x, y, 0, 0, 0, 0];
+        let allow = SECCOMP_RET_ALLOW;
+        let notify = SECCOMP_RET_USER_NOTIF;
+
+        // (builder index in ARCH_GUARD_BUILDER_NAMES, nr, args, expected)
+        let cases: Vec<(usize, u32, [u64; 6], u32)> = vec![
+            (0, SYS_OPENAT as u32, [0; 6], notify),
+            (0, SYS_OPENAT2 as u32, [0; 6], notify),
+            (0, read, [0; 6], allow),
+            (1, SYS_SOCKET as u32, a(af_unix, stream), allow),
+            (1, SYS_SOCKET as u32, a(af_inet, stream), eperm()),
+            (1, SYS_SOCKETPAIR as u32, a(af_unix, stream), allow),
+            (1, SYS_IO_URING_SETUP as u32, [0; 6], eperm()),
+            (1, SYS_CONNECT as u32, [0; 6], allow),
+            (2, SYS_SOCKET as u32, a(af_inet, stream), allow),
+            (2, SYS_SOCKET as u32, a(af_inet, dgram), eperm()),
+            (2, read, [0; 6], allow),
+            (3, SYS_SOCKET as u32, a(af_inet, stream), allow),
+            (3, SYS_SOCKET as u32, a(af_netlink, stream), eacces()),
+            (3, SYS_CONNECT as u32, [0; 6], notify),
+            (3, SYS_BIND as u32, [0; 6], notify),
+            (3, SYS_SENDTO as u32, [0; 6], notify),
+            (3, SYS_SOCKETPAIR as u32, a(af_unix, stream), allow),
+            (3, SYS_SOCKETPAIR as u32, a(af_inet, stream), eacces()),
+            (3, SYS_IO_URING_SETUP as u32, [0; 6], eacces()),
+            (3, read, [0; 6], allow),
+            (4, SYS_CONNECT as u32, [0; 6], notify),
+            (4, SYS_SENDMSG as u32, [0; 6], notify),
+            (4, SYS_SOCKET as u32, a(af_inet, stream), allow),
+            (5, SYS_SENDTO as u32, [0; 6], eperm()),
+            (5, SYS_SENDMMSG as u32, [0; 6], eperm()),
+            (5, SYS_CONNECT as u32, [0; 6], allow),
+        ];
+        let table = arch_guard_table();
+        for (idx, nr, args, expected) in cases {
+            let (name, filter, _) = &table[idx];
+            assert_eq!(
+                eval_native(filter, nr, args),
+                expected,
+                "{name}: native syscall {nr} verdict changed"
+            );
+        }
+    }
+
+    #[test]
+    fn arch_guard_builder_table_is_complete() {
+        let src = production_source();
+        let mut found: Vec<&str> = Vec::new();
+        let mut rest = src;
+        while let Some(pos) = rest.find("fn build_seccomp_") {
+            let after = &rest[pos + 3..];
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            found.push(&after[..end]);
+            rest = &after[end..];
+        }
+        assert!(
+            !found.is_empty(),
+            "source scan found no build_seccomp_* functions; the scan is broken"
+        );
+        for name in &found {
+            assert!(
+                ARCH_GUARD_BUILDER_NAMES.contains(name),
+                "{name} is a seccomp filter builder missing from the arch-guard table"
+            );
+        }
+        for name in ARCH_GUARD_BUILDER_NAMES {
+            assert!(
+                found.contains(&name),
+                "{name} is in the table but not in production source"
+            );
+        }
+        // The guard must actually be applied by every builder body: the
+        // table test above proves the behavior; this proves nobody added a
+        // builder that the table silently skips.
+        assert_eq!(found.len(), ARCH_GUARD_BUILDER_NAMES.len());
+    }
+
+    #[test]
+    fn arch_guard_aarch64_constants_are_pinned() {
+        let expected = if cfg!(target_arch = "aarch64") {
+            0xc000_00b7
+        } else {
+            0xc000_003e
+        };
+        assert_eq!(NATIVE_AUDIT_ARCH, expected);
+        assert_eq!(X32_SYSCALL_BIT, 0x4000_0000);
+    }
+
+    #[test]
+    fn seccomp_syscall_only_inside_set_mode_filter() {
+        let src = production_source();
+        let total = src.matches("SYS_seccomp").count();
+        assert_eq!(
+            total, 1,
+            "exactly one SYS_seccomp call site (inside set_mode_filter) is allowed, found {total}"
+        );
+        let fn_pos = src
+            .find("fn set_mode_filter")
+            .unwrap_or_else(|| panic!("fn set_mode_filter does not exist"));
+        let brace = src[fn_pos..]
+            .find('{')
+            .map(|i| fn_pos + i)
+            .unwrap_or_else(|| panic!("set_mode_filter has no body"));
+        let signature = &src[fn_pos..brace];
+        assert!(
+            signature.contains("&ArchGuarded"),
+            "set_mode_filter must take &ArchGuarded, got: {signature}"
+        );
+        let mut depth = 0_usize;
+        let mut body_end = src.len();
+        for (i, c) in src[brace..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        body_end = brace + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call = src
+            .find("SYS_seccomp")
+            .unwrap_or_else(|| panic!("no SYS_seccomp call found"));
+        assert!(
+            call > brace && call < body_end,
+            "the SYS_seccomp call must lie inside the body of set_mode_filter"
+        );
+    }
+
+    #[test]
+    fn tcp_only_baseline_allows_tcp_streams_and_unix() {
+        let filter = insns(&build_seccomp_tcp_only_network_filter());
+        let inet = libc::AF_INET as u64;
+        let inet6 = libc::AF_INET6 as u64;
+        let unix = libc::AF_UNIX as u64;
+        let stream = libc::SOCK_STREAM as u64;
+        let flags = (libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u64;
+        let tcp = libc::IPPROTO_TCP as u64;
+        let sock = SYS_SOCKET as u32;
+        for args in [
+            [inet, stream, 0, 0, 0, 0],
+            [inet6, stream, 0, 0, 0, 0],
+            [inet, stream | flags, 0, 0, 0, 0],
+            [inet, stream, tcp, 0, 0, 0],
+            [unix, libc::SOCK_DGRAM as u64, 0, 0, 0, 0],
+            [unix, stream, 0, 0, 0, 0],
+        ] {
+            assert_eq!(
+                eval_native(&filter, sock, args),
+                SECCOMP_RET_ALLOW,
+                "socket{args:?} must be allowed"
+            );
+        }
+        assert_eq!(
+            eval_native(&filter, SYS_SOCKETPAIR as u32, [unix, stream, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_native(&filter, libc::SYS_read as u32, [0; 6]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_native(&filter, SYS_CONNECT as u32, [0; 6]),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[test]
+    fn tcp_only_baseline_denies_udp_and_raw() {
+        let filter = insns(&build_seccomp_tcp_only_network_filter());
+        let sock = SYS_SOCKET as u32;
+        let inet = libc::AF_INET as u64;
+        let inet6 = libc::AF_INET6 as u64;
+        let udp = libc::IPPROTO_UDP as u64;
+        let dgram = libc::SOCK_DGRAM as u64;
+        for args in [
+            [inet, dgram, 0, 0, 0, 0],
+            [inet6, dgram | libc::SOCK_CLOEXEC as u64, 0, 0, 0, 0],
+            [inet6, libc::SOCK_RAW as u64, 0, 0, 0, 0],
+            [inet, libc::SOCK_STREAM as u64, udp, 0, 0, 0],
+        ] {
+            assert_eq!(
+                eval_native(&filter, sock, args),
+                eperm(),
+                "socket{args:?} must be denied with EPERM"
+            );
+        }
+        assert_eq!(
+            eval_native(
+                &filter,
+                SYS_SOCKETPAIR as u32,
+                [inet, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+            ),
+            eperm()
+        );
+    }
+
+    #[test]
+    fn tcp_only_baseline_denies_netlink_and_other_families() {
+        let filter = insns(&build_seccomp_tcp_only_network_filter());
+        for family in [libc::AF_NETLINK, libc::AF_PACKET, libc::AF_VSOCK] {
+            assert_eq!(
+                eval_native(
+                    &filter,
+                    SYS_SOCKET as u32,
+                    [family as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0]
+                ),
+                eperm(),
+                "family {family} must be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_only_baseline_denies_io_uring_setup() {
+        let filter = insns(&build_seccomp_tcp_only_network_filter());
+        assert_eq!(
+            eval_native(&filter, SYS_IO_URING_SETUP as u32, [0; 6]),
+            eperm()
+        );
+    }
+
+    #[test]
+    fn static_network_baseline_selection() {
+        let proxy = NetworkMode::ProxyOnly {
+            port: 8080,
+            bind_ports: Vec::new(),
+        };
+        assert_eq!(
+            static_network_baseline_filter(&NetworkMode::Blocked, true, false),
+            Some(StaticNetworkFilter::BlockAll)
+        );
+        assert_eq!(
+            static_network_baseline_filter(&NetworkMode::Blocked, true, true),
+            Some(StaticNetworkFilter::TcpOnly)
+        );
+        assert_eq!(
+            static_network_baseline_filter(&proxy, true, false),
+            Some(StaticNetworkFilter::TcpOnly)
+        );
+        assert_eq!(
+            static_network_baseline_filter(&proxy, true, true),
+            Some(StaticNetworkFilter::TcpOnly)
+        );
+        assert_eq!(
+            static_network_baseline_filter(&NetworkMode::AllowAll, true, true),
+            Some(StaticNetworkFilter::TcpOnly)
+        );
+        assert_eq!(
+            static_network_baseline_filter(&NetworkMode::AllowAll, true, false),
+            None
+        );
+        for mode in [&NetworkMode::Blocked, &proxy, &NetworkMode::AllowAll] {
+            assert_eq!(static_network_baseline_filter(mode, false, true), None);
+            assert_eq!(static_network_baseline_filter(mode, false, false), None);
+        }
     }
 
     #[test]
