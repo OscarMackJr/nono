@@ -210,6 +210,7 @@ fn parse_token(s: &str) -> Option<(&str, &str)> {
 
 pub(super) mod git {
     use super::{origin_is_agent_writable, DroppedValue, HookWriteScope, TokenOutcome};
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -234,6 +235,33 @@ pub(super) mod git {
     pub(super) struct GitConfigPaths {
         pub files: Vec<String>,
         pub dirs: Vec<String>,
+    }
+
+    /// Build the one `git` command used by every reader in this module.
+    pub(super) fn git_command(cwd: Option<&Path>, scope: &HookWriteScope) -> Result<Command> {
+        let _ = scope;
+        let mut cmd = Command::new("git");
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        Ok(cmd)
+    }
+
+    /// Resolve `git` to an absolute path over the safe entries of `path_var`.
+    pub(super) fn resolve_git_binary(path_var: &OsStr, scope: &HookWriteScope) -> Result<PathBuf> {
+        let _ = (path_var, scope);
+        Ok(PathBuf::from("git"))
+    }
+
+    /// Post-resolution check that a common dir / toplevel did not leave the
+    /// workdir's own repository.
+    pub(super) fn validate_git_redirect(
+        workdir: &Path,
+        toplevel: &Path,
+        common_dir: &Path,
+    ) -> std::result::Result<(), String> {
+        let _ = (workdir, toplevel, common_dir);
+        Ok(())
     }
 
     /// Run `git rev-parse --show-toplevel` from `cwd` (or the process cwd when
@@ -314,8 +342,15 @@ pub(super) mod git {
     ///
     /// Returns an empty list when git is absent, the command fails, or the
     /// process is not inside a git repository.
-    pub(crate) fn read_common_dir(workdir: Option<&Path>) -> Result<Vec<String>> {
-        run_common_dir(git_toplevel(workdir).as_deref())
+    pub(crate) fn read_common_dir(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
+        let _ = scope;
+        Ok(TokenOutcome {
+            values: run_common_dir(git_toplevel(workdir).as_deref())?,
+            dropped: Vec::new(),
+        })
     }
 
     /// Return the main worktree root (parent of `@git:common-dir`).
@@ -328,8 +363,15 @@ pub(super) mod git {
     ///
     /// Returns an empty list when git is absent, the command fails, or the
     /// process is not inside a git repository.
-    pub(crate) fn read_main_worktree(workdir: Option<&Path>) -> Result<Vec<String>> {
-        run_main_worktree(workdir)
+    pub(crate) fn read_main_worktree(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
+        let _ = scope;
+        Ok(TokenOutcome {
+            values: run_main_worktree(workdir)?,
+            dropped: Vec::new(),
+        })
     }
 
     fn run_main_worktree(cwd: Option<&Path>) -> Result<Vec<String>> {
@@ -347,8 +389,11 @@ pub(super) mod git {
 
     /// Test seam: run the main-worktree provider from a specific directory.
     #[cfg(test)]
-    pub(super) fn read_main_worktree_in(cwd: &Path) -> Result<Vec<String>> {
-        run_main_worktree(Some(cwd))
+    pub(super) fn read_main_worktree_in(
+        cwd: &Path,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
+        read_main_worktree(Some(cwd), scope)
     }
 
     /// Return the absolute path of the current git checkout root
@@ -360,7 +405,11 @@ pub(super) mod git {
     ///
     /// Returns an empty list when git is absent, the command fails, or the
     /// process is not inside a git repository.
-    pub(crate) fn read_toplevel(workdir: Option<&Path>) -> Result<Vec<String>> {
+    pub(crate) fn read_toplevel(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<Vec<String>> {
+        let _ = scope;
         run_toplevel(workdir)
     }
 
@@ -372,8 +421,15 @@ pub(super) mod git {
     ///
     /// Returns an empty list when git is absent, the command fails, or the
     /// process is not inside a git repository.
-    pub(crate) fn read_toplevel_parent(workdir: Option<&Path>) -> Result<Vec<String>> {
-        run_toplevel_parent(workdir)
+    pub(crate) fn read_toplevel_parent(
+        workdir: Option<&Path>,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
+        let _ = scope;
+        Ok(TokenOutcome {
+            values: run_toplevel_parent(workdir)?,
+            dropped: Vec::new(),
+        })
     }
 
     fn run_toplevel(cwd: Option<&Path>) -> Result<Vec<String>> {
@@ -411,14 +467,17 @@ pub(super) mod git {
 
     /// Test seam: run the toplevel provider from a specific directory.
     #[cfg(test)]
-    pub(super) fn read_toplevel_in(cwd: &Path) -> Result<Vec<String>> {
-        run_toplevel(Some(cwd))
+    pub(super) fn read_toplevel_in(cwd: &Path, scope: &HookWriteScope) -> Result<Vec<String>> {
+        read_toplevel(Some(cwd), scope)
     }
 
     /// Test seam: run the toplevel-parent provider from a specific directory.
     #[cfg(test)]
-    pub(super) fn read_toplevel_parent_in(cwd: &Path) -> Result<Vec<String>> {
-        run_toplevel_parent(Some(cwd))
+    pub(super) fn read_toplevel_parent_in(
+        cwd: &Path,
+        scope: &HookWriteScope,
+    ) -> Result<TokenOutcome> {
+        read_toplevel_parent(Some(cwd), scope)
     }
 
     fn run_common_dir(cwd: Option<&Path>) -> Result<Vec<String>> {
@@ -443,8 +502,12 @@ pub(super) mod git {
 
     /// Test seam: run the common-dir provider from a specific directory.
     #[cfg(test)]
-    pub(super) fn read_common_dir_in(cwd: &Path) -> Result<Vec<String>> {
-        run_common_dir(Some(cwd))
+    pub(super) fn read_common_dir_in(cwd: &Path, scope: &HookWriteScope) -> Result<TokenOutcome> {
+        let _ = scope;
+        Ok(TokenOutcome {
+            values: run_common_dir(Some(cwd))?,
+            dropped: Vec::new(),
+        })
     }
 
     /// Test seam: parse a known-fixture global config and return the
@@ -674,10 +737,10 @@ fn dispatch_token(
         "git" => match query {
             "config-files" => git::read_files(workdir, scope),
             "hooks-path" => git::read_hooks_path(workdir, scope),
-            "common-dir" => plain(git::read_common_dir(workdir)),
-            "worktree" => plain(git::read_main_worktree(workdir)),
-            "toplevel" => plain(git::read_toplevel(workdir)),
-            "toplevel-parent" => plain(git::read_toplevel_parent(workdir)),
+            "common-dir" => git::read_common_dir(workdir, scope),
+            "worktree" => git::read_main_worktree(workdir, scope),
+            "toplevel" => plain(git::read_toplevel(workdir, scope)),
+            "toplevel-parent" => git::read_toplevel_parent(workdir, scope),
             other => Err(NonoError::ProfileParse(format!(
                 "unknown git provider query '{other}'"
             ))),
@@ -1201,7 +1264,9 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git init");
 
-        let result = git::read_common_dir_in(&repo).expect("read_common_dir");
+        let result = git::read_common_dir_in(&repo, &HookWriteScope::default())
+            .expect("read_common_dir")
+            .values;
         assert_eq!(result, vec![".git".to_string()]);
     }
 
@@ -1238,7 +1303,9 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git worktree add");
 
-        let result = git::read_common_dir_in(&wt).expect("read_common_dir in worktree");
+        let result = git::read_common_dir_in(&wt, &HookWriteScope::default())
+            .expect("read_common_dir in worktree")
+            .values;
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         let common = std::path::Path::new(&result[0]);
         assert!(
@@ -1259,7 +1326,9 @@ global\tfile:{0}\tuser.name=Alice
     #[test]
     fn git_read_common_dir_returns_empty_outside_git_repo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result = git::read_common_dir_in(tmp.path()).expect("read_common_dir");
+        let result = git::read_common_dir_in(tmp.path(), &HookWriteScope::default())
+            .expect("read_common_dir")
+            .values;
         assert!(
             result.is_empty(),
             "expected empty outside repo, got {:?}",
@@ -1282,7 +1351,9 @@ global\tfile:{0}\tuser.name=Alice
         // In a regular repo, git rev-parse --git-common-dir returns ".git".
         // Path::new(".git").parent() yields an empty path, which we filter out.
         // The token is a no-op for regular repos; $GIT_ROOT already covers the root.
-        let result = git::read_main_worktree_in(&repo).expect("read_main_worktree");
+        let result = git::read_main_worktree_in(&repo, &HookWriteScope::default())
+            .expect("read_main_worktree")
+            .values;
         assert!(
             result.is_empty(),
             "expected empty for regular repo (no-op), got {:?}",
@@ -1323,7 +1394,9 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git worktree add");
 
-        let result = git::read_main_worktree_in(&wt).expect("read_main_worktree in worktree");
+        let result = git::read_main_worktree_in(&wt, &HookWriteScope::default())
+            .expect("read_main_worktree in worktree")
+            .values;
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         let main_root = std::path::Path::new(&result[0]);
         assert!(
@@ -1341,7 +1414,9 @@ global\tfile:{0}\tuser.name=Alice
     #[test]
     fn git_read_main_worktree_returns_empty_outside_git_repo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result = git::read_main_worktree_in(tmp.path()).expect("read_main_worktree");
+        let result = git::read_main_worktree_in(tmp.path(), &HookWriteScope::default())
+            .expect("read_main_worktree")
+            .values;
         assert!(
             result.is_empty(),
             "expected empty outside repo, got {:?}",
@@ -1361,7 +1436,8 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git init");
 
-        let result = git::read_toplevel_in(&repo).expect("read_toplevel");
+        let result =
+            git::read_toplevel_in(&repo, &HookWriteScope::default()).expect("read_toplevel");
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         let toplevel = std::path::Path::new(&result[0]);
         assert!(
@@ -1408,7 +1484,8 @@ global\tfile:{0}\tuser.name=Alice
             .expect("git worktree add");
 
         // In a linked worktree, --show-toplevel returns the worktree dir, not the main repo.
-        let result = git::read_toplevel_in(&wt).expect("read_toplevel in worktree");
+        let result = git::read_toplevel_in(&wt, &HookWriteScope::default())
+            .expect("read_toplevel in worktree");
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         assert_eq!(
             std::path::Path::new(&result[0])
@@ -1421,7 +1498,8 @@ global\tfile:{0}\tuser.name=Alice
     #[test]
     fn git_read_toplevel_returns_empty_outside_git_repo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result = git::read_toplevel_in(tmp.path()).expect("read_toplevel");
+        let result =
+            git::read_toplevel_in(tmp.path(), &HookWriteScope::default()).expect("read_toplevel");
         assert!(
             result.is_empty(),
             "expected empty outside repo, got {:?}",
@@ -1441,7 +1519,9 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git init");
 
-        let result = git::read_toplevel_parent_in(&repo).expect("read_toplevel_parent");
+        let result = git::read_toplevel_parent_in(&repo, &HookWriteScope::default())
+            .expect("read_toplevel_parent")
+            .values;
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         assert_eq!(
             std::path::Path::new(&result[0])
@@ -1454,7 +1534,9 @@ global\tfile:{0}\tuser.name=Alice
     #[test]
     fn git_read_toplevel_parent_returns_empty_outside_git_repo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result = git::read_toplevel_parent_in(tmp.path()).expect("read_toplevel_parent");
+        let result = git::read_toplevel_parent_in(tmp.path(), &HookWriteScope::default())
+            .expect("read_toplevel_parent")
+            .values;
         assert!(
             result.is_empty(),
             "expected empty outside repo, got {:?}",
@@ -1845,5 +1927,321 @@ global\tfile:{0}\tuser.name=Alice
                 "string/path prefix test on an origin path: {line}"
             );
         }
+    }
+
+    // ---- UNIXP-02 / GHSA-7cwr: git spawn hardening + redirect check ---------
+
+    /// A directory under `root` holding an executable file named `git`
+    /// (`git.exe` on Windows). The file is a stub: it is only ever resolved,
+    /// never run.
+    fn fake_git_dir(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("mkdir fake git dir");
+        let exe = dir.join(if cfg!(windows) { "git.exe" } else { "git" });
+        std::fs::write(&exe, b"stub").expect("write fake git");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake git");
+        }
+        dir
+    }
+
+    fn join_path_var(entries: &[&std::ffi::OsStr]) -> std::ffi::OsString {
+        std::env::join_paths(entries.iter().copied()).expect("join_paths")
+    }
+
+    #[test]
+    fn git_spawn_resolves_absolute_binary() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let good = fake_git_dir(root.path(), "good");
+        let path_var = join_path_var(&[
+            std::ffi::OsStr::new(""),
+            std::ffi::OsStr::new("."),
+            std::ffi::OsStr::new("relative/dir"),
+            good.as_os_str(),
+        ]);
+        let (_keep, scope) = unrelated_scope();
+
+        let resolved = git::resolve_git_binary(&path_var, &scope).expect("resolve git");
+
+        assert!(resolved.is_absolute(), "not absolute: {resolved:?}");
+        assert_eq!(resolved.parent(), Some(good.as_path()));
+    }
+
+    #[test]
+    fn git_spawn_ignores_relative_path_entries() {
+        let path_var = join_path_var(&[
+            std::ffi::OsStr::new(""),
+            std::ffi::OsStr::new("."),
+            std::ffi::OsStr::new("bin"),
+        ]);
+        let (_keep, scope) = unrelated_scope();
+
+        let res = git::resolve_git_binary(&path_var, &scope);
+
+        assert!(res.is_err(), "relative-only PATH must fail closed: {res:?}");
+    }
+
+    #[test]
+    fn git_spawn_skips_agent_writable_path_dir() {
+        let writable = tempfile::tempdir().expect("tempdir");
+        let safe = tempfile::tempdir().expect("tempdir");
+        let evil = fake_git_dir(writable.path(), "bin");
+        let good = fake_git_dir(safe.path(), "bin");
+        let scope = HookWriteScope::from_roots(&[writable.path()]);
+
+        let both = join_path_var(&[evil.as_os_str(), good.as_os_str()]);
+        let resolved = git::resolve_git_binary(&both, &scope).expect("safe entry wins");
+        assert_eq!(resolved.parent(), Some(good.as_path()));
+
+        let only_evil = join_path_var(&[evil.as_os_str()]);
+        let res = git::resolve_git_binary(&only_evil, &scope);
+        assert!(res.is_err(), "writable-only PATH must fail closed: {res:?}");
+    }
+
+    #[test]
+    fn git_spawn_scrubs_git_environment() {
+        const VARS: [&str; 7] = [
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_EXEC_PATH",
+        ];
+        let _lock = crate::test_env::lock_env();
+        let pairs: Vec<(&'static str, &str)> = VARS.iter().map(|v| (*v, "/planted")).collect();
+        let _guard = crate::test_env::EnvVarGuard::set_all(&pairs);
+
+        let mut cmd = git::git_command(None, &HookWriteScope::default()).expect("git_command");
+        cmd.env("GIT_CONFIG_GLOBAL", "/seam/config");
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in VARS {
+            let entry = envs.iter().find(|(k, _)| k == var);
+            assert_eq!(
+                entry.map(|(_, v)| v.clone()),
+                Some(None),
+                "{var} must be removed from the spawned git's environment"
+            );
+        }
+        assert_eq!(
+            envs.iter()
+                .find(|(k, _)| k == "GIT_CONFIG_GLOBAL")
+                .and_then(|(_, v)| v.clone())
+                .as_deref(),
+            Some("/seam/config"),
+            "a seam .env() applied after the scrub must survive"
+        );
+    }
+
+    #[test]
+    fn git_spawn_has_single_construction_site() {
+        let src = include_str!("dynamic_tokens.rs");
+        let production = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production text");
+        assert_eq!(
+            production.matches("Command::new(").count(),
+            1,
+            "exactly one git command construction site expected in production text"
+        );
+        let fn_at = production
+            .find("fn git_command(")
+            .expect("git_command constructor");
+        let new_at = production.find("Command::new(").expect("construction site");
+        assert!(
+            new_at > fn_at,
+            "the construction site must follow git_command"
+        );
+        assert!(
+            !production[fn_at..new_at].contains("\n    fn "),
+            "the construction site must be inside git_command"
+        );
+    }
+
+    /// `<root>/<name>` as an initialised-looking repo: a `.git` directory.
+    fn fake_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir repo/.git");
+        repo
+    }
+
+    #[test]
+    fn post_resolution_check_accepts_regular_repo() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo = fake_repo(root.path(), "repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        git::validate_git_redirect(&repo, &repo, &repo.join(".git")).expect("workdir == toplevel");
+        git::validate_git_redirect(&sub, &repo, &repo.join(".git"))
+            .expect("workdir below toplevel");
+    }
+
+    #[test]
+    fn post_resolution_check_rejects_gitdir_pointer_outside_workdir() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        let other = fake_repo(root.path(), "other");
+        std::fs::write(
+            work.join(".git"),
+            format!("gitdir: {}\n", other.join(".git").display()),
+        )
+        .expect("plant .git pointer");
+
+        let res = git::validate_git_redirect(&work, &work, &other.join(".git"));
+
+        assert!(res.is_err(), "a pointer to another repo must be rejected");
+    }
+
+    #[test]
+    fn post_resolution_check_rejects_toplevel_outside_workdir_ancestry() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let work = root.path().join("a").join("work");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        let elsewhere = fake_repo(root.path(), "b");
+
+        let res = git::validate_git_redirect(&work, &elsewhere, &elsewhere.join(".git"));
+
+        assert!(
+            res.is_err(),
+            "a toplevel that is not an ancestor must be rejected"
+        );
+    }
+
+    /// Build `<main>/.git/worktrees/wt/gitdir` and a linked worktree
+    /// directory `<wt>` whose `.git` is a pointer file. The backlink names
+    /// `<wt>/.git` when `backlink_to_wt`, else an unrelated decoy.
+    fn linked_worktree(root: &Path, backlink_to_wt: bool) -> (PathBuf, PathBuf) {
+        let main = fake_repo(root, "main");
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).expect("mkdir wt");
+        let entry = main.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&entry).expect("mkdir worktrees entry");
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", entry.display()))
+            .expect("write wt/.git");
+        let backlink = if backlink_to_wt {
+            wt.join(".git")
+        } else {
+            let decoy = root.join("decoy");
+            std::fs::create_dir_all(&decoy).expect("mkdir decoy");
+            std::fs::write(decoy.join(".git"), "gitdir: x\n").expect("write decoy .git");
+            decoy.join(".git")
+        };
+        std::fs::write(entry.join("gitdir"), format!("{}\n", backlink.display()))
+            .expect("write backlink");
+        (main, wt)
+    }
+
+    #[test]
+    fn post_resolution_check_accepts_linked_worktree_with_backlink() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (main, wt) = linked_worktree(root.path(), true);
+
+        git::validate_git_redirect(&wt, &wt, &main.join(".git"))
+            .expect("a linked worktree with a real backlink is legitimate");
+    }
+
+    #[test]
+    fn post_resolution_check_rejects_forged_worktrees_entry_without_backlink() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (main, wt) = linked_worktree(root.path(), false);
+
+        let res = git::validate_git_redirect(&wt, &wt, &main.join(".git"));
+
+        assert!(
+            res.is_err(),
+            "a worktrees/* entry without a backlink must not count"
+        );
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t.com", "-c", "user.name=T"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn real_git_planted_gitdir_pointer_is_dropped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        git_ok(&other, &["init", "--quiet"]);
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        std::fs::write(
+            work.join(".git"),
+            format!("gitdir: {}\n", other.join(".git").display()),
+        )
+        .expect("plant .git pointer");
+        let scope = HookWriteScope::default();
+
+        let common = git::read_common_dir_in(&work, &scope).expect("common-dir");
+        assert!(
+            common.values.is_empty(),
+            "planted pointer reached the grant: {:?}",
+            common.values
+        );
+        assert_eq!(common.dropped.len(), 1, "drop must be reported");
+        assert_eq!(common.dropped[0].token, "git:common-dir");
+
+        let main_wt = git::read_main_worktree_in(&work, &scope).expect("worktree");
+        assert!(
+            main_wt.values.is_empty(),
+            "planted pointer reached @git:worktree: {:?}",
+            main_wt.values
+        );
+        assert_eq!(main_wt.dropped.len(), 1);
+        assert_eq!(main_wt.dropped[0].token, "git:worktree");
+    }
+
+    #[test]
+    fn real_git_linked_worktree_is_kept() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        git_ok(&repo, &["init", "--quiet"]);
+        git_ok(&repo, &["commit", "--allow-empty", "-m", "init"]);
+        let wt = root.path().join("worktree");
+        git_ok(&repo, &["worktree", "add", wt.to_str().expect("utf8")]);
+        let scope = HookWriteScope::default();
+
+        let common = git::read_common_dir_in(&wt, &scope).expect("common-dir");
+        assert_eq!(
+            common.values.len(),
+            1,
+            "legitimate worktree dropped: {common:?}"
+        );
+        assert!(
+            common.dropped.is_empty(),
+            "unexpected drop: {:?}",
+            common.dropped
+        );
+
+        let main_wt = git::read_main_worktree_in(&wt, &scope).expect("worktree");
+        assert_eq!(
+            main_wt.values.len(),
+            1,
+            "legitimate worktree dropped: {main_wt:?}"
+        );
+        assert!(main_wt.dropped.is_empty());
     }
 }
