@@ -3706,11 +3706,7 @@ mod tests {
         args: &SandboxArgs,
     ) -> Result<PreparedCaps> {
         let _lock = crate::test_env::lock_env();
-        let cfg_str = cfg.display().to_string();
-        let _env = crate::test_env::EnvVarGuard::set_all(&[
-            ("GIT_CONFIG_GLOBAL", cfg_str.as_str()),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-        ]);
+        let _seam = crate::dynamic_tokens::test_seam::GitGlobalGuard::set(cfg);
         CapabilitySet::from_profile(profile, workdir, args)
     }
 

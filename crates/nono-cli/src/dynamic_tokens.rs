@@ -24,8 +24,14 @@
 //! one that decides session-hook pinning. `resolve_write_scope` computes the write-root
 //! snapshot once, before any token is expanded for real, and iterates it to a bounded fixed
 //! point so list order and token-derived grants (e.g. `@git:toplevel-parent`) cannot hide a
-//! writable origin. Upstream's `resolve_git_dir` / `verify_worktree_backlink` are
-//! intentionally not ported here; the worktree/common-dir redirect check is plan 124-04.
+//! writable origin.
+//!
+//! **Phase 124 (UNIXP-02, GHSA-7cwr) git spawn hardening:** every git the supervisor spawns
+//! comes from the single `git::git_command` constructor (absolute, non-agent-writable PATH
+//! entries only; all `GIT_*` variables scrubbed before any seam `.env()`), and
+//! `@git:common-dir`, `@git:worktree` and `@git:toplevel-parent` are checked by
+//! `git::validate_git_redirect` against the canonical workdir. ADAPTED: upstream's
+//! `resolve_git_dir` / `verify_worktree_backlink` (#1780) are intentionally not ported.
 //! `unquote_origin_path` stays (needed on Windows) and the v3.7 note above still applies.
 //!
 //! Profile authors can place a sentinel like `@<provider>:<query>` in any top-level
@@ -237,10 +243,40 @@ pub(super) mod git {
         pub dirs: Vec<String>,
     }
 
-    /// Build the one `git` command used by every reader in this module.
+    /// Environment variables removed from every spawned git, in addition to
+    /// the blanket `GIT_` prefix scrub in [`git_command`].
+    const SCRUBBED_GIT_VARS: [&str; 8] = [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+        "GIT_CEILING_DIRECTORIES",
+    ];
+
+    /// Build the ONE `git` command used by every reader in this module
+    /// (GHSA-7cwr). The binary is resolved to an absolute path over the
+    /// supervisor's PATH minus agent-writable and non-absolute entries, and
+    /// every inherited `GIT_*` variable is removed BEFORE the caller (or a
+    /// test seam) applies any `.env()` of its own.
     pub(super) fn git_command(cwd: Option<&Path>, scope: &HookWriteScope) -> Result<Command> {
-        let _ = scope;
-        let mut cmd = Command::new("git");
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let git = resolve_git_binary(&path_var, scope)?;
+        let mut cmd = Command::new(git);
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                cmd.env_remove(&name);
+            }
+        }
+        for name in SCRUBBED_GIT_VARS {
+            cmd.env_remove(name);
+        }
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
@@ -248,31 +284,121 @@ pub(super) mod git {
     }
 
     /// Resolve `git` to an absolute path over the safe entries of `path_var`.
+    ///
+    /// An entry is safe when it is non-empty, absolute, and not writable by
+    /// the sandboxed agent (the same predicate as hook pinning). Anything else
+    /// is skipped, so an empty or relative entry cannot resolve against the
+    /// agent-controlled working directory, and an agent-writable directory
+    /// cannot supply a `git` that would run unsandboxed in the supervisor.
     pub(super) fn resolve_git_binary(path_var: &OsStr, scope: &HookWriteScope) -> Result<PathBuf> {
-        let _ = (path_var, scope);
-        Ok(PathBuf::from("git"))
+        let safe: Vec<PathBuf> = std::env::split_paths(path_var)
+            .filter(|entry| !entry.as_os_str().is_empty() && entry.is_absolute())
+            .filter(|entry| origin_is_agent_writable(scope, entry).is_none())
+            .collect();
+        let Some(anchor) = safe.first().cloned() else {
+            return Err(NonoError::ProfileParse(
+                "no absolute, non-agent-writable PATH entry to resolve git from; \
+                 refusing to run git for @git tokens"
+                    .to_string(),
+            ));
+        };
+        let joined = std::env::join_paths(&safe)
+            .map_err(|e| NonoError::ProfileParse(format!("cannot rebuild a safe PATH: {e}")))?;
+        let resolved = which::which_in("git", Some(joined), anchor)
+            .map_err(|e| NonoError::ProfileParse(format!("git not found on a safe PATH: {e}")))?;
+        if !resolved.is_absolute() {
+            return Err(NonoError::ProfileParse(format!(
+                "resolved git path '{}' is not absolute",
+                resolved.display()
+            )));
+        }
+        Ok(resolved)
     }
 
-    /// Post-resolution check that a common dir / toplevel did not leave the
-    /// workdir's own repository.
+    /// Build a git command or warn and report git as unavailable. A missing
+    /// safe git yields no expansion (fewer grants), never an unsafe spawn.
+    fn spawn_command(cwd: Option<&Path>, scope: &HookWriteScope) -> Option<Command> {
+        match git_command(cwd, scope) {
+            Ok(cmd) => Some(cmd),
+            Err(e) => {
+                tracing::warn!("@git dynamic token not expanded: {e}");
+                None
+            }
+        }
+    }
+
+    fn canonical(path: &Path, what: &str) -> std::result::Result<PathBuf, String> {
+        path.canonicalize()
+            .map_err(|e| format!("cannot canonicalize the {what} '{}': {e}", path.display()))
+    }
+
+    /// Rule 1: the canonical workdir must be the canonical toplevel or below
+    /// it. Returns the canonical toplevel.
+    fn validate_toplevel_ancestry(
+        workdir: &Path,
+        toplevel: &Path,
+    ) -> std::result::Result<PathBuf, String> {
+        let workdir = canonical(workdir, "workdir")?;
+        let toplevel = canonical(toplevel, "git toplevel")?;
+        if workdir.starts_with(&toplevel) {
+            Ok(toplevel)
+        } else {
+            Err(format!(
+                "git toplevel '{}' is not the workdir '{}' or one of its ancestors",
+                toplevel.display(),
+                workdir.display()
+            ))
+        }
+    }
+
+    /// Post-resolution check (GHSA-7cwr, ADAPTED from upstream #1780): the
+    /// toplevel and common dir that `git rev-parse` returned must belong to
+    /// the workdir's own repository.
+    ///
+    /// Rule 1: workdir is within toplevel. Rule 2: the common dir is within
+    /// `<toplevel>/.git`, or some `<common>/worktrees/*/gitdir` file names
+    /// `<toplevel>/.git` (a genuine linked worktree). The comparison is
+    /// against the canonical workdir's own toplevel and the lexical
+    /// `<toplevel>/.git`, never against a pointer the repository supplies, so
+    /// a planted `.git` symlink or `gitdir:` file cannot vouch for itself.
     pub(super) fn validate_git_redirect(
         workdir: &Path,
         toplevel: &Path,
         common_dir: &Path,
     ) -> std::result::Result<(), String> {
-        let _ = (workdir, toplevel, common_dir);
-        Ok(())
+        let toplevel = validate_toplevel_ancestry(workdir, toplevel)?;
+        let common = canonical(common_dir, "git common dir")?;
+        let dot_git = toplevel.join(".git");
+        if common.starts_with(&dot_git) {
+            return Ok(());
+        }
+        if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+            for entry in entries.flatten() {
+                let Ok(content) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+                    continue;
+                };
+                if let Ok(backlink) = Path::new(content.trim()).canonicalize() {
+                    if backlink == dot_git {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "git common dir '{}' is outside the workdir repository '{}' and no \
+             worktrees/*/gitdir entry links back to '{}'",
+            common.display(),
+            toplevel.display(),
+            dot_git.display()
+        ))
     }
 
     /// Run `git rev-parse --show-toplevel` from `cwd` (or the process cwd when
     /// `None`) and return the repo root, or `None` when the directory is not
     /// inside a git repository (or git is absent).
-    fn git_toplevel(cwd: Option<&Path>) -> Option<PathBuf> {
-        let mut cmd = Command::new("git");
+    fn git_toplevel(cwd: Option<&Path>, scope: &HookWriteScope) -> Option<PathBuf> {
+        let mut cmd = spawn_command(cwd, scope)?;
         cmd.args(["rev-parse", "--show-toplevel"]);
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
-        }
         let output = cmd.output().ok()?;
         if !output.status.success() {
             return None;
@@ -301,7 +427,7 @@ pub(super) mod git {
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<TokenOutcome> {
-        let cwd = git_toplevel(workdir);
+        let cwd = git_toplevel(workdir, scope);
         let (paths, dropped) = run(cwd.as_deref(), None, scope)?;
         Ok(TokenOutcome {
             values: paths.files,
@@ -320,7 +446,7 @@ pub(super) mod git {
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<TokenOutcome> {
-        let cwd = git_toplevel(workdir);
+        let cwd = git_toplevel(workdir, scope);
         let (paths, dropped) = run(cwd.as_deref(), None, scope)?;
         Ok(TokenOutcome {
             values: paths.dirs,
@@ -346,11 +472,54 @@ pub(super) mod git {
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<TokenOutcome> {
-        let _ = scope;
-        Ok(TokenOutcome {
-            values: run_common_dir(git_toplevel(workdir).as_deref())?,
-            dropped: Vec::new(),
-        })
+        let Some(workdir) = effective_workdir(workdir) else {
+            return Ok(TokenOutcome::default());
+        };
+        let Some(toplevel) = git_toplevel(Some(&workdir), scope) else {
+            return Ok(TokenOutcome::default());
+        };
+        let mut out = TokenOutcome::default();
+        for value in run_common_dir(Some(&toplevel), scope)? {
+            let absolute = if Path::new(&value).is_absolute() {
+                PathBuf::from(&value)
+            } else {
+                toplevel.join(&value)
+            };
+            match validate_git_redirect(&workdir, &toplevel, &absolute) {
+                Ok(()) => out.values.push(value),
+                Err(reason) => out
+                    .dropped
+                    .push(redirect_drop("git:common-dir", value, reason)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The directory a token is being resolved for: the profile workdir, else
+    /// the process cwd.
+    fn effective_workdir(workdir: Option<&Path>) -> Option<PathBuf> {
+        match workdir {
+            Some(d) => Some(d.to_path_buf()),
+            None => std::env::current_dir().ok(),
+        }
+    }
+
+    /// A value withheld by the redirect check (GHSA-7cwr).
+    fn redirect_drop(token: &str, value: String, reason: String) -> DroppedValue {
+        DroppedValue {
+            token: token.to_string(),
+            value,
+            origin: "git repository discovery".to_string(),
+            reason,
+        }
+    }
+
+    fn parent_string(p: &str) -> Option<String> {
+        Path::new(p)
+            .parent()
+            .and_then(|parent| parent.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Return the main worktree root (parent of `@git:common-dir`).
@@ -362,29 +531,28 @@ pub(super) mod git {
     /// repo root when the sandbox `--workdir` is a linked worktree.
     ///
     /// Returns an empty list when git is absent, the command fails, or the
-    /// process is not inside a git repository.
+    /// process is not inside a git repository. A common dir outside the
+    /// workdir's own repository is withheld (see [`validate_git_redirect`]).
     pub(crate) fn read_main_worktree(
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<TokenOutcome> {
-        let _ = scope;
+        let common = read_common_dir(workdir, scope)?;
         Ok(TokenOutcome {
-            values: run_main_worktree(workdir)?,
-            dropped: Vec::new(),
+            values: common
+                .values
+                .iter()
+                .filter_map(|p| parent_string(p))
+                .collect(),
+            dropped: common
+                .dropped
+                .into_iter()
+                .map(|d| {
+                    let value = parent_string(&d.value).unwrap_or(d.value);
+                    redirect_drop("git:worktree", value, d.reason)
+                })
+                .collect(),
         })
-    }
-
-    fn run_main_worktree(cwd: Option<&Path>) -> Result<Vec<String>> {
-        Ok(run_common_dir(cwd)?
-            .into_iter()
-            .filter_map(|p| {
-                Path::new(&p)
-                    .parent()
-                    .and_then(|parent| parent.to_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .collect())
     }
 
     /// Test seam: run the main-worktree provider from a specific directory.
@@ -409,8 +577,7 @@ pub(super) mod git {
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<Vec<String>> {
-        let _ = scope;
-        run_toplevel(workdir)
+        run_toplevel(workdir, scope)
     }
 
     /// Return the parent directory of the current git checkout root.
@@ -420,24 +587,36 @@ pub(super) mod git {
     /// writable.
     ///
     /// Returns an empty list when git is absent, the command fails, or the
-    /// process is not inside a git repository.
+    /// process is not inside a git repository. A toplevel that is not the
+    /// workdir or one of its ancestors (e.g. via `core.worktree`) is withheld.
     pub(crate) fn read_toplevel_parent(
         workdir: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<TokenOutcome> {
-        let _ = scope;
-        Ok(TokenOutcome {
-            values: run_toplevel_parent(workdir)?,
-            dropped: Vec::new(),
-        })
+        let mut out = TokenOutcome::default();
+        let Some(workdir_dir) = effective_workdir(workdir) else {
+            return Ok(out);
+        };
+        for toplevel in run_toplevel(Some(&workdir_dir), scope)? {
+            let Some(parent) = parent_string(&toplevel) else {
+                continue;
+            };
+            match validate_toplevel_ancestry(&workdir_dir, Path::new(&toplevel)) {
+                Ok(_) => out.values.push(parent),
+                Err(reason) => {
+                    out.dropped
+                        .push(redirect_drop("git:toplevel-parent", parent, reason))
+                }
+            }
+        }
+        Ok(out)
     }
 
-    fn run_toplevel(cwd: Option<&Path>) -> Result<Vec<String>> {
-        let mut cmd = Command::new("git");
+    fn run_toplevel(cwd: Option<&Path>, scope: &HookWriteScope) -> Result<Vec<String>> {
+        let Some(mut cmd) = spawn_command(cwd, scope) else {
+            return Ok(vec![]);
+        };
         cmd.args(["rev-parse", "--show-toplevel"]);
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
-        }
         let output = match cmd.output() {
             Ok(o) if o.status.success() => o,
             _ => return Ok(vec![]),
@@ -450,19 +629,6 @@ pub(super) mod git {
             return Ok(vec![]);
         }
         Ok(vec![path])
-    }
-
-    fn run_toplevel_parent(cwd: Option<&Path>) -> Result<Vec<String>> {
-        Ok(run_toplevel(cwd)?
-            .into_iter()
-            .filter_map(|p| {
-                Path::new(&p)
-                    .parent()
-                    .and_then(|parent| parent.to_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .collect())
     }
 
     /// Test seam: run the toplevel provider from a specific directory.
@@ -480,12 +646,11 @@ pub(super) mod git {
         read_toplevel_parent(Some(cwd), scope)
     }
 
-    fn run_common_dir(cwd: Option<&Path>) -> Result<Vec<String>> {
-        let mut cmd = Command::new("git");
+    fn run_common_dir(cwd: Option<&Path>, scope: &HookWriteScope) -> Result<Vec<String>> {
+        let Some(mut cmd) = spawn_command(cwd, scope) else {
+            return Ok(vec![]);
+        };
         cmd.args(["rev-parse", "--git-common-dir"]);
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
-        }
         let output = match cmd.output() {
             Ok(o) if o.status.success() => o,
             _ => return Ok(vec![]),
@@ -503,11 +668,7 @@ pub(super) mod git {
     /// Test seam: run the common-dir provider from a specific directory.
     #[cfg(test)]
     pub(super) fn read_common_dir_in(cwd: &Path, scope: &HookWriteScope) -> Result<TokenOutcome> {
-        let _ = scope;
-        Ok(TokenOutcome {
-            values: run_common_dir(Some(cwd))?,
-            dropped: Vec::new(),
-        })
+        read_common_dir(Some(cwd), scope)
     }
 
     /// Test seam: parse a known-fixture global config and return the
@@ -532,12 +693,15 @@ pub(super) mod git {
         global_config_override: Option<&Path>,
         scope: &HookWriteScope,
     ) -> Result<(GitConfigPaths, Vec<DroppedValue>)> {
-        let mut cmd = Command::new("git");
+        let Some(mut cmd) = spawn_command(cwd, scope) else {
+            return Ok((GitConfigPaths::default(), Vec::new()));
+        };
         cmd.args(["config", "--list", "--show-origin", "--show-scope"]);
-        if let Some(d) = cwd {
-            cmd.current_dir(d);
-        }
-        if let Some(path) = global_config_override {
+        // Test seams are applied AFTER the GIT_* scrub in `git_command`.
+        let seam = global_config_override.map(Path::to_path_buf);
+        #[cfg(test)]
+        let seam = seam.or_else(super::test_seam::current_global);
+        if let Some(path) = seam {
             cmd.env("GIT_CONFIG_GLOBAL", path);
             cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
         }
@@ -810,6 +974,45 @@ pub(crate) fn expand_dynamic_tokens(
         values.extend(dropped.into_iter().map(|d| d.value));
     }
     Ok(values)
+}
+
+/// Test-only replacement for pointing git at a fixture global config through
+/// the process environment (which `git_command` now scrubs by design).
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static GLOBAL: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    fn slot() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
+        match GLOBAL.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub(crate) fn current_global() -> Option<PathBuf> {
+        slot().clone()
+    }
+
+    /// While alive, `git config` runs with `path` as its only config file.
+    /// Callers hold `test_env::lock_env()` for the guard's lifetime.
+    pub(crate) struct GitGlobalGuard;
+
+    impl GitGlobalGuard {
+        #[must_use]
+        pub(crate) fn set(path: &Path) -> Self {
+            *slot() = Some(path.to_path_buf());
+            Self
+        }
+    }
+
+    impl Drop for GitGlobalGuard {
+        fn drop(&mut self) {
+            *slot() = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1821,11 +2024,7 @@ global\tfile:{0}\tuser.name=Alice
     /// Run `f` with git pointed at `global` as its only config file.
     fn with_git_global<T>(global: &Path, f: impl FnOnce() -> T) -> T {
         let _lock = crate::test_env::lock_env();
-        let value = global.display().to_string();
-        let _guard = crate::test_env::EnvVarGuard::set_all(&[
-            ("GIT_CONFIG_GLOBAL", value.as_str()),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-        ]);
+        let _guard = test_seam::GitGlobalGuard::set(global);
         f()
     }
 
