@@ -13,14 +13,31 @@ use crate::error::{NonoError, Result};
 /// Anything that does not parse as that shape (malformed text, file rules,
 /// the empty string) is classified as a non-network rule so it keeps its
 /// pre-existing position in the generated profile.
-pub(crate) fn is_network_platform_rule(_rule: &str) -> bool {
-    false
+pub(crate) fn is_network_platform_rule(rule: &str) -> bool {
+    let Some(rest) = rule.trim_start().strip_prefix('(') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = if let Some(r) = rest.strip_prefix("allow") {
+        r
+    } else if let Some(r) = rest.strip_prefix("deny") {
+        r
+    } else {
+        return false;
+    };
+    // The verb must be followed by whitespace, then the operation token.
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    rest.trim_start().starts_with("network")
 }
 
 /// Split platform rules into `(non_network, network)`, preserving input order
 /// within each class.
 pub(crate) fn partition_platform_rules(rules: &[String]) -> (Vec<&String>, Vec<&String>) {
-    (rules.iter().collect(), Vec::new())
+    rules
+        .iter()
+        .partition(|rule| !is_network_platform_rule(rule))
 }
 
 /// Escape a filesystem path for use inside a Seatbelt `(regex #"...")` literal.
@@ -142,6 +159,29 @@ mod tests {
             ]
         );
         assert_eq!(file.len() + net.len(), rules.len());
+    }
+
+    #[test]
+    fn partition_of_empty_input_is_empty() {
+        let rules: Vec<String> = Vec::new();
+        let (file, net) = partition_platform_rules(&rules);
+        assert!(file.is_empty() && net.is_empty());
+    }
+
+    #[test]
+    fn malformed_rules_keep_the_file_rule_position() {
+        for rule in [
+            "network",
+            "(",
+            "allow network",
+            "((deny network*))",
+            "#comment",
+        ] {
+            assert!(
+                !is_network_platform_rule(rule),
+                "malformed text must stay a non-network rule: {rule:?}"
+            );
+        }
     }
 
     #[test]

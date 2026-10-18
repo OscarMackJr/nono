@@ -9,7 +9,7 @@ use crate::capability::{
     merge_port_ranges, AccessMode, CapabilitySet, NetworkMode, MACOS_PORT_RANGE_LIMIT,
 };
 use crate::error::{NonoError, Result};
-use crate::sandbox::seatbelt_rules::regex_escape_path_for_seatbelt;
+use crate::sandbox::seatbelt_rules::{partition_platform_rules, regex_escape_path_for_seatbelt};
 use crate::sandbox::SupportInfo;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -684,13 +684,20 @@ fn generate_profile(caps: &CapabilitySet) -> Result<String> {
     // more specific rules always win regardless of order; for equal specificity the
     // last matching rule wins. Emitting platform denies after the user write-allows
     // ensures a targeted deny (e.g. a sensitive path) overrides a broader write-allow.
+    //
+    // Network platform rules are the exception: they are held back and emitted
+    // after the network section below. The network section's own allows (for
+    // example the Unix-socket grants) would otherwise come later and override a
+    // targeted network deny, and a narrower bypass allow must follow that deny.
+    // This deliberately supersedes the Phase 112 (8f84d454) ordering for network
+    // rules only (UNIXP-01, upstream d34f7a28).
+    let (file_platform_rules, network_platform_rules) =
+        partition_platform_rules(caps.platform_rules());
     // SEATBELT-ORDER: non-network platform rules
-    for rule in caps.platform_rules() {
+    for rule in file_platform_rules {
         profile.push_str(rule);
         profile.push('\n');
     }
-
-    // SEATBELT-ORDER: network platform rules
 
     // SEATBELT-ORDER: network section
     // Network rules
@@ -774,6 +781,12 @@ fn generate_profile(caps: &CapabilitySet) -> Result<String> {
             profile.push_str("(allow network-inbound)\n");
             profile.push_str("(allow network-bind)\n");
         }
+    }
+
+    // SEATBELT-ORDER: network platform rules
+    for rule in network_platform_rules {
+        profile.push_str(rule);
+        profile.push('\n');
     }
 
     // Per-port TCP rules are not supported on macOS (Seatbelt cannot filter by port alone).
