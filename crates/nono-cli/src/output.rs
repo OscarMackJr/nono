@@ -11,7 +11,7 @@ use crate::theme::{self, badge, fg, Rgb};
 use colored::Colorize;
 use nono::{AccessMode, CapabilitySet, NetworkMode, NonoError, Result};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
@@ -1470,14 +1470,22 @@ pub fn print_update_notification(info: &crate::update_check::UpdateInfo, silent:
 // Interactive prompts
 // ---------------------------------------------------------------------------
 
+/// Whether the CWD-share prompt may be shown (D-37: stdin must be a terminal AND a guarded
+/// console must be available; piped stdin keeps skipping the prompt).
+fn cwd_prompt_allowed(stdin_is_terminal: bool, consent_available: bool) -> bool {
+    stdin_is_terminal && consent_available
+}
+
 /// Prompt the user to confirm sharing the current working directory.
 ///
 /// Returns `Ok(true)` if user confirms, `Ok(false)` if user declines.
 /// Returns `Ok(false)` with a hint if stdin is not a TTY.
 pub fn prompt_cwd_sharing(cwd: &Path, access: &AccessMode) -> Result<bool> {
     let t = theme::current();
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+    if !cwd_prompt_allowed(
+        std::io::stdin().is_terminal(),
+        crate::terminal_prompt::consent_prompt_available(),
+    ) {
         eprintln!(
             "  {}",
             fg(
@@ -1489,21 +1497,21 @@ pub fn prompt_cwd_sharing(cwd: &Path, access: &AccessMode) -> Result<bool> {
     }
 
     let access_colored = format_access_inline(access);
-
-    eprintln!(
-        "  Share {} with {} access?",
+    let prompt = format!(
+        "  Share {} with {} access?
+  {}
+  {}",
         fg(&cwd.display().to_string(), t.text).bold(),
         access_colored,
+        fg("use --allow-cwd to skip this prompt", t.subtext),
+        fg("[y/N]", t.text).bold(),
     );
-    eprintln!("  {}", fg("use --allow-cwd to skip this prompt", t.subtext),);
-    eprint!("  {} ", fg("[y/N]", t.text).bold());
-    std::io::stderr().flush().ok();
 
-    let mut input = String::new();
-    stdin.lock().read_line(&mut input).map_err(NonoError::Io)?;
-
-    let answer = input.trim().to_lowercase();
-    Ok(answer == "y" || answer == "yes")
+    // A console that cannot be armed denies the share (D-02).
+    match crate::terminal_prompt::read_consent_line(&prompt) {
+        Ok(answer) => Ok(crate::terminal_prompt::is_affirmative_response(&answer)),
+        Err(_) => Ok(false),
+    }
 }
 
 pub fn print_profile_hint(program: &str, profile: &str, silent: bool) {
@@ -1865,6 +1873,14 @@ pub fn print_profile_save_failure(w: &mut dyn Write, err: &NonoError) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cwd_prompt_skipped_when_stdin_piped() {
+        assert!(!super::cwd_prompt_allowed(false, true), "piped stdin skips");
+        assert!(super::cwd_prompt_allowed(true, true));
+        assert!(!super::cwd_prompt_allowed(true, false), "no console denies");
+        assert!(!super::cwd_prompt_allowed(false, false));
+    }
+
     use super::theme;
     use super::{
         dry_run_command_line, format_unix_socket_mode_badge, normalize_terminal_line_endings,

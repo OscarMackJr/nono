@@ -7,7 +7,13 @@ use crate::theme;
 use colored::Colorize;
 use nono::undo::{Change, ChangeType, LinkDiff, SnapshotManager, SnapshotManifest};
 use nono::Result;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
+
+/// Whether the restore prompt may be shown (D-37: stdin must be a terminal AND a guarded
+/// console must be available; piped stdin keeps skipping the prompt).
+fn review_prompt_allowed(stdin_is_terminal: bool, consent_available: bool) -> bool {
+    stdin_is_terminal && consent_available
+}
 
 /// Run the post-exit rollback review UI.
 ///
@@ -19,28 +25,26 @@ pub fn review_and_restore(
     changes: &[Change],
 ) -> Result<bool> {
     let t = theme::current();
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
+    if !review_prompt_allowed(
+        std::io::stdin().is_terminal(),
+        crate::terminal_prompt::consent_prompt_available(),
+    ) {
         return Ok(false);
     }
 
     print_change_details(changes);
 
-    eprint!(
+    let prompt = format!(
         "{} {}",
         theme::fg("nono", t.brand).bold(),
-        theme::fg("Restore to initial state? [y/N]: ", t.text)
+        theme::fg("Restore to initial state? [y/N]:", t.text)
     );
-    std::io::stderr().flush().ok();
 
-    let mut input = String::new();
-    stdin
-        .lock()
-        .read_line(&mut input)
-        .map_err(nono::NonoError::Io)?;
-
-    let answer = input.trim().to_lowercase();
-    if answer == "y" || answer == "yes" {
+    // A console that cannot be armed denies the restore (D-02).
+    let confirmed = crate::terminal_prompt::read_consent_line(&prompt)
+        .map(|answer| crate::terminal_prompt::is_affirmative_response(&answer))
+        .unwrap_or(false);
+    if confirmed {
         eprintln!(
             "{} {}",
             theme::fg("nono", t.brand).bold(),
@@ -141,6 +145,13 @@ fn print_change_details(changes: &[Change]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_skipped_when_stdin_piped() {
+        assert!(!review_prompt_allowed(false, true), "piped stdin skips");
+        assert!(review_prompt_allowed(true, true));
+        assert!(!review_prompt_allowed(true, false), "no console denies");
+    }
 
     fn link_entry(name: &str) -> nono::undo::LinkEntry {
         nono::undo::LinkEntry {

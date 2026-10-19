@@ -10,6 +10,7 @@ use crate::profile_save_runtime::{
     suggested_profile_name, would_shadow_existing_profile, write_profile, PreparedProfileSave,
     SaveAction,
 };
+use crate::terminal_prompt;
 use colored::Colorize;
 use nono::{NonoError, Result};
 
@@ -56,15 +57,10 @@ pub(crate) fn run_learn(args: LearnArgs, silent: bool) -> Result<()> {
             "NOTE: macOS learn mode uses fs_usage which requires sudo.".yellow()
         );
         eprintln!();
-        eprint!("Continue? [y/N] ");
-
-        let mut input = String::new();
-        std::io::stdin()
-            .read_line(&mut input)
-            .map_err(|e| NonoError::LearnError(format!("Failed to read input: {}", e)))?;
-
-        let input = input.trim().to_lowercase();
-        if input != "y" && input != "yes" {
+        let confirmed = terminal_prompt::read_consent_line("Continue? [y/N]")
+            .map(|answer| terminal_prompt::is_affirmative_response(&answer))
+            .unwrap_or(false);
+        if !confirmed {
             eprintln!("Aborted.");
             return Ok(());
         }
@@ -204,25 +200,19 @@ fn offer_save_profile(
     if let Some(existing_profile) = compared_profile
         .filter(|name| profile::is_valid_profile_name(name) && profile::is_user_override(name))
     {
-        let (prompt_text, default_yes) = if has_overrides {
-            (
-                format!(
-                    "Update existing user profile '{}' with these paths, including policy overrides? [y/N] ",
-                    existing_profile
-                ),
-                false,
+        let prompt_text = if has_overrides {
+            format!(
+                "Update existing user profile '{}' with these paths, including policy overrides? [y/N] ",
+                existing_profile
             )
         } else {
-            (
-                format!(
-                    "Update existing user profile '{}' with discovered paths? [Y/n] ",
-                    existing_profile
-                ),
-                true,
+            format!(
+                "Update existing user profile '{}' with discovered paths? [y/N] ",
+                existing_profile
             )
         };
 
-        if confirm(&prompt_text, default_yes)? {
+        if confirm(&prompt_text)? {
             let prepared =
                 prepare_profile_save(result, &cmd_name, existing_profile, compared_profile)?;
             write_profile(&prepared)?;
@@ -231,16 +221,16 @@ fn offer_save_profile(
         return Ok(());
     }
 
-    if let Some(suggested_name) = suggested_profile_name(compared_profile) {
-        eprint!(
+    let name_prompt = if let Some(suggested_name) = suggested_profile_name(compared_profile) {
+        format!(
             "Save as user profile? Enter a name (suggested: {}, or press Enter to skip): ",
             suggested_name
-        );
+        )
     } else {
-        eprint!("Save as user profile? Enter a name (or press Enter to skip): ");
-    }
+        "Save as user profile? Enter a name (or press Enter to skip): ".to_string()
+    };
 
-    let input = read_input_line()?;
+    let input = read_input_line(&name_prompt)?;
     let profile_name = input.trim();
 
     if profile_name.is_empty() {
@@ -267,12 +257,7 @@ fn offer_save_profile(
         return Ok(());
     }
 
-    if has_overrides
-        && !confirm(
-            "Save profile with the policy overrides shown above? [y/N] ",
-            false,
-        )?
-    {
+    if has_overrides && !confirm("Save profile with the policy overrides shown above? [y/N] ")? {
         return Ok(());
     }
 
@@ -284,12 +269,8 @@ fn offer_save_profile(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_input_line() -> Result<String> {
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .map_err(|e| NonoError::LearnError(format!("Failed to read input: {}", e)))?;
-    Ok(input)
+fn read_input_line(prompt: &str) -> Result<String> {
+    terminal_prompt::read_text_line(prompt)
 }
 
 #[cfg(not(target_os = "windows"))]

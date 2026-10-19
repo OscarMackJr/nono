@@ -56,6 +56,23 @@ pub(crate) fn run_consent_prompt<C: PromptConsole>(
     c.read_line()
 }
 
+/// Arm, discard type-ahead, show `prompt` verbatim, read one line (no delay: this is for
+/// non-consent text entry such as a profile name, which grants nothing by itself).
+#[cfg(not(windows))]
+pub(crate) fn run_text_prompt<C: PromptConsole>(c: &mut C, prompt: &str) -> nono::Result<String> {
+    c.arm()?;
+    c.discard_pending_input()?;
+    c.write_str(prompt)?;
+    c.read_line()
+}
+
+/// Read a line of non-consent text through the same console type as consent prompts.
+#[cfg(not(windows))]
+pub(crate) fn read_text_line(prompt: &str) -> nono::Result<String> {
+    let mut console = platform::console()?;
+    run_text_prompt(&mut console, prompt)
+}
+
 /// Whether a response is an explicit affirmative (`y` or `yes`, case-insensitive).
 pub(crate) fn is_affirmative_response(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -571,6 +588,20 @@ mod tests {
             run_consent_prompt(&mut console, "Continue? [y/N]", Duration::ZERO, &|_| {}).unwrap();
         writer.join().unwrap();
         assert_eq!(response.trim(), "n");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn text_prompt_discards_type_ahead_without_delay() {
+        let mut c = FakeConsole::new(
+            "queued
+", "alice
+",
+        );
+        let events = c.events.clone();
+        let line = run_text_prompt(&mut c, "Name: ").unwrap();
+        assert_eq!(line.trim(), "alice");
+        assert_eq!(*events.borrow(), vec!["arm", "flush", "prompt", "read"]);
     }
 
     #[test]
