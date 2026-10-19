@@ -250,4 +250,60 @@ mod tests {
             QueryResult::Denied(DenyReason::NetworkBlocked)
         ));
     }
+
+    fn dir_cap(path: &str, access: AccessMode) -> FsCapability {
+        FsCapability {
+            original: PathBuf::from(path),
+            resolved: PathBuf::from(path),
+            access,
+            is_file: false,
+            source: CapabilitySource::User,
+        }
+    }
+
+    #[test]
+    fn query_most_specific_grant_wins() {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(dir_cap("/test", AccessMode::Read));
+        caps.add_fs(dir_cap("/test/sub", AccessMode::ReadWrite));
+        let ctx = QueryContext::new(caps);
+        let result = ctx.query_path(Path::new("/test/sub/file.txt"), AccessMode::Write);
+        assert!(
+            matches!(result, QueryResult::Allowed(_)),
+            "narrower ReadWrite grant must win over broader read-only, got: {result:?}"
+        );
+    }
+
+    // D-25: the read+write union is claimed only where the engine unions
+    // (Landlock/Seatbelt). Mirrored by the CLI arm in query_ext.rs (D-04).
+    #[cfg(not(windows))]
+    #[test]
+    fn query_two_separate_grants_read_write_is_allowed() {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(dir_cap("/test", AccessMode::Read));
+        caps.add_fs(dir_cap("/test/sub", AccessMode::Write));
+        let ctx = QueryContext::new(caps);
+        let result = ctx.query_path(Path::new("/test/sub/file.txt"), AccessMode::ReadWrite);
+        assert!(
+            matches!(result, QueryResult::Allowed(_)),
+            "two separate grants should union, got: {result:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn query_single_cap_insufficient_stays_denied_on_windows() {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(dir_cap("/test", AccessMode::Read));
+        caps.add_fs(dir_cap("/test/sub", AccessMode::Write));
+        let ctx = QueryContext::new(caps);
+        let result = ctx.query_path(Path::new("/test/sub/file.txt"), AccessMode::ReadWrite);
+        assert!(
+            matches!(
+                result,
+                QueryResult::Denied(DenyReason::InsufficientAccess { .. })
+            ),
+            "Windows keeps single-cap sufficiency, got: {result:?}"
+        );
+    }
 }

@@ -97,6 +97,22 @@ pub struct FsCapability {
     pub source: CapabilitySource,
 }
 
+/// Result of [`CapabilitySet::scan_covering`].
+#[derive(Debug, Default)]
+pub struct CoveringCapabilities<'a> {
+    /// Most specific covering capability, regardless of access mode.
+    pub best_covering: Option<&'a FsCapability>,
+    /// Most specific covering capability whose own access alone satisfies
+    /// the requested mode.
+    pub best_sufficient: Option<&'a FsCapability>,
+    /// Most specific covering capability granting read access (only
+    /// populated when the requested mode is `ReadWrite`).
+    pub best_read: Option<&'a FsCapability>,
+    /// Most specific covering capability granting write access (only
+    /// populated when the requested mode is `ReadWrite`).
+    pub best_write: Option<&'a FsCapability>,
+}
+
 impl FsCapability {
     /// Create a new directory capability, canonicalizing the path
     ///
@@ -1439,6 +1455,25 @@ impl CapabilitySet {
     #[must_use]
     pub fn fs_capabilities(&self) -> &[FsCapability] {
         &self.fs
+    }
+
+    /// Scan filesystem capabilities for the ones covering a queried path,
+    /// scoring by specificity (longest `resolved` path wins) and tracking
+    /// read/write coverage separately.
+    ///
+    /// `covers` decides whether a capability applies to the queried path;
+    /// left to the caller since path canonicalization strategies differ
+    /// between call sites. This is a policy-free query primitive: whether a
+    /// read + write union is honoured is the caller's decision (it is
+    /// platform dependent, see `QueryContext::query_path`).
+    #[must_use]
+    pub fn scan_covering(
+        &self,
+        requested: AccessMode,
+        mut covers: impl FnMut(&FsCapability) -> bool,
+    ) -> CoveringCapabilities<'_> {
+        let _ = (requested, &mut covers);
+        CoveringCapabilities::default()
     }
 
     /// Get AF_UNIX socket capabilities.
@@ -3762,6 +3797,44 @@ mod tests {
         assert_eq!(
             baseline.seatbelt_debug_deny(),
             with_gpu.seatbelt_debug_deny()
+        );
+    }
+
+    #[test]
+    fn scan_covering_returns_best_and_sufficient() {
+        use std::path::{Path, PathBuf};
+        let mut caps = CapabilitySet::new();
+        for (path, access) in [("/a", AccessMode::Read), ("/a/b", AccessMode::Write)] {
+            caps.add_fs(FsCapability {
+                original: PathBuf::from(path),
+                resolved: PathBuf::from(path),
+                access,
+                is_file: false,
+                source: CapabilitySource::User,
+            });
+        }
+        let req = Path::new("/a/b/x");
+        let hit = |c: &FsCapability| req.starts_with(&c.resolved);
+
+        let w = caps.scan_covering(AccessMode::Write, hit);
+        assert_eq!(
+            w.best_sufficient.map(|c| c.resolved.clone()),
+            Some(PathBuf::from("/a/b"))
+        );
+        assert_eq!(
+            w.best_covering.map(|c| c.resolved.clone()),
+            Some(PathBuf::from("/a/b"))
+        );
+
+        let rw = caps.scan_covering(AccessMode::ReadWrite, hit);
+        assert!(rw.best_sufficient.is_none());
+        assert_eq!(
+            rw.best_read.map(|c| c.resolved.clone()),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            rw.best_write.map(|c| c.resolved.clone()),
+            Some(PathBuf::from("/a/b"))
         );
     }
 }

@@ -2128,4 +2128,68 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    fn two_grant_caps() -> (tempfile::TempDir, CapabilitySet, PathBuf) {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let file = sub.join("f.txt");
+        std::fs::write(&file, "x").expect("write");
+        let mut caps = CapabilitySet::new();
+        for (p, access) in [(&root, AccessMode::Read), (&sub, AccessMode::Write)] {
+            caps.add_fs(FsCapability {
+                original: p.clone(),
+                resolved: p.clone(),
+                access,
+                is_file: false,
+                source: CapabilitySource::User,
+            });
+        }
+        (dir, caps, file)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn readwrite_union_names_both_grants() {
+        let (_dir, caps, file) = two_grant_caps();
+        let result = query_path(&file, AccessMode::ReadWrite, &caps, &[]).expect("Query failed");
+        match result {
+            QueryResult::Allowed { granted_path, .. } => {
+                let g = granted_path.expect("granted_path");
+                assert!(g.contains(" (read) + "), "got {g}");
+                assert!(g.ends_with(" (write)"), "got {g}");
+            }
+            other => panic!("expected union allow, got {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_single_cap_sufficiency() {
+        let (_dir, caps, file) = two_grant_caps();
+        let result = query_path(&file, AccessMode::ReadWrite, &caps, &[]).expect("Query failed");
+        assert!(
+            matches!(result, QueryResult::Denied { .. }),
+            "union must NOT be reported allowed on Windows, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn union_rule_is_the_same_in_core_and_cli() {
+        // D-04 mirror: both union arms carry the same cfg gate on the line
+        // directly after the marker comment.
+        let cli = include_str!("query_ext.rs");
+        let core = include_str!("../../nono/src/query.rs");
+        for (name, src) in [("cli", cli), ("core", core)] {
+            let lines: Vec<&str> = src.lines().collect();
+            let gated = lines.windows(2).any(|w| {
+                w[0].trim() == "// D-25-UNION-GATE" && w[1].trim() == "#[cfg(not(windows))]"
+            });
+            assert!(
+                gated,
+                "{name} union arm lacks the D-25 cfg(not(windows)) gate"
+            );
+        }
+    }
 }

@@ -72,8 +72,9 @@ pub mod undo;
 // Re-exports for convenience
 pub use attestation::{LayerAttestationStatus, ProcessHandle};
 pub use capability::{
-    AccessMode, CapabilitySet, CapabilitySource, FsCapability, IpcMode, NetworkMode,
-    ProcessInfoMode, SignalMode, SocketScope, UnixSocketCapability, UnixSocketMode, UnixSocketOp,
+    AccessMode, CapabilitySet, CapabilitySource, CoveringCapabilities, FsCapability, IpcMode,
+    NetworkMode, ProcessInfoMode, SignalMode, SocketScope, UnixSocketCapability, UnixSocketMode,
+    UnixSocketOp,
 };
 pub use diagnostic::{
     dedupe_denials, filesystem_denials_from_violations, follow_up_diagnostics, DenialReason,
