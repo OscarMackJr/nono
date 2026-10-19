@@ -229,6 +229,171 @@ pub fn query_path(
     })
 }
 
+/// Evaluate the proxy domain filter (allow list, deny list, endpoint rules)
+/// for `domain:port`. Shared by the `ProxyOnly` arm and the `AllowAll` arm of
+/// [`query_network`] so both modes apply one deny/allow evaluation (D-04):
+/// the port-aware name verdict covers `host:port` deny entries and bare ones.
+fn query_domain_filter(
+    domain: &str,
+    url_path: &Option<String>,
+    port: u16,
+    allowed_domains: &[String],
+    denied_domains: &[String],
+    domain_endpoints: &[crate::sandbox_state::DomainEndpointState],
+) -> QueryResult {
+    let filter = if allowed_domains.is_empty() {
+        nono::net_filter::HostFilter::allow_all()
+    } else {
+        match nono::net_filter::HostFilter::try_new(allowed_domains) {
+            Ok(f) => f,
+            // Fail secure (D-06): an unparseable allowlist is never
+            // treated as allow-all. The proxy would refuse to start.
+            Err(e) => {
+                return QueryResult::Denied {
+                    reason: "invalid_allowlist".to_string(),
+                    details: Some(format!(
+                        "The domain allowlist is invalid and the proxy would refuse to start: {e}"
+                    )),
+                    policy_source: Some("domain allowlist".to_string()),
+                    matching_capability: None,
+                    suggested_flag: None,
+                    endpoint_rules: None,
+                };
+            }
+        }
+    };
+    // Apply the deny list so `nono why` agrees with enforcement
+    // (WR-03). Fail secure (D-06): an unparseable deny list is
+    // reported as a denial, never ignored.
+    let filter = match filter.try_with_denied_hosts(denied_domains) {
+        Ok(f) => f,
+        Err(e) => {
+            return QueryResult::Denied {
+                reason: "invalid_denylist".to_string(),
+                details: Some(format!(
+                    "The domain deny list is invalid and the proxy would refuse to start: {e}"
+                )),
+                policy_source: Some("domain deny list".to_string()),
+                matching_capability: None,
+                suggested_flag: None,
+                endpoint_rules: None,
+            };
+        }
+    };
+    // Port-aware name verdict first (D-11/D-13): the deny list,
+    // including port-scoped entries, was applied to the filter above.
+    // Pass empty IPs: DNS resolution happens at proxy time, not query
+    // time.
+    // With no resolved IPs the post-DNS check cannot deny, so a name
+    // that passes the port-aware gate is Allow. (The port-less
+    // composed `check_host` would fail secure on port-scoped denies.)
+    let verdict = filter
+        .check_name(domain, Some(port))
+        .unwrap_or(nono::net_filter::FilterResult::Allow);
+    match verdict {
+        nono::net_filter::FilterResult::Allow => {
+            let matching_endpoints = domain_endpoints
+                .iter()
+                .find(|de| de.domain.eq_ignore_ascii_case(domain));
+
+            match (matching_endpoints, &url_path) {
+                (Some(de), Some(path)) => {
+                    if path_matches_endpoint_rules(path, &de.endpoints) {
+                        QueryResult::Allowed {
+                            reason: "proxy_allowed".to_string(),
+                            granted_path: None,
+                            access: Some(format!(
+                                "Connection to {}:{} allowed via proxy \
+                                 (path {} matches endpoint rules)",
+                                domain, port, path,
+                            )),
+                            source: Some("domain allowlist".to_string()),
+                            endpoint_rules: Some(de.endpoints.clone()),
+                        }
+                    } else {
+                        QueryResult::Denied {
+                            reason: "endpoint_restricted".to_string(),
+                            details: Some(format!(
+                                "{} is allowed but {} does not match any endpoint rule",
+                                domain, path,
+                            )),
+                            policy_source: Some("endpoint rules".to_string()),
+                            matching_capability: None,
+                            suggested_flag: allow_domain_suggestion(domain, Some(path)),
+                            endpoint_rules: Some(de.endpoints.clone()),
+                        }
+                    }
+                }
+                (Some(de), None) => QueryResult::Allowed {
+                    reason: "proxy_allowed".to_string(),
+                    granted_path: None,
+                    access: Some(format!(
+                        "Connection to {}:{} allowed via proxy \
+                         (restricted to {} endpoint rules)",
+                        domain,
+                        port,
+                        de.endpoints.len(),
+                    )),
+                    source: Some("domain allowlist".to_string()),
+                    endpoint_rules: Some(de.endpoints.clone()),
+                },
+                (None, _) => QueryResult::Allowed {
+                    reason: "proxy_allowed".to_string(),
+                    granted_path: None,
+                    access: Some(format!(
+                        "Connection to {}:{} would be allowed via proxy{}",
+                        domain,
+                        port,
+                        if allowed_domains.is_empty() {
+                            " (no domain filter)"
+                        } else {
+                            ""
+                        }
+                    )),
+                    source: Some(if allowed_domains.is_empty() {
+                        "proxy".to_string()
+                    } else {
+                        "domain allowlist".to_string()
+                    }),
+                    endpoint_rules: None,
+                },
+            }
+        }
+        deny => {
+            // Distinguish an explicit deny_domain hit from an allowlist miss:
+            // only the latter can be fixed with --allow-domain (a deny always
+            // wins over allow), so no grant flag is suggested for a deny hit.
+            let denied_by_deny_list = !denied_domains.is_empty()
+                && nono::net_filter::HostFilter::allow_all()
+                    .try_with_denied_hosts(denied_domains)
+                    .ok()
+                    .and_then(|f| f.check_name(domain, Some(port)))
+                    .is_some();
+            if denied_by_deny_list {
+                return QueryResult::Denied {
+                    reason: "domain_deny".to_string(),
+                    details: Some(format!(
+                        "Host is blocked by network.deny_domain. {}",
+                        deny.reason()
+                    )),
+                    policy_source: Some("proxy domain filter (deny_domain)".to_string()),
+                    matching_capability: None,
+                    suggested_flag: None,
+                    endpoint_rules: None,
+                };
+            }
+            QueryResult::Denied {
+                reason: "proxy_filtered".to_string(),
+                details: Some(format!("Domain filtering is active. {}", deny.reason())),
+                policy_source: Some("proxy domain filter".to_string()),
+                matching_capability: None,
+                suggested_flag: allow_domain_suggestion(domain, None),
+                endpoint_rules: None,
+            }
+        }
+    }
+}
+
 /// Query whether network access is permitted.
 ///
 /// `allowed_domains` contains the resolved proxy allowlist (from profile
@@ -262,134 +427,27 @@ pub fn query_network(
             suggested_flag: allow_domain_suggestion(&domain, None),
             endpoint_rules: None,
         },
-        nono::NetworkMode::ProxyOnly { .. } => {
-            let filter = if allowed_domains.is_empty() {
-                nono::net_filter::HostFilter::allow_all()
-            } else {
-                match nono::net_filter::HostFilter::try_new(allowed_domains) {
-                    Ok(f) => f,
-                    // Fail secure (D-06): an unparseable allowlist is never
-                    // treated as allow-all. The proxy would refuse to start.
-                    Err(e) => {
-                        return QueryResult::Denied {
-                            reason: "invalid_allowlist".to_string(),
-                            details: Some(format!(
-                                "The domain allowlist is invalid and the proxy would refuse to start: {e}"
-                            )),
-                            policy_source: Some("domain allowlist".to_string()),
-                            matching_capability: None,
-                            suggested_flag: None,
-                            endpoint_rules: None,
-                        };
-                    }
-                }
-            };
-            // Apply the deny list so `nono why` agrees with enforcement
-            // (WR-03). Fail secure (D-06): an unparseable deny list is
-            // reported as a denial, never ignored.
-            let filter = match filter.try_with_denied_hosts(denied_domains) {
-                Ok(f) => f,
-                Err(e) => {
-                    return QueryResult::Denied {
-                        reason: "invalid_denylist".to_string(),
-                        details: Some(format!(
-                            "The domain deny list is invalid and the proxy would refuse to start: {e}"
-                        )),
-                        policy_source: Some("domain deny list".to_string()),
-                        matching_capability: None,
-                        suggested_flag: None,
-                        endpoint_rules: None,
-                    };
-                }
-            };
-            // Port-aware name verdict first (D-11/D-13): the deny list,
-            // including port-scoped entries, was applied to the filter above.
-            // Pass empty IPs: DNS resolution happens at proxy time, not query
-            // time.
-            // With no resolved IPs the post-DNS check cannot deny, so a name
-            // that passes the port-aware gate is Allow. (The port-less
-            // composed `check_host` would fail secure on port-scoped denies.)
-            let verdict = filter
-                .check_name(&domain, Some(port))
-                .unwrap_or(nono::net_filter::FilterResult::Allow);
-            match verdict {
-                nono::net_filter::FilterResult::Allow => {
-                    let matching_endpoints = domain_endpoints
-                        .iter()
-                        .find(|de| de.domain.eq_ignore_ascii_case(&domain));
-
-                    match (matching_endpoints, &url_path) {
-                        (Some(de), Some(path)) => {
-                            if path_matches_endpoint_rules(path, &de.endpoints) {
-                                QueryResult::Allowed {
-                                    reason: "proxy_allowed".to_string(),
-                                    granted_path: None,
-                                    access: Some(format!(
-                                        "Connection to {}:{} allowed via proxy \
-                                         (path {} matches endpoint rules)",
-                                        domain, port, path,
-                                    )),
-                                    source: Some("domain allowlist".to_string()),
-                                    endpoint_rules: Some(de.endpoints.clone()),
-                                }
-                            } else {
-                                QueryResult::Denied {
-                                    reason: "endpoint_restricted".to_string(),
-                                    details: Some(format!(
-                                        "{} is allowed but {} does not match any endpoint rule",
-                                        domain, path,
-                                    )),
-                                    policy_source: Some("endpoint rules".to_string()),
-                                    matching_capability: None,
-                                    suggested_flag: allow_domain_suggestion(&domain, Some(path)),
-                                    endpoint_rules: Some(de.endpoints.clone()),
-                                }
-                            }
-                        }
-                        (Some(de), None) => QueryResult::Allowed {
-                            reason: "proxy_allowed".to_string(),
-                            granted_path: None,
-                            access: Some(format!(
-                                "Connection to {}:{} allowed via proxy \
-                                 (restricted to {} endpoint rules)",
-                                domain,
-                                port,
-                                de.endpoints.len(),
-                            )),
-                            source: Some("domain allowlist".to_string()),
-                            endpoint_rules: Some(de.endpoints.clone()),
-                        },
-                        (None, _) => QueryResult::Allowed {
-                            reason: "proxy_allowed".to_string(),
-                            granted_path: None,
-                            access: Some(format!(
-                                "Connection to {}:{} would be allowed via proxy{}",
-                                domain,
-                                port,
-                                if allowed_domains.is_empty() {
-                                    " (no domain filter)"
-                                } else {
-                                    ""
-                                }
-                            )),
-                            source: Some(if allowed_domains.is_empty() {
-                                "proxy".to_string()
-                            } else {
-                                "domain allowlist".to_string()
-                            }),
-                            endpoint_rules: None,
-                        },
-                    }
-                }
-                deny => QueryResult::Denied {
-                    reason: "proxy_filtered".to_string(),
-                    details: Some(format!("Domain filtering is active. {}", deny.reason())),
-                    policy_source: Some("proxy domain filter".to_string()),
-                    matching_capability: None,
-                    suggested_flag: allow_domain_suggestion(&domain, None),
-                    endpoint_rules: None,
-                },
-            }
+        nono::NetworkMode::ProxyOnly { .. } => query_domain_filter(
+            &domain,
+            &url_path,
+            port,
+            allowed_domains,
+            denied_domains,
+            domain_endpoints,
+        ),
+        // OS-level network is unrestricted, but a proxy domain filter still
+        // applies whenever either list is non-empty (#1751).
+        nono::NetworkMode::AllowAll
+            if !allowed_domains.is_empty() || !denied_domains.is_empty() =>
+        {
+            query_domain_filter(
+                &domain,
+                &url_path,
+                port,
+                allowed_domains,
+                denied_domains,
+                domain_endpoints,
+            )
         }
         nono::NetworkMode::AllowAll => QueryResult::Allowed {
             reason: "network_allowed".to_string(),
@@ -1929,7 +1987,8 @@ mod tests {
             ),
         ];
         // (allowed, denied, host, port, expect_denied)
-        let table: &[(&[&str], &[&str], &str, u16, bool)] = &[
+        type Row<'a> = (&'a [&'a str], &'a [&'a str], &'a str, u16, bool);
+        let table: &[Row] = &[
             (&[], &["evil.com"], "evil.com", 443, true),
             (&[], &["evil.com:8443"], "evil.com", 8443, true),
             (&[], &["evil.com:8443"], "evil.com", 443, false),

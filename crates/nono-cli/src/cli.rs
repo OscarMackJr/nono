@@ -3270,6 +3270,15 @@ pub struct WhyArgs {
     #[arg(long, value_name = "DIR", help_heading = "CONTEXT")]
     pub workdir: Option<PathBuf>,
 
+    /// Allow a domain through the proxy (for query context, repeatable)
+    #[arg(long = "allow-domain", value_name = "DOMAIN", help_heading = "CONTEXT")]
+    pub allow_proxy: Vec<String>,
+
+    /// Deny a domain through the proxy (for query context, repeatable).
+    /// Evaluated before the allowlist.
+    #[arg(long = "deny-domain", value_name = "DOMAIN", help_heading = "CONTEXT")]
+    pub deny_proxy: Vec<String>,
+
     /// Path to check (positional form; alternative to --path)
     #[arg(value_name = "PATH", conflicts_with = "path", help_heading = "QUERY")]
     pub path_arg: Option<PathBuf>,

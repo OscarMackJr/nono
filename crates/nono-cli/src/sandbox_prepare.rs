@@ -94,6 +94,9 @@ pub(crate) struct PreparedSandbox {
     pub(crate) open_url_origins: Vec<String>,
     pub(crate) open_url_allow_localhost: bool,
     pub(crate) bypass_protection_paths: Vec<PathBuf>,
+    /// Resolved explicit filesystem deny paths, persisted to the state file
+    /// so `nono why --self` reports the deny side of the policy.
+    pub(crate) deny_paths: Vec<PathBuf>,
     pub(crate) ignored_denial_paths: Vec<PathBuf>,
     /// cc21229f (C3): non-filesystem sandbox operations suppressed from
     /// the diagnostic footer. Sandbox enforcement is unchanged; this only
@@ -519,6 +522,7 @@ pub(crate) fn prepare_sandbox_with_context(
                 open_url_origins: Vec::new(),
                 open_url_allow_localhost: false,
                 bypass_protection_paths: Vec::new(),
+                deny_paths: Vec::new(),
                 ignored_denial_paths: Vec::new(),
                 suppressed_system_service_operations: Vec::new(),
                 // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): manifest path
@@ -854,6 +858,7 @@ pub(crate) fn prepare_sandbox_with_context(
             open_url_origins,
             open_url_allow_localhost,
             bypass_protection_paths,
+            deny_paths: prepared_deny_paths,
             ignored_denial_paths,
             suppressed_system_service_operations,
             // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): forward the
@@ -943,6 +948,7 @@ mod tests {
             open_url_origins: Vec::new(),
             open_url_allow_localhost: false,
             bypass_protection_paths: Vec::new(),
+            deny_paths: Vec::new(),
             ignored_denial_paths: Vec::new(),
             suppressed_system_service_operations: Vec::new(),
             allowed_env_vars: None,

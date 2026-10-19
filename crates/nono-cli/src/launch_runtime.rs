@@ -269,6 +269,7 @@ pub(crate) struct ExecutionFlags {
     #[cfg(target_os = "linux")]
     pub(crate) proc_comm_notify: bool,
     pub(crate) bypass_protection_paths: Vec<PathBuf>,
+    pub(crate) deny_paths: Vec<PathBuf>,
     pub(crate) ignored_denial_paths: Vec<PathBuf>,
     pub(crate) suppressed_system_service_operations: Vec<String>,
     /// Plan 34-08a Task 3 (D-20 manual replay of upstream `1b412a7`):
@@ -329,6 +330,7 @@ impl ExecutionFlags {
             #[cfg(target_os = "linux")]
             proc_comm_notify: false,
             bypass_protection_paths: Vec::new(),
+            deny_paths: Vec::new(),
             ignored_denial_paths: Vec::new(),
             suppressed_system_service_operations: Vec::new(),
             allowed_env_vars: None,
@@ -485,6 +487,7 @@ pub(crate) fn prepare_run_launch_plan(
             #[cfg(target_os = "linux")]
             proc_comm_notify: prepared.proc_comm_notify,
             bypass_protection_paths: prepared.bypass_protection_paths,
+            deny_paths: prepared.deny_paths,
             ignored_denial_paths: prepared.ignored_denial_paths,
             suppressed_system_service_operations: prepared.suppressed_system_service_operations,
             allowed_env_vars: prepared.allowed_env_vars,

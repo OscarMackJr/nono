@@ -92,11 +92,30 @@ pub struct FsCapState {
 }
 
 impl SandboxState {
-    /// Create sandbox state from a CapabilitySet, bypass_protection paths, domain allowlist,
-    /// and fine-grained endpoint rules per domain.
+    /// Create sandbox state from a CapabilitySet with no explicit deny paths.
+    #[cfg(test)]
     pub fn from_caps(
         caps: &CapabilitySet,
         bypass_protection_paths: &[PathBuf],
+        allowed_domains: &[String],
+        domain_endpoints: &[DomainEndpointState],
+    ) -> Self {
+        Self::from_caps_with_denies(
+            caps,
+            bypass_protection_paths,
+            &[],
+            allowed_domains,
+            domain_endpoints,
+        )
+    }
+
+    /// Create sandbox state from a CapabilitySet, bypass_protection paths,
+    /// explicit filesystem deny paths, domain allowlist, and fine-grained
+    /// endpoint rules per domain.
+    pub fn from_caps_with_denies(
+        caps: &CapabilitySet,
+        bypass_protection_paths: &[PathBuf],
+        deny_paths: &[PathBuf],
         allowed_domains: &[String],
         domain_endpoints: &[DomainEndpointState],
     ) -> Self {
@@ -126,25 +145,8 @@ impl SandboxState {
             allowed_domains: allowed_domains.to_vec(),
             domain_endpoints: domain_endpoints.to_vec(),
             denied_domains: Vec::new(),
-            deny_paths: Vec::new(),
+            deny_paths: deny_paths.iter().map(|p| p.display().to_string()).collect(),
         }
-    }
-
-    /// Create sandbox state including explicit filesystem deny paths.
-    pub fn from_caps_with_denies(
-        caps: &CapabilitySet,
-        bypass_protection_paths: &[PathBuf],
-        deny_paths: &[PathBuf],
-        allowed_domains: &[String],
-        domain_endpoints: &[DomainEndpointState],
-    ) -> Self {
-        let _ = deny_paths; // RED stub
-        Self::from_caps(
-            caps,
-            bypass_protection_paths,
-            allowed_domains,
-            domain_endpoints,
-        )
     }
 
     /// Get resolved filesystem deny paths for query use.

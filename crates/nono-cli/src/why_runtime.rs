@@ -27,6 +27,17 @@ fn resolve_denied_domains(raw: &[String]) -> Result<Vec<String>> {
     network_policy::expand_proxy_deny(&net_policy, raw)
 }
 
+/// Expand raw `--allow-domain` entries (group names, bare hosts) as the proxy
+/// launch does. Fatal on failure, like the deny side.
+fn resolve_cli_allow_domains(raw: &[String]) -> Result<Vec<String>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let policy_json = crate::config::embedded::embedded_network_policy_json();
+    let net_policy = network_policy::load_network_policy(policy_json)?;
+    network_policy::expand_proxy_allow(&net_policy, raw)
+}
+
 /// Resolve the proxy domain allowlist from a profile's network config.
 fn resolve_allowed_domains(profile: &profile::Profile) -> Result<Vec<String>> {
     resolve_allowed_domains_with(
@@ -39,32 +50,23 @@ fn resolve_allowed_domains_with(
     policy_json: &str,
     profile: &profile::Profile,
 ) -> Result<Vec<String>> {
-    let net_policy = match network_policy::load_network_policy(policy_json) {
-        Ok(p) => p,
-        Err(_) => {
-            return Ok(profile
-                .network
-                .allow_domain
-                .iter()
-                .map(|e| e.domain().to_string())
-                .collect())
-        }
-    };
+    // #1554: a policy load or profile resolution failure is fatal. Falling
+    // back to the raw allow list would report a wider (or different) set
+    // than the proxy would enforce.
+    let net_policy = network_policy::load_network_policy(policy_json)?;
 
     let mut domains = Vec::new();
 
     if let Some(net_profile_name) = profile.network.resolved_network_profile() {
-        if let Ok(resolved) = network_policy::resolve_network_profile(&net_policy, net_profile_name)
-        {
-            domains.extend(resolved.hosts);
-            for suffix in &resolved.suffixes {
-                let wildcard = if suffix.starts_with('.') {
-                    format!("*{}", suffix)
-                } else {
-                    format!("*.{}", suffix)
-                };
-                domains.push(wildcard);
-            }
+        let resolved = network_policy::resolve_network_profile(&net_policy, net_profile_name)?;
+        domains.extend(resolved.hosts);
+        for suffix in &resolved.suffixes {
+            let wildcard = if suffix.starts_with('.') {
+                format!("*{}", suffix)
+            } else {
+                format!("*.{}", suffix)
+            };
+            domains.push(wildcard);
         }
     }
 
@@ -123,8 +125,16 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                     overridden_paths: paths,
                     // f72ea31: populate from persisted sandbox state so --self
                     // --host correctly reports ProxyOnly filtering.
-                    allowed_domains: state.allowed_domains.clone(),
-                    denied_domains: resolve_denied_domains(&state.denied_domains)?,
+                    allowed_domains: {
+                        let mut allowed = state.allowed_domains.clone();
+                        allowed.extend(resolve_cli_allow_domains(&args.allow_proxy)?);
+                        allowed
+                    },
+                    denied_domains: {
+                        let mut raw = state.denied_domains.clone();
+                        raw.extend(args.deny_proxy.iter().cloned());
+                        resolve_denied_domains(&raw)?
+                    },
                     domain_endpoints,
                 }
             }
@@ -175,8 +185,11 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             }
         }
 
-        let allowed_domains = resolve_allowed_domains(&profile)?;
-        let denied_domains = resolve_denied_domains(&profile.network.deny_domain)?;
+        let mut allowed_domains = resolve_allowed_domains(&profile)?;
+        allowed_domains.extend(resolve_cli_allow_domains(&args.allow_proxy)?);
+        let mut raw_denied = profile.network.deny_domain.clone();
+        raw_denied.extend(args.deny_proxy.iter().cloned());
+        let denied_domains = resolve_denied_domains(&raw_denied)?;
         let domain_endpoints = resolve_domain_endpoints(&profile);
 
         let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args)?;
@@ -214,8 +227,8 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             caps,
             deny_paths: prepared.deny_paths,
             overridden_paths: vec![],
-            allowed_domains: vec![],
-            denied_domains: vec![],
+            allowed_domains: resolve_cli_allow_domains(&args.allow_proxy)?,
+            denied_domains: resolve_denied_domains(&args.deny_proxy)?,
             domain_endpoints: vec![],
         }
     };
@@ -263,12 +276,27 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
     Ok(())
 }
 
-/// RED stub: no deny matching yet.
+/// Return the most specific deny path that covers a query path.
+///
+/// Deny paths are kept apart from allow capabilities because an explicit deny
+/// overrides a broader allow. Matching is by path component
+/// (`Path::starts_with`), never by string prefix, after resolving through
+/// existing ancestors so a missing leaf compares like the launch-time rule.
+///
+/// Windows keeps the current fork semantics here (as resolved by
+/// `try_canonicalize`: case-sensitive component compare, verbatim-prefix
+/// sensitive). Refining Windows deny matching (case folding, `\\?\`
+/// normalisation) is Phase 126 WPATH-03; until then a missed match can only
+/// over-report ALLOWED for exotic spellings of a denied path.
 fn matching_deny_path<'a>(
-    _path: &std::path::Path,
-    _deny_paths: &'a [std::path::PathBuf],
+    path: &std::path::Path,
+    deny_paths: &'a [std::path::PathBuf],
 ) -> Option<&'a std::path::PathBuf> {
-    None
+    let resolved = nono::try_canonicalize(path);
+    deny_paths
+        .iter()
+        .filter(|deny| resolved.starts_with(nono::try_canonicalize(deny)))
+        .max_by_key(|deny| deny.as_os_str().len())
 }
 
 /// Denied verdict for a path covered by an explicit filesystem deny, if any.
