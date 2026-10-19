@@ -766,12 +766,13 @@ pub(super) mod git {
             Some(_) => malformed = true,
         }
         let mut entries = Vec::new();
-        let chunks = tokens.chunks_exact(3);
-        if !chunks.remainder().is_empty() {
-            malformed = true;
-        }
-        for chunk in chunks {
-            let (scope, origin, kv) = (chunk[0], chunk[1], chunk[2]);
+        let mut records = tokens.iter().copied();
+        while let Some(scope) = records.next() {
+            let (Some(origin), Some(kv)) = (records.next(), records.next()) else {
+                // partial triple at the end of the stream
+                malformed = true;
+                break;
+            };
             let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
             if !KNOWN_SCOPES.contains(&scope) || origin.is_empty() || key.is_empty() {
                 malformed = true;
