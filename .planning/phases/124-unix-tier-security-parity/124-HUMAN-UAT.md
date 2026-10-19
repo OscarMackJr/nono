@@ -1,9 +1,9 @@
 ---
 status: partial
 phase: 124-unix-tier-security-parity
-source: [124-01-SUMMARY.md through 124-07-SUMMARY.md, 124-PERTURBATION-EVIDENCE.md, 124-UNIXP03-DISPOSITIONS.md]
+source: [124-01-SUMMARY.md through 124-07-SUMMARY.md, 124-PERTURBATION-EVIDENCE.md, 124-UNIXP03-DISPOSITIONS.md, 124-REVIEW.md, 124-REVIEW-FIX.md, 124-VERIFICATION.md]
 started: 2026-10-18T00:00:00Z
-updated: 2026-10-18T00:00:00Z
+updated: 2026-10-19T00:00:00Z
 ---
 
 ## Current Test
@@ -31,12 +31,16 @@ Push hold: the GHSA-9r8q push hold is still active. Do not push this branch to o
 | 10 | The three fork-based seccomp tests that self-skip (`install_seccomp_proxy_filter(false)` users) actually run rather than report success-by-skip | On a Linux host with seccomp available (not the cross container): `cargo test -p nono-sandbox --lib sandbox::linux::tests::` and confirm the sentinel is not the skip path | 124-02, 124-07 | OUTSTANDING |
 | 11 | The three capability_ext tests with no container mutation that kills them (`dynamic_token_snapshot_independent_of_list_order`, `dynamic_token_hooks_path_dropped_when_origin_writable`, `dynamic_token_hooks_path_kept_when_origin_not_writable`) are exercised by a perturbation of the capability_ext wiring | Manual perturbation on Linux or macOS: build the write-scope snapshot with an empty `HookWriteScope`, expect the first two red | 124-07 | OUTSTANDING |
 | 12 | `exec_strategy` `reconnect_survival` and the isolated-subprocess tests that self-skip in the container actually run | Linux host with a writable state dir: `cargo test -p nono-sandbox-cli --bin nono exec_strategy::` | 124-05 | OUTSTANDING |
+| 13 | Review fix CR-01: `@git:*` values are read from NUL-delimited `git config -z` records, so a config value containing a newline cannot forge another entry's scope or origin, and a malformed stream grants nothing | Review commit 7e69b6be. On Linux and macOS: `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::real_git_forged_scope_line_in_value_yields_no_grant`, then a real `nono run` in a repo whose local config sets a multi-line value; confirm no extra grant appears in `--dry-run` output | 124-REVIEW-FIX | OUTSTANDING |
+| 14 | Review fix WR-01: `@git:toplevel` is withheld from grants when `core.worktree` redirects it outside the workdir repo, and kept in deny lists | Review commit eadfe722. `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::real_git_core_worktree_redirect_of_toplevel_is_dropped` on Linux and macOS, plus a `--dry-run` with a redirecting `core.worktree` | 124-REVIEW-FIX | OUTSTANDING |
+| 15 | OPERATOR DECISION, WR-02 (not a test): i386 and x32 `openat` calls are ALLOWed past the openat-notify filter on arch mismatch (D-17), so supervisor-side trust and elevation decisions are not made for them; Landlock still enforces the filesystem allow-list. This existed before the phase | Decide: accept as a residual, or return KILL/ERRNO on arch mismatch while trust interception is active (reverses D-17). See 124-REVIEW.md WR-02 | 124-REVIEW | OPEN |
 
 ## Summary
 
-total: 13
+total: 16
 verified: 0
-outstanding: 13
+outstanding: 15
+open_decisions: 1
 issues: 0
 
 ## Gaps
