@@ -31,4 +31,15 @@ Format follows 122-NETH05-DISPOSITIONS.md. Evidence is symbol-level (each symbol
 
 Results (command and verdict only); full counts are in 124-08-SUMMARY.md.
 
-PHASE_GATES_PLACEHOLDER
+| Gate | Verdict |
+|------|---------|
+| `cargo test -p nono-sandbox --lib` (host) | PASS, 955 passed / 0 failed |
+| `cargo test -p nono-sandbox-cli --bin nono` (host) | 9 documented Windows baseline failures only (2008 passed / 9 failed on the confirming run; one timing test failed once, passed on rerun) |
+| `cargo test --workspace --all-targets` (host) | PARTIAL: lib and bin results above; integration sweep stalled in `env_vars` (known host stall) and was killed; `audit_attestation` 2 failures are Windows-host (`/bin/pwd` missing), files untouched by the phase |
+| `cross test -p nono-sandbox --lib --target x86_64-unknown-linux-gnu` | PASS, 917 passed / 0 failed (twice); one earlier full run had 1 port-contention flake |
+| `cross test -p nono-sandbox-cli --bin nono --target x86_64-unknown-linux-gnu` | 2008 passed / 1 failed (`rollback_commands::tests::shorten_home_replaces_prefix`, container HOME is `/`, file untouched by the phase) |
+| `cross clippy --workspace --all-targets --keep-going` (linux-gnu) | PASS modulo the 3 accepted `boundary_pointer_banner.rs` dead-code errors |
+| `cargo-zigbuild clippy --workspace --all-targets --keep-going` (apple-darwin, SDKROOT unset) | PASS modulo the same 3 errors; compiled only, nothing run |
+| `cross clippy -p nono-sandbox --lib --target aarch64-unknown-linux-gnu` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `git diff 9b2c0c25..HEAD -- bindings/c` and `69398831..HEAD` | empty (D-15) |
