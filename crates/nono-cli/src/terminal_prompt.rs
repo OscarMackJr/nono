@@ -10,7 +10,6 @@
 //! **MANDATORY reconciliation note:** a future upstream absorb of `terminal_prompt.rs` MUST
 //! adopt this module's implementation as the shared one, or replace it and delete this file.
 //! It must never introduce a second, divergent copy of the consent-reader logic.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::time::Duration;
 
@@ -38,22 +37,313 @@ pub(crate) trait PromptConsole {
 }
 
 /// The single arming order: arm, notice, delay, flush, full prompt, read.
+///
+/// Every step propagates its error and nothing after a failed step runs, so a console that
+/// cannot be armed or flushed denies the request instead of reading unguarded input. The
+/// whole prompt (multi-line header included) is written in ONE write after the flush, so
+/// nothing of the prompt is visible before the guard is armed.
 pub(crate) fn run_consent_prompt<C: PromptConsole>(
     c: &mut C,
     full_prompt: &str,
     delay: Duration,
     sleep: &dyn Fn(Duration),
 ) -> nono::Result<String> {
-    // Task 1 stub: ordering contract not implemented yet.
-    let _ = (full_prompt, delay, sleep, WAITING_NOTICE);
     c.arm()?;
+    c.write_str(WAITING_NOTICE)?;
+    sleep(delay);
+    c.discard_pending_input()?;
+    c.write_str(&format!("{}{full_prompt} ", C::LINE_ERASE))?;
     c.read_line()
 }
 
-/// Whether a response is an explicit affirmative.
+/// Whether a response is an explicit affirmative (`y` or `yes`, case-insensitive).
 pub(crate) fn is_affirmative_response(s: &str) -> bool {
-    // Task 1 stub.
-    !s.trim().is_empty()
+    matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Whether a console is available for a consent prompt.
+pub(crate) fn consent_prompt_available() -> bool {
+    platform::available()
+}
+
+/// Read a consent line after arming the console and discarding type-ahead.
+///
+/// `full_prompt` is the entire prompt text (a single trailing space is appended). Any error
+/// means the caller must treat the request as denied.
+pub(crate) fn read_consent_line(full_prompt: &str) -> nono::Result<String> {
+    let mut console = platform::console()?;
+    run_consent_prompt(
+        &mut console,
+        full_prompt,
+        CONSENT_INPUT_DELAY,
+        &std::thread::sleep,
+    )
+}
+
+#[cfg(unix)]
+use unix_console as platform;
+#[cfg(windows)]
+use windows_console as platform;
+
+#[cfg(windows)]
+mod windows_console {
+    use super::PromptConsole;
+    use nono::NonoError;
+    use std::io::{BufRead, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::System::Console::{
+        FlushConsoleInputBuffer, GetConsoleMode, SetConsoleMode, ENABLE_ECHO_INPUT,
+        ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_WINDOW_INPUT,
+    };
+
+    /// CONIN$ opened read+write (FlushConsoleInputBuffer needs GENERIC_WRITE).
+    pub(super) struct WindowsConsole {
+        conin: std::fs::File,
+        saved: Option<u32>,
+    }
+
+    fn open_conin() -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r"\\.\CONIN$")
+    }
+
+    fn last_error(what: &str) -> NonoError {
+        // SAFETY: GetLastError has no preconditions; it reads thread-local state.
+        let code = unsafe { GetLastError() };
+        NonoError::SandboxInit(format!("{what} failed (GetLastError={code})"))
+    }
+
+    pub(super) fn available() -> bool {
+        let Ok(f) = open_conin() else {
+            return false;
+        };
+        let mut mode = 0u32;
+        let h = f.as_raw_handle() as HANDLE;
+        // SAFETY: `h` is a valid console handle owned by `f` for the duration of the call and
+        // `mode` is a valid writable u32.
+        unsafe { GetConsoleMode(h, &mut mode) != 0 }
+    }
+
+    pub(super) fn console() -> nono::Result<WindowsConsole> {
+        let conin = open_conin().map_err(|e| {
+            NonoError::SandboxInit(format!("Failed to open CONIN$ for approval prompt: {e}"))
+        })?;
+        Ok(WindowsConsole { conin, saved: None })
+    }
+
+    /// Compute the guarded input mode: line input with echo and processing, and none of the
+    /// modes that would deliver raw or synthetic events.
+    pub(super) fn guarded_mode(mode: u32) -> u32 {
+        (mode & !(ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT))
+            | ENABLE_LINE_INPUT
+            | ENABLE_ECHO_INPUT
+            | ENABLE_PROCESSED_INPUT
+    }
+
+    impl PromptConsole for WindowsConsole {
+        // Carriage return and spaces only: no ANSI erase on conhost.
+        const LINE_ERASE: &'static str = "\r                                                  \r";
+
+        fn arm(&mut self) -> nono::Result<()> {
+            let h = self.conin.as_raw_handle() as HANDLE;
+            let mut mode = 0u32;
+            // SAFETY: `h` is a valid console handle owned by `self.conin`; `mode` is a valid
+            // writable u32.
+            if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+                return Err(last_error("GetConsoleMode"));
+            }
+            // SAFETY: `h` is a valid console handle owned by `self.conin`.
+            if unsafe { SetConsoleMode(h, guarded_mode(mode)) } == 0 {
+                return Err(last_error("SetConsoleMode"));
+            }
+            // Record the saved mode only after both calls succeeded.
+            self.saved = Some(mode);
+            Ok(())
+        }
+
+        fn write_str(&mut self, s: &str) -> nono::Result<()> {
+            let mut err = std::io::stderr();
+            err.write_all(s.as_bytes())
+                .and_then(|()| err.flush())
+                .map_err(NonoError::Io)
+        }
+
+        fn discard_pending_input(&mut self) -> nono::Result<()> {
+            let h = self.conin.as_raw_handle() as HANDLE;
+            // SAFETY: `h` is a valid console input handle opened with GENERIC_WRITE.
+            if unsafe { FlushConsoleInputBuffer(h) } == 0 {
+                return Err(last_error("FlushConsoleInputBuffer"));
+            }
+            Ok(())
+        }
+
+        fn read_line(&mut self) -> nono::Result<String> {
+            let clone = self.conin.try_clone().map_err(NonoError::Io)?;
+            let mut input = String::new();
+            std::io::BufReader::new(clone)
+                .read_line(&mut input)
+                .map_err(NonoError::Io)?;
+            Ok(input)
+        }
+    }
+
+    impl Drop for WindowsConsole {
+        fn drop(&mut self) {
+            if let Some(mode) = self.saved {
+                let h = self.conin.as_raw_handle() as HANDLE;
+                // SAFETY: `h` is a valid console handle still owned by `self.conin`.
+                let _ = unsafe { SetConsoleMode(h, mode) };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn guarded_mode_forces_line_echo_processed_and_clears_raw_modes() {
+            let raw = ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT;
+            let m = guarded_mode(raw);
+            assert_eq!(m & raw, 0);
+            assert_eq!(
+                m & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
+                ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_console {
+    use super::PromptConsole;
+    use nono::NonoError;
+    use std::io::{BufRead, IsTerminal, Write};
+
+    pub(super) struct UnixConsole {
+        tty: std::fs::File,
+        guard: Option<TermiosRestoreGuard>,
+    }
+
+    impl UnixConsole {
+        #[cfg(test)]
+        pub(super) fn from_file_for_test(tty: std::fs::File) -> Self {
+            Self { tty, guard: None }
+        }
+    }
+
+    struct TermiosRestoreGuard {
+        tty: std::fs::File,
+        saved: nix::sys::termios::Termios,
+    }
+
+    impl Drop for TermiosRestoreGuard {
+        fn drop(&mut self) {
+            let _ = nix::sys::termios::tcsetattr(
+                &self.tty,
+                nix::sys::termios::SetArg::TCSANOW,
+                &self.saved,
+            );
+        }
+    }
+
+    fn open_tty() -> nono::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(NonoError::Io)
+    }
+
+    pub(super) fn available() -> bool {
+        open_tty().is_ok_and(|t| t.is_terminal())
+    }
+
+    pub(super) fn console() -> nono::Result<UnixConsole> {
+        Ok(UnixConsole {
+            tty: open_tty()?,
+            guard: None,
+        })
+    }
+
+    fn termios_error(error: nix::errno::Errno) -> NonoError {
+        NonoError::Io(std::io::Error::from_raw_os_error(error as i32))
+    }
+
+    fn configure_line_input(termios: &mut nix::sys::termios::Termios) {
+        use nix::sys::termios::{
+            ControlFlags, InputFlags, LocalFlags, OutputFlags, SpecialCharacterIndices,
+        };
+
+        termios.input_flags.remove(
+            InputFlags::IGNBRK
+                | InputFlags::BRKINT
+                | InputFlags::PARMRK
+                | InputFlags::ISTRIP
+                | InputFlags::INLCR
+                | InputFlags::IGNCR,
+        );
+        termios
+            .input_flags
+            .insert(InputFlags::ICRNL | InputFlags::IXON);
+        termios.output_flags.insert(OutputFlags::OPOST);
+        termios.local_flags.insert(
+            LocalFlags::ECHO
+                | LocalFlags::ECHONL
+                | LocalFlags::ICANON
+                | LocalFlags::ISIG
+                | LocalFlags::IEXTEN,
+        );
+        termios
+            .control_flags
+            .remove(ControlFlags::CSIZE | ControlFlags::PARENB);
+        termios.control_flags.insert(ControlFlags::CS8);
+        termios.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+        termios.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    }
+
+    impl PromptConsole for UnixConsole {
+        const LINE_ERASE: &'static str = "\r\x1b[2K";
+
+        fn arm(&mut self) -> nono::Result<()> {
+            let saved = nix::sys::termios::tcgetattr(&self.tty).map_err(termios_error)?;
+            let restore_tty = self.tty.try_clone().map_err(NonoError::Io)?;
+            // Install the guard first so a failed tcsetattr still restores.
+            self.guard = Some(TermiosRestoreGuard {
+                tty: restore_tty,
+                saved: saved.clone(),
+            });
+            let mut line = saved;
+            configure_line_input(&mut line);
+            nix::sys::termios::tcsetattr(&self.tty, nix::sys::termios::SetArg::TCSANOW, &line)
+                .map_err(termios_error)
+        }
+
+        fn write_str(&mut self, s: &str) -> nono::Result<()> {
+            self.tty
+                .write_all(s.as_bytes())
+                .and_then(|()| self.tty.flush())
+                .map_err(NonoError::Io)
+        }
+
+        fn discard_pending_input(&mut self) -> nono::Result<()> {
+            nix::sys::termios::tcflush(&self.tty, nix::sys::termios::FlushArg::TCIFLUSH)
+                .map_err(termios_error)
+        }
+
+        fn read_line(&mut self) -> nono::Result<String> {
+            let clone = self.tty.try_clone().map_err(NonoError::Io)?;
+            let mut input = String::new();
+            std::io::BufReader::new(clone)
+                .read_line(&mut input)
+                .map_err(NonoError::Io)?;
+            Ok(input)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +542,26 @@ mod tests {
         }));
         assert!(result.is_err(), "read must have panicked");
         assert_eq!(events2.borrow().last(), Some(&"restore"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn consent_reader_discards_early_input_and_accepts_fresh_response() {
+        use nix::pty::{openpty, OpenptyResult};
+        let OpenptyResult { master, slave } = openpty(None, None).unwrap();
+        nix::unistd::write(&master, b"y\n").unwrap();
+
+        let writer_master = nix::unistd::dup(&master).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            nix::unistd::write(writer_master, b"n\n").unwrap();
+        });
+
+        let mut console = unix_console::UnixConsole::from_file_for_test(std::fs::File::from(slave));
+        let response =
+            run_consent_prompt(&mut console, "Continue? [y/N]", Duration::ZERO, &|_| {}).unwrap();
+        writer.join().unwrap();
+        assert_eq!(response.trim(), "n");
     }
 
     #[test]
