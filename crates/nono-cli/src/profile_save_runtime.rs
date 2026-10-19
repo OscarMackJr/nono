@@ -1,11 +1,12 @@
 use crate::command_display::format_command_line;
 use crate::diagnostic::{ErrorObservation, PolicyExplanation};
+use crate::terminal_prompt;
 use crate::theme;
 use crate::{profile, query_ext};
 use colored::Colorize;
 use nono::{AccessMode, CapabilitySet, NonoError, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -45,9 +46,8 @@ pub(crate) fn terminal_prompts_available() -> bool {
     ) {
         return false;
     }
-    std::io::stdin().is_terminal()
-        || std::io::stderr().is_terminal()
-        || std::fs::File::open("/dev/tty").is_ok()
+    // A guarded console is required to ask at all; without one nothing is offered (D-02).
+    terminal_prompt::consent_prompt_available()
 }
 
 pub(crate) fn offer_save_run_profile(
@@ -107,13 +107,10 @@ pub(crate) fn offer_save_run_profile(
                 "override",
             )?
         } else {
-            confirm(
-                &format!(
-                    "Update existing user profile '{}' with denied paths? [Y/n] ",
-                    existing_profile
-                ),
-                true,
-            )?
+            confirm(&format!(
+                "Update existing user profile '{}' with denied paths? [y/N] ",
+                existing_profile
+            ))?
         };
 
         if confirmed {
@@ -171,13 +168,11 @@ fn prompt_profile_name(suggested: Option<&str>) -> Result<Option<String>> {
         } else {
             "Enter a name (or press Enter to skip): ".to_string()
         };
-        prompt_print(&prompt, &[]);
-
         if first {
             first = false;
         }
 
-        let input = read_input_line()?;
+        let input = terminal_prompt::read_text_line(&prompt)?;
         let candidate = input.trim();
 
         if candidate.is_empty() {
@@ -217,25 +212,29 @@ pub(crate) fn command_name(command: &[String]) -> Result<String> {
         .ok_or_else(|| NonoError::LearnError("Cannot derive profile name from command".to_string()))
 }
 
-pub(crate) fn confirm(prompt: &str, default_yes: bool) -> Result<bool> {
-    prompt_print(prompt, &[]);
-
-    let input = read_input_line()?;
-    let trimmed = input.trim();
-
-    if trimmed.is_empty() {
-        return Ok(default_yes);
-    }
-
-    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+/// Explicit-yes confirmation: only `y`/`yes` grants; empty input, Enter and anything else
+/// deny. There is deliberately no default-yes form (D-24).
+pub(crate) fn confirm(prompt: &str) -> Result<bool> {
+    confirm_with(prompt, terminal_prompt::read_consent_line)
 }
 
 /// Confirm an irreversible/security-sensitive action by requiring the user to
 /// type an exact word (case-insensitive). A single `y` is not accepted.
 pub(crate) fn confirm_typed_word(prompt: &str, expected: &str) -> Result<bool> {
-    prompt_print(prompt, &[]);
+    confirm_typed_word_with(prompt, expected, terminal_prompt::read_consent_line)
+}
 
-    let input = read_input_line()?;
+fn confirm_with(prompt: &str, read: impl FnOnce(&str) -> nono::Result<String>) -> Result<bool> {
+    let input = read(prompt.trim_end())?;
+    Ok(terminal_prompt::is_affirmative_response(&input))
+}
+
+fn confirm_typed_word_with(
+    prompt: &str,
+    expected: &str,
+    read: impl FnOnce(&str) -> nono::Result<String>,
+) -> Result<bool> {
+    let input = read(prompt.trim_end())?;
     Ok(input.trim().eq_ignore_ascii_case(expected))
 }
 
@@ -442,157 +441,8 @@ pub(crate) fn patch_has_policy_overrides(patch: &profile::Profile) -> bool {
     !patch.policy.bypass_protection.is_empty()
 }
 
-fn prompt_print(template: &str, args: &[&str]) {
-    let mut message = template.to_string();
-    for arg in args {
-        if let Some(idx) = message.find("{}") {
-            message.replace_range(idx..idx + 2, arg);
-        }
-    }
-    prompt_write(&message);
-}
-
 fn prompt_println(message: &str) {
-    prompt_writeln(message);
-}
-
-fn open_tty_prompt_device() -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|e| NonoError::LearnError(format!("Failed to open /dev/tty: {}", e)))
-}
-
-fn open_tty_writer() -> Option<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/tty")
-        .ok()
-}
-
-fn prompt_read_line() -> Result<String> {
-    let mut input = String::new();
-    let tty = open_tty_prompt_device()?;
-    // Guard restores termios on any exit path (normal, error, panic unwind).
-    // Previously the restore ran only after `read_line` succeeded, so a panic
-    // during reading could leave the terminal in no-echo/canonical-disabled
-    // state.
-    let _guard = PromptTerminalGuard::new(&tty);
-    let mut reader = std::io::BufReader::new(tty);
-    reader
-        .read_line(&mut input)
-        .map_err(|e| NonoError::LearnError(format!("Failed to read input: {}", e)))?;
-    Ok(input)
-}
-
-/// RAII guard that switches the tty into prompt-friendly termios and restores
-/// the saved settings when dropped.
-///
-/// Owns a duplicated fd (via `try_clone`) so the caller can still move the
-/// original `File` into a `BufReader` while the guard retains a handle for
-/// the termios restore in `Drop`.
-struct PromptTerminalGuard {
-    tty: Option<std::fs::File>,
-    saved: Option<nix::sys::termios::Termios>,
-}
-
-impl PromptTerminalGuard {
-    fn new(tty: &std::fs::File) -> Self {
-        let Ok(owned) = tty.try_clone() else {
-            return Self {
-                tty: None,
-                saved: None,
-            };
-        };
-        let Ok(original) = nix::sys::termios::tcgetattr(&owned) else {
-            return Self {
-                tty: Some(owned),
-                saved: None,
-            };
-        };
-        let mut termios = original.clone();
-        configure_prompt_termios(&mut termios);
-        if nix::sys::termios::tcsetattr(&owned, nix::sys::termios::SetArg::TCSANOW, &termios)
-            .is_err()
-        {
-            return Self {
-                tty: Some(owned),
-                saved: None,
-            };
-        }
-        let _ = nix::sys::termios::tcflush(&owned, nix::sys::termios::FlushArg::TCIFLUSH);
-        Self {
-            tty: Some(owned),
-            saved: Some(original),
-        }
-    }
-}
-
-impl Drop for PromptTerminalGuard {
-    fn drop(&mut self) {
-        if let (Some(tty), Some(saved)) = (self.tty.as_ref(), self.saved.as_ref()) {
-            let _ = nix::sys::termios::tcsetattr(tty, nix::sys::termios::SetArg::TCSANOW, saved);
-        }
-    }
-}
-
-pub(crate) fn configure_prompt_termios(termios: &mut nix::sys::termios::Termios) {
-    use nix::sys::termios::{
-        ControlFlags, InputFlags, LocalFlags, OutputFlags, SpecialCharacterIndices,
-    };
-
-    termios.input_flags.remove(
-        InputFlags::IGNBRK
-            | InputFlags::BRKINT
-            | InputFlags::PARMRK
-            | InputFlags::ISTRIP
-            | InputFlags::INLCR
-            | InputFlags::IGNCR,
-    );
-    termios
-        .input_flags
-        .insert(InputFlags::ICRNL | InputFlags::IXON);
-
-    termios.output_flags.insert(OutputFlags::OPOST);
-
-    termios.local_flags.insert(
-        LocalFlags::ECHO
-            | LocalFlags::ECHONL
-            | LocalFlags::ICANON
-            | LocalFlags::ISIG
-            | LocalFlags::IEXTEN,
-    );
-
-    termios
-        .control_flags
-        .remove(ControlFlags::CSIZE | ControlFlags::PARENB);
-    termios.control_flags.insert(ControlFlags::CS8);
-
-    termios.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
-    termios.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
-}
-
-fn prompt_write(message: &str) {
-    if let Some(mut tty) = open_tty_writer() {
-        let _ = write!(tty, "{}", message);
-        let _ = tty.flush();
-        return;
-    }
-
-    eprint!("{}", message);
-    let _ = std::io::stderr().flush();
-}
-
-fn prompt_writeln(message: &str) {
-    if let Some(mut tty) = open_tty_writer() {
-        let _ = writeln!(tty, "{}", message);
-        let _ = tty.flush();
-        return;
-    }
-
-    eprintln!("{}", message);
-    let _ = std::io::stderr().flush();
+    terminal_prompt::write_best_effort_line(message);
 }
 
 pub(crate) fn prepare_profile_save_from_patch(
@@ -642,10 +492,6 @@ pub(crate) fn prepare_profile_save_from_patch(
         profile_path,
         profile: new_profile,
     })
-}
-
-fn read_input_line() -> Result<String> {
-    prompt_read_line()
 }
 
 fn build_run_profile_patch(
@@ -879,6 +725,40 @@ mod tests {
     use super::*;
     use crate::test_env::{lock_env, EnvVarGuard};
     use tempfile::TempDir;
+
+    fn reader(answer: &'static str) -> impl FnOnce(&str) -> nono::Result<String> {
+        move |_| Ok(answer.to_string())
+    }
+
+    #[test]
+    fn confirm_empty_input_is_denied() {
+        for denied in ["", "\n", "maybe\n"] {
+            let r = confirm_with("Update? [y/N] ", reader(denied)).expect("read ok");
+            assert!(!r, "{denied:?} must deny");
+        }
+        for granted in ["y\n", "YES\n"] {
+            let r = confirm_with("Update? [y/N] ", reader(granted)).expect("read ok");
+            assert!(r, "{granted:?} must grant");
+        }
+    }
+
+    #[test]
+    fn confirm_typed_word_empty_input_is_denied() {
+        for denied in ["", "y\n"] {
+            let r = confirm_typed_word_with("t: ", "override", reader(denied)).expect("read ok");
+            assert!(!r, "{denied:?} must deny");
+        }
+        let r = confirm_typed_word_with("t: ", "override", reader("Override\n")).expect("ok");
+        assert!(r);
+    }
+
+    #[test]
+    fn confirm_read_failure_denies_by_error() {
+        let err = |_: &str| -> nono::Result<String> {
+            Err(nono::NonoError::SandboxInit("no console".to_string()))
+        };
+        assert!(confirm_with("p", err).is_err());
+    }
 
     #[test]
     fn build_run_profile_patch_adds_override_deny_for_sensitive_file() {

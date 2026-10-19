@@ -408,34 +408,13 @@ fn cmd_init_refresh(name: &str) -> Result<()> {
 // nono profile promote (Phase 36.5 D-36.5-A3 / D-36.5-D1..D4)
 // ---------------------------------------------------------------------------
 
-/// Cross-platform interactive [y/N] prompt for promote confirmation.
-///
-/// On Unix: delegates to `profile_save_runtime::confirm` which reads from
-/// `/dev/tty` for reliable stdin behavior. On Windows: reads from stdin
-/// directly (no /dev/tty analog). `profile_save_runtime` is
-/// `#[cfg(not(target_os = "windows"))]`-gated so we cannot use it here.
-fn promote_confirm(prompt: &str, default_yes: bool) -> nono::Result<bool> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        crate::profile_save_runtime::confirm(prompt, default_yes)
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::io::BufRead;
-        eprint!("{prompt} [{}] ", if default_yes { "Y/n" } else { "y/N" });
-        let stdin = std::io::stdin();
-        let line = stdin
-            .lock()
-            .lines()
-            .next()
-            .ok_or_else(|| nono::NonoError::ProfileParse("failed to read stdin".to_string()))?
-            .map_err(nono::NonoError::Io)?;
-        let trimmed = line.trim().to_string();
-        if trimmed.is_empty() {
-            return Ok(default_yes);
-        }
-        Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
-    }
+/// Explicit-yes `[y/N]` prompt for promote confirmation, read through the guarded consent
+/// reader on every platform (this module IS compiled on Windows, so the former Windows-only
+/// stdin branch is replaced by the shared helper rather than deleted outright). An unarmable
+/// console is an error, which the caller treats as "not confirmed".
+fn promote_confirm(prompt: &str) -> nono::Result<bool> {
+    let answer = crate::terminal_prompt::read_consent_line(prompt)?;
+    Ok(crate::terminal_prompt::is_affirmative_response(&answer))
 }
 
 /// Shadow-detection wrapper. Returns `Some("built-in")` or
@@ -555,7 +534,7 @@ fn cmd_promote(args: ProfilePromoteArgs) -> nono::Result<()> {
             let canonical_bytes = read_regular_file(&canonical_path, "canonical profile")?;
             render_profile_diff(&canonical_bytes, &draft_bytes);
             // 6. Interactive prompt
-            if !promote_confirm("Promote draft?", false)? {
+            if !promote_confirm("Promote draft? [y/N]")? {
                 eprintln!("{}: promote aborted", prefix());
                 return Ok(());
             }
@@ -563,7 +542,7 @@ fn cmd_promote(args: ProfilePromoteArgs) -> nono::Result<()> {
     } else if !args.yes {
         // First-time promote — still prompt for review
         eprintln!("First-time promote (no existing canonical profile).");
-        if !promote_confirm("Promote draft?", false)? {
+        if !promote_confirm("Promote draft? [y/N]")? {
             eprintln!("{}: promote aborted", prefix());
             return Ok(());
         }

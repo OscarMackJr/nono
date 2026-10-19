@@ -12,7 +12,9 @@ use crate::profile_save_runtime::{
 };
 use crate::terminal_prompt;
 use colored::Colorize;
-use nono::{NonoError, Result};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use nono::NonoError;
+use nono::Result;
 
 pub(crate) fn run_learn(args: LearnArgs, silent: bool) -> Result<()> {
     // D-02 / UAT Gap 1 (fork-only, Phase 10 admin gate contract): on Windows,

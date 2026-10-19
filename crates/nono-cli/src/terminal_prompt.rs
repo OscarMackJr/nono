@@ -73,6 +73,13 @@ pub(crate) fn read_text_line(prompt: &str) -> nono::Result<String> {
     run_text_prompt(&mut console, prompt)
 }
 
+/// Best-effort informational line to the controlling tty, falling back to stderr. Never
+/// reads input and never gates a decision.
+#[cfg(unix)]
+pub(crate) fn write_best_effort_line(message: &str) {
+    unix_console::write_best_effort_line(message);
+}
+
 /// Whether a response is an explicit affirmative (`y` or `yes`, case-insensitive).
 pub(crate) fn is_affirmative_response(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -99,6 +106,8 @@ pub(crate) fn read_consent_line(full_prompt: &str) -> nono::Result<String> {
 
 #[cfg(unix)]
 use unix_console as platform;
+#[cfg(all(unix, test))]
+pub(crate) use unix_console::configure_line_input;
 #[cfg(windows)]
 use windows_console as platform;
 
@@ -276,6 +285,24 @@ mod unix_console {
             .map_err(NonoError::Io)
     }
 
+    pub(super) fn write_best_effort_line(message: &str) {
+        let tty = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .ok();
+        if let Some(mut tty) = tty {
+            if writeln!(tty, "{message}")
+                .and_then(|()| tty.flush())
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let mut err = std::io::stderr();
+        let _ = writeln!(err, "{message}");
+        let _ = err.flush();
+    }
+
     pub(super) fn available() -> bool {
         open_tty().is_ok_and(|t| t.is_terminal())
     }
@@ -291,7 +318,7 @@ mod unix_console {
         NonoError::Io(std::io::Error::from_raw_os_error(error as i32))
     }
 
-    fn configure_line_input(termios: &mut nix::sys::termios::Termios) {
+    pub(crate) fn configure_line_input(termios: &mut nix::sys::termios::Termios) {
         use nix::sys::termios::{
             ControlFlags, InputFlags, LocalFlags, OutputFlags, SpecialCharacterIndices,
         };

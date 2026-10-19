@@ -5061,7 +5061,7 @@ mod tests {
         termios.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
         termios.control_chars[SpecialCharacterIndices::VTIME as usize] = 9;
 
-        crate::profile_save_runtime::configure_prompt_termios(&mut termios);
+        crate::terminal_prompt::configure_line_input(&mut termios);
 
         assert!(termios
             .input_flags
