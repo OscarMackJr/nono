@@ -408,9 +408,42 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
 /// Structural check: is `p` a drive root, UNC share root or bare root?
 ///
 /// Carries no policy content (the library stays policy-free): it only looks at
-/// the path shape.
-pub(crate) fn is_filesystem_root(_p: &Path) -> bool {
-    false
+/// the path shape, after stripping verbatim prefixes.
+pub(crate) fn is_filesystem_root(p: &Path) -> bool {
+    let normalized = normalize_windows_path(p);
+    let raw = normalized.as_os_str().to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        // A UNC server or share root carries at most two segments; anything
+        // deeper lives inside a share.
+        return raw
+            .split(['\\', '/'])
+            .filter(|segment| !segment.is_empty())
+            .count()
+            <= 2;
+    }
+
+    let mut saw_root_part = false;
+    for component in normalized.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => saw_root_part = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => return false,
+        }
+    }
+    saw_root_part
+}
+
+/// Least-privilege fix hint for an executable or interpreter that the policy
+/// does not cover. Coverage checks `Read` only, so the hint is `--read`, never
+/// a read-write `--allow`; and when the parent is a filesystem root it names
+/// the exact file instead of a drive-root grant.
+fn launch_coverage_hint(path: &Path) -> String {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() && !is_filesystem_root(parent) => {
+            format!("--read {}", parent.display())
+        }
+        _ => format!("--read-file {}", path.display()),
+    }
 }
 
 pub(crate) fn windows_paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
@@ -2621,11 +2654,8 @@ pub fn validate_launch_paths(
     let program = normalize_windows_path(&program);
 
     if !policy.covers_path(&program, crate::AccessMode::Read) {
-        // D-07: name the executable AND the --allow fix so the user can act.
-        let parent_hint = program
-            .parent()
-            .map(|p| format!("--allow {}", p.display()))
-            .unwrap_or_else(|| "--allow <executable directory>".to_string());
+        // D-07: name the executable AND the least-privilege fix so the user can act.
+        let parent_hint = launch_coverage_hint(&program);
         return Err(NonoError::UnsupportedPlatform(format!(
             "Windows filesystem policy does not cover the executable path required for launch: {}. \
              nono will not launch a partially-confined engine. Add coverage with `{parent_hint}` \
@@ -2642,10 +2672,7 @@ pub fn validate_launch_paths(
         let normalized = normalize_candidate_path(interp);
         if !policy.covers_path(&normalized, crate::AccessMode::Read) {
             // Name: (a) uncovered interpreter, (b) wrapper program, (c) fix.
-            let parent_hint = normalized
-                .parent()
-                .map(|p| format!("--allow {}", p.display()))
-                .unwrap_or_else(|| "--allow <interpreter directory>".to_string());
+            let parent_hint = launch_coverage_hint(&normalized);
             return Err(NonoError::UnsupportedPlatform(format!(
                 "Windows filesystem policy does not cover the interpreter required for launch: {}. \
                  The wrapper program ({}) would spawn this interpreter, but it is outside the \
@@ -4688,10 +4715,11 @@ mod tests {
             msg.contains("engine.exe") || msg_lower.contains(&prog_str),
             "error must mention the wrapper program; got: {msg}"
         );
-        // D-07: message must contain a fix hint
+        // D-07: message must contain a least-privilege fix hint (Phase 125
+        // D-27: coverage checks Read only, so the hint is --read, not --allow).
         assert!(
-            msg.contains("--allow") || msg.contains("allow"),
-            "error must contain an --allow fix hint; got: {msg}"
+            msg.contains("`--read ") && !msg.contains("--allow"),
+            "error must contain a --read fix hint and no --allow; got: {msg}"
         );
         // D-07: must mention partial confinement
         assert!(
