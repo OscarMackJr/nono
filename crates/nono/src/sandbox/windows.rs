@@ -405,6 +405,14 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Structural check: is `p` a drive root, UNC share root or bare root?
+///
+/// Carries no policy content (the library stays policy-free): it only looks at
+/// the path shape.
+pub(crate) fn is_filesystem_root(_p: &Path) -> bool {
+    false
+}
+
 pub(crate) fn windows_paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
     let left = normalize_windows_path(left);
     let right = normalize_windows_path(right);
@@ -4691,6 +4699,100 @@ mod tests {
                 || msg.contains("partial confinement")
                 || msg.contains("not cover"),
             "error must reference partial confinement risk; got: {msg}"
+        );
+    }
+
+    #[test]
+    fn is_filesystem_root_classifies() {
+        for root in [
+            r"C:\",
+            "C:",
+            r"\\srv\share\",
+            r"\\srv\share",
+            r"\\?\C:\",
+            r"\\?\UNC\srv\share\",
+            "/",
+            r"\",
+        ] {
+            assert!(is_filesystem_root(Path::new(root)), "{root} is a root");
+        }
+        for not_root in [
+            r"C:\Users",
+            r"C:\Windows\System32",
+            r"\\srv\share\dir",
+            r"\\?\C:\Users",
+            r"\\?\UNC\srv\share\dir",
+        ] {
+            assert!(
+                !is_filesystem_root(Path::new(not_root)),
+                "{not_root} is not a root"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_hint_root_parent_suggests_read_file() {
+        let allowed = tempdir().expect("allowed");
+        let caps = CapabilitySet::new()
+            .allow_path(allowed.path(), AccessMode::ReadWrite)
+            .expect("allow path");
+        let policy = compile_filesystem_policy(&caps);
+
+        // Program directly under a drive root: widening to the parent would be
+        // a drive-root grant, so the hint must name the file instead.
+        let program = PathBuf::from(r"C:\nono-hint-probe-program.exe");
+        let msg = validate_launch_paths(&policy, &program, allowed.path(), &[])
+            .expect_err("uncovered program must be refused")
+            .to_string();
+        assert!(
+            msg.contains(&format!("--read-file {}", program.display())),
+            "root-parent program hint must be --read-file <exe>; got: {msg}"
+        );
+        assert!(!msg.contains("--allow"), "no --allow hint; got: {msg}");
+
+        // Same rule for an interpreter directly under a drive root.
+        let covered = allowed.path().join("engine.exe");
+        std::fs::write(&covered, "binary").expect("write program");
+        let interp = PathBuf::from(r"C:\nono-hint-probe-interp.exe");
+        let msg = validate_launch_paths(
+            &policy,
+            &covered,
+            allowed.path(),
+            std::slice::from_ref(&interp),
+        )
+        .expect_err("uncovered interpreter must be refused")
+        .to_string();
+        assert!(
+            msg.contains(&format!("--read-file {}", interp.display())),
+            "root-parent interpreter hint must be --read-file <interp>; got: {msg}"
+        );
+        assert!(!msg.contains("--allow"), "no --allow hint; got: {msg}");
+    }
+
+    #[test]
+    fn launch_hint_non_root_suggests_read_not_allow() {
+        let allowed = tempdir().expect("allowed");
+        let outside = tempdir().expect("outside");
+        let program = outside.path().join("tool.exe");
+        std::fs::write(&program, "binary").expect("write program");
+        let caps = CapabilitySet::new()
+            .allow_path(allowed.path(), AccessMode::ReadWrite)
+            .expect("allow path");
+        let policy = compile_filesystem_policy(&caps);
+
+        let msg = validate_launch_paths(&policy, &program, allowed.path(), &[])
+            .expect_err("uncovered program must be refused")
+            .to_string();
+        let canonical = program.canonicalize().expect("canonicalize program");
+        let normalized = normalize_windows_path(&canonical);
+        let parent = normalized.parent().expect("program parent");
+        assert!(
+            msg.contains(&format!("`--read {}`", parent.display())),
+            "non-root hint must be least-privilege --read <parent>; got: {msg}"
+        );
+        assert!(
+            !msg.contains("--allow"),
+            "coverage checks Read only, so a read-write --allow hint is over-broad; got: {msg}"
         );
     }
 

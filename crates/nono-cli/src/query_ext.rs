@@ -264,7 +264,7 @@ pub fn query_network(
             )),
             policy_source: None,
             matching_capability: None,
-            suggested_flag: Some(format!("--allow-domain {}", domain)),
+            suggested_flag: allow_domain_suggestion(&domain, None),
             endpoint_rules: None,
         },
         nono::NetworkMode::ProxyOnly { .. } => {
@@ -346,10 +346,7 @@ pub fn query_network(
                                     )),
                                     policy_source: Some("endpoint rules".to_string()),
                                     matching_capability: None,
-                                    suggested_flag: Some(format!(
-                                        "--allow-domain https://{}{}",
-                                        domain, path,
-                                    )),
+                                    suggested_flag: allow_domain_suggestion(&domain, Some(path)),
                                     endpoint_rules: Some(de.endpoints.clone()),
                                 }
                             }
@@ -394,7 +391,7 @@ pub fn query_network(
                     details: Some(format!("Domain filtering is active. {}", deny.reason())),
                     policy_source: Some("proxy domain filter".to_string()),
                     matching_capability: None,
-                    suggested_flag: Some(format!("--allow-domain {}", domain)),
+                    suggested_flag: allow_domain_suggestion(&domain, None),
                     endpoint_rules: None,
                 },
             }
@@ -714,7 +711,46 @@ pub(crate) fn suggested_flag_for_path(path: &Path, requested: AccessMode) -> Str
     format!("{flag} {}", target.display())
 }
 
-pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'static str, PathBuf) {
+/// Roots that a copy-paste grant suggestion must never widen to.
+///
+/// Built from untrusted-but-validated sources (see [`production_sensitive_roots`]);
+/// tests inject their own so the guard is a pure function (D-33).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SensitiveRoots {
+    pub(crate) fs_roots_extra: Vec<PathBuf>,
+    pub(crate) home: Vec<PathBuf>,
+    pub(crate) app_data: Vec<PathBuf>,
+    pub(crate) protected: Vec<PathBuf>,
+}
+
+/// Decide whether suggesting a grant on `parent` would be over-broad.
+pub(crate) fn is_over_broad_parent(
+    _parent: &Path,
+    _roots: &SensitiveRoots,
+    _unresolved: bool,
+) -> bool {
+    false
+}
+
+/// Shell-safe hostname gate for `--allow-domain` suggestions (D-20).
+pub(crate) fn is_shell_safe_hostname(_host: &str) -> bool {
+    true
+}
+
+/// Build an `--allow-domain` suggestion, or `None` when it is not shell-safe.
+pub(crate) fn allow_domain_suggestion(domain: &str, path: Option<&str>) -> Option<String> {
+    match path {
+        Some(path) => Some(format!("--allow-domain https://{domain}{path}")),
+        None => Some(format!("--allow-domain {domain}")),
+    }
+}
+
+pub(crate) fn suggested_flag_parts_with(
+    path: &Path,
+    requested: AccessMode,
+    _roots: &SensitiveRoots,
+    _unresolved: bool,
+) -> (&'static str, PathBuf) {
     let flag = if path.is_file() {
         match requested {
             AccessMode::Read => "--read-file",
@@ -743,6 +779,10 @@ pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'sta
     };
 
     (flag, target)
+}
+
+pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'static str, PathBuf) {
+    suggested_flag_parts_with(path, requested, &SensitiveRoots::default(), false)
 }
 
 /// Strip the Windows NT verbatim / device prefixes (`\\?\`, `\\?\UNC\`, `\??\`)
@@ -1394,5 +1434,518 @@ mod tests {
         }];
         assert!(path_matches_endpoint_rules("/v1/a", &rules));
         assert!(!path_matches_endpoint_rules("/v1/a/b", &rules));
+    }
+
+    // ---- Phase 125 plan 02: over-broad grant suggestion guard (APPR-04) ----
+
+    /// Fake home used by the injected-root tests. Never touches the real
+    /// environment: the guard is a pure function over injected roots (D-33).
+    fn fake_home() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\Users\nono-test-home")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/home/nono-test-home")
+        }
+    }
+
+    fn fake_roots() -> SensitiveRoots {
+        let home = fake_home();
+        SensitiveRoots {
+            fs_roots_extra: Vec::new(),
+            app_data: vec![
+                home.join("AppData").join("Roaming"),
+                home.join("AppData").join("Local"),
+                home.join(".config"),
+                home.join(".local").join("share"),
+            ],
+            protected: vec![home.join(".nono")],
+            home: vec![home],
+        }
+    }
+
+    #[test]
+    fn suggested_flag_drive_root() {
+        #[cfg(windows)]
+        let missing = PathBuf::from(r"C:\nono-test-missing-x.txt");
+        #[cfg(not(windows))]
+        let missing = PathBuf::from("/nono-test-missing-x.txt");
+        assert!(!missing.exists(), "fixture must be missing");
+
+        let (flag, target) =
+            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        assert_eq!(target, missing, "must suggest the exact path, not a root");
+        assert_eq!(
+            flag, "--write-file",
+            "a missing file target uses the -file flag"
+        );
+    }
+
+    #[test]
+    fn suggested_flag_home_child() {
+        let missing = fake_home().join("newfile");
+        let (flag, target) =
+            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        assert_eq!(target, missing, "must not widen to the home directory");
+        assert_eq!(flag, "--write-file");
+    }
+
+    #[test]
+    fn suggested_flag_users_parent() {
+        let users = fake_home()
+            .parent()
+            .expect("home has a parent")
+            .to_path_buf();
+        let missing = users.join("nono-test-missing-user");
+        let (flag, target) =
+            suggested_flag_parts_with(&missing, AccessMode::ReadWrite, &fake_roots(), false);
+        assert_eq!(target, missing, "must not widen to the home parent");
+        assert_eq!(flag, "--allow-file");
+    }
+
+    #[test]
+    fn guard_nested_project_dir_still_widens() {
+        let dir = tempdir().expect("tempdir");
+        let project = dir.path().join("proj").join("src");
+        std::fs::create_dir_all(&project).expect("create nested dir");
+        let missing = project.join("new.txt");
+
+        let (flag, target) =
+            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        assert_eq!(target, project, "a non-sensitive parent still widens");
+        assert_eq!(flag, "--write");
+    }
+
+    #[test]
+    fn guard_unresolved_roots_fail_closed_to_exact() {
+        let dir = tempdir().expect("tempdir");
+        let missing = dir.path().join("new.txt");
+        let (flag, target) = suggested_flag_parts_with(
+            &missing,
+            AccessMode::Write,
+            &SensitiveRoots::default(),
+            true,
+        );
+        assert_eq!(target, missing, "unresolved roots must never widen");
+        assert_eq!(flag, "--write-file");
+        assert!(is_over_broad_parent(
+            dir.path(),
+            &SensitiveRoots::default(),
+            true
+        ));
+        // Resolved-but-empty roots do not fail closed for an ordinary directory.
+        assert!(!is_over_broad_parent(
+            dir.path(),
+            &SensitiveRoots::default(),
+            false
+        ));
+    }
+
+    #[test]
+    fn guard_appdata_roots() {
+        let roots = fake_roots();
+        for root in &roots.app_data {
+            assert!(is_over_broad_parent(root, &roots, false), "{root:?}");
+            // A per-application directory beneath AppData is not itself a root.
+            assert!(
+                !is_over_broad_parent(&root.join("MyApp"), &roots, false),
+                "{root:?}"
+            );
+        }
+        // The directory that CONTAINS the AppData roots is just as broad.
+        let home = fake_home();
+        assert!(is_over_broad_parent(&home.join("AppData"), &roots, false));
+    }
+
+    #[test]
+    fn guard_protected_root_parent_and_child() {
+        let mut roots = fake_roots();
+        let custom = fake_home().join("work").join("nono-state");
+        roots.protected.push(custom.clone());
+        // Inside a protected root.
+        assert!(is_over_broad_parent(&custom, &roots, false));
+        assert!(is_over_broad_parent(
+            &custom.join("sessions"),
+            &roots,
+            false
+        ));
+        // A directory CONTAINING a protected root.
+        assert!(is_over_broad_parent(
+            custom.parent().expect("custom has a parent"),
+            &roots,
+            false
+        ));
+        // An unrelated sibling is fine.
+        assert!(!is_over_broad_parent(
+            &fake_home().join("work").join("other"),
+            &roots,
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_filesystem_root_unix() {
+        assert!(is_over_broad_parent(Path::new("/"), &fake_roots(), false));
+        assert!(is_over_broad_parent(
+            Path::new("/home"),
+            &fake_roots(),
+            false
+        ));
+        assert!(!is_over_broad_parent(
+            Path::new("/srv/project"),
+            &fake_roots(),
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_unc_share_root() {
+        let roots = fake_roots();
+        for root in [
+            r"C:\",
+            r"C:",
+            r"D:\",
+            r"\\srv\share",
+            r"\\srv\share\",
+            r"\\srv",
+            r"\\?\UNC\srv\share",
+            r"\\.\",
+            r"\",
+        ] {
+            assert!(
+                is_over_broad_parent(Path::new(root), &roots, false),
+                "{root}"
+            );
+        }
+        assert!(!is_over_broad_parent(
+            Path::new(r"\\srv\share\dir"),
+            &roots,
+            false
+        ));
+        assert!(!is_over_broad_parent(Path::new(r"D:\work"), &roots, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_verbatim_prefix_normalized_both_sides() {
+        let roots = fake_roots();
+        // Verbatim parent against plain stored roots.
+        assert!(is_over_broad_parent(
+            Path::new(r"\\?\C:\Users\nono-test-home"),
+            &roots,
+            false
+        ));
+        assert!(is_over_broad_parent(
+            Path::new(r"\\?\C:\Users"),
+            &roots,
+            false
+        ));
+        assert!(is_over_broad_parent(Path::new(r"\\?\C:\"), &roots, false));
+        assert!(is_over_broad_parent(
+            Path::new(r"\\?\C:\Users\nono-test-home\.nono\sessions"),
+            &roots,
+            false
+        ));
+        // Plain parent against verbatim stored roots.
+        let verbatim = SensitiveRoots {
+            fs_roots_extra: Vec::new(),
+            home: vec![PathBuf::from(r"\\?\C:\Users\nono-test-home")],
+            app_data: Vec::new(),
+            protected: vec![PathBuf::from(r"\\?\C:\Users\nono-test-home\.nono")],
+        };
+        assert!(is_over_broad_parent(
+            Path::new(r"C:\Users\nono-test-home"),
+            &verbatim,
+            false
+        ));
+        assert!(is_over_broad_parent(
+            Path::new(r"C:\Users\nono-test-home\.nono"),
+            &verbatim,
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_case_insensitive_components() {
+        let roots = fake_roots();
+        assert!(is_over_broad_parent(Path::new(r"C:\USERS"), &roots, false));
+        assert!(is_over_broad_parent(
+            Path::new(r"c:\users\NONO-TEST-HOME"),
+            &roots,
+            false
+        ));
+        assert!(is_over_broad_parent(
+            Path::new(r"C:\Users\nono-test-home\APPDATA\roaming"),
+            &roots,
+            false
+        ));
+    }
+
+    #[test]
+    fn shell_safe_hostname_accepts_strict_alphabet() {
+        for ok in ["example.com", "a-b_c.d", "*.example.com", "localhost", "A1"] {
+            assert!(is_shell_safe_hostname(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn shell_safe_hostname_rejects_metacharacters() {
+        for bad in [
+            "", "a b", "a;rm", "$(x)", "`x`", "a'b", "a\"b", "a\nb", "[::1]", "a|b", "a&b", "a>b",
+        ] {
+            assert!(!is_shell_safe_hostname(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn allow_domain_suggestion_omitted_for_unsafe() {
+        assert_eq!(allow_domain_suggestion("a;b", None), None);
+        assert_eq!(allow_domain_suggestion("a;b", Some("/ok")), None);
+        // D-34: an unsafe URL path yields no suggestion, never a widened bare-host one.
+        assert_eq!(allow_domain_suggestion("example.com", Some("/x;y")), None);
+        assert_eq!(allow_domain_suggestion("example.com", Some("/$(x)")), None);
+        assert_eq!(
+            allow_domain_suggestion("example.com", Some("/a/b")).as_deref(),
+            Some("--allow-domain https://example.com/a/b")
+        );
+        assert_eq!(
+            allow_domain_suggestion("example.com", None).as_deref(),
+            Some("--allow-domain example.com")
+        );
+    }
+
+    #[test]
+    fn query_network_unsafe_host_yields_no_suggestion() {
+        let caps = CapabilitySet::new().block_network();
+        match query_network("a;b", 443, &caps, &[], &[], &[]) {
+            QueryResult::Denied { suggested_flag, .. } => {
+                assert_eq!(suggested_flag, None, "unsafe host must not be offered");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        match query_network("example.com", 443, &caps, &[], &[], &[]) {
+            QueryResult::Denied { suggested_flag, .. } => {
+                assert_eq!(
+                    suggested_flag.as_deref(),
+                    Some("--allow-domain example.com")
+                );
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    /// One allowlisted grant-flag formatting site.
+    struct SuggestionSite {
+        /// Path suffix (forward slashes) of the file containing the site.
+        file: &'static str,
+        /// Substring identifying the production line.
+        marker: &'static str,
+        /// Token that must appear in the same file's production code, proving
+        /// the named guard is actually wired in (None = exact-path echo).
+        guard: Option<&'static str>,
+        /// Why this site cannot widen a grant.
+        why: &'static str,
+    }
+
+    const SUGGESTION_SITES: &[SuggestionSite] = &[
+        SuggestionSite {
+            file: "nono-cli/src/query_ext.rs",
+            marker: "format!(\"{flag} {}\", target.display())",
+            guard: Some("if is_over_broad_parent("),
+            why: "suggested_flag_for_path widens only through the guarded suggested_flag_parts_with; suggested_flag_for_existing_target echoes the exact grant target",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/query_ext.rs",
+            marker: "format!(\"{flag} {}\", path.display())",
+            guard: None,
+            why: "unix-socket remediation echoes the exact denied socket path (not a directory grant)",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/query_ext.rs",
+            marker: "--allow-domain",
+            guard: Some("is_shell_safe_hostname(domain)"),
+            why: "allow_domain_suggestion gates host and URL path on the shell-safe alphabet",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/diagnostic/formatter.rs",
+            marker: "nono run --read {}",
+            guard: None,
+            why: "Unix formatter: the resolved binary directory, not a missing-target parent; Unix consumer rules land in plan 09",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/diagnostic/formatter.rs",
+            marker: "--read-file {DISPLAY_PATH}",
+            guard: None,
+            why: "fixed macOS login keychain file, exact file flag",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/diagnostic/formatter.rs",
+            marker: "{flag} {display_path}",
+            guard: None,
+            why: "fixed macOS login keychain path, flag chosen from the file type",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/launch_runtime.rs",
+            marker: "Add --allow {}",
+            guard: None,
+            why: "echoes the operator own --rollback-dest argument verbatim",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/sandbox_prepare.rs",
+            marker: "missing.push(format!(\"--",
+            guard: None,
+            why: "echoes the operator own missing CLI grant argument verbatim",
+        },
+        SuggestionSite {
+            file: "nono/src/sandbox/windows.rs",
+            marker: "--read-file {}",
+            guard: Some("is_filesystem_root("),
+            why: "core launch-coverage hint: root parents name the exact file",
+        },
+        SuggestionSite {
+            file: "nono/src/sandbox/windows.rs",
+            marker: "--read {}",
+            guard: Some("is_filesystem_root("),
+            why: "core launch-coverage hint: least-privilege read of a non-root parent",
+        },
+    ];
+
+    /// True when `code` formats a grant flag with a runtime value.
+    fn formats_grant_flag(code: &str) -> bool {
+        const FLAGS: [&str; 7] = [
+            "--allow",
+            "--allow-file",
+            "--read",
+            "--read-file",
+            "--write",
+            "--write-file",
+            "--allow-domain",
+        ];
+        if code.contains("{flag} {") || code.contains("{flag}{") {
+            return true;
+        }
+        let mut rest = code;
+        while let Some(i) = rest.find("--") {
+            let tail = &rest[i..];
+            let end = tail[2..]
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .map(|e| e + 2)
+                .unwrap_or(tail.len());
+            let ident = &tail[..end];
+            let after = &tail[end..];
+            if FLAGS.contains(&ident)
+                && (after.starts_with(" {") || after.starts_with(" https://{"))
+            {
+                return true;
+            }
+            rest = &tail[2..];
+        }
+        false
+    }
+
+    fn scan_source_files() -> Vec<(String, Vec<String>)> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(manifest.join("src"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+            // The scanner itself holds block-comment delimiters in string
+            // literals that its own tokenizer cannot classify; it formats no
+            // grant flags.
+            .filter(|e| e.file_name() != "cfg_test_regions.rs")
+            .map(|e| e.into_path())
+            .collect();
+        files.push(manifest.join("..").join("nono/src/sandbox/windows.rs"));
+
+        let mut out = Vec::new();
+        for file in files {
+            let bytes = std::fs::read(&file).expect("read source file");
+            let src = String::from_utf8(bytes)
+                .expect("utf8 source")
+                .replace("\r\n", "\n");
+            let scan = crate::cfg_test_regions::scan_production(&src);
+            let label = file.display().to_string().replace('\\', "/");
+            // assert_split_is_correct also demands a test region, which a file
+            // without tests legitimately lacks. When the classifier cannot
+            // split a file cleanly (an over-claim would silently drop code from
+            // the scan), fall back to scanning every non-comment line: that can
+            // only ADD candidate sites, which then fail as unlisted (fail closed).
+            let clean = scan.unterminated_block_comment.is_none()
+                && scan.unclosed_regions.is_empty()
+                && scan.leaked_test_attributes().is_empty();
+            let lines: Vec<String> = if clean {
+                scan.lines.iter().map(|(_, l)| l.clone()).collect()
+            } else {
+                src.lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .map(str::to_string)
+                    .collect()
+            };
+            out.push((label, lines));
+        }
+        out
+    }
+
+    /// D-04/D-18: every production line that formats a grant flag is either a
+    /// named exact-path echo or routes through a named guard.
+    #[test]
+    fn suggestion_sites_are_guarded() {
+        let files = scan_source_files();
+        let mut violations = Vec::new();
+        let mut matched = vec![0usize; SUGGESTION_SITES.len()];
+
+        for (label, lines) in &files {
+            for line in lines {
+                if !formats_grant_flag(line) {
+                    continue;
+                }
+                let mut accepted = false;
+                for (idx, site) in SUGGESTION_SITES.iter().enumerate() {
+                    if !label.ends_with(site.file) || !line.contains(site.marker) {
+                        continue;
+                    }
+                    matched[idx] += 1;
+                    accepted = true;
+                    if let Some(token) = site.guard {
+                        if !lines.iter().any(|l| l.contains(token)) {
+                            violations.push(format!(
+                                "{label}: site `{}` ({}) is missing its guard token `{token}`",
+                                line.trim(),
+                                site.why
+                            ));
+                        }
+                    }
+                    break;
+                }
+                if !accepted {
+                    violations.push(format!(
+                        "{label}: unlisted grant-flag suggestion site `{}`",
+                        line.trim()
+                    ));
+                }
+            }
+        }
+
+        // Reverse check: every allowlist entry still matches a real site, so a
+        // deleted guard or a renamed site cannot leave a vacuous entry behind.
+        for (idx, site) in SUGGESTION_SITES.iter().enumerate() {
+            if matched[idx] == 0 {
+                violations.push(format!(
+                    "allowlist entry for {} (`{}`) matches no production line",
+                    site.file, site.marker
+                ));
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "grant-suggestion sites escaped the guard class:\n{}",
+            violations.join("\n")
+        );
     }
 }

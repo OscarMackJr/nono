@@ -219,3 +219,36 @@ impl NonoDiagnostic {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(deprecated)]
+    use super::*;
+
+    /// ALREADY SAFE characterization (D-18): the library remediation echoes the
+    /// exact denial path, never a widened parent, so it needs no sensitive-root
+    /// guard. Green by design; recorded as the Phase 125 RED exception.
+    #[test]
+    fn grant_path_remediation_is_exact_denial_path() {
+        let path = PathBuf::from("/nono-test-missing-dir/missing.txt");
+        let rem = NonoRemediation::GrantPath {
+            path: path.clone(),
+            access: AccessMode::Write,
+            is_file: false,
+        };
+        assert_eq!(
+            suggested_flag_for_remediation(&rem),
+            Some(format!("--write {}", path.display()))
+        );
+
+        let rem = NonoRemediation::GrantPath {
+            path: path.clone(),
+            access: AccessMode::Read,
+            is_file: true,
+        };
+        assert_eq!(
+            suggested_flag_for_remediation(&rem),
+            Some(format!("--read-file {}", path.display()))
+        );
+    }
+}

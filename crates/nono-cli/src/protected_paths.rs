@@ -133,6 +133,19 @@ pub fn overlapping_protected_root(
     None
 }
 
+/// Cross-platform protected-root overlap test (upstream #1941, ADAPTED).
+///
+/// Unlike [`overlapping_protected_root`] this is not `cfg(not(windows))`: the
+/// grant-suggestion guard runs on every host. Both sides are normalized.
+#[must_use]
+pub(crate) fn profile_save_target_overlaps_protected_root(
+    _path: &Path,
+    _is_file: bool,
+    _roots: &[PathBuf],
+) -> bool {
+    false
+}
+
 /// Resolve path by canonicalizing the full path, or canonicalizing the longest
 /// existing ancestor and appending remaining components.
 ///
@@ -440,5 +453,87 @@ mod tests {
             !joined.contains("deny network-outbound (path"),
             "directory must not get an exact-path network deny: {joined}"
         );
+    }
+
+    fn test_state_root() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\nono-test-home\.local\state\nono")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/nono-test-home/.local/state/nono")
+        }
+    }
+
+    #[test]
+    fn overlap_includes_parent_of_protected_root() {
+        let root = test_state_root();
+        let roots = vec![root.clone()];
+        let parent = root.parent().expect("root has a parent").to_path_buf();
+        let grandparent = parent
+            .parent()
+            .expect("root has a grandparent")
+            .to_path_buf();
+
+        // Inside the root and the root itself overlap.
+        assert!(profile_save_target_overlaps_protected_root(
+            &root.join("sessions"),
+            true,
+            &roots
+        ));
+        assert!(profile_save_target_overlaps_protected_root(
+            &root, false, &roots
+        ));
+        // A directory that CONTAINS the root overlaps (granting it would cover it).
+        assert!(profile_save_target_overlaps_protected_root(
+            &parent, false, &roots
+        ));
+        assert!(profile_save_target_overlaps_protected_root(
+            &grandparent,
+            false,
+            &roots
+        ));
+        // A file target is never a parent of the root.
+        assert!(!profile_save_target_overlaps_protected_root(
+            &parent, true, &roots
+        ));
+        // A sibling does not overlap, and an empty root list never overlaps.
+        assert!(!profile_save_target_overlaps_protected_root(
+            &parent.join("sibling"),
+            false,
+            &roots
+        ));
+        assert!(!profile_save_target_overlaps_protected_root(
+            &root,
+            false,
+            &[]
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlap_normalizes_verbatim_both_sides() {
+        let plain = PathBuf::from(r"C:\nono-test-home\.local\state\nono");
+        let verbatim = PathBuf::from(r"\\?\C:\nono-test-home\.local\state\nono");
+
+        // Verbatim candidate against a plain stored root.
+        assert!(profile_save_target_overlaps_protected_root(
+            &verbatim.join("x"),
+            true,
+            std::slice::from_ref(&plain)
+        ));
+        // Plain candidate against a verbatim stored root.
+        assert!(profile_save_target_overlaps_protected_root(
+            &plain.join("x"),
+            true,
+            std::slice::from_ref(&verbatim)
+        ));
+        // Case differences on NTFS must not defeat the comparison.
+        assert!(profile_save_target_overlaps_protected_root(
+            Path::new(r"C:\NONO-TEST-HOME\.LOCAL\STATE\NONO\x"),
+            true,
+            std::slice::from_ref(&plain)
+        ));
     }
 }
