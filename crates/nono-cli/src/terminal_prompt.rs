@@ -582,4 +582,242 @@ mod tests {
             assert!(!is_affirmative_response(no), "{no:?}");
         }
     }
+
+    // ---- D-04 / D-06 / D-24: whole-tree consent-reader scan -----------------------------
+
+    /// One scan finding: which file, which production line, which rule.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Violation {
+        file: String,
+        line: usize,
+        rule: &'static str,
+        text: String,
+    }
+
+    /// `(file, token, justification)`: files whose production code may name `stdin()`.
+    const STDIN_ALLOW: &[(&str, &str, &str)] = &[
+        ("output.rs", "stdin()", "is_terminal gate only, never read"),
+        (
+            "rollback_ui.rs",
+            "stdin()",
+            "is_terminal gate only, never read",
+        ),
+        (
+            "claude_code_hook.rs",
+            "stdin()",
+            "hook protocol JSON on stdin, not a consent prompt",
+        ),
+        (
+            "bin/nono-wfp-service.rs",
+            "stdin()",
+            "service control channel, not a consent prompt",
+        ),
+        (
+            "session_commands_windows.rs",
+            "stdin()",
+            "forwards attach stdin to the session pipe",
+        ),
+        (
+            "exec_strategy_windows/supervisor.rs",
+            "stdin()",
+            "forwards stdin to the child pipe",
+        ),
+        (
+            "pty_proxy.rs",
+            "stdin()",
+            "pty proxy byte forwarding, not a consent prompt",
+        ),
+        (
+            "exec_strategy.rs",
+            "stdin()",
+            "termios save/restore of the controlling terminal",
+        ),
+    ];
+
+    /// `(file, token, justification)`: files whose production code may call `read_line(`.
+    const READ_LINE_EXEMPT: &[(&str, &str, &str)] = &[
+        (
+            "session_commands.rs",
+            "read_line(",
+            "BufReader over a session file, not a terminal",
+        ),
+        (
+            "session_commands_windows.rs",
+            "read_line(",
+            "BufReader over a session file, not a terminal",
+        ),
+    ];
+
+    /// `(file, token, justification)`: files that may name the tty/console device paths.
+    const TTY_WRITE_ALLOW: &[(&str, &str, &str)] = &[(
+        "startup_prompt.rs",
+        "/dev/tty",
+        "opens the tty write-only to print, never reads",
+    )];
+
+    fn allowed(list: &[(&str, &str, &str)], file: &str, token: &str) -> bool {
+        list.iter().any(|(f, t, _)| *f == file && *t == token)
+    }
+
+    /// Pure scan of one file's production lines (`(index, comment-free code)`).
+    fn scan_lines(rel: &str, lines: &[(usize, String)]) -> Vec<Violation> {
+        let mut out = Vec::new();
+        for (idx, text) in lines {
+            let mut hit = |rule: &'static str| {
+                out.push(Violation {
+                    file: rel.to_string(),
+                    line: idx + 1,
+                    rule,
+                    text: text.trim().to_string(),
+                });
+            };
+            if text.contains("read_line(") && !allowed(READ_LINE_EXEMPT, rel, "read_line(") {
+                hit("R1 read_line( outside terminal_prompt");
+            }
+            if text.contains("stdin()") && !allowed(STDIN_ALLOW, rel, "stdin()") {
+                hit("R2 stdin() outside STDIN_ALLOW");
+            }
+            for tok in ["/dev/tty", "CONIN$"] {
+                if text.contains(tok) && !allowed(TTY_WRITE_ALLOW, rel, tok) {
+                    hit("R3 tty/console device path outside TTY_WRITE_ALLOW");
+                }
+            }
+            if text.contains("[Y/n]") {
+                hit("R4 default-yes [Y/n] prompt");
+            }
+        }
+        out
+    }
+
+    fn check_split(rel: &str, scan: &crate::cfg_test_regions::ProductionScan) {
+        assert!(
+            scan.unterminated_block_comment.is_none(),
+            "{rel}: unterminated block comment"
+        );
+        assert!(
+            scan.unclosed_regions.is_empty(),
+            "{rel}: unclosed cfg(test) region"
+        );
+        assert!(
+            scan.leaked_test_attributes().is_empty(),
+            "{rel}: test attribute leaked into production"
+        );
+    }
+
+    /// Production lines of one file. When the shared comment lexer is defeated by the
+    /// file's own string literals (an unterminated-block-comment verdict), fall back to
+    /// the raw lines before the first `#[cfg(test)]` with `//` comment lines dropped:
+    /// strictly more conservative, it can only over-report.
+    fn production_lines(rel: &str, src: &str) -> Vec<(usize, String)> {
+        let scan = crate::cfg_test_regions::scan_production(src);
+        if scan.unterminated_block_comment.is_none() {
+            check_split(rel, &scan);
+            return scan.lines;
+        }
+        src.lines()
+            .enumerate()
+            .take_while(|(_, l)| l.trim() != "#[cfg(test)]")
+            .filter(|(_, l)| !l.trim_start().starts_with("//"))
+            .map(|(i, l)| (i, l.to_string()))
+            .collect()
+    }
+
+    /// Pure scan of one file's source text (production half only).
+    fn scan_source(rel: &str, src: &str) -> Vec<Violation> {
+        scan_lines(rel, &production_lines(rel, src))
+    }
+
+    fn format_violations(vs: &[Violation]) -> String {
+        vs.iter()
+            .map(|v| format!("{}:{}: {} -> `{}`", v.file, v.line, v.rule, v.text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn collect_rs(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let src = std::fs::read_to_string(&path).unwrap();
+                out.push((rel, src));
+            }
+        }
+    }
+
+    fn all_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&root, &root, &mut files);
+        files
+    }
+
+    #[test]
+    fn consent_prompts_route_through_helper() {
+        let files = all_sources();
+        assert!(
+            files.len() > 20,
+            "tree walk found only {} files",
+            files.len()
+        );
+        let mut violations = Vec::new();
+        let mut production: std::collections::HashMap<String, Vec<(usize, String)>> =
+            std::collections::HashMap::new();
+        for (rel, src) in &files {
+            if rel == "terminal_prompt.rs" {
+                continue;
+            }
+            let lines = production_lines(rel, src);
+            violations.extend(scan_lines(rel, &lines));
+            production.insert(rel.clone(), lines);
+        }
+        assert!(
+            violations.is_empty(),
+            "consent prompts must read only through terminal_prompt:\n{}",
+            format_violations(&violations)
+        );
+
+        // Reverse check: a stale allowlist entry silently widens the rule.
+        for (list_name, list) in [
+            ("STDIN_ALLOW", STDIN_ALLOW),
+            ("READ_LINE_EXEMPT", READ_LINE_EXEMPT),
+            ("TTY_WRITE_ALLOW", TTY_WRITE_ALLOW),
+        ] {
+            for (file, token, why) in list {
+                assert!(!why.is_empty(), "{list_name} {file}: empty justification");
+                let lines = production
+                    .get(*file)
+                    .unwrap_or_else(|| panic!("{list_name}: {file} does not exist"));
+                assert!(
+                    lines.iter().any(|(_, l)| l.contains(token)),
+                    "{list_name}: {file} no longer contains `{token}`; remove the stale entry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn consent_scan_names_offending_file() {
+        let src = "fn f() {\n    let _ = std::io::stdin().read_line(&mut s);\n    let p = \"Go? [Y/n] \";\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let vs = scan_source("sneaky_prompt.rs", src);
+        let msg = format_violations(&vs);
+        assert!(msg.contains("sneaky_prompt.rs:2: R1"), "{msg}");
+        assert!(msg.contains("sneaky_prompt.rs:2: R2"), "{msg}");
+        assert!(msg.contains("sneaky_prompt.rs:3: R4"), "{msg}");
+        // The same text in a test module or a comment is not production.
+        let benign = "// stdin() read_line( /dev/tty [Y/n]\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = std::io::stdin().read_line(&mut s); }\n}\n";
+        assert!(scan_source("benign.rs", benign).is_empty());
+    }
 }
