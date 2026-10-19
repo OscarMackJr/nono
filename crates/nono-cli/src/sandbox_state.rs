@@ -44,6 +44,13 @@ pub struct SandboxState {
     /// Backward compatible: absent in old NONO_CAP_FILE JSON is empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_domains: Vec<String>,
+    /// Resolved filesystem deny paths enforced by the active policy.
+    ///
+    /// Not capabilities: explicit denies that override covering allows.
+    /// Persisted so `nono why --self` reports the deny side of the policy.
+    /// Backward compatible: absent in old NONO_CAP_FILE JSON is empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_paths: Vec<String>,
 }
 
 /// Serializable endpoint rule state for a single domain's fine-grained restrictions.
@@ -119,7 +126,30 @@ impl SandboxState {
             allowed_domains: allowed_domains.to_vec(),
             domain_endpoints: domain_endpoints.to_vec(),
             denied_domains: Vec::new(),
+            deny_paths: Vec::new(),
         }
+    }
+
+    /// Create sandbox state including explicit filesystem deny paths.
+    pub fn from_caps_with_denies(
+        caps: &CapabilitySet,
+        bypass_protection_paths: &[PathBuf],
+        deny_paths: &[PathBuf],
+        allowed_domains: &[String],
+        domain_endpoints: &[DomainEndpointState],
+    ) -> Self {
+        let _ = deny_paths; // RED stub
+        Self::from_caps(
+            caps,
+            bypass_protection_paths,
+            allowed_domains,
+            domain_endpoints,
+        )
+    }
+
+    /// Get resolved filesystem deny paths for query use.
+    pub fn deny_paths_as_paths(&self) -> Vec<PathBuf> {
+        self.deny_paths.iter().map(PathBuf::from).collect()
     }
 
     /// Record the raw `deny_domain` entries enforced by the proxy.
@@ -692,6 +722,7 @@ mod tests {
             allowed_domains: vec![],
             domain_endpoints: vec![],
             denied_domains: vec![],
+            deny_paths: vec![],
         };
 
         let err = state
@@ -771,5 +802,39 @@ mod domain_endpoint_state_tests {
         let old_json = r#"{"fs":[],"net_blocked":false,"allowed_commands":[],"blocked_commands":[],"allowed_domains":[]}"#;
         let state: SandboxState = serde_json::from_str(old_json).unwrap();
         assert!(state.domain_endpoints.is_empty());
+    }
+
+    #[test]
+    fn deny_paths_round_trip() {
+        let caps = CapabilitySet::new();
+        let denies = vec![PathBuf::from("/workspace/blocked.txt")];
+        let state = SandboxState::from_caps_with_denies(&caps, &[], &denies, &[], &[]);
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: SandboxState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.deny_paths_as_paths(), denies);
+    }
+
+    #[test]
+    fn from_caps_with_denies_records_paths() {
+        let caps = CapabilitySet::new();
+        let denies = vec![PathBuf::from("/a/b"), PathBuf::from("/c")];
+        let state = SandboxState::from_caps_with_denies(&caps, &[], &denies, &[], &[]);
+        assert_eq!(state.deny_paths.len(), 2);
+        assert_eq!(
+            state.deny_paths[0],
+            PathBuf::from("/a/b").display().to_string()
+        );
+    }
+
+    #[test]
+    fn deny_paths_omitted_when_empty() {
+        let caps = CapabilitySet::new();
+        let state = SandboxState::from_caps(&caps, &[], &[], &[]);
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("deny_paths"), "got: {json}");
+        // Legacy JSON without the field still loads.
+        let old = r#"{"fs":[],"net_blocked":false,"allowed_commands":[],"blocked_commands":[],"allowed_domains":[]}"#;
+        let restored: SandboxState = serde_json::from_str(old).unwrap();
+        assert!(restored.deny_paths.is_empty());
     }
 }

@@ -6,6 +6,8 @@ use nono::{AccessMode, CapabilitySet, NonoError, Result};
 
 struct WhyContext {
     caps: CapabilitySet,
+    /// Resolved explicit filesystem deny paths (checked before allows).
+    deny_paths: Vec<std::path::PathBuf>,
     overridden_paths: Vec<std::path::PathBuf>,
     allowed_domains: Vec<String>,
     /// Expanded `deny_domain` entries (group names resolved).
@@ -27,7 +29,16 @@ fn resolve_denied_domains(raw: &[String]) -> Result<Vec<String>> {
 
 /// Resolve the proxy domain allowlist from a profile's network config.
 fn resolve_allowed_domains(profile: &profile::Profile) -> Result<Vec<String>> {
-    let policy_json = crate::config::embedded::embedded_network_policy_json();
+    resolve_allowed_domains_with(
+        crate::config::embedded::embedded_network_policy_json(),
+        profile,
+    )
+}
+
+fn resolve_allowed_domains_with(
+    policy_json: &str,
+    profile: &profile::Profile,
+) -> Result<Vec<String>> {
     let net_policy = match network_policy::load_network_policy(policy_json) {
         Ok(p) => p,
         Err(_) => {
@@ -108,6 +119,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                 let domain_endpoints = state.domain_endpoints.clone();
                 WhyContext {
                     caps: state.to_caps()?,
+                    deny_paths: state.deny_paths_as_paths(),
                     overridden_paths: paths,
                     // f72ea31: populate from persisted sandbox state so --self
                     // --host correctly reports ProxyOnly filtering.
@@ -174,6 +186,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         }
         WhyContext {
             caps,
+            deny_paths: prepared.deny_paths,
             overridden_paths: override_paths,
             allowed_domains,
             denied_domains,
@@ -199,6 +212,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         }
         WhyContext {
             caps,
+            deny_paths: prepared.deny_paths,
             overridden_paths: vec![],
             allowed_domains: vec![],
             denied_domains: vec![],
@@ -217,7 +231,10 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             Some(WhyOp::ReadWrite) => AccessMode::ReadWrite,
             None => AccessMode::Read,
         };
-        query_path(path, op, &ctx.caps, &ctx.overridden_paths)?
+        match deny_verdict(path, &ctx.deny_paths) {
+            Some(denied) => denied,
+            None => query_path(path, op, &ctx.caps, &ctx.overridden_paths)?,
+        }
     } else if let Some(ref host) = args.host {
         query_network(
             host,
@@ -246,9 +263,100 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
     Ok(())
 }
 
+/// RED stub: no deny matching yet.
+fn matching_deny_path<'a>(
+    _path: &std::path::Path,
+    _deny_paths: &'a [std::path::PathBuf],
+) -> Option<&'a std::path::PathBuf> {
+    None
+}
+
+/// Denied verdict for a path covered by an explicit filesystem deny, if any.
+fn deny_verdict(
+    path: &std::path::Path,
+    deny_paths: &[std::path::PathBuf],
+) -> Option<query_ext::QueryResult> {
+    matching_deny_path(path, deny_paths).map(|deny_path| query_ext::QueryResult::Denied {
+        reason: "filesystem_deny".to_string(),
+        details: Some(format!(
+            "Path is covered by filesystem.deny rule: {}",
+            deny_path.display()
+        )),
+        policy_source: Some("filesystem.deny".to_string()),
+        matching_capability: None,
+        suggested_flag: None,
+        endpoint_rules: None,
+    })
+}
+
 fn scope_query(scope: &WhyScope) -> ScopeQuery {
     match scope {
         WhyScope::Signal => ScopeQuery::Signal,
         WhyScope::AbstractUnixSocket => ScopeQuery::AbstractUnixSocket,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_from_json(json: &str) -> profile::Profile {
+        serde_json::from_str(json).expect("profile json")
+    }
+
+    #[test]
+    fn unknown_network_profile_is_an_error() {
+        let profile = profile_from_json(r#"{"network":{"network_profile":"no-such-profile"}}"#);
+        assert!(resolve_allowed_domains(&profile).is_err());
+    }
+
+    #[test]
+    fn broken_network_policy_is_an_error() {
+        let profile = profile_from_json(r#"{"network":{"allow_domain":["example.com"]}}"#);
+        assert!(resolve_allowed_domains_with("{ not json", &profile).is_err());
+    }
+
+    #[test]
+    fn known_network_profile_still_resolves() {
+        let profile = profile_from_json(r#"{"network":{"network_profile":"claude-code"}}"#);
+        let domains = resolve_allowed_domains(&profile).expect("known profile resolves");
+        assert!(!domains.is_empty());
+    }
+
+    #[test]
+    fn matching_deny_path_exact_and_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied = dir.path().join("blocked");
+        std::fs::create_dir(&denied).expect("mkdir");
+        let child = denied.join("future.txt");
+        assert_eq!(
+            matching_deny_path(&denied, std::slice::from_ref(&denied)),
+            Some(&denied)
+        );
+        assert_eq!(
+            matching_deny_path(&child, std::slice::from_ref(&denied)),
+            Some(&denied)
+        );
+    }
+
+    #[test]
+    fn matching_deny_path_sibling_not_matched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied = dir.path().join("blocked");
+        let sibling = dir.path().join("blocked-backup");
+        assert!(matching_deny_path(&sibling, &[denied]).is_none());
+    }
+
+    #[test]
+    fn filesystem_deny_short_circuits_before_query_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied = dir.path().join("blocked");
+        let verdict = deny_verdict(&denied.join("x"), std::slice::from_ref(&denied))
+            .expect("covered path must yield a verdict");
+        match verdict {
+            query_ext::QueryResult::Denied { reason, .. } => assert_eq!(reason, "filesystem_deny"),
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert!(deny_verdict(&dir.path().join("elsewhere"), &[denied]).is_none());
     }
 }

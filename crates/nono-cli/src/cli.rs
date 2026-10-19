@@ -4208,6 +4208,21 @@ mod parser_tests {
     use std::time::Duration;
 
     #[test]
+    fn why_accepts_allow_and_deny_domain_flags() {
+        let cli = Cli::try_parse_from([
+            "nono",
+            "why",
+            "--host",
+            "api.example.com",
+            "--allow-domain",
+            "api.example.com",
+            "--deny-domain",
+            "evil.com",
+        ]);
+        assert!(cli.is_ok(), "{:?}", cli.err());
+    }
+
+    #[test]
     fn audit_cleanup_max_total_size_parses() {
         let cli = Cli::try_parse_from(["nono", "audit", "cleanup", "--max-total-size", "500"])
             .expect("valid size parses");

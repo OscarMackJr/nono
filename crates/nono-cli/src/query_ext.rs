@@ -1914,6 +1914,85 @@ mod tests {
         }
     }
 
+    /// D-04: one deny/allow evaluation for every network mode (host:port
+    /// first, then bare host), asserted over a single table.
+    #[test]
+    fn deny_domain_host_port_then_bare() {
+        let modes = [
+            ("allow_all", nono::NetworkMode::AllowAll),
+            (
+                "proxy_only",
+                nono::NetworkMode::ProxyOnly {
+                    port: 0,
+                    bind_ports: vec![],
+                },
+            ),
+        ];
+        // (allowed, denied, host, port, expect_denied)
+        let table: &[(&[&str], &[&str], &str, u16, bool)] = &[
+            (&[], &["evil.com"], "evil.com", 443, true),
+            (&[], &["evil.com:8443"], "evil.com", 8443, true),
+            (&[], &["evil.com:8443"], "evil.com", 443, false),
+            (
+                &["*.example.com"],
+                &["bad.example.com:8443"],
+                "bad.example.com",
+                8443,
+                true,
+            ),
+            (
+                &["*.example.com"],
+                &["bad.example.com:8443"],
+                "bad.example.com",
+                443,
+                false,
+            ),
+            (&["api.example.com"], &[], "other.com", 443, true),
+        ];
+        for (label, mode) in &modes {
+            for (allowed, denied, host, port, expect_denied) in table {
+                let caps = CapabilitySet::new().set_network_mode(mode.clone());
+                let a: Vec<String> = allowed.iter().map(|s| s.to_string()).collect();
+                let d: Vec<String> = denied.iter().map(|s| s.to_string()).collect();
+                let got = matches!(
+                    query_network(host, *port, &caps, &a, &d, &[]),
+                    QueryResult::Denied { .. }
+                );
+                assert_eq!(
+                    got, *expect_denied,
+                    "{label}: {allowed:?} {denied:?} {host}:{port}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_all_honours_denied_domains() {
+        let caps = CapabilitySet::new();
+        match query_network("evil.com", 443, &caps, &[], &["evil.com".to_string()], &[]) {
+            QueryResult::Denied { reason, .. } => assert_eq!(reason, "domain_deny"),
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert!(matches!(
+            query_network("fine.com", 443, &caps, &[], &["evil.com".to_string()], &[]),
+            QueryResult::Allowed { .. }
+        ));
+    }
+
+    #[test]
+    fn allow_all_honours_allowed_domain_list() {
+        let caps = CapabilitySet::new();
+        let allowed = vec!["api.example.com".to_string()];
+        assert!(matches!(
+            query_network("api.example.com", 443, &caps, &allowed, &[], &[]),
+            QueryResult::Allowed { .. }
+        ));
+        assert!(matches!(
+            query_network("evil.com", 443, &caps, &allowed, &[], &[]),
+            QueryResult::Denied { .. }
+        ));
+    }
+
     /// One allowlisted grant-flag formatting site.
     struct SuggestionSite {
         /// Path suffix (forward slashes) of the file containing the site.
