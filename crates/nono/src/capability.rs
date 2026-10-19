@@ -1472,8 +1472,51 @@ impl CapabilitySet {
         requested: AccessMode,
         mut covers: impl FnMut(&FsCapability) -> bool,
     ) -> CoveringCapabilities<'_> {
-        let _ = (requested, &mut covers);
-        CoveringCapabilities::default()
+        let mut result = CoveringCapabilities::default();
+        let mut best_covering_score = 0usize;
+        let mut best_sufficient_score = 0usize;
+        let mut best_read_score = 0usize;
+        let mut best_write_score = 0usize;
+
+        for cap in &self.fs {
+            if !covers(cap) {
+                continue;
+            }
+
+            let score = cap.resolved.as_os_str().len();
+            if score >= best_covering_score {
+                result.best_covering = Some(cap);
+                best_covering_score = score;
+            }
+
+            let sufficient = matches!(
+                (cap.access, requested),
+                (AccessMode::ReadWrite, _)
+                    | (AccessMode::Read, AccessMode::Read)
+                    | (AccessMode::Write, AccessMode::Write)
+            );
+            if sufficient && score >= best_sufficient_score {
+                result.best_sufficient = Some(cap);
+                best_sufficient_score = score;
+            }
+
+            if requested == AccessMode::ReadWrite {
+                if matches!(cap.access, AccessMode::Read | AccessMode::ReadWrite)
+                    && score >= best_read_score
+                {
+                    result.best_read = Some(cap);
+                    best_read_score = score;
+                }
+                if matches!(cap.access, AccessMode::Write | AccessMode::ReadWrite)
+                    && score >= best_write_score
+                {
+                    result.best_write = Some(cap);
+                    best_write_score = score;
+                }
+            }
+        }
+
+        result
     }
 
     /// Get AF_UNIX socket capabilities.

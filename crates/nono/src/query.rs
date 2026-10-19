@@ -84,8 +84,8 @@ impl QueryContext {
             query_path_buf.as_path()
         };
 
-        for cap in self.caps.fs_capabilities() {
-            let covers = if cap.is_file {
+        let covering = self.caps.scan_covering(requested, |cap| {
+            if cap.is_file {
                 // File capability: exact match against resolved, or if not
                 // canonicalized, also check against original
                 query_path == cap.resolved
@@ -96,28 +96,41 @@ impl QueryContext {
                 // (symlink path) for non-existent paths.
                 query_path.starts_with(&cap.resolved)
                     || (full_canonical.is_none() && path.starts_with(&cap.original))
-            };
-
-            if covers {
-                let sufficient = matches!(
-                    (cap.access, requested),
-                    (AccessMode::ReadWrite, _)
-                        | (AccessMode::Read, AccessMode::Read)
-                        | (AccessMode::Write, AccessMode::Write)
-                );
-
-                if sufficient {
-                    return QueryResult::Allowed(AllowReason::GrantedPath {
-                        granted_path: cap.resolved.display().to_string(),
-                        access: cap.access.to_string(),
-                    });
-                } else {
-                    return QueryResult::Denied(DenyReason::InsufficientAccess {
-                        granted: cap.access.to_string(),
-                        requested: requested.to_string(),
-                    });
-                }
             }
+        });
+
+        if let Some(cap) = covering.best_sufficient {
+            return QueryResult::Allowed(AllowReason::GrantedPath {
+                granted_path: cap.resolved.display().to_string(),
+                access: cap.access.to_string(),
+            });
+        }
+
+        // Read and write for one path may come from two separate grants.
+        // Landlock and Seatbelt union them, so the query reports ALLOWED.
+        // The Windows engine does not: `WindowsFilesystemPolicy::covers_path`
+        // needs ONE rule carrying the requested mode, so a union here would
+        // report ALLOWED where the engine refuses (a fail-open diagnostic).
+        // Windows therefore keeps single-capability sufficiency (D-25);
+        // Phase 126 WPATH carry-forward tracks closing that gap.
+        // D-25-UNION-GATE
+        #[cfg(not(windows))]
+        if let (Some(read_cap), Some(write_cap)) = (covering.best_read, covering.best_write) {
+            return QueryResult::Allowed(AllowReason::GrantedPath {
+                granted_path: format!(
+                    "{} (read) + {} (write)",
+                    read_cap.resolved.display(),
+                    write_cap.resolved.display()
+                ),
+                access: AccessMode::ReadWrite.to_string(),
+            });
+        }
+
+        if let Some(cap) = covering.best_covering {
+            return QueryResult::Denied(DenyReason::InsufficientAccess {
+                granted: cap.access.to_string(),
+                requested: requested.to_string(),
+            });
         }
 
         QueryResult::Denied(DenyReason::PathNotGranted)

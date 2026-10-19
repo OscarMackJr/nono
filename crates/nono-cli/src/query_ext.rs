@@ -140,40 +140,15 @@ pub fn query_path(
 
     // Check capabilities. Prefer the most specific matching grant so broad system
     // reads (e.g. /private on macOS) do not shadow explicit user grants.
-    let mut best_covering: Option<&nono::FsCapability> = None;
-    let mut best_sufficient: Option<&nono::FsCapability> = None;
-    let mut best_covering_score = 0usize;
-    let mut best_sufficient_score = 0usize;
-
-    for cap in caps.fs_capabilities() {
-        let covers = if cap.is_file {
+    let covering = caps.scan_covering(requested, |cap| {
+        if cap.is_file {
             cap.resolved == canonical
         } else {
             canonical.starts_with(&cap.resolved)
-        };
-
-        if !covers {
-            continue;
         }
-
-        let score = cap.resolved.as_os_str().len();
-        if score >= best_covering_score {
-            best_covering = Some(cap);
-            best_covering_score = score;
-        }
-
-        let sufficient = matches!(
-            (cap.access, requested),
-            (AccessMode::ReadWrite, _)
-                | (AccessMode::Read, AccessMode::Read)
-                | (AccessMode::Write, AccessMode::Write)
-        );
-
-        if sufficient && score >= best_sufficient_score {
-            best_sufficient = Some(cap);
-            best_sufficient_score = score;
-        }
-    }
+    });
+    let best_covering = covering.best_covering;
+    let best_sufficient = covering.best_sufficient;
 
     if let Some(cap) = best_sufficient {
         return Ok(QueryResult::Allowed {
@@ -181,6 +156,26 @@ pub fn query_path(
             granted_path: Some(cap.resolved.display().to_string()),
             access: Some(cap.access.to_string()),
             source: Some(cap.source.to_string()),
+            endpoint_rules: None,
+        });
+    }
+
+    // Separate read and write grants union on Landlock/Seatbelt. The Windows
+    // engine needs one rule carrying the requested mode, so the union is not
+    // claimed there (D-25; Phase 126 WPATH carry-forward). Same rule as
+    // `QueryContext::query_path` in the core library (D-04).
+    // D-25-UNION-GATE
+    #[cfg(not(windows))]
+    if let (Some(read_cap), Some(write_cap)) = (covering.best_read, covering.best_write) {
+        return Ok(QueryResult::Allowed {
+            reason: "granted_path".to_string(),
+            granted_path: Some(format!(
+                "{} (read) + {} (write)",
+                read_cap.resolved.display(),
+                write_cap.resolved.display()
+            )),
+            access: Some(AccessMode::ReadWrite.to_string()),
+            source: Some(format!("{} + {}", read_cap.source, write_cap.source)),
             endpoint_rules: None,
         });
     }
