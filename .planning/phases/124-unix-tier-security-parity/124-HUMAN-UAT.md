@@ -33,14 +33,14 @@ Push hold: the GHSA-9r8q push hold is still active. Do not push this branch to o
 | 12 | `exec_strategy` `reconnect_survival` and the isolated-subprocess tests that self-skip in the container actually run | Linux host with a writable state dir: `cargo test -p nono-sandbox-cli --bin nono exec_strategy::` | 124-05 | OUTSTANDING |
 | 13 | Review fix CR-01: `@git:*` values are read from NUL-delimited `git config -z` records, so a config value containing a newline cannot forge another entry's scope or origin, and a malformed stream grants nothing | Review commit 7e69b6be. On Linux and macOS: `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::real_git_forged_scope_line_in_value_yields_no_grant`, then a real `nono run` in a repo whose local config sets a multi-line value; confirm no extra grant appears in `--dry-run` output | 124-REVIEW-FIX | OUTSTANDING |
 | 14 | Review fix WR-01: `@git:toplevel` is withheld from grants when `core.worktree` redirects it outside the workdir repo, and kept in deny lists | Review commit eadfe722. `cargo test -p nono-sandbox-cli --bin nono dynamic_tokens::tests::real_git_core_worktree_redirect_of_toplevel_is_dropped` on Linux and macOS, plus a `--dry-run` with a redirecting `core.worktree` | 124-REVIEW-FIX | OUTSTANDING |
-| 15 | OPERATOR DECISION, WR-02 (not a test): i386 and x32 `openat` calls are ALLOWed past the openat-notify filter on arch mismatch (D-17), so supervisor-side trust and elevation decisions are not made for them; Landlock still enforces the filesystem allow-list. This existed before the phase | Decide: accept as a residual, or return KILL/ERRNO on arch mismatch while trust interception is active (reverses D-17). See 124-REVIEW.md WR-02 | 124-REVIEW | OPEN |
+| 15 | OPERATOR DECISION, WR-02 (not a test): i386 and x32 `openat` calls are ALLOWed past the openat-notify filter on arch mismatch (D-17), so supervisor-side trust and elevation decisions are not made for them; Landlock still enforces the filesystem allow-list. This existed before the phase | Decide: accept as a residual, or return KILL/ERRNO on arch mismatch while trust interception is active (reverses D-17). See 124-REVIEW.md WR-02 | 124-REVIEW | RESOLVED 2026-10-19: operator accepted as a residual; D-17 stands (no KILL/ERRNO on arch mismatch) |
 
 ## Summary
 
 total: 16
 verified: 0
 outstanding: 15
-open_decisions: 1
+open_decisions: 0
 issues: 0
 
 ## Gaps
