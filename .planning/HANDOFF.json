@@ -1,162 +1,43 @@
 {
   "version": "1.0",
-  "timestamp": "2026-10-15T00:45:41.014Z",
-  "phase": null,
-  "phase_name": null,
-  "phase_dir": null,
-  "plan": null,
-  "task": null,
-  "total_tasks": null,
+  "timestamp": "2026-10-19T21:38:06.987Z",
+  "phase": "125",
+  "phase_name": "supervisor-approval-prompts-diagnostics-on-windows",
+  "phase_dir": ".planning/phases/125-supervisor-approval-prompts-diagnostics-on-windows",
+  "plan": 3,
+  "task": 3,
+  "total_tasks": 3,
   "status": "paused",
-  "context": "quick-tasks (proxy security hardening) + UPST13 review; no phase in flight",
-  "milestone": "v3.7 open (Phase 120 not started); v3.5 parallel milestone still open",
-  "branch": "milestone/v2.13-carryforward-closeout",
-  "head_commit": "2f870ab4",
-  "pushed": false,
   "completed_tasks": [
-    {
-      "id": "261014-jtz",
-      "name": "UPST13 feature review v0.69..v0.80 + v3.8 roadmap proposal + NEP-0005 analysis",
-      "status": "done",
-      "commit": "fe64529d"
-    },
-    {
-      "id": "nep0005-feedback",
-      "name": "NEP-0005 field notes posted upstream (operator-approved)",
-      "status": "done",
-      "ref": "https://github.com/nolabs-ai/nono/issues/2125"
-    },
-    {
-      "id": "261014-lgu",
-      "name": "GHSA-8r33 + #1828 + above-root deny + CR-01 '#' fragment bypass",
-      "status": "done",
-      "commit": "091c2652,e62eaecd,f38bbb81,75f64beb"
-    },
-    {
-      "id": "261014-mrh",
-      "name": "forward-path equality gate + live '//..' bypass fix",
-      "status": "done",
-      "commit": "198a81d8,2b6e2049,3c23efc0"
-    },
-    {
-      "id": "261014-ovs",
-      "name": "WR-02 credential redaction from logs/errors/audit (13 leak groups)",
-      "status": "done",
-      "commit": "29826860,1624b169"
-    },
-    {
-      "id": "261014-q93",
-      "name": "WR-A/WR-B Debug redaction + fail-closed URL/proxy-address redactors",
-      "status": "done",
-      "commit": "8dfa82f6,44f399a4,afe0c9e4,0a6875a0"
-    },
-    {
-      "id": "261014-s2p",
-      "name": "loopback-only plaintext http upstreams + scheme gate before SPIFFE mint",
-      "status": "done",
-      "commit": "6119ca29,64a468d9"
-    }
+    {"id": 1, "name": "125-03 Task 1: RED whole-tree consent scan and explicit-yes tests", "status": "done", "commit": "6d696e21"},
+    {"id": 2, "name": "125-03 Task 2: Migrate cwd-share, rollback review and learn prompts; add the text-entry helper", "status": "done", "commit": "6191cdba"},
+    {"id": 3, "name": "125-03 Task 3: Migrate profile-save and promote, delete the fail-open guard, make the scan green, run both cross gates", "status": "in_progress", "progress": "Edits uncommitted on disk in exec_strategy.rs, profile_cmd.rs, profile_save_runtime.rs, terminal_prompt.rs; gates unverified"}
   ],
   "remaining_tasks": [
-    {
-      "name": "Parked item in .private/ (see local handoff)",
-      "status": "not_started"
-    },
-    {
-      "name": "UPST13 Section 7 operator decisions (v3.8 phases 121-127, NEP-0001 approach, idna dep, sigstore-sign 0.14, release-tag timing, 12-commit Uncovered-Window owner, #1538)",
-      "status": "not_started"
-    },
-    {
-      "name": "Test-strength follow-ups: mrh WR-03/04/05, ovs WR-C/WR-D, s2p I-3/I-4",
-      "status": "not_started"
-    },
-    {
-      "name": "Phase 120 (Tool-Sandbox Verdict Execution) \u2014 v3.7",
-      "status": "not_started"
-    }
+    {"id": 4, "name": "125-04 deciding-grant query (wave 2)", "status": "not_started"},
+    {"id": 5, "name": "125-05 why fidelity bundle (wave 3)", "status": "not_started"},
+    {"id": 6, "name": "125-06 approval ids APPR-02 (wave 3)", "status": "not_started"},
+    {"id": 7, "name": "125-07 Windows prompt/stdin pump APPR-03 (wave 4)", "status": "not_started"},
+    {"id": 8, "name": "125-08 Unix PTY APPR-03 (wave 4)", "status": "not_started"},
+    {"id": 9, "name": "125-09 Unix formatter/seccomp (wave 5)", "status": "not_started"},
+    {"id": 10, "name": "125-10 perturbation evidence (wave 6)", "status": "not_started"},
+    {"id": 11, "name": "125-11 dispositions/UAT/gates (wave 7)", "status": "not_started"}
   ],
-  "blockers": [
-    {
-      "description": "PUSH HOLD: some .planning/ artifacts from 2026-10-14 reference unpublished security findings; see local-only .planning/.continue-here.md and .private/ before pushing",
-      "type": "human_action",
-      "workaround": "resolve per the local handoff before any push"
-    }
-  ],
+  "blockers": [],
   "human_actions_pending": [
-    {
-      "action": "Resolve the parked item described in local-only .planning/.continue-here.md before pushing",
-      "context": "push hold",
-      "blocking": true
-    },
-    {
-      "action": "UPST13 Section 7 decisions",
-      "context": ".planning/quick/261014-jtz-*/261014-jtz-UPST13-FEATURE-REVIEW.md",
-      "blocking": false
-    },
-    {
-      "action": "Check nolabs-ai/nono#2125 for maintainer replies",
-      "context": "NEP-0005 feedback",
-      "blocking": false
-    }
+    {"action": "Review D-09/D-24 [Y/n] -> [y/N] consent flip", "context": "User-visible UX change flagged for operator review in phase summary", "blocking": false},
+    {"action": "Review D-27 launch-hint wording change (--allow <parent> -> --read <parent> / --read-file <exe>)", "context": "Core library error strings changed in 125-02", "blocking": false}
   ],
   "decisions": [
-    {
-      "decision": "Above-root '..' in endpoint paths is DENIED (stricter than upstream)",
-      "rationale": "route upstreams carry base paths; url crate collapses dot-segments"
-    },
-    {
-      "decision": "http:// upstreams: loopback-only plaintext (ported upstream design)",
-      "rationale": "operator choice; never send credentials in cleartext off-host"
-    },
-    {
-      "decision": "Host header includes non-default port for both schemes",
-      "rationale": "RFC 9110; upstream does both; no fork test relied on port-less form"
-    },
-    {
-      "decision": "DCO names on 29826860 and 1624b169 (oscarmackjr-twg) KEPT AS IS",
-      "rationale": "operator decision; same email; no history rewrite"
-    },
-    {
-      "decision": "strip_userinfo residual accepted: route-upstream password with unencoded / ? # \\ can print",
-      "rationale": "strict rule would break npm-style '@scope' upstream paths; such a URL never loads"
-    }
+    {"decision": "Skip all gsd-sdk STATE/ROADMAP writer verbs; hand-edit tracking", "rationale": "SDK writers have corrupted this STATE.md before", "phase": "125"},
+    {"decision": "Fixed sleep-raced pty test in e71711a8", "rationale": "Hung forever under cross emulation", "phase": "125"}
   ],
-  "ci_state_as_of_2026_09_07": {
-    "latest_run": 34142202429,
-    "tally": "16 green / 6 red (was 10/12)",
-    "reds_all_pre_existing_or_newly_reachable": true,
-    "reds": [
-      {
-        "job": "Test (ubuntu-latest) + Test (macos-latest)",
-        "cause": "socket_access_run",
-        "detail": "ubuntu: af_unix_mediation_pathname_allows_connect_to_listed_socket, EPROTOTYPE (python SOCK_DGRAM client vs SOCK_STREAM listener). macOS: filesystem_deny_blocks_unix_socket_connect_on_macos -- SECURITY FAIL-OPEN, a denied socket path CONNECTS. Both were MASKED before (0 occurrences in prior logs) because cargo test --workspace is fail-fast ACROSS targets."
-      },
-      {
-        "job": "Windows Layer Fault Injection",
-        "cause": "nono-agentd DACL x3",
-        "detail": "daemon_dacl_guard_{applies_and_reverts_write_grant,apply_succeeds_when_immediate_ancestor_is_non_owned,reap_revokes_traverse_paths}. 4th instance of the elevated-ownership class. bin nono itself is 1753 passed / 0 failed."
-      },
-      {
-        "job": "Windows Integration",
-        "cause": "windows_run_redirects_profile_state_vars_into_writable_allowlist",
-        "detail": "R-B3 is now count 0 -- the test clears the gate and fails its own profile-state assertion at env_vars.rs:1258. Newly reachable, needs fresh diagnosis."
-      },
-      {
-        "job": "Windows Regression",
-        "cause": "Phase 118 parent-of-protected",
-        "detail": "windows_run_ignores_unverified_localappdata_override_when_runtime_root_is_verified. One of the 3 unadjudicated failures in 118's deferred-items.md. NOT a bug to fix -- a test asserting behaviour the policy deliberately refuses. Needs operator adjudication."
-      },
-      {
-        "job": "Integration Tests",
-        "cause": "Shell output-capture residual",
-        "detail": "19 of 20 suites GREEN. The setsid crash is GONE (exit 126 -> 0); only 'ALLOWED_OK' missing from captured output remains."
-      }
-    ]
-  },
-  "ci_state_note": "Retained verbatim from the 2026-09-07 handoff (the only record of the 6 red CI jobs and their diagnoses). NOT re-checked this session; nothing was pushed, so no new CI runs.",
   "uncommitted_files": [
-    ".planning/NONO_AGENT_RUNTIME_CHARTER_v0.1.md (untracked, pre-existing, still undispositioned)"
+    "crates/nono-cli/src/exec_strategy.rs",
+    "crates/nono-cli/src/profile_cmd.rs",
+    "crates/nono-cli/src/profile_save_runtime.rs",
+    "crates/nono-cli/src/terminal_prompt.rs"
   ],
-  "next_action": "Read local-only .planning/.continue-here.md first (push hold). Then UPST13 Section 7 decisions.",
-  "context_notes": "All 5 proxy quick tasks are verified + code-reviewed (0 Critical each), committed locally, NOT pushed. Prior-handoff facts superseded: head is 2f870ab4 (not 50c4c67d); Phase 119 is complete."
+  "next_action": "Review git diff of the 4 uncommitted files, then /gsd-execute-phase 125 (skip state.begin-phase); first executor finishes 125-03 Task 3 and writes SUMMARY",
+  "context_notes": "Sequential main-tree execution, base 7b995cf3, executor model sonnet. Wave 1 done; 125-03 two-thirds done. See .continue-here.md in the phase dir for anti-patterns."
 }
