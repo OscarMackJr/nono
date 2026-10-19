@@ -75,5 +75,5 @@ macOS `cargo-zigbuild clippy -p nono-sandbox-cli --all-targets --target x86_64-a
 
 ## Operator-review items
 
-- **D-09 / D-24:** `Update existing user profile '<name>' with denied paths?` flipped from `[Y/n]` to `[y/N]`; the `default_yes` parameter is deleted from `confirm` and `promote_confirm`, so a default-yes consent prompt can no longer be written. Pressing Enter now declines everywhere.
+- **D-09 / D-24:** `Update existing user profile '<name>' with denied paths?` flipped from `[Y/n]` to `[y/N]`; the `default_yes` parameter is deleted from `confirm` and `promote_confirm`, so a default-yes consent prompt can no longer be written. Pressing Enter now declines everywhere. **Operator decision 2026-10-19: APPROVED** (Oscar Mack Jr).
 - **D-37:** prompt gates are NOT widened. output.rs CWD-share and rollback review keep `stdin().is_terminal()` AND-ed with `consent_prompt_available()`; the profile-save offer gate is narrower than before.

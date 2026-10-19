@@ -78,6 +78,8 @@ ALREADY SAFE exception (green by design): `diagnostic::codes::tests::grant_path_
 
 The core library error strings in `crates/nono/src/sandbox/windows.rs` `validate_launch_paths` changed: `--allow <parent>` became `--read <parent>` (coverage checks Read only), or `--read-file <exe>` when the parent is a filesystem root. The `<executable directory>` / `<interpreter directory>` placeholder fallbacks are gone. The existing interpreter test (`msg.contains("--allow") || msg.contains("allow")`) was tightened to require `` `--read `` and no `--allow`. Rendering stays CLI-side; the library change is message text plus a policy-free structural `is_filesystem_root`.
 
+**Operator decision 2026-10-19: APPROVED** (Oscar Mack Jr). The D-27 hint wording stands.
+
 ## Known Stubs
 
 None.
