@@ -574,12 +574,26 @@ pub(super) mod git {
     /// to grant access to the checkout root with a resolved absolute path.
     ///
     /// Returns an empty list when git is absent, the command fails, or the
-    /// process is not inside a git repository.
+    /// process is not inside a git repository. A toplevel that is not the
+    /// workdir or one of its ancestors (e.g. via `core.worktree`) is withheld,
+    /// exactly as for [`read_toplevel_parent`] (GHSA-7cwr).
     pub(crate) fn read_toplevel(
         workdir: Option<&Path>,
         scope: &HookWriteScope,
-    ) -> Result<Vec<String>> {
-        run_toplevel(workdir, scope)
+    ) -> Result<TokenOutcome> {
+        let mut out = TokenOutcome::default();
+        let Some(workdir_dir) = effective_workdir(workdir) else {
+            return Ok(out);
+        };
+        for toplevel in run_toplevel(Some(&workdir_dir), scope)? {
+            match validate_toplevel_ancestry(&workdir_dir, Path::new(&toplevel)) {
+                Ok(_) => out.values.push(toplevel),
+                Err(reason) => out
+                    .dropped
+                    .push(redirect_drop("git:toplevel", toplevel, reason)),
+            }
+        }
+        Ok(out)
     }
 
     /// Return the parent directory of the current git checkout root.
@@ -635,7 +649,7 @@ pub(super) mod git {
 
     /// Test seam: run the toplevel provider from a specific directory.
     #[cfg(test)]
-    pub(super) fn read_toplevel_in(cwd: &Path, scope: &HookWriteScope) -> Result<Vec<String>> {
+    pub(super) fn read_toplevel_in(cwd: &Path, scope: &HookWriteScope) -> Result<TokenOutcome> {
         read_toplevel(Some(cwd), scope)
     }
 
@@ -955,19 +969,13 @@ fn dispatch_token(
     workdir: Option<&std::path::Path>,
     scope: &HookWriteScope,
 ) -> Result<TokenOutcome> {
-    let plain = |values: Result<Vec<String>>| -> Result<TokenOutcome> {
-        Ok(TokenOutcome {
-            values: values?,
-            dropped: Vec::new(),
-        })
-    };
     match provider {
         "git" => match query {
             "config-files" => git::read_files(workdir, scope),
             "hooks-path" => git::read_hooks_path(workdir, scope),
             "common-dir" => git::read_common_dir(workdir, scope),
             "worktree" => git::read_main_worktree(workdir, scope),
-            "toplevel" => plain(git::read_toplevel(workdir, scope)),
+            "toplevel" => git::read_toplevel(workdir, scope),
             "toplevel-parent" => git::read_toplevel_parent(workdir, scope),
             other => Err(NonoError::ProfileParse(format!(
                 "unknown git provider query '{other}'"
@@ -1703,8 +1711,9 @@ global\tfile:{0}\tuser.name=Alice
             .status()
             .expect("git init");
 
-        let result =
-            git::read_toplevel_in(&repo, &HookWriteScope::default()).expect("read_toplevel");
+        let result = git::read_toplevel_in(&repo, &HookWriteScope::default())
+            .expect("read_toplevel")
+            .values;
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         let toplevel = std::path::Path::new(&result[0]);
         assert!(
@@ -1752,7 +1761,8 @@ global\tfile:{0}\tuser.name=Alice
 
         // In a linked worktree, --show-toplevel returns the worktree dir, not the main repo.
         let result = git::read_toplevel_in(&wt, &HookWriteScope::default())
-            .expect("read_toplevel in worktree");
+            .expect("read_toplevel in worktree")
+            .values;
         assert_eq!(result.len(), 1, "expected one entry, got {:?}", result);
         assert_eq!(
             std::path::Path::new(&result[0])
@@ -1765,8 +1775,9 @@ global\tfile:{0}\tuser.name=Alice
     #[test]
     fn git_read_toplevel_returns_empty_outside_git_repo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let result =
-            git::read_toplevel_in(tmp.path(), &HookWriteScope::default()).expect("read_toplevel");
+        let result = git::read_toplevel_in(tmp.path(), &HookWriteScope::default())
+            .expect("read_toplevel")
+            .values;
         assert!(
             result.is_empty(),
             "expected empty outside repo, got {:?}",
@@ -2719,5 +2730,30 @@ global\tfile:{0}\tuser.name=Alice
             "non-ASCII origin not recorded verbatim: {:?}",
             files.values
         );
+    }
+
+    #[test]
+    fn real_git_core_worktree_redirect_of_toplevel_is_dropped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let work = root.path().join("work");
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+        std::fs::create_dir_all(&victim).expect("mkdir victim");
+        git_ok(&work, &["init", "--quiet"]);
+        git_ok(
+            &work,
+            &["config", "core.worktree", victim.to_str().expect("utf8")],
+        );
+        let scope = HookWriteScope::default();
+
+        let out = git::read_toplevel_in(&work, &scope).expect("toplevel");
+
+        assert!(
+            !out.values.iter().any(|v| Path::new(v) == victim),
+            "core.worktree redirect reached @git:toplevel: {:?}",
+            out.values
+        );
+        assert_eq!(out.dropped.len(), 1, "drop must be reported: {out:?}");
+        assert_eq!(out.dropped[0].token, "git:toplevel");
     }
 }
