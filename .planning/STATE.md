@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); Phase 124 COMPLETE 2026-10-19 (8/8 plans; code review 1 Critical + 3 Warning, CR-01/WR-01/WR-03 fixed, WR-02 accepted by operator as residual; verification human_needed -> operator approved close, 124-HUMAN-UAT.md open); Phase 125 CONTEXT 2026-10-19; next: Phase 125 (plan)
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); Phase 124 COMPLETE 2026-10-19 (8/8 plans; code review 1 Critical + 3 Warning, CR-01/WR-01/WR-03 fixed, WR-02 accepted by operator as residual; verification human_needed -> operator approved close, 124-HUMAN-UAT.md open); Phase 125 PLANNED 2026-10-19 (11 plans, 7 waves; plan-check passed iteration 2); next: Phase 125 (execute)
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -541,7 +541,7 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 
 ## Session Continuity
 
-Last session: 2026-10-19 (later) - v3.8 Phase 125 CONTEXT gathered (auto mode, fdcf6d00): `125-CONTEXT.md` D-01..D-22. D-09 flips default-yes profile-write prompts to `[y/N]` (flagged for operator review). Next: `/gsd:plan-phase 125`.
+Last session: 2026-10-19 (later) - v3.8 Phase 125 CONTEXT (auto mode, fdcf6d00) + RESEARCH + PATTERNS + 11 PLANS written; plan-check PASSED (iteration 2). Decisions D-01..D-38 (D-23..D-36 research follow-ups, D-37/D-38 plan-check follow-ups). Operator review flags: D-09/D-24 `[y/N]` + `default_yes` removal; D-25 Windows `why` union refused (Phase 126 carry-forward); D-26 narrow-broad-grant message; D-27 core-lib `windows.rs` hint string change. Next: `/gsd:execute-phase 125`.
 
 Previously: 2026-10-19 - **v3.8 Phase 124 EXECUTED (8/8 plans, 1d823a37..b608183b) + CODE-REVIEWED (43432b71: 1 Critical, 3 Warning, 2 Info) + FIXED (CR-01 `git config -z` NUL-record parser 7e69b6be/e91d7d86, WR-01 `@git:toplevel` ancestry check eadfe722, WR-03 removed with CR-01; report bee92c27) + VERIFIED human_needed (8a2fe7cf). Operator approved close with UAT tracked; WR-02 accepted as residual. RESUME WITH `/gsd:discuss-phase 125`.**
 - Gates at bee92c27: host --lib 955/0; host --bin nono 2014 passed / 9 baseline failures; fmt clean; both cross clippy gates only the 3 accepted boundary_pointer_banner.rs errors; container `dynamic_token` 73/73; bindings/c no diff.

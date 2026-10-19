@@ -44,7 +44,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 122: Network Filter + Credential-Route Hardening** — 14/14 plans (completed 2026-10-17)
 - [x] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 17/17 plans (completed 2026-10-18)
 - [x] **Phase 124: Unix-Tier Security Parity** — 8/8 plans (completed 2026-10-19)
-- [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/? plans
+- [ ] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 0/11 plans (planned 2026-10-19)
 - [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
 
@@ -573,7 +573,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
   1. Keystrokes queued before a prompt is armed cannot confirm it (Windows console-mode guard).
   2. Approval ids are unique under concurrency.
   3. Grant suggestions never propose `%USERPROFILE%`, home, or drive roots.
-**Plans**: TBD
+**Plans**: 11 plans in 7 waves (W1: 01 consent-prompt helper + Windows console guard, 02 grant-suggestion guard · W2: 03 all consent sites + [y/N], 04 #1638 covering query · W3: 05 `why` fidelity bundle, 06 replay cache + request ids · W4: 07 Windows prompt session/output gate/parked stdin pump, 08 Unix PTY relay pause #1254/#1527 · W5: 09 Unix formatter + #1941 + #2047 · W6: 10 perturbation evidence · W7: 11 dispositions, HUMAN-UAT, gates). Live console checks tracked in 125-HUMAN-UAT.md.
 
 ### Phase 126: Path-Semantics Adaptations
 **Goal**: Profile path features behave correctly under Windows path rules.
@@ -638,6 +638,6 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
 | 122. Network Filter + Credential-Route Hardening | v3.8 | 14/14 | Complete | 2026-10-17 |
 | 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 17/17 | Complete | 2026-10-18 |
 | 124. Unix-Tier Security Parity | v3.8 | 8/8 | Complete | 2026-10-19 |
-| 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 0/? | Not started | - |
+| 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 0/11 | Planned | - |
 | 126. Path-Semantics Adaptations | v3.8 | 0/? | Not started | - |
 | 127. NEP Alignment + Release Cut | v3.8 | 0/? | Not started | - |

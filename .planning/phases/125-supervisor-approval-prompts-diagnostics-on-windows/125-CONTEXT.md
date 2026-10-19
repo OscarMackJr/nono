@@ -127,6 +127,9 @@ Out of scope:
 - **D-35 (corrects D-11):** The #2033 orphan-reaping slice is ALREADY PRESENT (`owned_children` exists in the fork), not SKIP.
 - **D-36:** Delete the dead Windows `promote_confirm` branch in `profile_cmd.rs`, which is `cfg(not(windows))` as a whole.
 
+- **D-37 (plan-check follow-up):** This phase does not widen WHEN consent prompts appear. Prompts that are gated on `stdin().is_terminal()` today (the CWD-share prompt in `output.rs`, `rollback_ui::review_and_restore`) keep that gate and AND it with the new `consent_prompt_available()`. A run with piped stdin keeps skipping the prompt, as it does now ("Skipping CWD prompt (non-interactive)..."). This avoids unattended runs hanging on a prompt nobody can see.
+- **D-38 (plan-check follow-up, refines D-07):** The arming order is: arm, then the "waiting" notice, delay, flush, the full prompt text, read, restore. Nothing can be typed against a prompt the user cannot see yet. The FULL prompt text, including the multi-line approval header that names the capability, goes out through the helper inside the `PromptSession` (lock + output gate). It is never written by `eprint!` before the session exists.
+
 ### Claude's Discretion
 - Wave layout, the helper module name and location, the disposition doc filename (suggested: `125-APPR-DISPOSITIONS.md`), and how the D-14a buffering is bounded. The buffer must be bounded, and must not block the child indefinitely.
 

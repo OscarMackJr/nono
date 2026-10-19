@@ -53,3 +53,10 @@
 | Pausing the stdin pump | (a) A polling pump with a parked handshake, denying on timeout (recommended); (b) a flag checked after the read, which cannot work | (a) → D-31 |
 | Prompt lock even though prompts are serial today? | (a) Yes, a process-wide lock (recommended); (b) no | (a) → D-32 |
 | Protected-root primitive on Windows | (a) Port #1941 cross-platform, with roots injected and environment roots only adding (recommended); (b) un-gate `overlapping_protected_root` | (a) → D-33 |
+
+## Plan-check follow-ups (auto-resolved, iteration 1)
+
+| Question | Options | Selected |
+|---|---|---|
+| Should prompts gated on `stdin().is_terminal()` start prompting when stdin is piped but a console exists? | (a) No: keep the old gate AND the new one, so piped stdin still skips (recommended; no hang risk for unattended runs, no scope widening); (b) widen to `consent_prompt_available()` only | (a) → D-37 |
+| Where is the approval header written on Windows? | (a) Through the helper, inside `PromptSession`, with the full prompt text, after arming (recommended; closes the interleave and spoofing gap); (b) `eprint!` before the session | (a) → D-38 |
