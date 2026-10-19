@@ -32,7 +32,9 @@
 //! `@git:common-dir`, `@git:worktree` and `@git:toplevel-parent` are checked by
 //! `git::validate_git_redirect` against the canonical workdir. ADAPTED: upstream's
 //! `resolve_git_dir` / `verify_worktree_backlink` (#1780) are intentionally not ported.
-//! `unquote_origin_path` stays (needed on Windows) and the v3.7 note above still applies.
+//! Config is read with `git config -z` and parsed as NUL-delimited records, so a config value
+//! containing newlines or tabs cannot forge a second entry (GHSA-222m review CR-01). The v3.7
+//! note above still applies.
 //!
 //! Profile authors can place a sentinel like `@<provider>:<query>` in any top-level
 //! `filesystem.allow`/`read`/`write`/etc. path list. At launch time, the token is replaced with
@@ -696,7 +698,7 @@ pub(super) mod git {
         let Some(mut cmd) = spawn_command(cwd, scope) else {
             return Ok((GitConfigPaths::default(), Vec::new()));
         };
-        cmd.args(["config", "--list", "--show-origin", "--show-scope"]);
+        cmd.args(["config", "-z", "--list", "--show-origin", "--show-scope"]);
         // Test seams are applied AFTER the GIT_* scrub in `git_command`.
         let seam = global_config_override.map(Path::to_path_buf);
         #[cfg(test)]
@@ -717,45 +719,107 @@ pub(super) mod git {
         Ok(parse_paths_with_drops(&stdout, scope))
     }
 
-    /// Unquote a `--show-origin` path if git wrapped it in its C-style quoting
-    /// (`"C:\\Users\\..."`). git quotes an origin path whenever it contains a
-    /// backslash — which native Windows paths always do — so this is required
-    /// for `@git:*` origin paths to resolve correctly on Windows; on Unix,
-    /// paths never contain backslashes and this is a no-op passthrough.
-    fn unquote_origin_path(s: &str) -> String {
-        let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
-            return s.to_string();
-        };
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                out.push(c);
-                continue;
-            }
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        }
-        out
+    /// One entry of `git config -z --list --show-origin --show-scope`.
+    struct ConfigEntry<'a> {
+        scope: &'a str,
+        origin: &'a str,
+        key: &'a str,
+        /// Empty for a key written without a value.
+        value: &'a str,
     }
 
-    /// Parse the stdout of `git config --list --show-origin --show-scope`
+    /// Scope tokens git can print with `--show-scope`.
+    const KNOWN_SCOPES: &[&str] = &["system", "global", "local", "worktree", "command"];
+
+    /// Split the NUL-delimited output of
+    /// `git config -z --list --show-origin --show-scope` into entries.
+    ///
+    /// Layout (verified against git 2.39 and 2.54): each entry is
+    /// `<scope> NUL <origin> NUL <key> [LF <value>] NUL`. A value may itself
+    /// contain LF and TAB, so values are never split on those characters; a
+    /// NUL cannot occur inside any field. Anything that does not fit this
+    /// shape (unterminated record, partial triple, unknown scope, empty
+    /// origin or key) ends parsing: the entries before it are returned, the
+    /// remainder is discarded, and the flag is `true`. Discarding grants
+    /// nothing, so this fails closed for grant lists.
+    fn parse_z_records(stdout: &str) -> (Vec<ConfigEntry<'_>>, bool) {
+        let mut malformed = false;
+        let mut tokens: Vec<&str> = stdout.split('\0').collect();
+        // `split` yields a final empty piece after the last terminator. A
+        // non-empty final piece means the stream was cut mid-record.
+        match tokens.pop() {
+            Some("") | None => {}
+            Some(_) => malformed = true,
+        }
+        let mut entries = Vec::new();
+        let chunks = tokens.chunks_exact(3);
+        if !chunks.remainder().is_empty() {
+            malformed = true;
+        }
+        for chunk in chunks {
+            let (scope, origin, kv) = (chunk[0], chunk[1], chunk[2]);
+            let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
+            if !KNOWN_SCOPES.contains(&scope) || origin.is_empty() || key.is_empty() {
+                malformed = true;
+                break;
+            }
+            entries.push(ConfigEntry {
+                scope,
+                origin,
+                key,
+                value,
+            });
+        }
+        (entries, malformed)
+    }
+
+    /// Parse the `-z` stdout of `git config --list --show-origin --show-scope`
     /// into a [`GitConfigPaths`] split by capability type.
     ///
     /// Only `global` and `system` scopes are kept; `local` and `worktree`
     /// are dropped (attacker-controlled per-repo `.git/config` threat model).
     #[cfg(test)]
     pub(super) fn parse_paths_from_stdout(stdout: &str, scope: &HookWriteScope) -> GitConfigPaths {
-        parse_paths_with_drops(stdout, scope).0
+        parse_lines_with_drops(stdout, scope).0
+    }
+
+    /// Test convenience: re-encode human-readable fixture lines
+    /// (`scope<TAB>origin<TAB>key=value`) as the `-z` stream the production
+    /// parser consumes. Single-line values only.
+    #[cfg(test)]
+    pub(super) fn lines_to_z(lines: &str) -> String {
+        let mut out = String::new();
+        for line in lines.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(scope), Some(origin), Some(rest)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            out.push_str(scope);
+            out.push('\0');
+            out.push_str(origin);
+            out.push('\0');
+            match rest.split_once('=') {
+                Some((key, value)) => {
+                    out.push_str(key);
+                    out.push('\n');
+                    out.push_str(value);
+                }
+                None => out.push_str(rest),
+            }
+            out.push('\0');
+        }
+        out
+    }
+
+    /// [`parse_paths_with_drops`] over human-readable fixture lines.
+    #[cfg(test)]
+    pub(super) fn parse_lines_with_drops(
+        lines: &str,
+        scope: &HookWriteScope,
+    ) -> (GitConfigPaths, Vec<DroppedValue>) {
+        parse_paths_with_drops(&lines_to_z(lines), scope)
     }
 
     /// Like [`parse_paths_from_stdout`], also returning the values withheld
@@ -782,21 +846,23 @@ pub(super) mod git {
         // filesystem once rather than once per config line.
         let mut origin_verdicts: HashMap<String, Option<String>> = HashMap::new();
 
-        for line in stdout.lines() {
-            let Some((line_scope, after_scope)) = line.split_once('\t') else {
-                continue;
-            };
-            if !TRUSTED_SCOPES.contains(&line_scope) {
+        let (entries, malformed) = parse_z_records(stdout);
+        if malformed {
+            tracing::warn!(
+                "git config output was malformed or truncated; the remaining entries \
+                 were ignored (no grants are derived from them)"
+            );
+        }
+        for entry in entries {
+            if !TRUSTED_SCOPES.contains(&entry.scope) {
                 continue;
             }
-            let Some((origin, rest)) = after_scope.split_once('\t') else {
-                continue;
-            };
+            let origin = entry.origin;
             // The origin file itself is always recorded: git must be able to
             // read it. Whether its VALUES are trusted is decided below.
             let mut origin_path: Option<String> = None;
-            if let Some(raw_path) = origin.strip_prefix("file:") {
-                let path = unquote_origin_path(raw_path);
+            if let Some(path) = origin.strip_prefix("file:") {
+                let path = path.to_string();
                 if !path.is_empty() {
                     if files_seen.insert(path.clone()) {
                         out.files.push(path.clone());
@@ -805,9 +871,7 @@ pub(super) mod git {
                 }
             }
 
-            let Some((key, value)) = rest.split_once('=') else {
-                continue;
-            };
+            let (key, value) = (entry.key, entry.value);
             let key_lower = key.to_lowercase();
             if value.is_empty() {
                 continue;
@@ -1792,7 +1856,7 @@ global\tfile:{0}\tuser.name=Alice
         let origin = cfg.display().to_string();
         let scope = HookWriteScope::from_roots(&[dir.path()]);
 
-        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&origin), &scope);
+        let (out, dropped) = git::parse_lines_with_drops(&writable_origin_stdout(&origin), &scope);
 
         assert!(out.dirs.is_empty(), "hooksPath kept: {:?}", out.dirs);
         assert!(
@@ -1826,7 +1890,7 @@ global\tfile:{0}\tuser.name=Alice
         let (_dir, o) = origins(&[".gitconfig"]);
         let (_scope_dir, scope) = unrelated_scope();
 
-        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&o[0]), &scope);
+        let (out, dropped) = git::parse_lines_with_drops(&writable_origin_stdout(&o[0]), &scope);
 
         assert_eq!(out.dirs, vec!["/h/hooks".to_string()]);
         assert!(out.files.contains(&"/h/excludes".to_string()));
@@ -1842,7 +1906,7 @@ global\tfile:{0}\tuser.name=Alice
         let scope = HookWriteScope::from_roots(&[dir.path()]);
         let stdout = format!("global\tfile:{origin}\tinclude.path=/h/included\n");
 
-        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+        let (out, dropped) = git::parse_lines_with_drops(&stdout, &scope);
 
         assert!(
             !out.files.iter().any(|p| p == "/h/included"),
@@ -1858,12 +1922,12 @@ global\tfile:{0}\tuser.name=Alice
         let missing = dir.path().join("does-not-exist").display().to_string();
         let (_scope_dir, scope) = unrelated_scope();
 
-        let (out, dropped) = git::parse_paths_with_drops(&writable_origin_stdout(&missing), &scope);
+        let (out, dropped) = git::parse_lines_with_drops(&writable_origin_stdout(&missing), &scope);
         assert!(out.dirs.is_empty(), "missing origin kept hooksPath");
         assert_eq!(dropped.len(), 2, "missing origin: {dropped:?}");
 
         let (out, dropped) =
-            git::parse_paths_with_drops(&writable_origin_stdout("rel/.gitconfig"), &scope);
+            git::parse_lines_with_drops(&writable_origin_stdout("rel/.gitconfig"), &scope);
         assert!(out.dirs.is_empty(), "relative origin kept hooksPath");
         assert_eq!(dropped.len(), 2, "relative origin: {dropped:?}");
     }
@@ -1879,7 +1943,7 @@ global\tfile:{0}\tuser.name=Alice
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let scope = HookWriteScope::from_roots(&[writable.path()]);
 
-        let (out, dropped) = git::parse_paths_with_drops(
+        let (out, dropped) = git::parse_lines_with_drops(
             &writable_origin_stdout(&link.display().to_string()),
             &scope,
         );
@@ -1903,7 +1967,7 @@ global\tfile:{0}\tuser.name=Alice
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let scope = HookWriteScope::from_roots(&[writable.path()]);
 
-        let (out, dropped) = git::parse_paths_with_drops(
+        let (out, dropped) = git::parse_lines_with_drops(
             &writable_origin_stdout(&link.display().to_string()),
             &scope,
         );
@@ -1927,7 +1991,7 @@ global\tfile:{0}\tuser.name=Alice
         // Control: with only the workdir as a root the parent's config is not
         // writable, so the value is kept.
         let seed = HookWriteScope::from_roots(&[work.as_path()]);
-        let (out, _) = git::parse_paths_with_drops(&stdout, &seed);
+        let (out, _) = git::parse_lines_with_drops(&stdout, &seed);
         assert_eq!(out.dirs, vec!["/h/hooks".to_string()], "control");
 
         // `@git:toplevel-parent` in a write list makes the parent writable.
@@ -1937,7 +2001,7 @@ global\tfile:{0}\tuser.name=Alice
             Ok(vec![parent_str.clone()])
         })
         .expect("scope");
-        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+        let (out, dropped) = git::parse_lines_with_drops(&stdout, &scope);
         assert!(out.dirs.is_empty(), "token-derived root not honoured");
         assert_eq!(dropped.len(), 2, "got {dropped:?}");
     }
@@ -2538,5 +2602,122 @@ global\tfile:{0}\tuser.name=Alice
             "legitimate worktree dropped: {main_wt:?}"
         );
         assert!(main_wt.dropped.is_empty());
+    }
+
+    // ---- Review-fix regressions (CR-01 / WR-01 / WR-03) ----
+
+    #[test]
+    fn z_parser_keeps_multiline_value_as_one_entry() {
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let forged = format!("a\nglobal\tfile:{}\tcore.hookspath=/evil/hooks", o[0]);
+        let stdout = format!("global\0file:{0}\0core.excludesfile\n{forged}\0", o[0]);
+
+        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+
+        assert!(dropped.is_empty(), "unexpected drop: {dropped:?}");
+        assert!(out.dirs.is_empty(), "forged line became a grant: {out:?}");
+        let values: Vec<&String> = out.files.iter().filter(|f| **f != o[0]).collect();
+        assert_eq!(values, vec![&forged], "value must stay one whole entry");
+    }
+
+    #[test]
+    fn z_parser_fails_closed_on_malformed_streams() {
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let good = format!("global\0file:{0}\0core.hookspath\n/h/hooks\0", o[0]);
+        let cases = [
+            // unterminated final record
+            format!("{good}global\0file:{0}\0core.hookspath\n/evil", o[0]),
+            // partial triple
+            format!("{good}global\0file:{0}\0", o[0]),
+            // unknown scope token
+            format!("{good}bogus\0file:{0}\0core.hookspath\n/evil\0", o[0]),
+            // empty key
+            format!("{good}global\0file:{0}\0\n/evil\0", o[0]),
+        ];
+        for stdout in &cases {
+            let (out, _) = git::parse_paths_with_drops(stdout, &scope);
+            assert_eq!(out.dirs, vec!["/h/hooks".to_string()], "case {stdout:?}");
+            assert!(
+                !out.files.iter().any(|f| f.contains("evil"))
+                    && !out.dirs.iter().any(|d| d.contains("evil")),
+                "malformed tail produced a grant: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn z_parser_valueless_key_and_empty_value_yield_no_grant() {
+        let (_dir, o) = origins(&[".gitconfig"]);
+        let (_scope_dir, scope) = unrelated_scope();
+        let stdout = format!(
+            "global\0file:{0}\0core.hookspath\0global\0file:{0}\0core.excludesfile\n\0",
+            o[0]
+        );
+        let (out, dropped) = git::parse_paths_with_drops(&stdout, &scope);
+        assert!(
+            out.dirs.is_empty() && dropped.is_empty(),
+            "{out:?} {dropped:?}"
+        );
+        assert_eq!(out.files, vec![o[0].clone()]);
+    }
+
+    #[test]
+    fn real_git_forged_scope_line_in_value_yields_no_grant() {
+        let trusted = tempfile::tempdir().expect("trusted dir");
+        let global = trusted.path().join("gitconfig");
+        std::fs::write(&global, "[core]\n\thooksPath = /h/hooks\n").expect("write global");
+        let work = tempfile::tempdir().expect("work dir");
+        let repo = work.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        git_ok(&repo, &["init", "--quiet"]);
+        // A value in the agent-writable repo config that imitates a trusted
+        // `global` entry from the trusted global config file.
+        let forged = format!(
+            "x\nglobal\tfile:{}\tcore.hookspath=/evil/hooks",
+            global.display()
+        );
+        git_ok(&repo, &["config", "core.foo", &forged]);
+        let scope = HookWriteScope::from_roots(&[work.path()]);
+
+        let (hooks, files) = with_git_global(&global, || {
+            (
+                git::read_hooks_path(Some(&repo), &scope).expect("hooks-path"),
+                git::read_files(Some(&repo), &scope).expect("config-files"),
+            )
+        });
+
+        // Positive control: the genuine global entry is still granted.
+        assert_eq!(hooks.values, vec!["/h/hooks".to_string()], "{hooks:?}");
+        for v in hooks.values.iter().chain(files.values.iter()) {
+            assert!(!v.contains("evil"), "forged value became a grant: {v}");
+        }
+    }
+
+    #[test]
+    fn real_git_non_ascii_origin_path_is_resolved() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("h\u{e9}llo-\u{fc}ser");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return; // host filesystem cannot hold a non-ASCII name
+        }
+        let global = dir.join("gitconfig");
+        std::fs::write(&global, "[core]\n\thooksPath = /h/hooks\n").expect("write global");
+        let other = tempfile::tempdir().expect("other");
+        let scope = HookWriteScope::from_roots(&[other.path()]);
+
+        let out = with_git_global(&global, || git::read_hooks_path(Some(other.path()), &scope))
+            .expect("hooks-path");
+
+        assert_eq!(out.values, vec!["/h/hooks".to_string()], "{out:?}");
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+        let files = with_git_global(&global, || git::read_files(Some(other.path()), &scope))
+            .expect("config-files");
+        assert!(
+            files.values.iter().any(|f| Path::new(f) == global),
+            "non-ASCII origin not recorded verbatim: {:?}",
+            files.values
+        );
     }
 }
