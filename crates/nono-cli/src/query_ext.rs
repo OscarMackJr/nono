@@ -717,41 +717,198 @@ pub(crate) fn suggested_flag_for_path(path: &Path, requested: AccessMode) -> Str
 /// tests inject their own so the guard is a pure function (D-33).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SensitiveRoots {
+    /// Extra filesystem-class roots beyond the structural drive/UNC check.
     pub(crate) fs_roots_extra: Vec<PathBuf>,
+    /// Home directories (several sources, unioned).
     pub(crate) home: Vec<PathBuf>,
+    /// AppData / XDG base roots.
     pub(crate) app_data: Vec<PathBuf>,
+    /// nono protected state roots.
     pub(crate) protected: Vec<PathBuf>,
 }
 
+/// Lower-cased (Windows) component list with verbatim prefixes stripped, so
+/// both sides of every comparison are in the same form (CR-03 shape).
+fn normalized_components(path: &Path) -> Vec<String> {
+    strip_verbatim_prefix(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| {
+            let part = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) {
+                part.to_ascii_lowercase()
+            } else {
+                part
+            }
+        })
+        .collect()
+}
+
+/// True when `ancestor` equals `path` or contains it, by component. Never a
+/// string prefix test (`/homeevil` must not match `/home`).
+fn is_same_or_ancestor(ancestor: &Path, path: &Path) -> bool {
+    let ancestor = normalized_components(ancestor);
+    let path = normalized_components(path);
+    !ancestor.is_empty() && ancestor.len() <= path.len() && path[..ancestor.len()] == ancestor[..]
+}
+
+/// Structural filesystem-root check on an already verbatim-stripped path:
+/// a drive root, a UNC server or share root, a device root, or `/`.
+fn is_filesystem_root_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let raw = path.as_os_str().to_string_lossy();
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            // `\\server`, `\\server\share` and `\\.\` carry at most two
+            // segments; anything deeper lives inside a share.
+            let segments = raw
+                .split(['\\', '/'])
+                .filter(|segment| !segment.is_empty())
+                .count();
+            return segments <= 2;
+        }
+    }
+
+    let mut saw_root_part = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                saw_root_part = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Normal(_) => return false,
+        }
+    }
+    saw_root_part
+}
+
 /// Decide whether suggesting a grant on `parent` would be over-broad.
+///
+/// Fail closed: with `unresolved` roots, or an empty parent, every widening is
+/// refused so the suggestion falls back to the exact path.
 pub(crate) fn is_over_broad_parent(
-    _parent: &Path,
-    _roots: &SensitiveRoots,
-    _unresolved: bool,
+    parent: &Path,
+    roots: &SensitiveRoots,
+    unresolved: bool,
 ) -> bool {
-    false
+    if unresolved || parent.as_os_str().is_empty() {
+        return true;
+    }
+
+    let parent = strip_verbatim_prefix(parent);
+    if is_filesystem_root_path(&parent) {
+        return true;
+    }
+
+    // A parent equal to, or CONTAINING, a home / AppData / extra root is just
+    // as broad as the root itself (`C:\Users` contains the home directory).
+    let covers_root = roots
+        .fs_roots_extra
+        .iter()
+        .chain(roots.home.iter())
+        .chain(roots.app_data.iter())
+        .any(|root| is_same_or_ancestor(&parent, root));
+    if covers_root {
+        return true;
+    }
+
+    crate::protected_paths::profile_save_target_overlaps_protected_root(
+        &parent,
+        false,
+        &roots.protected,
+    )
 }
 
-/// Shell-safe hostname gate for `--allow-domain` suggestions (D-20).
-pub(crate) fn is_shell_safe_hostname(_host: &str) -> bool {
-    true
+/// Build the sensitive-root set for this process (D-17).
+///
+/// Additive union of known-folder lookups (`dirs`, `SHGetKnownFolderPath` on
+/// Windows) and the validated environment helpers: environment-derived values
+/// can only ADD roots, never remove one. Returns `(roots, unresolved)`;
+/// `unresolved` is set when no home resolved or the protected roots could not
+/// be loaded, which makes the guard refuse every widening.
+fn production_sensitive_roots() -> (SensitiveRoots, bool) {
+    fn add(into: &mut Vec<PathBuf>, path: PathBuf) {
+        let canonical = nono::try_canonicalize(&path);
+        if canonical != path {
+            into.push(canonical);
+        }
+        into.push(path);
+    }
+
+    let mut roots = SensitiveRoots::default();
+
+    if let Some(home) = dirs::home_dir() {
+        add(&mut roots.home, home);
+    }
+    if let Ok(home) = config::validated_home() {
+        add(&mut roots.home, PathBuf::from(home));
+    }
+    if let Ok(home) = config::nono_home_dir() {
+        add(&mut roots.home, home);
+    }
+
+    for dir in [
+        dirs::config_dir(),
+        dirs::data_local_dir(),
+        dirs::data_dir(),
+        dirs::cache_dir(),
+        dirs::state_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add(&mut roots.app_data, dir);
+    }
+    if let Ok(dir) = crate::profile::resolve_user_config_dir() {
+        add(&mut roots.app_data, dir);
+    }
+
+    let mut unresolved = roots.home.is_empty();
+    match crate::protected_paths::ProtectedRoots::from_defaults() {
+        Ok(protected) => roots.protected = protected.as_paths().to_vec(),
+        Err(_) => unresolved = true,
+    }
+
+    (roots, unresolved)
 }
 
-/// Build an `--allow-domain` suggestion, or `None` when it is not shell-safe.
+/// True for a hostname in the strict upstream alphabet (`[A-Za-z0-9.*_-]`).
+///
+/// The host of a denied connection is controlled by the sandboxed agent and a
+/// suggestion line is exactly the text an operator pastes into a shell, so
+/// anything outside the alphabet (spaces, `;`, `$(..)`, quotes, IPv6 brackets)
+/// is never offered as a command (D-20).
+pub(crate) fn is_shell_safe_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*'))
+}
+
+/// URL path suffix gate for the `--allow-domain https://host{path}` form (D-34).
+fn is_shell_safe_url_path(path: &str) -> bool {
+    path.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '~' | '-'))
+}
+
+/// Build an `--allow-domain` suggestion, or `None` when the host (or URL path)
+/// is not shell-safe. An unsafe path yields no suggestion rather than the bare
+/// host form, because the bare form would grant more than was asked for.
 pub(crate) fn allow_domain_suggestion(domain: &str, path: Option<&str>) -> Option<String> {
+    if !is_shell_safe_hostname(domain) {
+        return None;
+    }
     match path {
-        Some(path) => Some(format!("--allow-domain https://{domain}{path}")),
+        Some(path) if is_shell_safe_url_path(path) => {
+            Some(format!("--allow-domain https://{domain}{path}"))
+        }
+        Some(_) => None,
         None => Some(format!("--allow-domain {domain}")),
     }
 }
 
-pub(crate) fn suggested_flag_parts_with(
-    path: &Path,
-    requested: AccessMode,
-    _roots: &SensitiveRoots,
-    _unresolved: bool,
-) -> (&'static str, PathBuf) {
-    let flag = if path.is_file() {
+fn grant_flag(requested: AccessMode, is_file: bool) -> &'static str {
+    if is_file {
         match requested {
             AccessMode::Read => "--read-file",
             AccessMode::Write => "--write-file",
@@ -763,26 +920,46 @@ pub(crate) fn suggested_flag_parts_with(
             AccessMode::Write => "--write",
             AccessMode::ReadWrite => "--allow",
         }
-    };
+    }
+}
 
-    let target = if path.exists() || path.is_dir() || path.parent().is_none() {
-        path.to_path_buf()
-    } else if let Some(parent) = path.parent() {
-        // Never suggest granting access to the root filesystem
-        if parent == Path::new("/") {
-            path.to_path_buf()
-        } else {
-            parent.to_path_buf()
+/// True when `path` is an existing target (or has no parent), so no parent
+/// widening decision is needed.
+fn is_existing_or_rootless(path: &Path) -> bool {
+    path.exists() || path.is_dir() || path.parent().is_none()
+}
+
+pub(crate) fn suggested_flag_parts_with(
+    path: &Path,
+    requested: AccessMode,
+    roots: &SensitiveRoots,
+    unresolved: bool,
+) -> (&'static str, PathBuf) {
+    if is_existing_or_rootless(path) {
+        return (grant_flag(requested, path.is_file()), path.to_path_buf());
+    }
+
+    // The target does not exist yet. Widen to the parent directory only when
+    // that parent is not a root-class directory (D-16); otherwise suggest the
+    // exact path with the file flag variant.
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            if is_over_broad_parent(parent, roots, unresolved) {
+                (grant_flag(requested, true), path.to_path_buf())
+            } else {
+                (grant_flag(requested, false), parent.to_path_buf())
+            }
         }
-    } else {
-        path.to_path_buf()
-    };
-
-    (flag, target)
+        _ => (grant_flag(requested, true), path.to_path_buf()),
+    }
 }
 
 pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'static str, PathBuf) {
-    suggested_flag_parts_with(path, requested, &SensitiveRoots::default(), false)
+    if is_existing_or_rootless(path) {
+        return suggested_flag_parts_with(path, requested, &SensitiveRoots::default(), false);
+    }
+    let (roots, unresolved) = production_sensitive_roots();
+    suggested_flag_parts_with(path, requested, &roots, unresolved)
 }
 
 /// Strip the Windows NT verbatim / device prefixes (`\\?\`, `\\?\UNC\`, `\??\`)
@@ -1604,7 +1781,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn guard_unc_share_root() {
-        let roots = fake_roots();
+        // No protected roots: resolving a non-root UNC path would canonicalize
+        // it over the network, and this test is a pure structural check.
+        let mut roots = fake_roots();
+        roots.protected.clear();
         for root in [
             r"C:\",
             r"C:",

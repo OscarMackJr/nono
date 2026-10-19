@@ -139,11 +139,21 @@ pub fn overlapping_protected_root(
 /// grant-suggestion guard runs on every host. Both sides are normalized.
 #[must_use]
 pub(crate) fn profile_save_target_overlaps_protected_root(
-    _path: &Path,
-    _is_file: bool,
-    _roots: &[PathBuf],
+    path: &Path,
+    is_file: bool,
+    roots: &[PathBuf],
 ) -> bool {
-    false
+    // Upstream's bare `try_canonicalize` returns `\\?\` paths on Windows that
+    // never match the stripped stored roots (CR-03 shape), so BOTH sides go
+    // through `resolve_path`, which strips verbatim prefixes. Containment is
+    // component-wise (`path_starts_with`), never a string prefix.
+    let requested = resolve_path(path);
+    roots.iter().any(|root| {
+        let root = resolve_path(root);
+        let inside_protected = path_starts_with(&requested, &root);
+        let parent_of_protected = !is_file && path_starts_with(&root, &requested);
+        inside_protected || parent_of_protected
+    })
 }
 
 /// Resolve path by canonicalizing the full path, or canonicalizing the longest
