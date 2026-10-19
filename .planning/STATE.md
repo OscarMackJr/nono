@@ -89,7 +89,7 @@ progress:
   percent: 97
 parallel_milestone_2: v3.8
 parallel_milestone_2_name: "UPST13: Upstream Sync v0.69.0 -> v0.80.0"
-parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); Phase 124 PLANNED 2026-10-18 (8 plans / 5 waves, auto-mode context D-01..D-23 not yet operator-reviewed; plan-check passed iteration 2); next: execute Phase 124
+parallel_milestone_2_status: opened 2026-10-15 (Phases 121-127, 29 reqs); Phase 121 COMPLETE 2026-10-15 (10/10 plans, review fixed, verification human_needed -> operator approved); Phase 122 COMPLETE 2026-10-17 (14/14 plans; code review 1 Critical + 5 Warning all fixed; verification passed 7/7 NETH); Phase 123 COMPLETE 2026-10-18 (17/17 plans; code review 1 Critical + 7 Warning all fixed incl. WR-04 sha256 hook pinning; verification human_needed -> operator approved close, 123-HUMAN-UAT.md open); Phase 124 EXECUTED 2026-10-19 (8/8 plans; code review 1 Critical + 3 Warning, CR-01/WR-01/WR-03 fixed, WR-02 deferred to operator; verification human_needed, close pending operator, 124-HUMAN-UAT.md open); next: operator close of Phase 124, then discuss Phase 125
 parallel_milestone: v3.5
 parallel_milestone_name: Trusted Signing Go-Live + First Distributed Release
 parallel_milestone_status: paused-at-phase-104; v0.66.1 RETIRED 2026-10-15 -> release retargeted to v0.81.0 after v3.8 Phase 127; signing GREEN 2026-10-15 (run 38673174329); red CI board still a gate
@@ -541,9 +541,14 @@ Items acknowledged and deferred at **v3.4 close (2026-07-02)** — `gsd-sdk quer
 
 ## Session Continuity
 
-Last session: 2026-10-18 (later) - **v3.8 Phase 124 CONTEXT (auto mode) + RESEARCH + PATTERNS + 8 PLANS written; plan-check PASSED (iteration 2). RESUME WITH `/gsd:execute-phase 124`** - after the operator reviews the auto-selected decisions in `124-CONTEXT.md` (D-01..D-23, esp. D-08 Seatbelt ordering change, D-17 openat-notify ALLOW on foreign arch, D-18 deny-list keep, D-20 git resolution).
-- macOS runtime proof (SC1, `"`-escape, keychain) is compile-only here; tracked for 124-HUMAN-UAT.md (push hold blocks macOS CI).
-- Plan 03 may add a `Cross.toml` pre-build to install git in the cross container.
+Last session: 2026-10-19 - **v3.8 Phase 124 EXECUTED (8/8 plans, 1d823a37..b608183b) + CODE-REVIEWED (43432b71: 1 Critical, 3 Warning, 2 Info) + FIXED (CR-01 `git config -z` NUL-record parser 7e69b6be/e91d7d86, WR-01 `@git:toplevel` ancestry check eadfe722, WR-03 removed with CR-01; report bee92c27) + VERIFIED human_needed (8a2fe7cf). CLOSE PENDING OPERATOR.**
+- Gates at bee92c27: host --lib 955/0; host --bin nono 2014 passed / 9 baseline failures; fmt clean; both cross clippy gates only the 3 accepted boundary_pointer_banner.rs errors; container `dynamic_token` 73/73; bindings/c no diff.
+- OPEN operator decision WR-02 (124-HUMAN-UAT.md row 15): i386/x32 `openat` bypasses the openat-notify supervisor on arch mismatch (D-17 ALLOW); Landlock still enforces. Accept as residual, or KILL/ERRNO while trust interception is active (reverses D-17).
+- 124-HUMAN-UAT.md: 15 outstanding checks (macOS runtime incl. SC1, real 32-bit/x32 and ProxyOnly kernel runs, self-skipping tests, CR-01/WR-01 review fixes). Push hold blocks macOS CI.
+- Behaviour changes to know: Landlock V4+ `--block-net` and ProxyOnly/ports modes now deny UDP/raw/netlink/io_uring (TcpOnly baseline); `@git:*` grants dropped when origin config is agent-writable (incl. under /tmp on Linux), user `GIT_*` env ignored, submodule/separate-git-dir common-dir dropped; `Cross.toml` builds git 2.39.5 (curl -k + pinned SHA-256).
+- Flaky, watch: container `test_port_range_expands_landlock_bind_rules_for_every_port` (1 fail, 5 passes); host `attestation_downgrade_banner_cold_vs_warm_dedup_marker_latency` (timing).
+
+Previously: 2026-10-18 (later) - v3.8 Phase 124 CONTEXT (auto mode) + RESEARCH + PATTERNS + 8 PLANS written; plan-check PASSED (iteration 2).
 
 Previously: 2026-10-18 - **v3.8 Phase 123 EXECUTED + CODE-REVIEWED + FIXED + VERIFIED (human_needed; operator approved close with UAT tracked). RESUME WITH `/gsd:discuss-phase 124`.**
 - 17/17 plans (123-01..17 SUMMARYs), sequential on the main tree, base 44058685. Perturbation evidence in `123-PERTURBATION-EVIDENCE.md`; INTEG-06 dispositions in `123-INTEG06-DISPOSITIONS.md`.
