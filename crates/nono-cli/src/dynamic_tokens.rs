@@ -1888,6 +1888,33 @@ global\tfile:{0}\tuser.name=Alice
         assert_eq!(dropped.len(), 2, "got {dropped:?}");
     }
 
+    /// The opposite direction: the config file is a symlink that lives INSIDE
+    /// the agent-writable root and points OUTSIDE it. The agent can repoint the
+    /// link, so the origin is writable even though its final target is not
+    /// (perturbation gap: a canonicalize-first check only sees the target).
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_writable_root_pointing_outside_is_writable() {
+        let writable = tempfile::tempdir().expect("tempdir");
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let real = elsewhere.path().join("real-gitconfig");
+        std::fs::write(&real, "").expect("write real");
+        let link = writable.path().join(".gitconfig");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let scope = HookWriteScope::from_roots(&[writable.path()]);
+
+        let (out, dropped) = git::parse_paths_with_drops(
+            &writable_origin_stdout(&link.display().to_string()),
+            &scope,
+        );
+
+        assert!(
+            out.dirs.is_empty(),
+            "a link inside the writable root kept values"
+        );
+        assert_eq!(dropped.len(), 2, "got {dropped:?}");
+    }
+
     #[test]
     fn token_derived_write_grant_hides_origin() {
         let parent = tempfile::tempdir().expect("tempdir");
