@@ -551,10 +551,19 @@ mod tests {
         let OpenptyResult { master, slave } = openpty(None, None).unwrap();
         nix::unistd::write(&master, b"y\n").unwrap();
 
+        // Answer only once the prompt text reaches the master side. The prompt
+        // is written after the input flush, so a fixed sleep here races the
+        // flush and can discard the fresh answer, hanging read_line forever.
         let writer_master = nix::unistd::dup(&master).unwrap();
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            nix::unistd::write(writer_master, b"n\n").unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 256];
+            while !String::from_utf8_lossy(&seen).contains("Continue?") {
+                let n = nix::unistd::read(&writer_master, &mut buf).unwrap();
+                assert!(n > 0, "pty master closed before the prompt was written");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            nix::unistd::write(&writer_master, b"n\n").unwrap();
         });
 
         let mut console = unix_console::UnixConsole::from_file_for_test(std::fs::File::from(slave));
