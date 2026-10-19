@@ -4,11 +4,12 @@
 //! additional filesystem access. This is the default approval backend
 //! for `nono run`.
 
+use crate::terminal_prompt;
 use nono::supervisor::policy;
 use nono::supervisor::ResourceGrant;
 use nono::supervisor::{HandleKind, HandleTarget, SocketProtocol, SocketRole};
-use nono::{AccessMode, ApprovalBackend, ApprovalDecision, CapabilityRequest, NonoError, Result};
-use std::io::{BufRead, IsTerminal, Write};
+use nono::{AccessMode, ApprovalBackend, ApprovalDecision, CapabilityRequest, Result};
+use std::io::{IsTerminal, Write};
 
 /// Interactive terminal approval backend.
 ///
@@ -34,54 +35,29 @@ impl ApprovalBackend for TerminalApproval {
             });
         }
 
-        // Phase 18.1 G-02 fix: route AIPC (non-File) requests through the
-        // D-04-locked per-kind templates; File-kind legacy shape
-        // (target == None) preserves the Phase 11 multi-line block
-        // byte-identical. The helper is side-effect-free so tests can
-        // capture the exact string without requiring a TTY.
-        let prompt = build_prompt_text(request);
-        eprint!("{prompt}");
-        if !prompt.ends_with(' ') {
-            // AIPC per-kind templates end with `[y/N]` (no trailing space).
-            // Legacy File path ends with `[y/N] ` (trailing space, already
-            // in the template). For the AIPC case, emit a newline so the
-            // approver's typed response appears on a new line.
-            eprintln!();
+        if !terminal_prompt::consent_prompt_available() {
+            return Ok(ApprovalDecision::Denied {
+                reason: "No console available for interactive approval".to_string(),
+            });
         }
-        let _ = std::io::stderr().flush();
 
-        // Read from a dedicated terminal device, not stdin (which belongs
-        // to the sandboxed child). On Windows, `\\.\CONIN$` is the
-        // equivalent of `/dev/tty`: it opens the process's attached console
-        // input buffer regardless of stdin redirection. If no console is
-        // attached the open fails, which we translate to a fail-secure
-        // denial (T-11-10).
-        #[cfg(unix)]
-        let tty = std::fs::File::open("/dev/tty").map_err(|e| {
-            NonoError::SandboxInit(format!("Failed to open /dev/tty for approval prompt: {e}"))
-        })?;
-
-        #[cfg(target_os = "windows")]
-        let tty = match std::fs::File::open(r"\\.\CONIN$") {
-            Ok(f) => f,
+        // The ENTIRE prompt text (multi-line header plus the final `[y/N]` line)
+        // goes to the guarded reader, which emits it after arming the console and
+        // discarding type-ahead (APPR-01, D-38). Nothing is printed before that.
+        // Any guard failure (arm, flush, read) fails closed to a denial.
+        let prompt = approval_prompt_for(request);
+        let answer = match terminal_prompt::read_consent_line(&prompt) {
+            Ok(line) => line,
             Err(e) => {
-                tracing::warn!(
-                    "TerminalApproval: no console available for interactive approval: {e}"
-                );
+                tracing::warn!("TerminalApproval: consent prompt guard failed: {e}");
                 return Ok(ApprovalDecision::Denied {
                     reason: "No console available for interactive approval".to_string(),
                 });
             }
         };
-        let mut reader = std::io::BufReader::new(tty);
-        let mut input = String::new();
-        reader.read_line(&mut input).map_err(|e| {
-            NonoError::SandboxInit(format!("Failed to read approval response: {e}"))
-        })?;
 
-        let input = input.trim().to_lowercase();
-        if input == "y" || input == "yes" {
-            eprintln!("[nono] Access granted.");
+        if terminal_prompt::is_affirmative_response(&answer) {
+            let _ = writeln!(std::io::stderr(), "[nono] Access granted.");
             // The exact ResourceGrant contents are overwritten by the
             // dispatcher (exec_strategy.rs) which chooses the correct
             // transfer mechanism (SCM_RIGHTS on Unix, handle-dup on Windows).
@@ -91,7 +67,7 @@ impl ApprovalBackend for TerminalApproval {
                 ResourceGrant::sideband_file_descriptor(request.access),
             ))
         } else {
-            eprintln!("[nono] Access denied.");
+            let _ = writeln!(std::io::stderr(), "[nono] Access denied.");
             Ok(ApprovalDecision::Denied {
                 reason: "User denied the request".to_string(),
             })
@@ -101,6 +77,15 @@ impl ApprovalBackend for TerminalApproval {
     fn backend_name(&self) -> &str {
         "terminal"
     }
+}
+
+/// Full prompt text handed to the guarded reader, unsplit.
+///
+/// The multi-line header (File legacy shape) or the single AIPC line is returned whole
+/// with trailing whitespace removed; the guarded reader appends exactly one space and
+/// emits the text only after the console is armed and type-ahead is discarded.
+fn approval_prompt_for(request: &CapabilityRequest) -> String {
+    build_prompt_text(request).trim_end().to_string()
 }
 
 /// Strip control characters and ANSI escape sequences from untrusted input
@@ -916,5 +901,61 @@ mod tests {
             prompt.contains("[nono] Grant access? [y/N] "),
             "legacy trailing prompt missing: {prompt}"
         );
+    }
+
+    #[test]
+    fn prompt_text_goes_whole_to_helper_and_is_not_printed_early() {
+        // (a) production code must not print any part of the prompt itself.
+        let src = include_str!("terminal_approval.rs");
+        let scan = crate::cfg_test_regions::scan_production(src);
+        assert!(scan.unclosed_regions.is_empty());
+        for (idx, line) in &scan.lines {
+            assert!(
+                !line.contains("eprint!") && !line.contains("eprintln!"),
+                "line {} prints directly: {line}",
+                idx + 1
+            );
+        }
+
+        // (b) the full multi-line text is handed over unsplit.
+        #[allow(deprecated)]
+        let file_req = CapabilityRequest {
+            request_id: "r1".to_string(),
+            path: std::path::PathBuf::from("/tmp/secret"),
+            access: AccessMode::Read,
+            reason: Some("agent op".to_string()),
+            child_pid: 0,
+            session_id: "s1".to_string(),
+            session_token: String::new(),
+            kind: HandleKind::File,
+            target: None,
+            access_mask: 0,
+        };
+        let text = approval_prompt_for(&file_req);
+        assert!(
+            text.contains(
+                "requesting additional access:
+"
+            ),
+            "{text:?}"
+        );
+        assert!(text.contains("Path:   /tmp/secret"), "{text:?}");
+        assert!(text.ends_with("Grant access? [y/N]"), "{text:?}");
+
+        #[allow(deprecated)]
+        let aipc_req = CapabilityRequest {
+            kind: HandleKind::Event,
+            target: Some(HandleTarget::EventName {
+                name: "shutdown".to_string(),
+            }),
+            access_mask: policy::EVENT_DEFAULT_MASK,
+            ..file_req
+        };
+        let text = approval_prompt_for(&aipc_req);
+        assert!(
+            text.starts_with("[nono] Grant event access? name=shutdown"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("[y/N]"), "{text:?}");
     }
 }
