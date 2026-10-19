@@ -37,3 +37,19 @@
 - The #2047 config surface.
 - The #2033 orphan-reaping slice.
 - #1556 WPATH-03 semantics (Phase 126).
+
+## Research follow-ups (auto-resolved after 125-RESEARCH.md)
+
+| Question | Options | Selected |
+|---|---|---|
+| Reuse `PromptTerminalGuard`? | (a) Replace it with upstream's `TermiosRestoreGuard`, since the existing guard swallows errors and fails open (recommended); (b) reuse it | (a) → D-23 |
+| Remove `default_yes` as well as flipping it? (O1) | (a) Delete the parameter and ban the `[Y/n]` literal (recommended, more restrictive); (b) flip only | (a) → D-24 |
+| #1638 read/write union on Windows? (O2) | (a) Gate the union arm `cfg(not(windows))` (recommended; Windows enforcement does not union, so a union there would be a fail-open diagnostic); (b) a plain ABSORB | (a) → D-25 |
+| Guard the existing-target "upgrade" echo? (O3) | (a) Guard it and print a narrowing message (recommended, class rule); (b) leave it | (a) → D-26 |
+| Fix the core-lib `--allow {parent}` hints? (O4) | (a) Add a structural root check, `--read-file` at roots and `--read` otherwise (recommended); (b) leave them | (a) → D-27 |
+| #1527 `prepare_parent_output_area`? (O5) | (a) DEFER, since its dependency is unabsorbed, and check visually in HUMAN-UAT (recommended); (b) absorb f782ddcd too | (a) → D-28 |
+| Windows replay insert order? (O6) | (a) Unix parity, documented (recommended); (b) insert after the token check | (a) → D-29 |
+| Shared replay cap location | (a) An always-compiled `request_ids` module, with `generate_request_id` public in core (recommended); (b) duplicate the constant | (a) → D-30 |
+| Pausing the stdin pump | (a) A polling pump with a parked handshake, denying on timeout (recommended); (b) a flag checked after the read, which cannot work | (a) → D-31 |
+| Prompt lock even though prompts are serial today? | (a) Yes, a process-wide lock (recommended); (b) no | (a) → D-32 |
+| Protected-root primitive on Windows | (a) Port #1941 cross-platform, with roots injected and environment roots only adding (recommended); (b) un-gate `overlapping_protected_root` | (a) → D-33 |

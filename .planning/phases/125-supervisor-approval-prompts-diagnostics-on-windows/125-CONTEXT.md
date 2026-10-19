@@ -106,6 +106,27 @@ Out of scope:
   - **#2047:** ADAPTED, Linux slice only. Rate limiting stops gating policy decisions (`supervisor_linux.rs:~1119`), so allowed calls are never denied under load. Denial-audit throttling stays. The new CLI/profile config surface is DEFER.
 - **D-22:** **#1677: DEFER to FUT-12.** Its `approval_runtime.rs` / `command_policy.rs` substrate is absent in the fork (ADR-116 Pole B); the fork hard-wires `Arc<TerminalApproval>` (`supervised_runtime.rs:~419, ~496`).
 
+### Research follow-ups (auto-resolved after 125-RESEARCH.md)
+- **D-23 (amends D-08):** `PromptTerminalGuard` swallows every error and has no delay. That fails open against D-02, so it is NOT reused. Replace it with a port of upstream's `TermiosRestoreGuard` (delay, then `tcflush`; errors propagate and deny). There is one Unix guard.
+- **D-24 (amends D-09, O1):** Flip to `[y/N]`, and also delete the `default_yes` parameter so a default-yes consent prompt cannot be expressed. A source-scan bans the `[Y/n]` literal in production code. Still flagged for operator review.
+- **D-25 (amends D-21 #1638, O2):** Absorb the core `scan_covering` / `CoveringCapabilities` primitive and the CLI union arm. Gate the union arm `cfg(not(windows))`, because `WindowsFilesystemPolicy::covers_path` (`nono/src/sandbox/mod.rs:~540`) needs a single rule with the requested mode and does not union Read and Write. A Windows union would make `nono why` report ALLOWED where the engine refuses, which is a fail-open diagnostic. Windows keeps single-cap sufficiency, which over-denies safely. Record this as a WPATH carry-forward for Phase 126.
+- **D-26 (O3):** `suggested_flag_for_existing_target` (Unix formatter "upgrade the existing grant") obeys the D-16 class rule. When the target is a sensitive root, it prints a "narrow the existing broad grant" message instead of a flag.
+- **D-27 (O4, new site):** The core-lib hints at `nono/src/sandbox/windows.rs:~2619, ~2639` emit `--allow {parent of exe/interpreter}`. That is a read-write grant on a parent directory, which can be a drive root. They join the D-18 class. The fix:
+  - add a policy-free structural `is_filesystem_root` check (a drive or UNC root carries no policy content, so the library stays policy-free);
+  - suggest `--read-file <exe>` when the parent is a root;
+  - otherwise change `--allow` to `--read`, which is least privilege; coverage checks only Read.
+
+  Update the existing test at `windows.rs:~4685`. Record the core error-string change in the summary.
+- **D-28 (O5):** The #1527 `prepare_parent_output_area` slice is DEFER, because it depends on the unabsorbed upstream f782ddcd. The other #1527 changes are ADAPTED onto the fork's `proxy_master_to_client()`. The residual (possible stale partial-line artifacts after a Unix prompt) gets a HUMAN-UAT visual check.
+- **D-29 (O6):** The Windows `seen_request_ids` insert keeps Unix ordering (insert, then token check) for parity, under the shared `check_and_record` helper and cap (D-12b). The capability pipe's DACL already limits peers. The ordering is documented.
+- **D-30 (amends D-12b/D-12c):** Add an always-compiled `request_ids` module that holds `MAX_TRACKED_REQUEST_IDS` and a shared `check_and_record`, used by both the Unix and Windows dispatchers. `exec_strategy` is a cfg-aliased module, so the Unix constant cannot be reached from the Windows module. `generate_request_id` becomes a public, cross-platform function in the core library (a policy-free primitive) and serves D-12a and D-12c. D-12c is hygiene, not a security fix: Unix OpenUrl never consults the replay set.
+- **D-31 (amends D-14b):** The Windows stdin pump is parked in a blocking read, so a flag checked after the read cannot stop it eating the operator's answer. Use the research's polling pump with a "parked" handshake: the prompt waits until the pump confirms it is parked before it flushes and reads. If the handshake times out, the request is denied (D-02).
+- **D-32 (amends D-15):** Research confirmed that one capability-pipe thread serves AIPC and file requests serially, so two prompts are not live at once today. A process-wide prompt lock is still added, so a future second server thread cannot interleave prompts.
+- **D-33 (amends D-16):** Port the #1941 protected-root primitive cross-platform rather than calling `overlapping_protected_root`, which is `cfg(not(windows))`. Normalize verbatim prefixes on both sides. AppData roots come from `dirs` (which uses `SHGetKnownFolderPath`) plus `validated_home()`. Environment-derived roots can only ADD to the sensitive set, never remove from it. The guard is a pure function over injected roots, so its tests do not depend on the 9 baseline-failing config tests.
+- **D-34:** Apply the D-20 shell-safe rule to the path part of the `--allow-domain https://host{path}` suggestion at `query_ext.rs:~349` as well. If it is not shell-safe, emit no suggestion.
+- **D-35 (corrects D-11):** The #2033 orphan-reaping slice is ALREADY PRESENT (`owned_children` exists in the fork), not SKIP.
+- **D-36:** Delete the dead Windows `promote_confirm` branch in `profile_cmd.rs`, which is `cfg(not(windows))` as a whole.
+
 ### Claude's Discretion
 - Wave layout, the helper module name and location, the disposition doc filename (suggested: `125-APPR-DISPOSITIONS.md`), and how the D-14a buffering is bounded. The buffer must be bounded, and must not block the child indefinitely.
 
