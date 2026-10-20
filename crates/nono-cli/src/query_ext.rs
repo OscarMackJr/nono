@@ -800,7 +800,7 @@ impl RefusalReason {
                 "it overlaps protected nono state and cannot be granted or saved to a profile"
             }
             RefusalReason::SensitiveRoot => {
-                "it would cover a home, system or application-data root; narrow the existing broad grant to the specific directory this command needs"
+                "it would cover a home, system or application-data root; grant the specific file or subdirectory the command needs instead"
             }
         }
     }
@@ -2447,7 +2447,17 @@ mod tests {
         assert!(protected.contains("protected nono state"));
         assert!(!broad.contains("protected nono state"), "{broad}");
         assert!(!unresolved.contains("protected nono state"), "{unresolved}");
-        assert!(broad.contains("narrow the existing broad grant"));
+        // REVIEW-3 WR-03: describe() is shown where NO grant exists (`nono why`,
+        // profile save, observed denials), so it never claims one.
+        assert!(
+            broad.contains("home, system or application-data root"),
+            "{broad}"
+        );
+        assert!(!broad.contains("narrow the existing"), "{broad}");
+        assert!(
+            !unresolved.contains("home, system or application-data"),
+            "{unresolved}"
+        );
     }
 
     /// R3 (REVIEW-2 WR-02): `nono why` (the Windows surface) on an EXISTING
@@ -2473,8 +2483,14 @@ mod tests {
             } => {
                 assert_eq!(suggested_flag, None, "home must not be offered as a grant");
                 let details = details.expect("details");
+                // REVIEW-3 WR-03: no capability exists, so no "existing broad
+                // grant" may be cited.
                 assert!(
-                    details.contains("narrow the existing broad grant"),
+                    details.contains("home, system or application-data root"),
+                    "details: {details}"
+                );
+                assert!(
+                    !details.contains("narrow the existing"),
                     "details: {details}"
                 );
             }

@@ -374,15 +374,29 @@ fn refusal_guidance_line(decision: &crate::query_ext::GrantDecision) -> String {
         GrantDecision::Grant { .. } => String::new(),
         GrantDecision::Refused { reason, target } => match reason {
             RefusalReason::ProtectedState => PROTECTED_STATE_NOTICE.to_string(),
-            RefusalReason::SensitiveRoot => {
-                format!("[nono]   Try: {}", narrow_broad_grant_message(target))
-            }
-            RefusalReason::Unresolvable => format!(
+            // REVIEW-3 WR-03: no grant covers this path, so there is no
+            // "existing broad grant" to narrow (that text is D-26 only).
+            RefusalReason::SensitiveRoot | RefusalReason::Unresolvable => format!(
                 "[nono]   No grant is suggested for {}: {}.",
                 sanitize_for_diagnostic(&target.display().to_string()),
                 reason.describe()
             ),
         },
+    }
+}
+
+/// D-26 guidance line for the "upgrade the existing grant" site: the flag
+/// when the choke point allows it. On refusal the "narrow the existing broad
+/// grant" text is used ONLY for a sensitive root (REVIEW-3 WR-03); protected
+/// state and an unresolvable target get their own truthful lines.
+fn existing_grant_guidance(decision: &crate::query_ext::GrantDecision, target: &Path) -> String {
+    use crate::query_ext::RefusalReason;
+    match (decision.flag_string(), decision.refusal()) {
+        (Some(flag), _) => format!("[nono]   Try: {flag}"),
+        (None, Some(RefusalReason::SensitiveRoot)) => {
+            format!("[nono]   Try: {}", narrow_broad_grant_message(target))
+        }
+        (None, _) => refusal_guidance_line(decision),
     }
 }
 
@@ -1542,7 +1556,7 @@ impl<'a> DiagnosticFormatter<'a> {
                 // message, never a flag.
                 lines.push(match decision.flag_string() {
                     Some(flag) => format!("[nono]   Try: {flag}"),
-                    None => refusal_guidance_line(&decision),
+                    None => self.refusal_line(&decision),
                 });
             } else if let Some(flag) = crate::query_ext::suggested_flag_for_remediation(remediation)
             {
@@ -1719,12 +1733,15 @@ impl<'a> DiagnosticFormatter<'a> {
         let mut policy_blocked = 0usize;
         let mut protected_root_blocked = 0usize;
         let mut too_broad = 0usize;
+        let mut unresolvable = 0usize;
 
         for diagnostic in path_diagnostics {
             if self.is_diagnostic_protected_root_blocked(diagnostic) {
                 protected_root_blocked += 1;
             } else if self.is_diagnostic_too_broad(diagnostic) {
                 too_broad += 1;
+            } else if self.is_diagnostic_unresolvable(diagnostic) {
+                unresolvable += 1;
             } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 policy_blocked += 1;
             } else {
@@ -1748,6 +1765,8 @@ impl<'a> DiagnosticFormatter<'a> {
                 labels.push("protected nono state");
             } else if self.is_diagnostic_too_broad(diagnostic) {
                 labels.push("too broad to grant");
+            } else if self.is_diagnostic_unresolvable(diagnostic) {
+                labels.push("cannot be resolved");
             } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 labels.push("permanently restricted");
             }
@@ -1796,11 +1815,23 @@ impl<'a> DiagnosticFormatter<'a> {
         if too_broad > 0 {
             lines.push("[nono]".to_string());
             lines.push(format!(
-                "[nono] {} a home, system or application-data root; narrow the existing broad grant to the specific directory the command needs.",
+                "[nono] {} a home, system or application-data root, so no grant is suggested; grant the specific file or subdirectory the command needs instead.",
                 if too_broad == 1 {
                     "This path is or covers"
                 } else {
                     "These paths are or cover"
+                },
+            ));
+        }
+
+        if unresolvable > 0 {
+            lines.push("[nono]".to_string());
+            lines.push(format!(
+                "[nono] {} could not be safely resolved (an unresolved `..`, or the sensitive roots could not be verified), so no grant is suggested.",
+                if unresolvable == 1 {
+                    "This path"
+                } else {
+                    "These paths"
                 },
             ));
         }
@@ -2074,18 +2105,25 @@ impl<'a> DiagnosticFormatter<'a> {
         crate::query_ext::decide_grant(path, access).refusal()
     }
 
-    /// True when the diagnostic's grant is refused as too broad (sensitive
-    /// root) or unresolvable, rather than as protected nono state.
-    fn is_diagnostic_too_broad(&self, diagnostic: &NonoDiagnostic) -> bool {
-        use crate::query_ext::RefusalReason;
-        let Some(path) = diagnostic.path.as_deref() else {
-            return false;
-        };
+    /// The choke point's refusal reason for a diagnostic's grant, if any.
+    fn diagnostic_refusal(
+        &self,
+        diagnostic: &NonoDiagnostic,
+    ) -> Option<crate::query_ext::RefusalReason> {
+        let path = diagnostic.path.as_deref()?;
         let access = diagnostic.access.unwrap_or(AccessMode::Read);
-        matches!(
-            self.suggestion_refusal(path, access),
-            Some(RefusalReason::SensitiveRoot | RefusalReason::Unresolvable)
-        )
+        self.suggestion_refusal(path, access)
+    }
+
+    /// True when the diagnostic's grant is refused as too broad (a sensitive
+    /// root). REVIEW-3 WR-03: an unresolvable target is NOT counted here.
+    fn is_diagnostic_too_broad(&self, diagnostic: &NonoDiagnostic) -> bool {
+        self.diagnostic_refusal(diagnostic) == Some(crate::query_ext::RefusalReason::SensitiveRoot)
+    }
+
+    /// True when the diagnostic's grant target cannot be safely resolved.
+    fn is_diagnostic_unresolvable(&self, diagnostic: &NonoDiagnostic) -> bool {
+        self.diagnostic_refusal(diagnostic) == Some(crate::query_ext::RefusalReason::Unresolvable)
     }
 
     fn is_diagnostic_protected_root_blocked(&self, diagnostic: &NonoDiagnostic) -> bool {
@@ -2115,17 +2153,40 @@ impl<'a> DiagnosticFormatter<'a> {
     /// The full guidance line for an observed denied path: a `Try:` flag, or
     /// the refusal message when the one grant choke point refuses it.
     fn grant_guidance_for_hint(&self, path: &Path, requested: AccessMode) -> String {
-        if let Some(flag) = self.suggested_upgrade_flag_for_existing_capability(path, requested) {
-            format!("[nono]   Try: {flag}")
+        if let Some(line) = self.upgrade_guidance_for_existing_capability(path, requested) {
+            line
         } else if self.observed_hint_points_to_ungranted_cwd(path) {
             "[nono]   Try: --allow-cwd".to_string()
         } else {
             let decision = crate::query_ext::decide_grant(path, requested);
             match decision.flag_string() {
                 Some(flag) => format!("[nono]   Try: {flag}"),
-                None => refusal_guidance_line(&decision),
+                None => self.refusal_line(&decision),
             }
         }
+    }
+
+    /// Refusal line for a decision at a site that does not know whether a
+    /// grant already exists. REVIEW-3 WR-03 / D-26: "narrow the existing
+    /// broad grant" is said ONLY when a capability really exists at the
+    /// refused sensitive-root target; otherwise the reason's own text.
+    fn refusal_line(&self, decision: &crate::query_ext::GrantDecision) -> String {
+        if decision.refusal() == Some(crate::query_ext::RefusalReason::SensitiveRoot)
+            && self.has_capability_at(decision.target())
+        {
+            existing_grant_guidance(decision, decision.target())
+        } else {
+            refusal_guidance_line(decision)
+        }
+    }
+
+    /// True when a filesystem capability is granted exactly at `target`.
+    fn has_capability_at(&self, target: &Path) -> bool {
+        let target = try_canonicalize(target);
+        self.caps
+            .fs_capabilities()
+            .iter()
+            .any(|cap| cap.resolved == target || try_canonicalize(&cap.resolved) == target)
     }
 
     fn observed_hint_points_to_read_only_cwd(&self, hint: &ObservedPathHint) -> bool {
@@ -2135,11 +2196,14 @@ impl<'a> DiagnosticFormatter<'a> {
 
         hint.path.starts_with(current_dir)
             && self
-                .suggested_upgrade_flag_for_existing_capability(&hint.path, hint.access)
+                .upgrade_guidance_for_existing_capability(&hint.path, hint.access)
                 .is_some()
     }
 
-    fn suggested_upgrade_flag_for_existing_capability(
+    /// The full guidance line for upgrading the closest covering capability
+    /// (D-26), or `None` when no capability covers `path` or it already
+    /// suffices.
+    fn upgrade_guidance_for_existing_capability(
         &self,
         path: &Path,
         requested: AccessMode,
@@ -2161,11 +2225,7 @@ impl<'a> DiagnosticFormatter<'a> {
         // protected nono root) a flag would re-state the over-broad grant, so
         // tell the user to narrow it instead.
         let decision = crate::query_ext::decide_existing_grant(&target, cap.is_file, requested);
-        Some(
-            decision
-                .flag_string()
-                .unwrap_or_else(|| narrow_broad_grant_message(&target)),
-        )
+        Some(existing_grant_guidance(&decision, &target))
     }
 
     fn observed_hint_points_to_ungranted_cwd(&self, path: &Path) -> bool {
@@ -3341,7 +3401,7 @@ mod tests {
     /// R4 (REVIEW-2 WR-01): a denial on an existing sensitive-root directory
     /// says to narrow the broad grant; it is NOT "protected nono state".
     #[test]
-    fn sensitive_root_denial_uses_narrow_message_not_protected_notice() {
+    fn sensitive_root_denial_names_the_root_without_inventing_a_grant() {
         let _env_lock = crate::test_env::lock_env();
         let temp_home = tempfile::tempdir().expect("temp home");
         let home = temp_home.path().canonicalize().expect("canon");
@@ -3360,13 +3420,142 @@ mod tests {
                 AccessMode::Write,
             ))
             .format_footer(1);
+        // REVIEW-3 WR-03: no capability exists, so there is no "existing
+        // broad grant" to narrow; the refusal names the root instead.
         assert!(
-            output.contains("narrow the existing broad grant"),
+            output.contains("home, system or application-data root"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("narrow the existing broad grant"),
             "{output}"
         );
         assert!(!output.contains("protected nono state"), "{output}");
         assert!(
             !output.contains(&format!("--write {}", home.display())),
+            "{output}"
+        );
+    }
+
+    /// REVIEW-3 WR-03: an unresolvable target (a `..` that survives
+    /// canonicalization) is never described as a home, system or
+    /// application-data root, neither in the per-path line nor in the
+    /// session-diagnostics list and footer.
+    #[test]
+    fn unresolvable_denial_never_claims_a_sensitive_root() {
+        let caps = CapabilitySet::new();
+        let raw = "/nono-missing-wr03/../tmp/x.txt";
+        let output = DiagnosticFormatter::new(&caps)
+            .with_error_observation(observation_with_hint(raw, AccessMode::Write))
+            .format_footer(1);
+        assert!(
+            !output.contains("home, system or application-data"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+        assert!(output.contains("cannot be safely resolved"), "{output}");
+
+        let denials = build_denial(raw, AccessMode::Write);
+        let formatter = DiagnosticFormatter::new(&caps)
+            .with_mode(DiagnosticMode::Supervised)
+            .with_denials(&denials);
+        let output = format_footer_with_session_report(formatter, 1);
+        assert!(output.contains("x.txt"), "precondition: listed: {output}");
+        assert!(
+            !output.contains("home, system or application-data"),
+            "{output}"
+        );
+        assert!(!output.contains("too broad to grant"), "{output}");
+        assert!(
+            !output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+        assert!(output.contains("could not be safely resolved"), "{output}");
+    }
+
+    /// REVIEW-3 WR-03: the D-26 "upgrade the existing grant" text uses the
+    /// narrow message ONLY for a sensitive root; protected state and an
+    /// unresolvable target each get their own truthful text.
+    #[test]
+    fn existing_grant_guidance_is_truthful_per_reason() {
+        use crate::query_ext::{GrantDecision, RefusalReason};
+        let target = PathBuf::from("/srv/projects");
+        let refused = |reason| GrantDecision::Refused {
+            reason,
+            target: target.clone(),
+        };
+        let broad = existing_grant_guidance(&refused(RefusalReason::SensitiveRoot), &target);
+        assert!(broad.contains("narrow the existing broad grant"), "{broad}");
+
+        let protected = existing_grant_guidance(&refused(RefusalReason::ProtectedState), &target);
+        assert!(!protected.contains("narrow"), "{protected}");
+        assert!(protected.contains("protected nono state"), "{protected}");
+
+        let unresolved = existing_grant_guidance(&refused(RefusalReason::Unresolvable), &target);
+        assert!(!unresolved.contains("narrow"), "{unresolved}");
+        assert!(
+            !unresolved.contains("home, system or application-data"),
+            "{unresolved}"
+        );
+        assert!(
+            unresolved.contains("cannot be safely resolved"),
+            "{unresolved}"
+        );
+
+        let grant = GrantDecision::Grant {
+            flag: "--write",
+            target: target.clone(),
+            is_file: false,
+        };
+        assert!(existing_grant_guidance(&grant, &target).ends_with("Try: --write /srv/projects"));
+    }
+
+    /// Regression guard: an existing grant on protected nono state never
+    /// yields a "narrow the existing broad grant" message. (End to end this
+    /// is decided before the D-26 site; the D-26 mapping itself is covered by
+    /// `existing_grant_guidance_is_truthful_per_reason`.)
+    #[test]
+    fn existing_protected_grant_gets_protected_notice_not_narrow() {
+        let _env_lock = crate::test_env::lock_env();
+        let temp_home = tempfile::tempdir().expect("temp home");
+        let home = temp_home.path().canonicalize().expect("canon");
+        let _env =
+            crate::test_env::EnvVarGuard::set_all(&[("HOME", home.to_str().expect("home path"))]);
+        let roots = crate::protected_paths::ProtectedRoots::from_defaults().expect("roots");
+        let protected = roots
+            .as_paths()
+            .iter()
+            .find(|r| r.starts_with(&home))
+            .cloned()
+            .expect("precondition: a protected root under the injected home");
+        std::fs::create_dir_all(&protected).expect("mkdir");
+        let protected = protected.canonicalize().expect("canon");
+        let denied = protected.join("x.json");
+        std::fs::write(&denied, "{}").expect("write");
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability {
+            original: protected.clone(),
+            resolved: protected.clone(),
+            access: AccessMode::Read,
+            is_file: false,
+            source: CapabilitySource::User,
+        });
+        let output = DiagnosticFormatter::new(&caps)
+            .with_error_observation(observation_with_hint(
+                &denied.display().to_string(),
+                AccessMode::ReadWrite,
+            ))
+            .format_footer(1);
+        assert!(
+            !output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+        assert!(output.contains("protected nono state"), "{output}");
+        assert!(
+            !output.contains(&format!("--write {}", protected.display())),
             "{output}"
         );
     }
