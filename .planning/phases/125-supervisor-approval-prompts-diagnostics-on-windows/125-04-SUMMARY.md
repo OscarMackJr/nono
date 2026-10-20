@@ -57,3 +57,7 @@ None of substance. The core stub signature follows upstream (`scan_covering(requ
 - Carry-forward for Phase 126 (WPATH): Windows keeps single-cap sufficiency because `WindowsFilesystemPolicy::covers_path` needs one rule with the requested mode; a union there would report ALLOWED where the engine refuses. Safe over-denial until the engine can union.
 - HUMAN-UAT: macOS runtime behaviour of the union (Seatbelt) not exercised; only cross-compiled/clippy'd.
 - Files are CRLF in the Windows working copy (git normalises to LF); no content impact.
+
+## Operator decision
+
+**D-25 APPROVED 2026-10-19** (Oscar Mack Jr): Windows keeps single-cap sufficiency; the Read/Write union stays `cfg(not(windows))`; the over-deny is a Phase 126 WPATH carry-forward.
