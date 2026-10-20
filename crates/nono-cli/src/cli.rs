@@ -3271,12 +3271,22 @@ pub struct WhyArgs {
     pub workdir: Option<PathBuf>,
 
     /// Allow a domain through the proxy (for query context, repeatable)
-    #[arg(long = "allow-domain", value_name = "DOMAIN", help_heading = "CONTEXT")]
+    #[arg(
+        long = "allow-domain",
+        value_name = "DOMAIN",
+        conflicts_with = "self_query",
+        help_heading = "CONTEXT"
+    )]
     pub allow_proxy: Vec<String>,
 
     /// Deny a domain through the proxy (for query context, repeatable).
     /// Evaluated before the allowlist.
-    #[arg(long = "deny-domain", value_name = "DOMAIN", help_heading = "CONTEXT")]
+    #[arg(
+        long = "deny-domain",
+        value_name = "DOMAIN",
+        conflicts_with = "self_query",
+        help_heading = "CONTEXT"
+    )]
     pub deny_proxy: Vec<String>,
 
     /// Path to check (positional form; alternative to --path)
@@ -5511,6 +5521,19 @@ mod tests {
             }
             _ => panic!("Expected Why command"),
         }
+    }
+
+    /// WR-04: `--self` reports the live sandbox, so hypothetical domain
+    /// context flags are rejected rather than merged into it.
+    #[test]
+    fn test_why_self_rejects_domain_context_flags() {
+        for flag in ["--allow-domain", "--deny-domain"] {
+            let result = Cli::try_parse_from([
+                "nono", "why", "--self", "--host", "evil.com", flag, "evil.com",
+            ]);
+            assert!(result.is_err(), "{flag} must conflict with --self");
+        }
+        assert!(Cli::try_parse_from(["nono", "why", "--self", "--host", "evil.com"]).is_ok());
     }
 
     #[test]

@@ -125,16 +125,11 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
                     overridden_paths: paths,
                     // f72ea31: populate from persisted sandbox state so --self
                     // --host correctly reports ProxyOnly filtering.
-                    allowed_domains: {
-                        let mut allowed = state.allowed_domains.clone();
-                        allowed.extend(resolve_cli_allow_domains(&args.allow_proxy)?);
-                        allowed
-                    },
-                    denied_domains: {
-                        let mut raw = state.denied_domains.clone();
-                        raw.extend(args.deny_proxy.iter().cloned());
-                        resolve_denied_domains(&raw)?
-                    },
+                    // WR-04: `--self` reports the live sandbox only. The domain
+                    // context flags conflict with `--self` at parse time, so
+                    // nothing hypothetical is merged into the persisted state.
+                    allowed_domains: state.allowed_domains.clone(),
+                    denied_domains: resolve_denied_domains(&state.denied_domains)?,
                     domain_endpoints,
                 }
             }
@@ -190,6 +185,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         let mut raw_denied = profile.network.deny_domain.clone();
         raw_denied.extend(args.deny_proxy.iter().cloned());
         let denied_domains = resolve_denied_domains(&raw_denied)?;
+        check_domain_context(&allowed_domains, &denied_domains)?;
         let domain_endpoints = resolve_domain_endpoints(&profile);
 
         let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args)?;
@@ -223,12 +219,15 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
         if prepared.needs_unlink_overrides {
             policy::apply_unlink_overrides(&mut caps);
         }
+        let allowed_domains = resolve_cli_allow_domains(&args.allow_proxy)?;
+        let denied_domains = resolve_denied_domains(&args.deny_proxy)?;
+        check_domain_context(&allowed_domains, &denied_domains)?;
         WhyContext {
             caps,
             deny_paths: prepared.deny_paths,
             overridden_paths: vec![],
-            allowed_domains: resolve_cli_allow_domains(&args.allow_proxy)?,
-            denied_domains: resolve_denied_domains(&args.deny_proxy)?,
+            allowed_domains,
+            denied_domains,
             domain_endpoints: vec![],
         }
     };
@@ -359,6 +358,19 @@ fn deny_verdict(
     })
 }
 
+/// A deny-only domain configuration is one `nono run` refuses to start (ADR-108,
+/// `sandbox_prepare::validate_deny_domain_requires_allow_domain`), so a
+/// hypothetical query must not answer for it (WR-04).
+fn check_domain_context(allowed: &[String], denied: &[String]) -> Result<()> {
+    if !denied.is_empty() && allowed.is_empty() {
+        return Err(NonoError::ConfigParse(
+            "deny_domain / --deny-domain requires at least one allow_domain /              --allow-domain entry (nono run refuses a deny-only configuration, so              nono why cannot answer for it). Add an --allow-domain entry or use              --block-net."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn scope_query(scope: &WhyScope) -> ScopeQuery {
     match scope {
         WhyScope::Signal => ScopeQuery::Signal,
@@ -372,6 +384,16 @@ mod tests {
 
     fn profile_from_json(json: &str) -> profile::Profile {
         serde_json::from_str(json).expect("profile json")
+    }
+
+    #[test]
+    fn deny_only_domain_context_is_rejected() {
+        let deny = vec!["evil.com".to_string()];
+        let allow = vec!["example.com".to_string()];
+        assert!(check_domain_context(&[], &deny).is_err());
+        assert!(check_domain_context(&allow, &deny).is_ok());
+        assert!(check_domain_context(&allow, &[]).is_ok());
+        assert!(check_domain_context(&[], &[]).is_ok());
     }
 
     #[test]
