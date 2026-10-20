@@ -4229,6 +4229,11 @@ mod tests {
 
     #[test]
     fn test_supervised_consolidated_list_truncates_beyond_cap() {
+        // The Fix-flags line comes from the grant choke point, which reads
+        // HOME. A concurrent test that points HOME at a temp dir under /tmp
+        // makes /tmp a sensitive ancestor and turns `--read /tmp` into
+        // per-file flags, so serialise against the HOME-swapping tests.
+        let _env_lock = crate::test_env::lock_env();
         // Zero-pad the index so paths sort in numeric order.
         let caps = make_test_caps();
         let denials: Vec<DenialRecord> = (0..15)
