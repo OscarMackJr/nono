@@ -326,8 +326,7 @@ fn extract_duplicated_handle(grant: &ResourceGrant, kind_name: &str) -> Result<R
 
 /// Generate a 128-bit hex request_id via the workspace `getrandom` dep (no
 /// new crate dependency). Rendered as 32 lowercase hex characters.
-#[cfg(target_os = "windows")]
-fn generate_request_id() -> Result<String> {
+pub fn generate_request_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|e| NonoError::SandboxInit(format!("getrandom for request_id failed: {e}")))?;

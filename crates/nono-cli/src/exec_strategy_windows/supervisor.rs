@@ -2068,9 +2068,15 @@ fn handle_windows_supervisor_message_inner(
     match msg {
         nono::supervisor::SupervisorMessage::Request(request) => {
             let started_at = Instant::now();
-            if seen_request_ids.contains(&request.request_id) {
+            // D-29: record the id BEFORE the session-token check, matching the
+            // Unix ordering. A cap-fill by an unauthenticated peer is a
+            // deny-only DoS, never a grant; the capability pipe DACL limits
+            // who can connect. A full cache denies new ids (D-02).
+            if let Err(reason) =
+                crate::request_ids::check_and_record(seen_request_ids, &request.request_id)
+            {
                 let decision = nono::ApprovalDecision::Denied {
-                    reason: "Duplicate request_id rejected (replay detected)".to_string(),
+                    reason: reason.to_string(),
                 };
                 let entry = audit_entry_with_redacted_token(
                     &request,
@@ -2085,7 +2091,6 @@ fn handle_windows_supervisor_message_inner(
                     decision,
                 });
             }
-            seen_request_ids.insert(request.request_id.clone());
 
             // Constant-time token check BEFORE any approval backend is
             // consulted. Mismatch or empty token is a hard denial.

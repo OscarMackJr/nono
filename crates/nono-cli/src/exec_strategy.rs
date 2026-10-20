@@ -170,7 +170,6 @@ const MAX_CRYPTO_THREADS: usize = 12;
 /// Hard cap on retained denial records to prevent memory exhaustion.
 const MAX_DENIAL_RECORDS: usize = 1000;
 /// Hard cap on request IDs tracked for replay detection.
-const MAX_TRACKED_REQUEST_IDS: usize = 4096;
 
 struct ProfileSaveOffer<'a> {
     policy_explanations: &'a [crate::diagnostic::PolicyExplanation],
@@ -3818,14 +3817,9 @@ fn handle_supervisor_message(
 ) -> Result<()> {
     match msg {
         SupervisorMessage::Request(request) => {
-            // Replay detection and bounded request-id cache.
-            let replay_denial_reason = if seen_request_ids.contains(&request.request_id) {
-                Some("Duplicate request_id rejected (replay detected)")
-            } else if seen_request_ids.len() >= MAX_TRACKED_REQUEST_IDS {
-                Some("Request replay cache is full; refusing request")
-            } else {
-                None
-            };
+            // Replay detection and bounded request-id cache (shared with Windows).
+            let replay_denial_reason =
+                crate::request_ids::check_and_record(seen_request_ids, &request.request_id).err();
 
             if let Some(reason) = replay_denial_reason {
                 record_denial(
@@ -3844,8 +3838,6 @@ fn handle_supervisor_message(
                 };
                 return sock.send_response(&response);
             }
-            seen_request_ids.insert(request.request_id.clone());
-
             // Digest from trust verification, used for TOCTOU re-check at open time.
             // Set by the trust interceptor branch when an instruction file is verified.
             let mut verified_digest: Option<String> = None;

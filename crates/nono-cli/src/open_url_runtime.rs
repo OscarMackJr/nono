@@ -7,7 +7,8 @@ use std::os::unix::net::UnixStream;
 
 /// Build the request id for an OpenUrl message.
 fn open_url_request_id() -> Result<String> {
-    Ok(format!("url-{}", std::process::id()))
+    let id = nono::supervisor::generate_request_id()?;
+    Ok(format!("url-{id}"))
 }
 
 /// Internal helper invoked via BROWSER env var (Linux) or PATH shim (macOS).

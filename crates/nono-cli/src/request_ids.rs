@@ -16,7 +16,13 @@ pub(crate) const MAX_TRACKED_REQUEST_IDS: usize = 4096;
 /// Returns `Err(reason)` for a replayed id or when the cache is full. A full
 /// cache never inserts.
 pub(crate) fn check_and_record(seen: &mut HashSet<String>, id: &str) -> Result<(), &'static str> {
-    let _ = (seen, id);
+    if seen.contains(id) {
+        return Err("Duplicate request_id rejected (replay detected)");
+    }
+    if seen.len() >= MAX_TRACKED_REQUEST_IDS {
+        return Err("Request replay cache is full; refusing request");
+    }
+    seen.insert(id.to_string());
     Ok(())
 }
 
