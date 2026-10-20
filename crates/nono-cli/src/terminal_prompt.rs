@@ -1533,6 +1533,33 @@ mod tests {
         }
     }
 
+    /// Gap test (125-10): `exec_strategy::tests::approvals_route_through_relay_wrapper` only
+    /// reads two files, so a direct approval call in any third file escaped it. This walks the
+    /// whole tree: the backend is asked in exactly the two dispatchers and nowhere else.
+    #[test]
+    fn backend_approval_calls_are_confined_to_the_dispatchers() {
+        let needle = concat!(".request_", "capability(");
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for (rel, src) in all_sources() {
+            let n = production_lines(&rel, &src)
+                .iter()
+                .filter(|(_, l)| l.contains(needle))
+                .count();
+            if n > 0 {
+                found.push((rel, n));
+            }
+        }
+        found.sort();
+        let expected = vec![
+            ("exec_strategy.rs".to_string(), 1),
+            ("exec_strategy_windows/supervisor.rs".to_string(), 1),
+        ];
+        assert_eq!(
+            found, expected,
+            "direct approval-backend calls outside the two dispatchers"
+        );
+    }
+
     #[test]
     fn consent_scan_names_offending_file() {
         let src = "fn f() {\n    let _ = std::io::stdin().read_line(&mut s);\n    let p = \"Go? [Y/n] \";\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";

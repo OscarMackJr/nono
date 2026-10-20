@@ -1763,6 +1763,46 @@ mod tests {
         assert_eq!(flag, "--allow-file");
     }
 
+    /// Gap test (125-10): every sensitive-root class must refuse on its own. The
+    /// fake AppData roots sit under home, so before this test a parent of home
+    /// was refused twice over and dropping the home chain went unnoticed.
+    #[test]
+    fn guard_home_parent_refused_by_home_root_alone() {
+        let home = fake_home();
+        let roots = SensitiveRoots {
+            home: vec![home.clone()],
+            ..SensitiveRoots::default()
+        };
+        let users = home.parent().expect("home has a parent");
+        assert!(
+            is_over_broad_parent(users, &roots, false),
+            "the parent of home is as broad as home itself"
+        );
+        assert!(
+            !is_over_broad_parent(&users.join("someone-else"), &roots, false),
+            "an unrelated sibling of home is not over-broad"
+        );
+    }
+
+    /// Gap test (125-10): a drive root that holds no sensitive root is still a
+    /// filesystem root. The fake roots all live on `C:`, so only the structural
+    /// check can refuse `D:\`.
+    #[cfg(windows)]
+    #[test]
+    fn guard_drive_root_refused_without_a_root_beneath_it() {
+        let roots = fake_roots();
+        for root in [r"D:\", "D:", r"\\?\D:\"] {
+            assert!(
+                is_over_broad_parent(Path::new(root), &roots, false),
+                "{root} is a drive root"
+            );
+        }
+        assert!(
+            !is_over_broad_parent(Path::new(r"D:\work\project"), &roots, false),
+            "a project directory on another drive stays grantable"
+        );
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn existing_target_sensitive_root_returns_none() {
