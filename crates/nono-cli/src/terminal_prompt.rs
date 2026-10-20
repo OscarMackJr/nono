@@ -104,6 +104,156 @@ pub(crate) fn read_consent_line(full_prompt: &str) -> nono::Result<String> {
     )
 }
 
+/// Upper bound on child output held while a prompt is live (D-14a).
+#[cfg(windows)]
+pub(crate) const MAX_HELD: usize = 64 * 1024;
+
+/// How long a prompt waits for every stdin pump to confirm it is parked (D-31).
+#[cfg(windows)]
+pub(crate) const PUMP_PARK_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+struct GateState {
+    prompt_active: bool,
+    held: Vec<u8>,
+    dropped: u64,
+    last_byte_nl: bool,
+}
+
+#[cfg(windows)]
+impl Default for GateState {
+    fn default() -> Self {
+        Self {
+            prompt_active: false,
+            held: Vec::new(),
+            dropped: 0,
+            // Nothing written yet counts as a fresh line.
+            last_byte_nl: true,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct PumpRegistry {
+    active: std::sync::atomic::AtomicBool,
+    pumps: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    cv: std::sync::Condvar,
+}
+
+/// Console output arbiter shared by the child-output echo and the consent prompt (D-14a).
+#[cfg(windows)]
+pub(crate) struct OutputGate {
+    state: std::sync::Mutex<GateState>,
+    registry: std::sync::Arc<PumpRegistry>,
+}
+
+#[cfg(windows)]
+impl OutputGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState::default()),
+            registry: std::sync::Arc::new(PumpRegistry {
+                active: std::sync::atomic::AtomicBool::new(false),
+                pumps: std::sync::Mutex::new(Vec::new()),
+                cv: std::sync::Condvar::new(),
+            }),
+        }
+    }
+
+    /// Write child output to `sink`, or hold it (bounded) while a prompt is live.
+    pub(crate) fn write_child_output(
+        &self,
+        sink: &mut dyn std::io::Write,
+        buf: &[u8],
+    ) -> std::io::Result<()> {
+        sink.write_all(buf)?;
+        sink.flush()
+    }
+
+    /// Register a stdin pump that must park before a prompt reads.
+    pub(crate) fn register_input_pump(&self) -> PumpToken {
+        let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        PumpToken {
+            registry: self.registry.clone(),
+            parked,
+        }
+    }
+}
+
+/// Handle held by one stdin pump: reads the prompt flag, acknowledges parking.
+#[cfg(windows)]
+pub(crate) struct PumpToken {
+    registry: std::sync::Arc<PumpRegistry>,
+    parked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl PumpToken {
+    pub(crate) fn prompt_active(&self) -> bool {
+        self.registry
+            .active
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn ack_parked(&self, parked: bool) {
+        self.parked
+            .store(parked, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Process-wide gate used by production code.
+#[cfg(windows)]
+pub(crate) fn global_gate() -> &'static OutputGate {
+    static GATE: std::sync::OnceLock<OutputGate> = std::sync::OnceLock::new();
+    GATE.get_or_init(OutputGate::new)
+}
+
+/// Register a stdin pump with the process-wide gate.
+#[cfg(windows)]
+pub(crate) fn register_input_pump() -> PumpToken {
+    global_gate().register_input_pump()
+}
+
+/// One live prompt: serialized process-wide, holds child output, parks the stdin pumps.
+#[cfg(windows)]
+pub(crate) struct PromptSession<'a> {
+    gate: &'a OutputGate,
+    sink: Box<dyn std::io::Write + 'a>,
+}
+
+#[cfg(windows)]
+impl<'a> PromptSession<'a> {
+    pub(crate) fn begin(
+        gate: &'a OutputGate,
+        sink: Box<dyn std::io::Write + 'a>,
+        _park_timeout: Duration,
+    ) -> nono::Result<Self> {
+        Ok(Self { gate, sink })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PromptSession<'_> {
+    fn drop(&mut self) {
+        let _ = (&self.gate, &mut self.sink);
+    }
+}
+
+/// Run the consent algorithm inside a [`PromptSession`]. The session is created first so it
+/// drops last, after the console has restored its mode.
+#[cfg(windows)]
+pub(crate) fn run_consent_prompt_in_session<'a, C: PromptConsole>(
+    begin: impl FnOnce() -> nono::Result<PromptSession<'a>>,
+    make_console: impl FnOnce() -> nono::Result<C>,
+    full_prompt: &str,
+    delay: Duration,
+    sleep: &dyn Fn(Duration),
+) -> nono::Result<String> {
+    let _session = begin()?;
+    let mut console = make_console()?;
+    run_consent_prompt(&mut console, full_prompt, delay, sleep)
+}
+
 #[cfg(unix)]
 use unix_console as platform;
 #[cfg(all(unix, test))]
@@ -639,6 +789,379 @@ mod tests {
         for no in ["", "n", "yy", "yes please", "\n"] {
             assert!(!is_affirmative_response(no), "{no:?}");
         }
+    }
+
+    // ---- D-14a / D-15 / D-31 / D-38: output gate, prompt session, pump handshake ---------
+
+    #[cfg(windows)]
+    #[derive(Clone, Default)]
+    struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(windows)]
+    impl SharedSink {
+        fn text(&self) -> String {
+            let guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+    }
+
+    #[cfg(windows)]
+    impl std::io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Flush sink that records into the shared FakeConsole event log.
+    #[cfg(windows)]
+    struct EventSink(Events);
+
+    #[cfg(windows)]
+    impl std::io::Write for EventSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().push("held_out");
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for EventSink {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("session_end");
+        }
+    }
+
+    #[cfg(windows)]
+    const LONG: Duration = Duration::from_secs(5);
+
+    #[cfg(windows)]
+    #[test]
+    fn output_gate_passes_through_when_inactive() {
+        let gate = OutputGate::new();
+        let mut sink: Vec<u8> = Vec::new();
+        gate.write_child_output(&mut sink, b"abc").unwrap();
+        assert_eq!(sink, b"abc");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_gate_holds_during_prompt_and_flushes_after() {
+        let gate = OutputGate::new();
+        let flush = SharedSink::default();
+        let mut direct: Vec<u8> = Vec::new();
+        let session = PromptSession::begin(&gate, Box::new(flush.clone()), LONG).unwrap();
+        gate.write_child_output(&mut direct, b"hello ").unwrap();
+        gate.write_child_output(&mut direct, b"world").unwrap();
+        assert!(direct.is_empty(), "held output reached the console early");
+        assert!(!flush.text().contains("hello"), "{:?}", flush.text());
+        drop(session);
+        assert!(direct.is_empty(), "flush goes to the session sink");
+        assert_eq!(flush.text(), "hello world");
+        // Gate is open again.
+        gate.write_child_output(&mut direct, b"after").unwrap();
+        assert_eq!(direct, b"after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_gate_is_bounded_and_announces_drop() {
+        let gate = OutputGate::new();
+        let flush = SharedSink::default();
+        let session = PromptSession::begin(&gate, Box::new(flush.clone()), LONG).unwrap();
+        let first = vec![b'a'; MAX_HELD - 5];
+        let second = vec![b'b'; 20];
+        let mut direct: Vec<u8> = Vec::new();
+        gate.write_child_output(&mut direct, &first).unwrap();
+        gate.write_child_output(&mut direct, &second).unwrap();
+        // The echo thread is never blocked by a live prompt, however much it writes: this
+        // join returns while the session is still held.
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let mut sink: Vec<u8> = Vec::new();
+                let big = vec![b'c'; 1024 * 1024];
+                gate.write_child_output(&mut sink, &big).unwrap();
+                assert!(sink.is_empty());
+            });
+            h.join().unwrap();
+        });
+        drop(session);
+        let head = format!("{}{}", "a".repeat(MAX_HELD - 5), "b".repeat(5));
+        let dropped = 15 + 1024 * 1024;
+        let announce = format!(
+            "[nono] {dropped} bytes of child output were not shown during the prompt; see the session log\r\n"
+        );
+        assert_eq!(flush.text(), format!("{head}{announce}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_gate_starts_prompt_on_fresh_line() {
+        let gate = OutputGate::new();
+        let mut direct: Vec<u8> = Vec::new();
+        gate.write_child_output(&mut direct, b"partial").unwrap();
+        let flush = SharedSink::default();
+        let s = PromptSession::begin(&gate, Box::new(flush.clone()), LONG).unwrap();
+        assert_eq!(flush.text(), "\r\n", "partial line must be terminated");
+        drop(s);
+
+        gate.write_child_output(&mut direct, b"whole\n").unwrap();
+        let flush2 = SharedSink::default();
+        let s2 = PromptSession::begin(&gate, Box::new(flush2.clone()), LONG).unwrap();
+        assert_eq!(flush2.text(), "", "no extra newline after a full line");
+        drop(s2);
+    }
+
+    #[cfg(windows)]
+    struct SyncFake {
+        id: &'static str,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        on_arm: Option<std::sync::mpsc::Sender<()>>,
+        in_read: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    #[cfg(windows)]
+    impl SyncFake {
+        fn push(&self, what: &str) {
+            self.log
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(format!("{}:{what}", self.id));
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for SyncFake {
+        fn drop(&mut self) {
+            self.push("restore");
+        }
+    }
+
+    #[cfg(windows)]
+    impl PromptConsole for SyncFake {
+        const LINE_ERASE: &'static str = "\r";
+        fn arm(&mut self) -> nono::Result<()> {
+            self.push("arm");
+            if let Some(tx) = self.on_arm.take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+        fn write_str(&mut self, _s: &str) -> nono::Result<()> {
+            self.push("write");
+            Ok(())
+        }
+        fn discard_pending_input(&mut self) -> nono::Result<()> {
+            self.push("flush");
+            Ok(())
+        }
+        fn read_line(&mut self) -> nono::Result<String> {
+            self.push("read");
+            if let Some(hook) = self.in_read.as_mut() {
+                hook();
+            }
+            Ok("n\n".to_string())
+        }
+    }
+
+    #[cfg(windows)]
+    struct LogSink {
+        id: &'static str,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(windows)]
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for LogSink {
+        fn drop(&mut self) {
+            self.log
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(format!("{}:end", self.id));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompts_do_not_interleave() {
+        use std::sync::mpsc::channel;
+        use std::sync::{Arc, Mutex};
+        let gate = OutputGate::new();
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (a_in_read_tx, a_in_read_rx) = channel::<()>();
+        let (b_arm_tx, b_arm_rx) = channel::<()>();
+
+        let run = |id: &'static str, fake: SyncFake| {
+            let log = log.clone();
+            run_consent_prompt_in_session(
+                || {
+                    let s = PromptSession::begin(
+                        &gate,
+                        Box::new(LogSink {
+                            id,
+                            log: log.clone(),
+                        }),
+                        LONG,
+                    )?;
+                    log.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(format!("{id}:begin"));
+                    Ok(s)
+                },
+                || Ok(fake),
+                "p",
+                Duration::ZERO,
+                &|_| {},
+            )
+            .unwrap();
+        };
+
+        std::thread::scope(|s| {
+            let a_fake = SyncFake {
+                id: "a",
+                log: log.clone(),
+                on_arm: None,
+                in_read: Some(Box::new(move || {
+                    let _ = a_in_read_tx.send(());
+                    // Give B the chance to enter its prompt while A is mid-read. With
+                    // serialization B cannot, so this times out; without it B signals.
+                    let _ = b_arm_rx.recv_timeout(Duration::from_millis(300));
+                })),
+            };
+            let b_fake = SyncFake {
+                id: "b",
+                log: log.clone(),
+                on_arm: Some(b_arm_tx),
+                in_read: None,
+            };
+            let run = &run;
+            let ha = s.spawn(move || run("a", a_fake));
+            a_in_read_rx.recv().unwrap();
+            let hb = s.spawn(move || run("b", b_fake));
+            ha.join().unwrap();
+            hb.join().unwrap();
+        });
+
+        let entries = log.lock().unwrap().clone();
+        let mut ids: Vec<&str> = entries
+            .iter()
+            .map(|e| e.split(':').next().unwrap())
+            .collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 2, "prompts interleaved: {entries:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_drop_restores_console_before_releasing_held_output() {
+        let gate = OutputGate::new();
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let ev = events.clone();
+        let c_events = events.clone();
+        run_consent_prompt_in_session(
+            || {
+                let s = PromptSession::begin(&gate, Box::new(EventSink(ev)), LONG)?;
+                let mut direct: Vec<u8> = Vec::new();
+                gate.write_child_output(&mut direct, b"held")
+                    .map_err(nono::NonoError::Io)?;
+                Ok(s)
+            },
+            || {
+                let mut c = FakeConsole::new("", "n\n");
+                c.events = c_events;
+                Ok(c)
+            },
+            "p",
+            Duration::ZERO,
+            &|_| {},
+        )
+        .unwrap();
+        let ev = events.borrow();
+        let pos = |name: &str| ev.iter().rposition(|e| *e == name).unwrap_or(usize::MAX);
+        assert!(pos("restore") < pos("held_out"), "{ev:?}");
+        assert!(pos("held_out") < pos("session_end"), "{ev:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn header_written_inside_session() {
+        let gate = OutputGate::new();
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let writes = Rc::new(RefCell::new(Vec::<String>::new()));
+        let (b_ev, c_ev, c_writes) = (events.clone(), events.clone(), writes.clone());
+        let sleep_ev = events.clone();
+        let full = "[nono] The sandboxed process is requesting additional access:\n[nono]   Path:   C:\\x\n[nono] Grant access? [y/N]";
+        run_consent_prompt_in_session(
+            || {
+                let s = PromptSession::begin(&gate, Box::new(EventSink(b_ev.clone())), LONG)?;
+                b_ev.borrow_mut().push("session_begin");
+                Ok(s)
+            },
+            || {
+                let mut c = FakeConsole::new("", "n\n");
+                c.events = c_ev;
+                c.writes = c_writes;
+                Ok(c)
+            },
+            full,
+            Duration::ZERO,
+            &move |_| sleep_ev.borrow_mut().push("sleep"),
+        )
+        .unwrap();
+        let ev = events.borrow();
+        assert_eq!(
+            *ev,
+            vec![
+                "session_begin",
+                "arm",
+                "notice",
+                "sleep",
+                "flush",
+                "prompt",
+                "read",
+                "restore",
+                "session_end"
+            ]
+        );
+        let w = writes.borrow();
+        assert!(w.last().unwrap().contains("requesting additional access"));
+        assert!(w.last().unwrap().contains("Path:   C:\\x"));
+        assert!(
+            !w.iter().take(w.len() - 1).any(|s| s.contains("Path:")),
+            "header text appeared before the final guarded write"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pump_handshake_times_out_and_denies() {
+        let gate = OutputGate::new();
+        let token = gate.register_input_pump();
+        let r = PromptSession::begin(&gate, Box::new(Vec::new()), Duration::from_millis(50));
+        assert!(r.is_err(), "a pump that never parks must deny the request");
+        assert!(!token.prompt_active(), "failed begin must clear the flag");
+        // The process-wide lock was released and the registry is usable again.
+        drop(token);
+        let again = PromptSession::begin(&gate, Box::new(Vec::new()), LONG);
+        assert!(again.is_ok());
     }
 
     // ---- D-04 / D-06 / D-24: whole-tree consent-reader scan -----------------------------

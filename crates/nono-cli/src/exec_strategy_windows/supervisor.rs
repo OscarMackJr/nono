@@ -2431,6 +2431,90 @@ fn handle_windows_supervisor_message_inner(
     }
 }
 
+/// What the foreground stdin pump does on one loop iteration (D-31).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpAction {
+    /// A consent prompt is live: do not touch console input, acknowledge parking.
+    Park,
+    /// No prompt: wait for console input with a short poll.
+    PollRead,
+}
+
+/// Pure pump decision, kept separate so the parking rule is unit-tested without a console.
+fn pump_step(_prompt_active: bool) -> PumpAction {
+    PumpAction::PollRead
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pump_parks_during_prompt() {
+        assert_eq!(pump_step(true), PumpAction::Park);
+        assert_eq!(pump_step(false), PumpAction::PollRead);
+
+        // Contract with the real gate: a pump that follows pump_step acknowledges and the
+        // prompt session begins; no fixed sleeps, the pump spins on the observable flag.
+        let gate = crate::terminal_prompt::OutputGate::new();
+        let token = gate.register_input_pump();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    match pump_step(token.prompt_active()) {
+                        PumpAction::Park => token.ack_parked(true),
+                        PumpAction::PollRead => token.ack_parked(false),
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let session = crate::terminal_prompt::PromptSession::begin(
+                &gate,
+                Box::new(Vec::new()),
+                std::time::Duration::from_secs(10),
+            );
+            assert!(session.is_ok(), "a parking pump must let the prompt begin");
+            drop(session);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    #[test]
+    fn start_logging_has_no_raw_console_write() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("supervisor.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/supervisor.rs");
+        let mut in_fn = false;
+        let mut body = String::new();
+        for (_, line) in &scan.lines {
+            if line.starts_with("    fn start_logging(") {
+                in_fn = true;
+            } else if in_fn && line.starts_with("    fn ") {
+                break;
+            }
+            if in_fn {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        assert!(
+            !body.is_empty(),
+            "start_logging not found in production code"
+        );
+        assert!(
+            body.contains("write_child_output"),
+            "console echo must go through the output gate"
+        );
+        for bad in ["stdout.write_all", "console_stdout.write_all"] {
+            assert!(
+                !body.contains(bad),
+                "raw console write `{bad}` bypasses the gate"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 #[allow(clippy::unwrap_used)]
 mod capability_handler_tests {
