@@ -509,6 +509,7 @@ fn build_run_profile_patch(
             explanation.access,
             &explanation.reason,
             ignored_denial_paths,
+            &[],
         );
     }
 
@@ -526,6 +527,7 @@ fn build_run_profile_patch(
                     hint.access,
                     &reason,
                     ignored_denial_paths,
+                    &[],
                 );
             }
             _ => {}
@@ -586,13 +588,25 @@ fn build_run_profile_patch(
     Ok(Some(patch))
 }
 
+/// Result of offering one denied path to the profile-save patch.
+#[derive(Debug, PartialEq, Eq)]
+enum PatchGrantOutcome {
+    /// The grant was recorded (or merged into an existing grant).
+    Added,
+    /// The user's compared profile suppresses saving this path.
+    Ignored,
+    /// The grant target overlaps protected nono state and must never be saved.
+    RefusedProtected(PathBuf),
+}
+
 fn add_patch_grant(
     grants: &mut BTreeMap<PathBuf, PatchGrant>,
     path: &Path,
     access: AccessMode,
     reason: &str,
     ignored_denial_paths: &[PathBuf],
-) {
+    _protected_roots: &[PathBuf],
+) -> PatchGrantOutcome {
     let (flag, target) = query_ext::suggested_flag_parts(path, access);
 
     // Phase 40 Plan 40-05 (D-20 manual replay of upstream 9b07bf7):
@@ -603,7 +617,7 @@ fn add_patch_grant(
     if matches_ignored_denial(path, ignored_denial_paths)
         || matches_ignored_denial(&target, ignored_denial_paths)
     {
-        return;
+        return PatchGrantOutcome::Ignored;
     }
 
     let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
@@ -625,6 +639,7 @@ fn add_patch_grant(
             );
         }
     }
+    PatchGrantOutcome::Added
 }
 
 /// Returns true if `path` matches any entry in `ignored_denial_paths` —
@@ -790,6 +805,104 @@ mod tests {
             patch.policy.bypass_protection,
             vec!["~/.claude/settings.json"]
         );
+    }
+
+    fn protected_fixture() -> (TempDir, PathBuf, Vec<PathBuf>) {
+        let temp = TempDir::new().expect("temp home");
+        let home = temp.path().to_path_buf();
+        let protected = home.join(".nono");
+        std::fs::create_dir_all(protected.join("sub")).expect("mkdir protected");
+        (temp, home, vec![protected])
+    }
+
+    #[test]
+    fn protected_root_inside_is_refused() {
+        let (_temp, home, roots) = protected_fixture();
+        let mut grants = BTreeMap::new();
+        let outcome = add_patch_grant(
+            &mut grants,
+            &home.join(".nono").join("sub"),
+            AccessMode::Read,
+            "path_not_granted",
+            &[],
+            &roots,
+        );
+        assert!(matches!(outcome, PatchGrantOutcome::RefusedProtected(_)));
+        assert!(grants.is_empty(), "a refused grant must not be recorded");
+    }
+
+    #[test]
+    fn protected_root_contained_by_target_is_refused() {
+        let (_temp, home, roots) = protected_fixture();
+        let mut grants = BTreeMap::new();
+        // The home directory contains the protected root: granting it would
+        // grant the protected state.
+        let outcome = add_patch_grant(
+            &mut grants,
+            &home,
+            AccessMode::Read,
+            "path_not_granted",
+            &[],
+            &roots,
+        );
+        assert!(matches!(outcome, PatchGrantOutcome::RefusedProtected(_)));
+        assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn protected_root_valid_denial_is_still_added() {
+        let (_temp, home, roots) = protected_fixture();
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).expect("mkdir project");
+        let mut grants = BTreeMap::new();
+        let outcome = add_patch_grant(
+            &mut grants,
+            &project,
+            AccessMode::Read,
+            "path_not_granted",
+            &[],
+            &roots,
+        );
+        assert_eq!(outcome, PatchGrantOutcome::Added);
+        assert!(grants.contains_key(&project));
+    }
+
+    #[test]
+    fn add_patch_grant_missing_home_child_uses_exact_path() {
+        let _env_lock = lock_env();
+        let temp_home = TempDir::new().expect("temp home");
+        let _env = EnvVarGuard::set_all(&[("HOME", temp_home.path().to_str().expect("home path"))]);
+        let missing = temp_home.path().join("newfile");
+        let mut grants = BTreeMap::new();
+        let outcome = add_patch_grant(
+            &mut grants,
+            &missing,
+            AccessMode::Write,
+            "path_not_granted",
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, PatchGrantOutcome::Added);
+        let grant = grants.get(&missing).expect("exact path grant");
+        assert!(grant.is_file, "exact missing child is a file grant");
+        assert!(
+            !grants.contains_key(temp_home.path()),
+            "never the home directory"
+        );
+
+        let mut grants = BTreeMap::new();
+        let root_child = PathBuf::from("/nono-test-missing-x");
+        let outcome = add_patch_grant(
+            &mut grants,
+            &root_child,
+            AccessMode::Write,
+            "path_not_granted",
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, PatchGrantOutcome::Added);
+        assert!(grants.contains_key(&root_child));
+        assert!(!grants.contains_key(Path::new("/")), "never the root");
     }
 
     #[test]
