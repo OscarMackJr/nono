@@ -2,7 +2,7 @@ use crate::command_display::format_command_line;
 use crate::diagnostic::{ErrorObservation, PolicyExplanation};
 use crate::terminal_prompt;
 use crate::theme;
-use crate::{profile, query_ext};
+use crate::{profile, protected_paths, query_ext};
 use colored::Colorize;
 use nono::{AccessMode, CapabilitySet, NonoError, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -501,16 +501,18 @@ fn build_run_profile_patch(
     ignored_denial_paths: &[PathBuf],
 ) -> Result<Option<profile::Profile>> {
     let mut grants: BTreeMap<PathBuf, PatchGrant> = BTreeMap::new();
+    // Fail closed: if the protected roots cannot be resolved, no patch is built.
+    let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
 
     for explanation in policy_explanations {
-        add_patch_grant(
+        note_protected_refusal(&add_patch_grant(
             &mut grants,
             &explanation.path,
             explanation.access,
             &explanation.reason,
             ignored_denial_paths,
-            &[],
-        );
+            protected_roots.as_paths(),
+        ));
     }
 
     for hint in &error_observation.path_hints {
@@ -521,14 +523,14 @@ fn build_run_profile_patch(
                     "sensitive_path" | "insufficient_access" | "path_not_granted"
                 ) =>
             {
-                add_patch_grant(
+                note_protected_refusal(&add_patch_grant(
                     &mut grants,
                     &hint.path,
                     hint.access,
                     &reason,
                     ignored_denial_paths,
-                    &[],
-                );
+                    protected_roots.as_paths(),
+                ));
             }
             _ => {}
         }
@@ -588,6 +590,17 @@ fn build_run_profile_patch(
     Ok(Some(patch))
 }
 
+/// Tell the user a grant was refused because it overlaps protected nono state.
+/// The path is printed with `{:?}` so control characters are escaped.
+fn note_protected_refusal(outcome: &PatchGrantOutcome) {
+    if let PatchGrantOutcome::RefusedProtected(target) = outcome {
+        prompt_println(&format!(
+            "[nono] Not saving a grant for {:?}: it overlaps protected nono state.",
+            target
+        ));
+    }
+}
+
 /// Result of offering one denied path to the profile-save patch.
 #[derive(Debug, PartialEq, Eq)]
 enum PatchGrantOutcome {
@@ -605,7 +618,7 @@ fn add_patch_grant(
     access: AccessMode,
     reason: &str,
     ignored_denial_paths: &[PathBuf],
-    _protected_roots: &[PathBuf],
+    protected_roots: &[PathBuf],
 ) -> PatchGrantOutcome {
     let (flag, target) = query_ext::suggested_flag_parts(path, access);
 
@@ -621,6 +634,18 @@ fn add_patch_grant(
     }
 
     let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
+
+    // #1941: a saved grant outlives the session, so a target inside protected
+    // nono state (or a directory containing it) is refused outright. The
+    // refusal is returned so the caller can say so; it is never silently
+    // skipped. Normalized both sides by the shared primitive.
+    if protected_paths::profile_save_target_overlaps_protected_root(
+        &target,
+        is_file,
+        protected_roots,
+    ) {
+        return PatchGrantOutcome::RefusedProtected(target);
+    }
 
     match grants.get_mut(&target) {
         Some(existing) => {
