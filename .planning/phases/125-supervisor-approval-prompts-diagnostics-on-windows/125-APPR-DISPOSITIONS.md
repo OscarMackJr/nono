@@ -62,3 +62,7 @@ Tree unchanged in `crates/` since 7933ac2e (plan 10 final tree); cross gates are
 - `cargo fmt --all -- --check`: exit 0. Host clippy (workspace, all-targets): clean at plan 10.
 - `cross clippy --workspace --all-targets --target x86_64-unknown-linux-gnu` and `cargo-zigbuild clippy ... x86_64-apple-darwin`: only the 3 `boundary_pointer_banner.rs` dead-code errors (plan 10 final tree).
 - `git status --porcelain crates/`: empty. `git diff --stat abe3bb7f..HEAD -- bindings/c`: empty.
+
+## Accepted limits
+
+- **Replay-cache ceiling (REVIEW WR-05), operator-ACCEPTED 2026-10-20 (Oscar Mack Jr):** a session denies every new approval after 4096 tracked request ids until it is restarted. Ids are chosen by the sandboxed peer, so eviction would let a captured valid request be replayed; fail-closed is kept. Ids are recorded only after the token check (amends D-29), so bad-token requests do not consume slots. Revisit if long sessions hit the ceiling.
