@@ -2025,6 +2025,32 @@ mod tests {
         ));
     }
 
+    /// Gap test (125-10): with no protected roots to catch it, a verbatim stored home must
+    /// still be normalized before the component comparison.
+    #[cfg(windows)]
+    #[test]
+    fn guard_verbatim_home_root_normalized_without_protected_roots() {
+        let verbatim_home = SensitiveRoots {
+            home: vec![PathBuf::from(r"\\?\C:\Users\nono-test-home")],
+            ..SensitiveRoots::default()
+        };
+        assert!(is_over_broad_parent(
+            Path::new(r"C:\Users\nono-test-home"),
+            &verbatim_home,
+            false
+        ));
+        assert!(is_over_broad_parent(
+            Path::new(r"C:\Users"),
+            &verbatim_home,
+            false
+        ));
+        assert!(!is_over_broad_parent(
+            Path::new(r"C:\Users\someone-else"),
+            &verbatim_home,
+            false
+        ));
+    }
+
     #[cfg(windows)]
     #[test]
     fn guard_case_insensitive_components() {
