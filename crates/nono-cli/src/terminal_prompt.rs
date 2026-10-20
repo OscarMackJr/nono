@@ -409,21 +409,82 @@ use windows_console as platform;
 mod windows_console {
     use super::PromptConsole;
     use nono::NonoError;
-    use std::io::{BufRead, Write};
+    use std::io::BufRead;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
     use windows_sys::Win32::System::Console::{
-        FlushConsoleInputBuffer, GetConsoleMode, SetConsoleMode, ENABLE_ECHO_INPUT,
+        FlushConsoleInputBuffer, GetConsoleMode, SetConsoleMode, WriteConsoleW, ENABLE_ECHO_INPUT,
         ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT,
         ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_WINDOW_INPUT,
     };
+
+    /// Longest run of UTF-16 units handed to one `WriteConsoleW` call.
+    const WRITE_CHUNK_UNITS: usize = 8192;
+
+    /// A UTF-16 console output. Production writes with `WriteConsoleW`; tests
+    /// inject a recording sink (WR-05: consent text must reach conhost as
+    /// UTF-16, not as UTF-8 bytes reinterpreted in the console code page).
+    pub(super) trait Utf16Sink: Send {
+        /// Write a prefix of `units`, returning how many units were accepted.
+        fn write_units(&mut self, units: &[u16]) -> std::io::Result<usize>;
+    }
+
+    /// The real CONOUT$ handle.
+    struct ConsoleOutput(std::fs::File);
+
+    impl Utf16Sink for ConsoleOutput {
+        fn write_units(&mut self, units: &[u16]) -> std::io::Result<usize> {
+            let mut len = units.len().min(WRITE_CHUNK_UNITS);
+            // Never split a surrogate pair across two console writes.
+            if len > 1 && (0xD800..0xDC00).contains(&units[len - 1]) {
+                len -= 1;
+            }
+            let h = self.0.as_raw_handle() as HANDLE;
+            let mut written = 0u32;
+            // SAFETY: `h` is a valid console output handle owned by `self.0`;
+            // `units` is valid for `len` u16 reads (len <= units.len()); `written`
+            // is a valid writable u32; the reserved argument must be null.
+            let ok = unsafe {
+                WriteConsoleW(
+                    h,
+                    units.as_ptr().cast(),
+                    len as u32,
+                    &mut written,
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(written as usize)
+        }
+    }
+
+    /// Encode `s` as UTF-16 and write every unit, looping over partial writes.
+    /// A sink that makes no progress is an error: the prompt must be shown in
+    /// full or not at all (D-02).
+    pub(super) fn write_all_utf16(sink: &mut dyn Utf16Sink, s: &str) -> std::io::Result<()> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut rest = units.as_slice();
+        while !rest.is_empty() {
+            let n = sink.write_units(rest)?;
+            if n == 0 || n > rest.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "console accepted no output for the approval prompt",
+                ));
+            }
+            rest = &rest[n..];
+        }
+        Ok(())
+    }
 
     /// CONIN$ opened read+write (FlushConsoleInputBuffer needs GENERIC_WRITE) and the matching
     /// CONOUT$. The prompt is written to CONOUT$ so it appears on the same console it is read
     /// from, even when the process stderr is redirected (WR-06).
     pub(super) struct WindowsConsole {
         conin: std::fs::File,
-        conout: std::fs::File,
+        conout: Box<dyn Utf16Sink>,
         saved: Option<u32>,
     }
 
@@ -436,7 +497,10 @@ mod windows_console {
 
     #[cfg(test)]
     impl WindowsConsole {
-        pub(super) fn from_files_for_test(conin: std::fs::File, conout: std::fs::File) -> Self {
+        pub(super) fn from_parts_for_test(
+            conin: std::fs::File,
+            conout: Box<dyn Utf16Sink>,
+        ) -> Self {
             Self {
                 conin,
                 conout,
@@ -483,7 +547,7 @@ mod windows_console {
         })?;
         Ok(WindowsConsole {
             conin,
-            conout,
+            conout: Box::new(ConsoleOutput(conout)),
             saved: None,
         })
     }
@@ -520,11 +584,10 @@ mod windows_console {
 
         fn write_str(&mut self, s: &str) -> nono::Result<()> {
             // WR-06: CONOUT$, not stderr. A redirected stderr would hide the prompt
-            // while the answer is still read from CONIN$.
-            self.conout
-                .write_all(s.as_bytes())
-                .and_then(|()| self.conout.flush())
-                .map_err(NonoError::Io)
+            // while the answer is still read from CONIN$. WR-05: written as UTF-16
+            // with WriteConsoleW so non-ASCII paths in the consent text render
+            // correctly whatever the console output code page is.
+            write_all_utf16(self.conout.as_mut(), s).map_err(NonoError::Io)
         }
 
         fn discard_pending_input(&mut self) -> nono::Result<()> {
@@ -559,35 +622,83 @@ mod windows_console {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::io::{Read, Seek};
+        use std::sync::{Arc, Mutex};
+
+        /// Recording sink; accepts at most `max` units per call.
+        struct Recorder {
+            units: Arc<Mutex<Vec<u16>>>,
+            max: usize,
+        }
+
+        impl Utf16Sink for Recorder {
+            fn write_units(&mut self, units: &[u16]) -> std::io::Result<usize> {
+                let n = units.len().min(self.max);
+                self.units
+                    .lock()
+                    .expect("lock")
+                    .extend_from_slice(&units[..n]);
+                Ok(n)
+            }
+        }
+
+        fn recorded(max: usize, text: &str) -> String {
+            let units = Arc::new(Mutex::new(Vec::new()));
+            let mut sink = Recorder {
+                units: Arc::clone(&units),
+                max,
+            };
+            write_all_utf16(&mut sink, text).expect("write");
+            let units = units.lock().expect("lock").clone();
+            String::from_utf16(&units).expect("valid UTF-16 reached the console")
+        }
 
         /// WR-06: the prompt goes to the console output handle, never to the
         /// process stderr (which may be redirected away from the operator).
         #[test]
         fn write_str_goes_to_the_console_output_handle() {
             let dir = tempfile::tempdir().expect("tempdir");
-            let open = |name: &str| {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(dir.path().join(name))
-                    .expect("open")
+            let conin = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.path().join("in"))
+                .expect("open");
+            let units = Arc::new(Mutex::new(Vec::new()));
+            let sink = Recorder {
+                units: Arc::clone(&units),
+                max: usize::MAX,
             };
-            let mut console = WindowsConsole::from_files_for_test(open("in"), open("out"));
+            let mut console = WindowsConsole::from_parts_for_test(conin, Box::new(sink));
             console
                 .write_str("share the directory? [y/N] ")
                 .expect("write");
-            let mut out = open_for_read(&dir.path().join("out"));
-            out.rewind().expect("rewind");
-            let mut text = String::new();
-            out.read_to_string(&mut text).expect("read");
+            let text = String::from_utf16(&units.lock().expect("lock")).expect("utf16");
             assert_eq!(text, "share the directory? [y/N] ");
         }
 
-        fn open_for_read(path: &std::path::Path) -> std::fs::File {
-            std::fs::File::open(path).expect("open for read")
+        /// WR-05: a non-ASCII prompt (BMP and supplementary-plane characters)
+        /// reaches the console as the same UTF-16 text, including across partial
+        /// writes that would split a surrogate pair.
+        #[test]
+        fn non_ascii_prompt_reaches_the_console_as_utf16() {
+            let prompt = "Grant C:\\Users\\\u{d1}ame\\\u{4e2d}\u{6587}\\\u{1f4c1}x? [y/N] ";
+            assert_eq!(recorded(usize::MAX, prompt), prompt);
+            for max in [1usize, 2, 3, 5] {
+                assert_eq!(recorded(max, prompt), prompt, "max {max}");
+            }
+        }
+
+        /// WR-05: a sink that accepts nothing fails the prompt (deny) instead of
+        /// looping forever or showing a truncated consent text.
+        #[test]
+        fn zero_progress_console_write_is_an_error() {
+            let mut sink = Recorder {
+                units: Arc::new(Mutex::new(Vec::new())),
+                max: 0,
+            };
+            let err = write_all_utf16(&mut sink, "abc").expect_err("must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         }
 
         #[test]
