@@ -863,6 +863,30 @@ fn is_filesystem_root_path(path: &Path) -> bool {
     saw_root_part
 }
 
+/// Canonical, verbatim-stripped form of `path` used to classify it. Existing
+/// ancestors are resolved (symlinks, `..`); a nonexistent tail is re-joined.
+fn canonical_for_classification(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim_prefix(path);
+    // A UNC path is never resolved here: canonicalizing a child-supplied
+    // `\host\share` would make the supervisor open an outbound SMB
+    // connection to a host the agent chose. It is classified structurally and
+    // any residual `..` is refused by the caller.
+    #[cfg(windows)]
+    {
+        let raw = stripped.as_os_str().to_string_lossy();
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return stripped;
+        }
+    }
+    strip_verbatim_prefix(&nono::try_canonicalize(&stripped))
+}
+
+/// True when any component is `..` (unresolved after canonicalization).
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Decide whether suggesting a grant on `parent` would be over-broad.
 ///
 /// Fail closed: with `unresolved` roots, or an empty parent, every widening is
@@ -876,8 +900,18 @@ pub(crate) fn is_over_broad_parent(
         return true;
     }
 
-    let parent = strip_verbatim_prefix(parent);
-    if is_filesystem_root_path(&parent) {
+    // CR-02: classify the RESOLVED path. `..` and symlinks in a
+    // child-controlled path must not hide a sensitive root. Resolution walks
+    // the nearest existing ancestor, so `a/link/..` follows the real
+    // filesystem rather than being collapsed lexically. Anything still
+    // carrying `..` afterwards could not be resolved: refuse it (fail secure).
+    // The raw spelling is also checked structurally: a drive-relative `C:`
+    // would otherwise canonicalize to the process working directory.
+    if is_filesystem_root_path(&strip_verbatim_prefix(parent)) {
+        return true;
+    }
+    let parent = canonical_for_classification(parent);
+    if has_parent_dir(&parent) || is_filesystem_root_path(&parent) {
         return true;
     }
 
@@ -1023,6 +1057,19 @@ pub(crate) fn suggested_flag_parts_with(
     // The target does not exist yet. Widen to the parent directory only when
     // that parent is not a root-class directory (D-16); otherwise suggest the
     // exact path with the file flag variant.
+    //
+    // CR-02: a `..` that survives canonicalization cannot be classified, so it
+    // is never widened; one that resolves is replaced by its resolved form so
+    // the suggestion cannot carry `..` into a grant.
+    let resolved = canonical_for_classification(path);
+    if has_parent_dir(&resolved) {
+        return (grant_flag(requested, true), path.to_path_buf());
+    }
+    let path = if has_parent_dir(path) {
+        resolved.as_path()
+    } else {
+        path
+    };
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             if is_over_broad_parent(parent, roots, unresolved) {
@@ -1722,6 +1769,88 @@ mod tests {
             protected: vec![home.join(".nono")],
             home: vec![home],
         }
+    }
+
+    /// Real on-disk roots so `..` and symlinks can actually resolve (CR-02).
+    fn real_roots(base: &Path) -> SensitiveRoots {
+        SensitiveRoots {
+            fs_roots_extra: Vec::new(),
+            app_data: vec![base.join("appdata")],
+            protected: vec![base.join("appdata").join("nono")],
+            home: vec![base.join("home")],
+        }
+    }
+
+    /// CR-02: a `..` in a child-controlled stderr path must not hide the
+    /// AppData root from the over-broad guard.
+    #[test]
+    fn guard_resolves_parent_dir_before_classifying() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("appdata").join("gh")).expect("mkdir");
+        std::fs::create_dir_all(base.join("home")).expect("mkdir");
+        let roots = real_roots(&base);
+
+        let dotdot = base.join("appdata").join("gh").join("..");
+        assert!(
+            is_over_broad_parent(&dotdot, &roots, false),
+            "gh/.. is the AppData root and must be refused"
+        );
+
+        let missing = base.join("appdata").join("gh").join("..").join("newfile");
+        let (flag, target) = suggested_flag_parts_with(&missing, AccessMode::Write, &roots, false);
+        assert_eq!(flag, "--write-file", "must not widen to the AppData root");
+        assert!(
+            !target
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "suggestion must not carry `..`: {target:?}"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(&target),
+            strip_verbatim_prefix(&base.join("appdata").join("newfile"))
+        );
+    }
+
+    /// CR-02: a `..` that cannot be resolved (nonexistent component) is
+    /// refused, never classified lexically.
+    #[test]
+    fn guard_refuses_unresolvable_parent_dir() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("appdata")).expect("mkdir");
+        let roots = real_roots(&base);
+
+        let path = base.join("appdata").join("nope").join("..").join("x");
+        let (flag, _target) = suggested_flag_parts_with(&path, AccessMode::Write, &roots, false);
+        assert_eq!(flag, "--write-file");
+        assert!(is_over_broad_parent(
+            &base.join("appdata").join("nope").join(".."),
+            &roots,
+            false
+        ));
+    }
+
+    /// CR-02: a symlinked parent that points at a sensitive root is resolved.
+    #[cfg(unix)]
+    #[test]
+    fn guard_resolves_symlinked_parent() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("appdata")).expect("mkdir");
+        std::fs::create_dir_all(base.join("ws")).expect("mkdir");
+        std::os::unix::fs::symlink(base.join("appdata"), base.join("ws").join("l")).expect("ln");
+        let roots = real_roots(&base);
+
+        let path = base.join("ws").join("l").join("new");
+        let (flag, target) = suggested_flag_parts_with(&path, AccessMode::Write, &roots, false);
+        assert_eq!(flag, "--write-file");
+        assert_eq!(target, path);
+        assert!(is_over_broad_parent(
+            &base.join("ws").join("l"),
+            &roots,
+            false
+        ));
     }
 
     #[test]
