@@ -353,6 +353,23 @@ fn format_command_failed_not_sandbox_line(exit_code: i32) -> String {
     )
 }
 
+/// Non-actionable notice for a denial whose grant target overlaps nono's own
+/// state (upstream #1941). Carries no flag.
+const PROTECTED_STATE_NOTICE: &str =
+    "[nono]   This path overlaps protected nono state and cannot be granted or saved to a profile.";
+
+/// D-26 message for a grant target that is a sensitive root. Carries no flag.
+fn narrow_broad_grant_message(target: &Path) -> String {
+    format!(
+        "narrow the existing broad grant ({}) to the specific directory this command needs",
+        sanitize_for_diagnostic(&target.display().to_string())
+    )
+}
+
+fn format_allow_net_help_line() -> String {
+    "[nono]   --allow-net        unrestricted network for this session".to_string()
+}
+
 fn format_command_succeeded_with_stderr_line() -> String {
     "[nono] The command succeeded, but stderr showed a likely sandbox-related access issue."
         .to_string()
@@ -973,7 +990,21 @@ impl<'a> DiagnosticFormatter<'a> {
                                 "[nono] Fix: grant read access to the binary's directory:"
                                     .to_string(),
                             );
-                            lines.push(format!("[nono]   nono run --read {} ...", parent_path,));
+                            // A resolved binary directly under a filesystem root
+                            // (or other over-broad directory) must not turn into
+                            // a directory grant: grant the binary file instead.
+                            let (flag, grant_target) =
+                                if crate::query_ext::is_over_broad_grant_target(parent) {
+                                    (
+                                        "--read-file",
+                                        sanitize_for_diagnostic(
+                                            &cmd.resolved_path.display().to_string(),
+                                        ),
+                                    )
+                                } else {
+                                    ("--read", parent_path)
+                                };
+                            lines.push(format!("[nono]   nono run {flag} {grant_target} ..."));
                         }
                     } else if !self.is_binary_dir_readable() {
                         // Binary itself is allowed but its directory isn't
@@ -1184,10 +1215,14 @@ impl<'a> DiagnosticFormatter<'a> {
         };
         self.format_likely_sandbox_list(&mut lines, additional);
 
-        if self.blocked_protected_file.is_none() && !has_stderr_findings {
+        // Same evidence rule as the supervised footer: path grants and path
+        // queries are prescribed only when this session named a path.
+        if self.blocked_protected_file.is_none()
+            && !has_stderr_findings
+            && self.has_observed_path_evidence(diagnostics)
+        {
             lines.push("[nono]".to_string());
-            self.format_grant_help(&mut lines);
-            lines.push("[nono]".to_string());
+            self.format_grant_help(&mut lines, diagnostics);
             self.format_follow_up_from_diagnostics(&mut lines, diagnostics);
         }
 
@@ -1210,6 +1245,12 @@ impl<'a> DiagnosticFormatter<'a> {
         let system_service_diagnostics = self.system_service_diagnostics(diagnostics);
         let has_path_findings =
             !path_diagnostics.is_empty() || !pathname_unix_diagnostics.is_empty();
+        let has_observed_path_evidence = self.has_observed_path_evidence(diagnostics);
+        let primary_protected_root_attempt = matches!(
+            primary_verdict.as_ref(),
+            Some(ErrorVerdict::LikelySandbox(hint))
+                if self.is_path_suggestion_protected(&hint.path, hint.access)
+        );
 
         if !has_path_findings
             && ipc_diagnostics.is_empty()
@@ -1253,10 +1294,17 @@ impl<'a> DiagnosticFormatter<'a> {
                     "[nono] The failure may be unrelated to sandbox restrictions.".to_string(),
                 );
             }
-            lines.push("[nono]".to_string());
-            self.format_grant_help(&mut lines);
-            lines.push("[nono]".to_string());
-            self.format_follow_up_from_diagnostics(&mut lines, diagnostics);
+            if has_observed_path_evidence && !primary_protected_root_attempt {
+                lines.push("[nono]".to_string());
+                self.format_grant_help(&mut lines, diagnostics);
+                self.format_follow_up_from_diagnostics(&mut lines, diagnostics);
+            } else if stderr_network_diagnostic(diagnostics).is_some() {
+                // A blocked capability config alone is not evidence this
+                // failure was network-related; only a logged network denial
+                // hint earns the --allow-net suggestion.
+                lines.push("[nono]".to_string());
+                self.format_network_grant_help(&mut lines);
+            }
         } else if has_path_findings {
             self.format_consolidated_denial_guidance(
                 &mut lines,
@@ -1390,7 +1438,7 @@ impl<'a> DiagnosticFormatter<'a> {
         lines: &mut Vec<String>,
         diagnostics: &[NonoDiagnostic],
     ) {
-        lines.push("[nono] Next steps:".to_string());
+        let mut steps = Vec::new();
         for diagnostic in diagnostics {
             let Some(ref remediation) = diagnostic.remediation else {
                 continue;
@@ -1398,19 +1446,19 @@ impl<'a> DiagnosticFormatter<'a> {
             match remediation {
                 NonoRemediation::RunDiscovery => {
                     if let Some(command) = self.format_command_for_learn() {
-                        lines.push(format!(
+                        steps.push(format!(
                             "[nono]   Add permissions: nono run --allow <path> -- {}",
                             command
                         ));
                     } else {
-                        lines.push(
+                        steps.push(
                             "[nono]   Add permissions: nono run --allow <path> -- <your command>"
                                 .to_string(),
                         );
                     }
                 }
                 NonoRemediation::CheckPolicy => {
-                    lines.push(
+                    steps.push(
                         "[nono]   Query policy: nono why --path <path> --op <read|write|readwrite>"
                             .to_string(),
                     );
@@ -1418,6 +1466,16 @@ impl<'a> DiagnosticFormatter<'a> {
                 _ => {}
             }
         }
+
+        // A bare "Next steps:" header with nothing under it is noise. Only the
+        // RunDiscovery and CheckPolicy remediations render a step, so emit the
+        // header (and its separator) only once one of them is present.
+        if steps.is_empty() {
+            return;
+        }
+        lines.push("[nono]".to_string());
+        lines.push("[nono] Next steps:".to_string());
+        lines.extend(steps);
     }
 
     fn format_likely_sandbox_from_diagnostic(
@@ -1448,9 +1506,18 @@ impl<'a> DiagnosticFormatter<'a> {
             path.display(),
             access_str(access),
         ));
-        if let Some(ref remediation) = diagnostic.remediation {
+        if self.is_diagnostic_protected_root_blocked(diagnostic) {
+            lines.push(PROTECTED_STATE_NOTICE.to_string());
+        } else if let Some(ref remediation) = diagnostic.remediation {
             if let Some(flag) = crate::query_ext::suggested_flag_for_remediation(remediation) {
                 lines.push(format!("[nono]   Try: {flag}"));
+            } else if let NonoRemediation::GrantPath { path, .. } = remediation {
+                // D-26: the grant target is a sensitive root, so no flag is
+                // printed; tell the user to narrow the broad grant instead.
+                lines.push(format!(
+                    "[nono]   Try: {}",
+                    narrow_broad_grant_message(path)
+                ));
             }
         } else if diagnostic.remediation.is_none() {
             lines.push(format!(
@@ -1529,10 +1596,14 @@ impl<'a> DiagnosticFormatter<'a> {
             hint.path.display(),
             access_str(hint.access),
         ));
-        lines.push(format!(
-            "[nono]   Try: {}",
-            self.suggested_flag_for_hint(&hint.path, hint.access)
-        ));
+        if self.is_path_suggestion_protected(&hint.path, hint.access) {
+            lines.push(PROTECTED_STATE_NOTICE.to_string());
+        } else {
+            lines.push(format!(
+                "[nono]   Try: {}",
+                self.suggested_flag_for_hint(&hint.path, hint.access)
+            ));
+        }
     }
 
     fn format_primary_verdict_guidance(&self, lines: &mut Vec<String>, verdict: &ErrorVerdict) {
@@ -1623,9 +1694,12 @@ impl<'a> DiagnosticFormatter<'a> {
         let total = path_diagnostics.len();
         let mut actionable = 0usize;
         let mut policy_blocked = 0usize;
+        let mut protected_root_blocked = 0usize;
 
         for diagnostic in path_diagnostics {
-            if self.is_diagnostic_policy_blocked(diagnostic) {
+            if self.is_diagnostic_protected_root_blocked(diagnostic) {
+                protected_root_blocked += 1;
+            } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 policy_blocked += 1;
             } else {
                 actionable += 1;
@@ -1644,7 +1718,9 @@ impl<'a> DiagnosticFormatter<'a> {
                 break;
             }
             let mut labels: Vec<&str> = Vec::new();
-            if self.is_diagnostic_policy_blocked(diagnostic) {
+            if self.is_diagnostic_protected_root_blocked(diagnostic) {
+                labels.push("protected nono state");
+            } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 labels.push("permanently restricted");
             }
             if self.is_diagnostic_suppressed(diagnostic) {
@@ -1686,6 +1762,18 @@ impl<'a> DiagnosticFormatter<'a> {
             lines.push(format!(
                 "[nono] {}{} permanently restricted — override via a user profile with filesystem.bypass_protection.",
                 count_prefix, verb,
+            ));
+        }
+
+        if protected_root_blocked > 0 {
+            lines.push("[nono]".to_string());
+            lines.push(format!(
+                "[nono] {} protected nono state and cannot be granted or saved to a profile.",
+                if protected_root_blocked == 1 {
+                    "This path overlaps"
+                } else {
+                    "These paths overlap"
+                },
             ));
         }
     }
@@ -1863,6 +1951,9 @@ impl<'a> DiagnosticFormatter<'a> {
                         continue;
                     }
                 }
+                if self.is_diagnostic_protected_root_blocked(diagnostic) {
+                    continue;
+                }
             }
             let Some(ref remediation) = diagnostic.remediation else {
                 continue;
@@ -1888,17 +1979,64 @@ impl<'a> DiagnosticFormatter<'a> {
             .is_some_and(|d| d.reason == DenialReason::PolicyBlocked)
     }
 
-    fn format_grant_help(&self, lines: &mut Vec<String>) {
+    /// Path grant help, plus `--allow-net` only when this session observed a
+    /// network denial. A blocked network capability is configuration, not
+    /// evidence (upstream #1816).
+    fn format_grant_help(&self, lines: &mut Vec<String>, diagnostics: &[NonoDiagnostic]) {
         lines.push("[nono] To grant additional access, re-run with:".to_string());
         lines.push("[nono]   --allow <path>     read+write access to directory".to_string());
         lines.push("[nono]   --read <path>      read-only access to directory".to_string());
         lines.push("[nono]   --write <path>     write-only access to directory".to_string());
 
-        if self.caps.is_network_blocked() {
-            lines.push(
-                "[nono]   --allow-net        unrestricted network for this session".to_string(),
-            );
+        if self.caps.is_network_blocked() && stderr_network_diagnostic(diagnostics).is_some() {
+            lines.push(format_allow_net_help_line());
         }
+    }
+
+    /// Grant help without the path flags, for sessions that observed no path.
+    ///
+    /// Callers must check for a logged network-denial diagnostic first
+    /// (`stderr_network_diagnostic`). It prints no host: the proxy-denial
+    /// host listing (#1992) is not ported, so there is no `--allow-domain`
+    /// line to guard here (D-20 applies to query_ext::allow_domain_suggestion).
+    fn format_network_grant_help(&self, lines: &mut Vec<String>) {
+        lines.push("[nono] To grant additional access, re-run with:".to_string());
+        lines.push(format_allow_net_help_line());
+    }
+
+    /// True when something in this session named a filesystem path: a logged
+    /// filesystem denial, a stderr line that looks like a sandbox denial on a
+    /// path, or a stderr "No such file" report. Deliberately excludes pathname
+    /// Unix-socket denials (remedied with `--allow-unix-socket`) and system
+    /// service / application / bare non-zero-exit cases (upstream #1816).
+    fn has_observed_path_evidence(&self, diagnostics: &[NonoDiagnostic]) -> bool {
+        !self.path_diagnostics(diagnostics).is_empty()
+            || !stderr_likely_sandbox_diagnostics(diagnostics).is_empty()
+            || stderr_missing_path_diagnostic(diagnostics).is_some()
+    }
+
+    /// Whether the suggested grant target would overlap nono's own state.
+    /// Fail closed: if the protected roots cannot be resolved, no grant
+    /// suggestion is emitted.
+    fn is_path_suggestion_protected(&self, path: &Path, access: AccessMode) -> bool {
+        let (flag, target) = crate::query_ext::suggested_flag_parts(path, access);
+        let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
+        let Ok(roots) = crate::protected_paths::ProtectedRoots::from_defaults() else {
+            return true;
+        };
+        crate::protected_paths::profile_save_target_overlaps_protected_root(
+            &target,
+            is_file,
+            roots.as_paths(),
+        )
+    }
+
+    fn is_diagnostic_protected_root_blocked(&self, diagnostic: &NonoDiagnostic) -> bool {
+        let Some(path) = diagnostic.path.as_deref() else {
+            return false;
+        };
+        let access = diagnostic.access.unwrap_or(AccessMode::Read);
+        self.is_path_suggestion_protected(path, access)
     }
 
     fn format_command_for_learn(&self) -> Option<String> {
@@ -1956,7 +2094,13 @@ impl<'a> DiagnosticFormatter<'a> {
             _ => requested,
         };
 
-        crate::query_ext::suggested_flag_for_existing_target(&target, cap.is_file, requested)
+        // D-26: when the existing grant is a sensitive root (home, `/`, a
+        // protected nono root) a flag would re-state the over-broad grant, so
+        // tell the user to narrow it instead.
+        Some(
+            crate::query_ext::suggested_flag_for_existing_target(&target, cap.is_file, requested)
+                .unwrap_or_else(|| narrow_broad_grant_message(&target)),
+        )
     }
 
     fn observed_hint_points_to_ungranted_cwd(&self, path: &Path) -> bool {
@@ -2626,8 +2770,13 @@ mod tests {
     #[test]
     fn test_standard_footer_shows_help() {
         let caps = make_test_caps();
-        let formatter = DiagnosticFormatter::new(&caps);
-        let output = formatter.format_footer(1);
+        let denials = vec![DenialRecord {
+            path: PathBuf::from("/test/project/build"),
+            access: AccessMode::Write,
+            reason: DenialReason::InsufficientAccess,
+        }];
+        let formatter = DiagnosticFormatter::new(&caps).with_denials(&denials);
+        let output = format_footer_with_session_report(formatter, 1);
 
         assert!(output.contains("--allow <path>"));
         assert!(output.contains("--read <path>"));
@@ -2635,12 +2784,19 @@ mod tests {
     }
 
     #[test]
-    fn test_standard_footer_shows_network_help_when_blocked() {
+    fn test_standard_footer_omits_help_without_observed_path_evidence() {
+        // Nothing in this session named a path, so the standard footer must
+        // not prescribe path widening, a path query or --allow-net (#1816).
         let caps = make_test_caps();
         let formatter = DiagnosticFormatter::new(&caps);
         let output = formatter.format_footer(1);
 
-        assert!(output.contains("--allow-net"));
+        assert!(output.contains("Sandbox policy:"));
+        assert!(!output.contains("To grant additional access"));
+        assert!(!output.contains("--allow <path>"));
+        assert!(!output.contains("--allow-net"));
+        assert!(!output.contains("Next steps:"));
+        assert!(!output.contains("nono why --path"));
     }
 
     #[test]
@@ -3153,8 +3309,13 @@ mod tests {
 
         assert!(output.contains("No path denials were observed during this session."));
         assert!(output.contains("The failure may be unrelated to sandbox restrictions."));
-        assert!(output.contains("To grant additional access, re-run with:"));
-        assert!(output.contains("--allow <path>"));
+        // Nothing in this session named a path or a network symptom, so no
+        // grant help is prescribed (#1816).
+        assert!(!output.contains("To grant additional access"));
+        assert!(!output.contains("--allow <path>"));
+        assert!(!output.contains("--allow-net"));
+        assert!(!output.contains("Add permissions:"));
+        assert!(!output.contains("nono why --path"));
         assert!(!output.contains("Sandbox policy:"));
     }
 
@@ -3275,8 +3436,14 @@ mod tests {
         );
         assert!(output.contains("Application error:"));
         assert!(output.contains("EEXIST: file already exists"));
-        assert!(output.contains("To grant additional access, re-run with:"));
-        assert!(output.contains("Add permissions: nono run --allow <path> -- <your command>"));
+        // The session observed no path at all, so no path grant or path query
+        // is prescribed; the "may be unrelated" wording is retained.
+        assert!(output.contains("The failure may be unrelated to sandbox restrictions."));
+        assert!(!output.contains("--allow <path>"));
+        assert!(!output.contains("Add permissions:"));
+        assert!(!output.contains("nono why --path"));
+        assert!(!output.contains("To grant additional access"));
+        assert!(!output.contains("--allow-net"));
     }
 
     #[test]
@@ -3288,7 +3455,9 @@ mod tests {
 
         assert!(output.contains("No path denials were observed during this session."));
         assert!(output.contains("may be unrelated"));
-        assert!(output.contains("--allow <path>"));
+        assert!(!output.contains("--allow <path>"));
+        assert!(!output.contains("nono why --path"));
+        assert!(!output.contains("--allow-net"));
     }
 
     #[test]
@@ -4232,16 +4401,32 @@ mod tests {
 
     #[test]
     fn no_bare_next_steps_header() {
+        // A GrantPath remediation renders no Next steps entry, so the header
+        // must not appear (upstream #1816).
         let caps = make_test_caps();
-        let denials = build_denial("/test/project/build", AccessMode::Write);
-        let formatter = DiagnosticFormatter::new(&caps).with_denials(&denials);
-        let output = format_footer_with_session_report(formatter, 1);
+        let path = PathBuf::from("/test/project/out.log");
+        let diagnostics = vec![diagnostic_likely_sandbox_path(
+            path.clone(),
+            AccessMode::Write,
+            NonoRemediation::GrantPath {
+                is_file: true,
+                path,
+                access: AccessMode::Write,
+            },
+        )];
+        let output = DiagnosticFormatter::new(&caps)
+            .with_mode(DiagnosticMode::Supervised)
+            .with_session_diagnostics(&diagnostics)
+            .format_footer(1);
         assert!(output.contains("--allow <path>"), "{output}");
         assert!(!output.contains("Next steps:"), "{output}");
     }
 
     #[test]
     fn existing_broad_grant_prints_narrow_message() {
+        let temp = tempdir().expect("tempdir");
+        let denied = temp.path().join("denied.txt");
+        std::fs::write(&denied, "x").expect("write");
         let mut caps = CapabilitySet::new();
         caps.add_fs(FsCapability {
             original: PathBuf::from("/"),
@@ -4252,19 +4437,12 @@ mod tests {
         });
         let output = DiagnosticFormatter::new(&caps)
             .with_error_observation(observation_with_hint(
-                "/srv/nono-test/denied.txt",
-                AccessMode::Write,
+                &denied.display().to_string(),
+                AccessMode::ReadWrite,
             ))
             .format_footer(1);
         assert!(
             output.contains("narrow the existing broad grant"),
-            "{output}"
-        );
-        assert!(
-            !output.contains(
-                "--write /
-"
-            ),
             "{output}"
         );
         assert!(
@@ -4275,22 +4453,26 @@ mod tests {
 
     #[test]
     fn existing_narrow_grant_still_upgrades() {
+        let temp = tempdir().expect("tempdir");
+        let project = temp.path().canonicalize().expect("canonicalize");
+        let denied = project.join("out.txt");
+        std::fs::write(&denied, "x").expect("write");
         let mut caps = CapabilitySet::new();
         caps.add_fs(FsCapability {
-            original: PathBuf::from("/srv/nono-test/project"),
-            resolved: PathBuf::from("/srv/nono-test/project"),
+            original: project.clone(),
+            resolved: project.clone(),
             access: AccessMode::Read,
             is_file: false,
             source: CapabilitySource::User,
         });
         let output = DiagnosticFormatter::new(&caps)
             .with_error_observation(observation_with_hint(
-                "/srv/nono-test/project/out.txt",
-                AccessMode::Write,
+                &denied.display().to_string(),
+                AccessMode::ReadWrite,
             ))
             .format_footer(1);
         assert!(
-            output.contains("--write /srv/nono-test/project"),
+            output.contains(&format!("Try: --write {}", project.display())),
             "{output}"
         );
         assert!(

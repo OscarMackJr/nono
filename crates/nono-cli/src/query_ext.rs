@@ -717,9 +717,16 @@ pub(crate) fn suggested_flag_for_existing_target_with(
     target: &Path,
     is_file: bool,
     requested: AccessMode,
-    _roots: &SensitiveRoots,
-    _unresolved: bool,
+    roots: &SensitiveRoots,
+    unresolved: bool,
 ) -> Option<String> {
+    // D-26 (same class rule as D-16): an existing grant on a sensitive root
+    // (home, a filesystem root, AppData, a protected nono root, or a directory
+    // containing one) is never re-stated as a copy-paste flag. The caller
+    // prints a "narrow the existing broad grant" message instead.
+    if is_over_broad_parent(target, roots, unresolved) {
+        return None;
+    }
     let flag = if is_file {
         match requested {
             AccessMode::Read => "--read-file",
@@ -741,8 +748,8 @@ pub(crate) fn suggested_flag_for_existing_target_with(
 // Only called from diagnostic/formatter.rs which is Unix-only in this fork.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
-    let _ = path;
-    false
+    let (roots, unresolved) = production_sensitive_roots();
+    is_over_broad_parent(path, &roots, unresolved)
 }
 
 /// Map a remediation to a CLI flag string when one applies.
@@ -2145,8 +2152,8 @@ mod tests {
         SuggestionSite {
             file: "nono-cli/src/query_ext.rs",
             marker: "format!(\"{flag} {}\", target.display())",
-            guard: Some("if is_over_broad_parent("),
-            why: "suggested_flag_for_path widens only through the guarded suggested_flag_parts_with; suggested_flag_for_existing_target echoes the exact grant target",
+            guard: Some("if is_over_broad_parent(target, roots, unresolved)"),
+            why: "suggested_flag_for_path widens only through the guarded suggested_flag_parts_with; suggested_flag_for_existing_target_with returns None for a sensitive-root target before echoing it",
         },
         SuggestionSite {
             file: "nono-cli/src/query_ext.rs",
@@ -2162,9 +2169,9 @@ mod tests {
         },
         SuggestionSite {
             file: "nono-cli/src/diagnostic/formatter.rs",
-            marker: "nono run --read {}",
-            guard: None,
-            why: "Unix formatter: the resolved binary directory, not a missing-target parent; Unix consumer rules land in plan 09",
+            marker: "nono run {flag} {grant_target}",
+            guard: Some("is_over_broad_grant_target(parent)"),
+            why: "Unix formatter: the resolved binary directory is guarded; an over-broad directory falls back to --read-file on the binary",
         },
         SuggestionSite {
             file: "nono-cli/src/diagnostic/formatter.rs",
