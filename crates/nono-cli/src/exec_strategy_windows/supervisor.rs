@@ -847,13 +847,15 @@ impl WindowsSupervisorRuntime {
 
                 // Foreground console echo (FOREGROUND no-PTY supervised path
                 // only). Best-effort like the log write — a closed/redirected
-                // stdout must never kill the bridge thread. This was once
-                // described as mirroring the PTY relay's `stdout.write_all +
-                // flush`; that relay was removed in Plan 119-03, so this is now
-                // the only such echo rather than a mirror of one.
+                // stdout must never kill the bridge thread. The PTY relay this
+                // once mirrored was removed in Plan 119-03, so this is now the
+                // only such echo. It goes through the shared output gate
+                // (Plan 125-07, D-14a): while an approval prompt is live the
+                // bytes are held (bounded) and flushed after it, never
+                // interleaved mid-line. The session log above already has them.
                 if let Some(stdout) = console_stdout.as_mut() {
-                    let _ = stdout.write_all(&buf[..n]);
-                    let _ = stdout.flush();
+                    let _ =
+                        crate::terminal_prompt::global_gate().write_child_output(stdout, &buf[..n]);
                 }
 
                 // On Windows, writing to a named pipe that has no listener
@@ -1083,7 +1085,20 @@ impl WindowsSupervisorRuntime {
             .as_ref()
             .map(|s| s.stdin_write as usize)
             .unwrap_or(0);
-        if stdin_write != 0 {
+        if stdin_write != 0 && stdin_is_console() {
+            // Console stdin: polling pump that parks while an approval prompt reads
+            // (D-14b, D-31). Registered before the thread starts so no prompt can begin
+            // without waiting for it.
+            let token = crate::terminal_prompt::register_input_pump();
+            std::thread::spawn(move || {
+                // SAFETY: as for the blocking pump below: the parent-end stdin HANDLE is
+                // owned by `runtime.detached_stdio`, which outlives this thread;
+                // ManuallyDrop prevents a double close.
+                let mut child_stdin =
+                    ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(stdin_write as _) });
+                console_stdin_pump(token, &mut child_stdin);
+            });
+        } else if stdin_write != 0 {
             std::thread::spawn(move || {
                 // SAFETY: `stdin_write` is the parent-end stdin write HANDLE
                 // owned by `runtime.detached_stdio` (lifetime tied to the
@@ -2441,8 +2456,106 @@ enum PumpAction {
 }
 
 /// Pure pump decision, kept separate so the parking rule is unit-tested without a console.
-fn pump_step(_prompt_active: bool) -> PumpAction {
-    PumpAction::PollRead
+fn pump_step(prompt_active: bool) -> PumpAction {
+    if prompt_active {
+        PumpAction::Park
+    } else {
+        PumpAction::PollRead
+    }
+}
+
+/// Whether the supervisor's stdin is an interactive console (a piped stdin cannot compete
+/// with the prompt's CONIN$ reader and keeps the plain blocking pump).
+fn stdin_is_console() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+    // SAFETY: GetStdHandle has no preconditions; the result is only passed to GetConsoleMode.
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut mode = 0u32;
+    // SAFETY: `h` is the process stdin handle and `mode` is a valid writable u32.
+    unsafe { GetConsoleMode(h, &mut mode) != 0 }
+}
+
+/// Polling pump for a console stdin (D-14b, D-31).
+///
+/// A blocking console read would steal the operator's answer to an approval prompt, so this
+/// loop never blocks in a read: it waits on the input handle for 50 ms at a time, reads only
+/// when a complete line (key-down carriage return) is already queued, and parks (acknowledging
+/// through `token`) whenever a prompt is live. The prompt waits for that acknowledgement
+/// before it flushes and reads, and denies the request if it never arrives.
+///
+/// Residual (D-14c): the shared-console arms (BrokerLaunch and direct) have no pump; the child
+/// reads the console itself. The prompt's input flush removes queued type-ahead only, and
+/// keystrokes typed during the prompt may still reach such a child. There is deliberately no
+/// deny-on-shared-console mode; this is a documented HUMAN-UAT item.
+fn console_stdin_pump(token: crate::terminal_prompt::PumpToken, child_stdin: &mut std::fs::File) {
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, PeekConsoleInputW, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    const PARK_POLL: Duration = Duration::from_millis(20);
+    const MAX_PEEK: usize = 512;
+    // SAFETY: GetStdHandle has no preconditions.
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    // SAFETY: INPUT_RECORD is plain old data; the all-zero pattern is a valid value.
+    let zero: INPUT_RECORD = unsafe { std::mem::zeroed() };
+    let mut records: Vec<INPUT_RECORD> = vec![zero; MAX_PEEK];
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 4096];
+    loop {
+        match pump_step(token.prompt_active()) {
+            PumpAction::Park => {
+                token.ack_parked(true);
+                std::thread::sleep(PARK_POLL);
+                continue;
+            }
+            PumpAction::PollRead => token.ack_parked(false),
+        }
+        // SAFETY: `h` is the process stdin handle, valid for the life of the process.
+        let waited = unsafe { WaitForSingleObject(h, 50) };
+        if waited == WAIT_TIMEOUT {
+            continue;
+        }
+        if waited != WAIT_OBJECT_0 {
+            break;
+        }
+        let mut count = 0u32;
+        // SAFETY: `records` holds MAX_PEEK initialized records and `count` is writable.
+        let peeked =
+            unsafe { PeekConsoleInputW(h, records.as_mut_ptr(), MAX_PEEK as u32, &mut count) };
+        if peeked == 0 {
+            break;
+        }
+        let ready = records.iter().take(count as usize).any(|r| {
+            // SAFETY: the union member read is selected by EventType == KEY_EVENT.
+            r.EventType == KEY_EVENT as u16
+                && unsafe {
+                    r.Event.KeyEvent.bKeyDown != 0 && r.Event.KeyEvent.uChar.UnicodeChar == 0x0D
+                }
+        });
+        if !ready {
+            // Partial line or non-key events keep the handle signalled; do not spin.
+            std::thread::sleep(PARK_POLL);
+            continue;
+        }
+        // A complete line is queued, so this returns immediately. If a prompt began since the
+        // check above, it is still waiting for our acknowledgement, so the line read here is
+        // pre-prompt type-ahead, never the operator's answer.
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if child_stdin.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                let _ = child_stdin.flush();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
