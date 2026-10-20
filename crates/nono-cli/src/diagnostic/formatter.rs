@@ -1037,15 +1037,26 @@ impl<'a> DiagnosticFormatter<'a> {
                             } else {
                                 dir
                             };
-                            if let Some(flag) = decision.flag_string() {
-                                lines.push(
-                                    "[nono] Fix: grant read access to the binary's directory:"
-                                        .to_string(),
-                                );
-                                lines.push(format!(
-                                    "[nono]   nono run {} ...",
-                                    sanitize_for_diagnostic(&flag)
-                                ));
+                            match decision.flag_string() {
+                                Some(flag) => {
+                                    // REVIEW-3 IN-01: the header names what is
+                                    // actually suggested.
+                                    let header = match decision {
+                                        crate::query_ext::GrantDecision::Grant {
+                                            is_file: true,
+                                            ..
+                                        } => "[nono] Fix: grant read access to the binary:",
+                                        _ => "[nono] Fix: grant read access to the binary's directory:",
+                                    };
+                                    lines.push(header.to_string());
+                                    lines.push(format!(
+                                        "[nono]   nono run {} ...",
+                                        sanitize_for_diagnostic(&flag)
+                                    ));
+                                }
+                                // REVIEW-3 IN-01: both refused: say why rather
+                                // than dropping the hint silently.
+                                None => lines.push(self.refusal_line(&decision)),
                             }
                         }
                     } else if !self.is_binary_dir_readable() {
@@ -4841,6 +4852,31 @@ mod tests {
             "{output}"
         );
         assert!(!output.contains("nono run --read / "), "{output}");
+    }
+
+    /// REVIEW-3 IN-01: when the choke point refuses both the binary's
+    /// directory and the binary itself, the exit-127 hint says so instead of
+    /// vanishing; and the header names what is actually suggested (the
+    /// binary, not its directory, when the file fallback is used).
+    #[test]
+    fn exit_127_hint_explains_refusal_and_names_the_suggested_target() {
+        let caps = make_test_caps();
+        let cmd = make_command_context("foo", "/nono-missing-in01/../bin/foo");
+        let output = DiagnosticFormatter::new(&caps)
+            .with_command(cmd)
+            .format_footer(127);
+        assert!(output.contains("No grant is suggested for"), "{output}");
+        assert!(!output.contains("nono run --read"), "{output}");
+
+        let cmd = make_command_context("foo", "/nono-root-binary");
+        let output = DiagnosticFormatter::new(&caps)
+            .with_command(cmd)
+            .format_footer(127);
+        assert!(
+            output.contains("grant read access to the binary:"),
+            "{output}"
+        );
+        assert!(!output.contains("binary's directory:"), "{output}");
     }
 
     #[test]
