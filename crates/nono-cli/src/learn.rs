@@ -12,14 +12,12 @@ use nono::AccessMode;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nono::NonoError;
 use nono::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::profile::{self, Profile};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::collections::BTreeMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -58,6 +56,9 @@ pub struct LearnResult {
     pub outbound_connections: Vec<NetworkConnectionSummary>,
     /// Listening ports observed
     pub listening_ports: Vec<NetworkConnectionSummary>,
+    /// Observed paths the grant choke point refused (D-16), with the reason.
+    /// Never granted; surfaced in the summary so a refusal is never silent.
+    pub(crate) refused: BTreeMap<PathBuf, crate::query_ext::RefusalReason>,
 }
 
 impl LearnResult {
@@ -74,6 +75,7 @@ impl LearnResult {
             profile_covered: BTreeSet::new(),
             outbound_connections: Vec::new(),
             listening_ports: Vec::new(),
+            refused: BTreeMap::new(),
         }
     }
 
@@ -90,6 +92,17 @@ impl LearnResult {
     /// Check if any network activity was observed
     pub fn has_network_activity(&self) -> bool {
         !self.outbound_connections.is_empty() || !self.listening_ports.is_empty()
+    }
+
+    /// Record observed paths the grant choke point refused, so the summary
+    /// can name them (REVIEW-3 CR-01: a refusal is never silent).
+    pub(crate) fn record_refusals(
+        &mut self,
+        refused: impl IntoIterator<Item = (PathBuf, crate::query_ext::RefusalReason)>,
+    ) {
+        for (path, reason) in refused {
+            self.refused.entry(path).or_insert(reason);
+        }
     }
 
     /// Format as JSON fragment for profile
@@ -157,7 +170,7 @@ impl LearnResult {
             })
             .collect();
 
-        let fragment = serde_json::json!({
+        let mut fragment = serde_json::json!({
             "filesystem": {
                 "allow": allow,
                 "read": read,
@@ -171,6 +184,22 @@ impl LearnResult {
                 "listening": listening
             }
         });
+        // REVIEW-3 CR-01: refused paths are reported, never silently dropped.
+        // Present only when something was refused, so the fragment is
+        // unchanged otherwise.
+        if !self.refused.is_empty() {
+            fragment["not_granted"] = self
+                .refused
+                .iter()
+                .map(|(path, reason)| {
+                    serde_json::json!({
+                        "path": path.display().to_string(),
+                        "reason": reason.code(),
+                        "detail": reason.describe(),
+                    })
+                })
+                .collect();
+        }
 
         serde_json::to_string_pretty(&fragment)
             .map_err(|e| nono::NonoError::LearnError(format!("Failed to serialize JSON: {}", e)))
@@ -236,7 +265,7 @@ impl LearnResult {
         lines.push(format!("{}", " nono learn - Discovered Paths".bold()));
         lines.push(format!("{}", separator.dimmed()));
 
-        if !self.has_paths() && !self.has_network_activity() {
+        if !self.has_paths() && !self.has_network_activity() && self.refused.is_empty() {
             lines.push(String::new());
             lines.push("  No additional paths needed.".to_string());
             lines.push(String::new());
@@ -267,6 +296,23 @@ impl LearnResult {
             "--allow-file",
             &self.readwrite_files,
         );
+
+        // REVIEW-3 CR-01: every observed path the choke point refused is named
+        // here with its reason, never as a flag.
+        if !self.refused.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                " {} ({} paths)",
+                "NOT GRANTED (too broad / protected / unresolvable)"
+                    .red()
+                    .bold(),
+                self.refused.len()
+            ));
+            lines.push(format!(" {}", "-".repeat(40).dimmed()));
+            for (path, reason) in &self.refused {
+                lines.push(format!("  {}: {}", path.display(), reason.describe()));
+            }
+        }
 
         if !self.system_covered.is_empty() || !self.profile_covered.is_empty() {
             lines.push(String::new());
@@ -1539,9 +1585,9 @@ fn process_accesses(
         HashSet::new()
     };
 
-    // Track unique learned grants so overlapping reads and writes can be
-    // promoted to read+write and redundant descendants can be removed.
-    let mut learned_entries: BTreeMap<PathBuf, LearnedPathEntry> = BTreeMap::new();
+    // Raw observed accesses that are not already covered; classified by the
+    // grant choke point BEFORE any merging or minimization (REVIEW-3 CR-01).
+    let mut observed: Vec<(PathBuf, AccessMode)> = Vec::new();
 
     for access in accesses {
         let canonical = canonicalize_existing_path(&access.path);
@@ -1567,22 +1613,37 @@ fn process_accesses(
         } else {
             AccessMode::Read
         };
-        let (target_path, is_file) = learned_target_for_access(&access.path, access.is_write);
+        observed.push((access.path, access_mode));
+    }
+
+    // D-16: the choke point classifies each observed access first and makes
+    // the widening decision (a missing write under a sensitive root becomes
+    // the exact file, never the root). A refused entry is recorded, so it can
+    // neither swallow already-observed children during minimization nor
+    // vanish silently from the summary.
+    let classified = crate::query_ext::classify_observed_accesses(observed);
+    result.record_refusals(classified.refused);
+
+    // Track unique learned grants so overlapping reads and writes can be
+    // promoted to read+write and redundant descendants can be removed. Only
+    // entries the choke point accepted take part.
+    let mut learned_entries: BTreeMap<PathBuf, LearnedPathEntry> = BTreeMap::new();
+    for (target_path, is_file, access_mode) in classified.granted {
         observe_learned_path(&mut learned_entries, target_path, is_file, access_mode);
     }
 
     minimize_learned_entries(&mut learned_entries);
 
-    // D-16: learn output is grant text and profile JSON, so every learned
-    // entry goes through the one grant choke point and only its CANONICAL
-    // target is recorded; sensitive-root and unresolvable entries are dropped.
+    // Defense in depth: the merged entries go through the choke point again
+    // (a merge can turn a file entry into a directory entry), and only its
+    // CANONICAL targets are recorded.
     let grantable = crate::query_ext::grantable_targets(
         learned_entries
             .into_iter()
             .map(|(path, entry)| (path, entry.is_file, entry.access)),
     );
-
-    for (path, is_file, access) in grantable {
+    result.record_refusals(grantable.refused);
+    for (path, is_file, access) in grantable.granted {
         match (access, is_file) {
             (AccessMode::Read, true) => {
                 result.read_files.insert(path);
@@ -1611,21 +1672,6 @@ fn process_accesses(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn canonicalize_existing_path(path: &Path) -> PathBuf {
     try_canonicalize(path)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn learned_target_for_access(path: &Path, is_write: bool) -> (PathBuf, bool) {
-    match std::fs::metadata(path) {
-        Ok(metadata) => {
-            let canonical = canonicalize_existing_path(path);
-            (canonical, !metadata.is_dir())
-        }
-        Err(_) if is_write => match path.parent() {
-            Some(parent) => (canonicalize_existing_path(parent), false),
-            None => (path.to_path_buf(), false),
-        },
-        Err(_) => (path.to_path_buf(), true),
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2189,16 +2235,27 @@ mod tests {
         );
     }
 
+    /// The choke point (not learn) makes the widening decision now: a missing
+    /// write in an ordinary directory still becomes a grant on that directory.
     #[test]
-    fn test_learned_target_for_missing_write_uses_parent_directory() {
-        let path = PathBuf::from("/some/dir/file.txt");
-        let (target, is_file) = learned_target_for_access(&path, true);
-        assert_eq!(target, PathBuf::from("/some/dir"));
-        assert!(!is_file);
+    fn test_process_accesses_missing_write_uses_parent_directory() {
+        let cwd = std::env::current_dir().expect("cwd should be available");
+        let tempdir = Builder::new()
+            .prefix("learn-parent-")
+            .tempdir_in(&cwd)
+            .expect("tempdir should be created");
+        let dir = tempdir.path().canonicalize().expect("dir canonicalizes");
+        let accesses = vec![FileAccess {
+            path: dir.join("new.txt"),
+            is_write: true,
+        }];
+        let result = process_accesses(accesses, None, false).expect("accesses should process");
+        assert!(result.write_paths.contains(&dir), "{result:?}");
+        assert!(result.refused.is_empty(), "{result:?}");
     }
 
     #[test]
-    fn test_learned_target_for_existing_file_preserves_file_path() {
+    fn test_process_accesses_existing_file_preserves_file_path() {
         let cwd = std::env::current_dir().expect("cwd should be available");
         let tempdir = Builder::new()
             .prefix("learn-target-")
@@ -2206,15 +2263,15 @@ mod tests {
             .expect("tempdir should be created");
         let file_path = tempdir.path().join("config.json");
         std::fs::write(&file_path, "{}").expect("file should be created");
-
-        let (target, is_file) = learned_target_for_access(&file_path, false);
-        assert_eq!(
-            target,
-            file_path
-                .canonicalize()
-                .expect("file should canonicalize successfully")
-        );
-        assert!(is_file);
+        let accesses = vec![FileAccess {
+            path: file_path.clone(),
+            is_write: false,
+        }];
+        let result = process_accesses(accesses, None, false).expect("accesses should process");
+        let canonical = file_path
+            .canonicalize()
+            .expect("file should canonicalize successfully");
+        assert!(result.read_files.contains(&canonical), "{result:?}");
     }
 
     #[test]
@@ -2593,6 +2650,93 @@ mod tests {
         assert!(result.read_paths.contains(&root));
         assert!(!result.read_paths.contains(&nested));
         assert!(!result.read_files.contains(&file));
+    }
+
+    /// REVIEW-3 CR-01: a refused sensitive root (`~`) must not swallow the
+    /// already-observed children it would otherwise have minimized away, a
+    /// missing write under `~` becomes the exact file (D-16), and the refusal
+    /// is visible in the summary instead of "No additional paths needed.".
+    #[test]
+    fn test_process_accesses_refused_home_keeps_children_and_reports_refusal() {
+        let cwd = std::env::current_dir().expect("cwd should be available");
+        let fake_home = Builder::new()
+            .prefix("learn-home-")
+            .tempdir_in(&cwd)
+            .expect("tempdir should be created");
+        let home = fake_home.path().canonicalize().expect("home canonicalizes");
+        std::fs::create_dir_all(home.join("proj")).expect("proj dir");
+        std::fs::write(home.join("proj").join("a.txt"), "a").expect("proj file");
+        let _env_lock = crate::test_env::lock_env();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("HOME", home.to_str().expect("home path")),
+            (
+                "XDG_CONFIG_HOME",
+                home.join(".config").to_str().expect("xdg path"),
+            ),
+        ]);
+
+        let hist = home.join(".hist");
+        let accesses = vec![
+            FileAccess {
+                path: home.clone(),
+                is_write: false,
+            },
+            FileAccess {
+                path: hist.clone(),
+                is_write: true,
+            },
+            FileAccess {
+                path: home.join("proj").join("a.txt"),
+                is_write: false,
+            },
+        ];
+
+        let result = process_accesses(accesses, None, false).expect("accesses should process");
+        assert!(
+            result.read_files.contains(&home.join("proj").join("a.txt")),
+            "child of the refused home was lost: {result:?}"
+        );
+        assert!(
+            result.write_files.contains(&hist),
+            "missing write under home must become the exact file: {result:?}"
+        );
+        for set in [
+            &result.read_paths,
+            &result.write_paths,
+            &result.readwrite_paths,
+        ] {
+            assert!(!set.contains(&home), "home itself was granted: {result:?}");
+        }
+
+        let summary = result.to_summary();
+        assert!(summary.contains("NOT GRANTED"), "{summary}");
+        assert!(summary.contains(&home.display().to_string()), "{summary}");
+        assert!(
+            !summary.contains("No additional paths needed."),
+            "{summary}"
+        );
+    }
+
+    /// REVIEW-3 CR-01: when every observed entry is refused, the summary must
+    /// still say so rather than "No additional paths needed.".
+    #[test]
+    fn test_summary_with_only_refusals_does_not_claim_nothing_needed() {
+        let mut result = LearnResult::new();
+        result.refused.insert(
+            PathBuf::from("/home/someone"),
+            crate::query_ext::RefusalReason::SensitiveRoot,
+        );
+        assert!(!result.has_paths());
+        let summary = result.to_summary();
+        assert!(summary.contains("NOT GRANTED"), "{summary}");
+        assert!(summary.contains("/home/someone"), "{summary}");
+        assert!(
+            !summary.contains("No additional paths needed."),
+            "{summary}"
+        );
+        let json = result.to_json().unwrap();
+        assert!(json.contains("not_granted"), "{json}");
+        assert!(json.contains("sensitive_root"), "{json}");
     }
 
     #[test]

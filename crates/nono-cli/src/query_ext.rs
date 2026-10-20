@@ -742,6 +742,15 @@ pub(crate) enum RefusalReason {
 }
 
 impl RefusalReason {
+    /// Stable machine code for JSON output.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            RefusalReason::Unresolvable => "unresolvable",
+            RefusalReason::ProtectedState => "protected_state",
+            RefusalReason::SensitiveRoot => "sensitive_root",
+        }
+    }
+
     /// Human-readable, flag-free explanation (never part of a machine code).
     pub(crate) fn describe(self) -> &'static str {
         match self {
@@ -826,28 +835,94 @@ pub(crate) fn decide_existing_grant(
     decide_existing_grant_with(target, is_file, requested, &roots, unresolved)
 }
 
-/// Route a batch of observed `(path, is_file, access)` grants (learn output)
-/// through the one choke point, computing the production roots once. Returns
-/// the CANONICAL granted targets; a refused entry is dropped with a warning
-/// (fail closed) rather than echoed as a flag.
-pub(crate) fn grantable_targets(
-    items: impl IntoIterator<Item = (PathBuf, bool, AccessMode)>,
-) -> Vec<(PathBuf, bool, AccessMode)> {
-    let (roots, unresolved) = production_sensitive_roots();
-    let mut out = Vec::new();
-    for (path, is_file, access) in items {
-        match decide_existing_grant_with(&path, is_file, access, &roots, unresolved) {
+/// Choke-point output for a batch of observed (learn) entries: the CANONICAL
+/// granted targets, and every refusal with its reason so the caller can show
+/// it. A refused entry is never echoed as a flag (fail closed) and never
+/// dropped silently (REVIEW-3 CR-01).
+#[derive(Debug, Default)]
+pub(crate) struct ObservedGrants {
+    /// `(canonical target, is_file, access)` for each accepted entry.
+    pub(crate) granted: Vec<(PathBuf, bool, AccessMode)>,
+    /// `(canonical target, reason)` for each refused entry.
+    pub(crate) refused: Vec<(PathBuf, RefusalReason)>,
+}
+
+impl ObservedGrants {
+    fn record(&mut self, decision: GrantDecision, access: AccessMode) {
+        match decision {
             GrantDecision::Grant {
                 target, is_file, ..
-            } => out.push((target, is_file, access)),
+            } => self.granted.push((target, is_file, access)),
             GrantDecision::Refused { reason, target } => {
                 tracing::warn!(
                     path = %target.display(),
                     "not suggesting a grant for an observed path: {}",
                     reason.describe()
                 );
+                self.refused.push((target, reason));
             }
         }
+    }
+}
+
+/// Route a batch of observed `(path, is_file, access)` grants of KNOWN kind
+/// through the one choke point, computing the production roots once.
+pub(crate) fn grantable_targets(
+    items: impl IntoIterator<Item = (PathBuf, bool, AccessMode)>,
+) -> ObservedGrants {
+    let (roots, unresolved) = production_sensitive_roots();
+    grantable_targets_with(items, &roots, unresolved)
+}
+
+/// Pure form of [`grantable_targets`] with injected roots.
+pub(crate) fn grantable_targets_with(
+    items: impl IntoIterator<Item = (PathBuf, bool, AccessMode)>,
+    roots: &SensitiveRoots,
+    unresolved: bool,
+) -> ObservedGrants {
+    let mut out = ObservedGrants::default();
+    for (path, is_file, access) in items {
+        out.record(
+            decide_existing_grant_with(&path, is_file, access, roots, unresolved),
+            access,
+        );
+    }
+    out
+}
+
+/// Classify RAW observed accesses `(path, access)` (learn), BEFORE any
+/// merging or minimization, so a refused directory can never take already
+/// observed children with it (REVIEW-3 CR-01). The choke point makes the
+/// widening decision (D-16): an existing path keeps its kind; a missing write
+/// target is widened to its parent only when that parent is acceptable and
+/// otherwise becomes the exact file; a missing read target is the exact file.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn classify_observed_accesses(
+    items: impl IntoIterator<Item = (PathBuf, AccessMode)>,
+) -> ObservedGrants {
+    let (roots, unresolved) = production_sensitive_roots();
+    classify_observed_accesses_with(items, &roots, unresolved)
+}
+
+/// Pure form of [`classify_observed_accesses`] with injected roots.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+pub(crate) fn classify_observed_accesses_with(
+    items: impl IntoIterator<Item = (PathBuf, AccessMode)>,
+    roots: &SensitiveRoots,
+    unresolved: bool,
+) -> ObservedGrants {
+    let mut out = ObservedGrants::default();
+    for (path, access) in items {
+        let decision = match std::fs::metadata(&path) {
+            Ok(meta) => {
+                decide_existing_grant_with(&path, !meta.is_dir(), access, roots, unresolved)
+            }
+            Err(_) if access.contains(AccessMode::Write) => {
+                decide_grant_with(&path, access, roots, unresolved)
+            }
+            Err(_) => decide_existing_grant_with(&path, true, access, roots, unresolved),
+        };
+        out.record(decision, access);
     }
     out
 }
@@ -2217,12 +2292,81 @@ mod tests {
             let link = base.join(parent).join("dangling");
             std::os::unix::fs::symlink(&gone, &link).expect("ln");
             let fresh = decide_grant_with(&link, AccessMode::Write, &roots, false);
-            assert_eq!(fresh.refusal(), Some(RefusalReason::Unresolvable), "{fresh:?}");
+            assert_eq!(
+                fresh.refusal(),
+                Some(RefusalReason::Unresolvable),
+                "{fresh:?}"
+            );
             assert_eq!(fresh.flag_string(), None, "{fresh:?}");
             let known = decide_existing_grant_with(&link, true, AccessMode::Write, &roots, false);
-            assert_eq!(known.refusal(), Some(RefusalReason::Unresolvable), "{known:?}");
+            assert_eq!(
+                known.refusal(),
+                Some(RefusalReason::Unresolvable),
+                "{known:?}"
+            );
             assert_eq!(known.flag_string(), None, "{known:?}");
         }
+    }
+
+    /// REVIEW-3 CR-01: observed (learn) accesses are classified one by one,
+    /// before any merge. A refused root is reported, not silently dropped; a
+    /// missing write under it is the exact file (D-16); a missing write in an
+    /// ordinary directory still widens to that directory.
+    #[test]
+    fn observed_accesses_are_classified_before_merge_and_refusals_reported() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("proj")).expect("mkdir");
+        std::fs::write(home.join("proj").join("a.txt"), "a").expect("write");
+        let roots = real_roots(&base);
+        let out = classify_observed_accesses_with(
+            vec![
+                (home.clone(), AccessMode::Read),
+                (home.join(".hist"), AccessMode::Write),
+                (home.join("proj").join("a.txt"), AccessMode::Read),
+                (home.join("proj").join("new.txt"), AccessMode::Write),
+            ],
+            &roots,
+            false,
+        );
+        let s = |p: &Path| strip_verbatim_prefix(p);
+        assert_eq!(
+            out.refused,
+            vec![(s(&home), RefusalReason::SensitiveRoot)],
+            "{out:?}"
+        );
+        assert!(
+            out.granted
+                .contains(&(s(&home.join(".hist")), true, AccessMode::Write)),
+            "{out:?}"
+        );
+        assert!(
+            out.granted
+                .contains(&(s(&home.join("proj").join("a.txt")), true, AccessMode::Read)),
+            "{out:?}"
+        );
+        assert!(
+            out.granted
+                .contains(&(s(&home.join("proj")), false, AccessMode::Write)),
+            "{out:?}"
+        );
+
+        // Unresolved roots: every entry is refused AND reported.
+        let out = classify_observed_accesses_with(
+            vec![(home.join("proj").join("a.txt"), AccessMode::Read)],
+            &roots,
+            true,
+        );
+        assert!(out.granted.is_empty(), "{out:?}");
+        assert_eq!(out.refused.len(), 1, "{out:?}");
+        assert_eq!(out.refused[0].1, RefusalReason::Unresolvable);
+
+        // The known-kind batch form reports refusals too.
+        let out =
+            grantable_targets_with(vec![(home.clone(), false, AccessMode::Read)], &roots, false);
+        assert!(out.granted.is_empty(), "{out:?}");
+        assert_eq!(out.refused, vec![(s(&home), RefusalReason::SensitiveRoot)]);
     }
 
     /// R3 + R4 (REVIEW-2 WR-01/WR-02): sensitive-root refusal covers existing
@@ -3006,6 +3150,10 @@ mod tests {
             "query_ext::decide_grant(path, access)",
         ),
         ("nono-cli/src/learn.rs", "query_ext::grantable_targets("),
+        (
+            "nono-cli/src/learn.rs",
+            "query_ext::classify_observed_accesses(",
+        ),
         (
             "nono-cli/src/learn_windows.rs",
             "query_ext::grantable_targets(",

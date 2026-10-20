@@ -699,18 +699,20 @@ pub fn run_learn(args: &LearnArgs) -> Result<LearnResult> {
     })?;
     // D-16: every observed path goes through the one grant choke point; only
     // the CANONICAL target is kept and sensitive-root entries are dropped.
-    let readwrite_paths: std::collections::BTreeSet<PathBuf> = crate::query_ext::grantable_targets(
+    let classified = crate::query_ext::grantable_targets(
         std::mem::take(&mut guard.result.readwrite_paths)
             .into_iter()
             .map(|path| {
                 let is_file = path.is_file();
                 (path, is_file, nono::AccessMode::ReadWrite)
             }),
-    )
-    .into_iter()
-    .map(|(path, _, _)| path)
-    .collect();
-    let result = LearnResult {
+    );
+    let readwrite_paths: std::collections::BTreeSet<PathBuf> = classified
+        .granted
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect();
+    let mut result = LearnResult {
         read_paths: std::mem::take(&mut guard.result.read_paths),
         read_files: std::mem::take(&mut guard.result.read_files),
         write_paths: std::mem::take(&mut guard.result.write_paths),
@@ -742,8 +744,10 @@ pub fn run_learn(args: &LearnArgs) -> Result<LearnResult> {
                 count,
             })
             .collect(),
+        refused: std::collections::BTreeMap::new(),
     };
     drop(guard);
+    result.record_refusals(classified.refused);
     Ok(result)
 }
 
