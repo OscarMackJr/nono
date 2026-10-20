@@ -1573,8 +1573,17 @@ fn process_accesses(
 
     minimize_learned_entries(&mut learned_entries);
 
-    for (path, entry) in learned_entries {
-        match (entry.access, entry.is_file) {
+    // D-16: learn output is grant text and profile JSON, so every learned
+    // entry goes through the one grant choke point and only its CANONICAL
+    // target is recorded; sensitive-root and unresolvable entries are dropped.
+    let grantable = crate::query_ext::grantable_targets(
+        learned_entries
+            .into_iter()
+            .map(|(path, entry)| (path, entry.is_file, entry.access)),
+    );
+
+    for (path, is_file, access) in grantable {
+        match (access, is_file) {
             (AccessMode::Read, true) => {
                 result.read_files.insert(path);
             }

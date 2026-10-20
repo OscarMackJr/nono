@@ -697,12 +697,25 @@ pub fn run_learn(args: &LearnArgs) -> Result<LearnResult> {
     let mut guard = state.lock().map_err(|e| {
         NonoError::LearnError(format!("LearnState mutex poisoned at end of run: {e}"))
     })?;
+    // D-16: every observed path goes through the one grant choke point; only
+    // the CANONICAL target is kept and sensitive-root entries are dropped.
+    let readwrite_paths: std::collections::BTreeSet<PathBuf> = crate::query_ext::grantable_targets(
+        std::mem::take(&mut guard.result.readwrite_paths)
+            .into_iter()
+            .map(|path| {
+                let is_file = path.is_file();
+                (path, is_file, nono::AccessMode::ReadWrite)
+            }),
+    )
+    .into_iter()
+    .map(|(path, _, _)| path)
+    .collect();
     let result = LearnResult {
         read_paths: std::mem::take(&mut guard.result.read_paths),
         read_files: std::mem::take(&mut guard.result.read_files),
         write_paths: std::mem::take(&mut guard.result.write_paths),
         write_files: std::mem::take(&mut guard.result.write_files),
-        readwrite_paths: std::mem::take(&mut guard.result.readwrite_paths),
+        readwrite_paths,
         readwrite_files: std::mem::take(&mut guard.result.readwrite_files),
         system_covered: std::mem::take(&mut guard.result.system_covered),
         profile_covered: std::mem::take(&mut guard.result.profile_covered),

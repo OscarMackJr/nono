@@ -366,6 +366,26 @@ fn narrow_broad_grant_message(target: &Path) -> String {
     )
 }
 
+/// Guidance line for a refused grant decision (R4: distinct, truthful text per
+/// reason; the protected-state notice is used ONLY for protected roots).
+fn refusal_guidance_line(decision: &crate::query_ext::GrantDecision) -> String {
+    use crate::query_ext::{GrantDecision, RefusalReason};
+    match decision {
+        GrantDecision::Grant { .. } => String::new(),
+        GrantDecision::Refused { reason, target } => match reason {
+            RefusalReason::ProtectedState => PROTECTED_STATE_NOTICE.to_string(),
+            RefusalReason::SensitiveRoot => {
+                format!("[nono]   Try: {}", narrow_broad_grant_message(target))
+            }
+            RefusalReason::Unresolvable => format!(
+                "[nono]   No grant is suggested for {}: {}.",
+                sanitize_for_diagnostic(&target.display().to_string()),
+                reason.describe()
+            ),
+        },
+    }
+}
+
 fn format_allow_net_help_line() -> String {
     "[nono]   --allow-net        unrestricted network for this session".to_string()
 }
@@ -984,27 +1004,35 @@ impl<'a> DiagnosticFormatter<'a> {
                         lines.push("[nono]".to_string());
 
                         if let Some(parent) = cmd.resolved_path.parent() {
-                            let parent_path =
-                                sanitize_for_diagnostic(&parent.display().to_string());
-                            lines.push(
-                                "[nono] Fix: grant read access to the binary's directory:"
-                                    .to_string(),
-                            );
                             // A resolved binary directly under a filesystem root
                             // (or other over-broad directory) must not turn into
                             // a directory grant: grant the binary file instead.
-                            let (flag, grant_target) =
-                                if crate::query_ext::is_over_broad_grant_target(parent) {
-                                    (
-                                        "--read-file",
-                                        sanitize_for_diagnostic(
-                                            &cmd.resolved_path.display().to_string(),
-                                        ),
-                                    )
-                                } else {
-                                    ("--read", parent_path)
-                                };
-                            lines.push(format!("[nono]   nono run {flag} {grant_target} ..."));
+                            // Both come from the one grant choke point (D-16),
+                            // which emits the canonical value it classified.
+                            let dir = crate::query_ext::decide_existing_grant(
+                                parent,
+                                false,
+                                AccessMode::Read,
+                            );
+                            let decision = if dir.refusal().is_some() {
+                                crate::query_ext::decide_existing_grant(
+                                    &cmd.resolved_path,
+                                    true,
+                                    AccessMode::Read,
+                                )
+                            } else {
+                                dir
+                            };
+                            if let Some(flag) = decision.flag_string() {
+                                lines.push(
+                                    "[nono] Fix: grant read access to the binary's directory:"
+                                        .to_string(),
+                                );
+                                lines.push(format!(
+                                    "[nono]   nono run {} ...",
+                                    sanitize_for_diagnostic(&flag)
+                                ));
+                            }
                         }
                     } else if !self.is_binary_dir_readable() {
                         // Binary itself is allowed but its directory isn't
@@ -1509,21 +1537,19 @@ impl<'a> DiagnosticFormatter<'a> {
         if self.is_diagnostic_protected_root_blocked(diagnostic) {
             lines.push(PROTECTED_STATE_NOTICE.to_string());
         } else if let Some(ref remediation) = diagnostic.remediation {
-            if let Some(flag) = crate::query_ext::suggested_flag_for_remediation(remediation) {
+            if let Some(decision) = crate::query_ext::remediation_grant_decision(remediation) {
+                // D-16/D-26: one decision; a refusal prints its own truthful
+                // message, never a flag.
+                lines.push(match decision.flag_string() {
+                    Some(flag) => format!("[nono]   Try: {flag}"),
+                    None => refusal_guidance_line(&decision),
+                });
+            } else if let Some(flag) = crate::query_ext::suggested_flag_for_remediation(remediation)
+            {
                 lines.push(format!("[nono]   Try: {flag}"));
-            } else if let NonoRemediation::GrantPath { path, .. } = remediation {
-                // D-26: the grant target is a sensitive root, so no flag is
-                // printed; tell the user to narrow the broad grant instead.
-                lines.push(format!(
-                    "[nono]   Try: {}",
-                    narrow_broad_grant_message(path)
-                ));
             }
-        } else if diagnostic.remediation.is_none() {
-            lines.push(format!(
-                "[nono]   Try: {}",
-                self.suggested_flag_for_hint(path, access)
-            ));
+        } else {
+            lines.push(self.grant_guidance_for_hint(path, access));
         }
     }
 
@@ -1599,10 +1625,7 @@ impl<'a> DiagnosticFormatter<'a> {
         if self.is_path_suggestion_protected(&hint.path, hint.access) {
             lines.push(PROTECTED_STATE_NOTICE.to_string());
         } else {
-            lines.push(format!(
-                "[nono]   Try: {}",
-                self.suggested_flag_for_hint(&hint.path, hint.access)
-            ));
+            lines.push(self.grant_guidance_for_hint(&hint.path, hint.access));
         }
     }
 
@@ -1695,10 +1718,13 @@ impl<'a> DiagnosticFormatter<'a> {
         let mut actionable = 0usize;
         let mut policy_blocked = 0usize;
         let mut protected_root_blocked = 0usize;
+        let mut too_broad = 0usize;
 
         for diagnostic in path_diagnostics {
             if self.is_diagnostic_protected_root_blocked(diagnostic) {
                 protected_root_blocked += 1;
+            } else if self.is_diagnostic_too_broad(diagnostic) {
+                too_broad += 1;
             } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 policy_blocked += 1;
             } else {
@@ -1720,6 +1746,8 @@ impl<'a> DiagnosticFormatter<'a> {
             let mut labels: Vec<&str> = Vec::new();
             if self.is_diagnostic_protected_root_blocked(diagnostic) {
                 labels.push("protected nono state");
+            } else if self.is_diagnostic_too_broad(diagnostic) {
+                labels.push("too broad to grant");
             } else if self.is_diagnostic_policy_blocked(diagnostic) {
                 labels.push("permanently restricted");
             }
@@ -1762,6 +1790,18 @@ impl<'a> DiagnosticFormatter<'a> {
             lines.push(format!(
                 "[nono] {}{} permanently restricted — override via a user profile with filesystem.bypass_protection.",
                 count_prefix, verb,
+            ));
+        }
+
+        if too_broad > 0 {
+            lines.push("[nono]".to_string());
+            lines.push(format!(
+                "[nono] {} a home, system or application-data root; narrow the existing broad grant to the specific directory the command needs.",
+                if too_broad == 1 {
+                    "This path is or covers"
+                } else {
+                    "These paths are or cover"
+                },
             ));
         }
 
@@ -2019,20 +2059,32 @@ impl<'a> DiagnosticFormatter<'a> {
     /// Fail closed: if the protected roots cannot be resolved, no grant
     /// suggestion is emitted.
     fn is_path_suggestion_protected(&self, path: &Path, access: AccessMode) -> bool {
-        let (flag, target) = crate::query_ext::suggested_flag_parts(path, access);
-        let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
-        // WR-03: an existing sensitive-root directory is never offered as a
-        // directory grant either (same class rule as the nonexistent branch).
-        if crate::query_ext::suggestion_is_over_broad(path, access) {
-            return true;
-        }
-        let Ok(roots) = crate::protected_paths::ProtectedRoots::from_defaults() else {
-            return true;
+        // R4: only a protected-root overlap is "protected nono state"; a
+        // sensitive-root or unresolvable refusal has its own message.
+        self.suggestion_refusal(path, access)
+            == Some(crate::query_ext::RefusalReason::ProtectedState)
+    }
+
+    /// Why the one grant choke point would refuse a grant for `path`, if it would.
+    fn suggestion_refusal(
+        &self,
+        path: &Path,
+        access: AccessMode,
+    ) -> Option<crate::query_ext::RefusalReason> {
+        crate::query_ext::decide_grant(path, access).refusal()
+    }
+
+    /// True when the diagnostic's grant is refused as too broad (sensitive
+    /// root) or unresolvable, rather than as protected nono state.
+    fn is_diagnostic_too_broad(&self, diagnostic: &NonoDiagnostic) -> bool {
+        use crate::query_ext::RefusalReason;
+        let Some(path) = diagnostic.path.as_deref() else {
+            return false;
         };
-        crate::protected_paths::profile_save_target_overlaps_protected_root(
-            &target,
-            is_file,
-            roots.as_paths(),
+        let access = diagnostic.access.unwrap_or(AccessMode::Read);
+        matches!(
+            self.suggestion_refusal(path, access),
+            Some(RefusalReason::SensitiveRoot | RefusalReason::Unresolvable)
         )
     }
 
@@ -2060,13 +2112,19 @@ impl<'a> DiagnosticFormatter<'a> {
         )
     }
 
-    fn suggested_flag_for_hint(&self, path: &Path, requested: AccessMode) -> String {
+    /// The full guidance line for an observed denied path: a `Try:` flag, or
+    /// the refusal message when the one grant choke point refuses it.
+    fn grant_guidance_for_hint(&self, path: &Path, requested: AccessMode) -> String {
         if let Some(flag) = self.suggested_upgrade_flag_for_existing_capability(path, requested) {
-            flag
+            format!("[nono]   Try: {flag}")
         } else if self.observed_hint_points_to_ungranted_cwd(path) {
-            "--allow-cwd".to_string()
+            "[nono]   Try: --allow-cwd".to_string()
         } else {
-            crate::query_ext::suggested_flag_for_path(path, requested)
+            let decision = crate::query_ext::decide_grant(path, requested);
+            match decision.flag_string() {
+                Some(flag) => format!("[nono]   Try: {flag}"),
+                None => refusal_guidance_line(&decision),
+            }
         }
     }
 
@@ -2102,8 +2160,10 @@ impl<'a> DiagnosticFormatter<'a> {
         // D-26: when the existing grant is a sensitive root (home, `/`, a
         // protected nono root) a flag would re-state the over-broad grant, so
         // tell the user to narrow it instead.
+        let decision = crate::query_ext::decide_existing_grant(&target, cap.is_file, requested);
         Some(
-            crate::query_ext::suggested_flag_for_existing_target(&target, cap.is_file, requested)
+            decision
+                .flag_string()
                 .unwrap_or_else(|| narrow_broad_grant_message(&target)),
         )
     }
@@ -2121,7 +2181,10 @@ impl<'a> DiagnosticFormatter<'a> {
         // never offered when that directory is itself a sensitive root (home,
         // AppData, a filesystem root, ...). The guarded per-path suggestion
         // is used instead.
-        if crate::query_ext::is_over_broad_grant_target(current_dir) {
+        if crate::query_ext::decide_existing_grant(current_dir, false, AccessMode::ReadWrite)
+            .refusal()
+            .is_some()
+        {
             return false;
         }
 
@@ -3236,9 +3299,17 @@ mod tests {
     /// sensitive root (here the home directory).
     #[test]
     fn test_footer_never_suggests_allow_cwd_for_sensitive_cwd() {
-        let Some(cwd) = dirs::home_dir().filter(|d| d.is_dir()) else {
-            return;
-        };
+        // IN-08: HOME is injected, so the sensitive-root cwd always exists.
+        let _env_lock = crate::test_env::lock_env();
+        let temp_home = tempfile::tempdir().expect("temp home");
+        let cwd = temp_home.path().canonicalize().expect("canon");
+        let _env =
+            crate::test_env::EnvVarGuard::set_all(&[("HOME", cwd.to_str().expect("home path"))]);
+        assert_eq!(
+            dirs::home_dir().as_deref(),
+            Some(cwd.as_path()),
+            "precondition: the injected home must be the one dirs resolves"
+        );
         let denied = cwd.join("nono-wr03-missing-file.txt");
         let caps = CapabilitySet::new();
         let formatter = DiagnosticFormatter::new(&caps)
@@ -3259,6 +3330,45 @@ mod tests {
             });
         let output = formatter.format_footer(1);
         assert!(!output.contains("--allow-cwd"), "{output}");
+        // The missing child of home is an exact-file grant, never a home grant.
+        assert!(
+            output.contains(&format!("--write-file {}", denied.display())),
+            "{output}"
+        );
+        assert!(!output.contains("protected nono state"), "{output}");
+    }
+
+    /// R4 (REVIEW-2 WR-01): a denial on an existing sensitive-root directory
+    /// says to narrow the broad grant; it is NOT "protected nono state".
+    #[test]
+    fn sensitive_root_denial_uses_narrow_message_not_protected_notice() {
+        let _env_lock = crate::test_env::lock_env();
+        let temp_home = tempfile::tempdir().expect("temp home");
+        let home = temp_home.path().canonicalize().expect("canon");
+        let _env =
+            crate::test_env::EnvVarGuard::set_all(&[("HOME", home.to_str().expect("home path"))]);
+        assert_eq!(
+            dirs::home_dir().as_deref(),
+            Some(home.as_path()),
+            "precondition: the injected home must be the one dirs resolves"
+        );
+        assert!(home.is_dir(), "precondition: the sensitive root exists");
+        let caps = CapabilitySet::new();
+        let output = DiagnosticFormatter::new(&caps)
+            .with_error_observation(observation_with_hint(
+                &home.display().to_string(),
+                AccessMode::Write,
+            ))
+            .format_footer(1);
+        assert!(
+            output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+        assert!(!output.contains("protected nono state"), "{output}");
+        assert!(
+            !output.contains(&format!("--write {}", home.display())),
+            "{output}"
+        );
     }
 
     #[test]
@@ -4523,7 +4633,7 @@ mod tests {
         );
     }
 
-    /// Gap test (125-10): the helper test below only proves `is_over_broad_grant_target`;
+    /// Gap test (125-10): the helper test below only proves the choke point refuses `/`;
     /// this one proves the exit-127 footer actually uses it at the call site.
     #[test]
     fn exit_127_binary_directly_under_filesystem_root_grants_the_file() {
@@ -4543,9 +4653,16 @@ mod tests {
     fn unresolved_binary_dir_hint_is_not_a_root_grant() {
         // The `nono run --read <dir>` hint for an unreadable resolved binary
         // must not be a filesystem-root grant when the binary sits in `/`.
-        assert!(crate::query_ext::is_over_broad_grant_target(Path::new("/")));
-        assert!(!crate::query_ext::is_over_broad_grant_target(Path::new(
-            "/opt/bin"
-        )));
+        use crate::query_ext::decide_existing_grant;
+        assert!(
+            decide_existing_grant(Path::new("/"), false, AccessMode::Read)
+                .refusal()
+                .is_some()
+        );
+        assert_eq!(
+            decide_existing_grant(Path::new("/opt/bin"), false, AccessMode::Read).refusal(),
+            None,
+            "an ordinary directory stays grantable (needs resolvable production roots)"
+        );
     }
 }

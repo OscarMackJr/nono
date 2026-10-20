@@ -594,13 +594,10 @@ fn build_run_profile_patch(
 /// The path is printed with `{:?}` so control characters are escaped.
 fn note_protected_refusal(outcome: &PatchGrantOutcome) {
     match outcome {
-        PatchGrantOutcome::RefusedProtected(target) => prompt_println(&format!(
-            "[nono] Not saving a grant for {:?}: it overlaps protected nono state.",
-            target
-        )),
-        PatchGrantOutcome::RefusedOverBroad(target) => prompt_println(&format!(
-            "[nono] Not saving a grant for {:?}: it would cover a home, system or application-data root. Grant a narrower path instead.",
-            target
+        PatchGrantOutcome::Refused { reason, target } => prompt_println(&format!(
+            "[nono] Not saving a grant for {:?}: {}.",
+            target,
+            reason.describe()
         )),
         PatchGrantOutcome::Added | PatchGrantOutcome::Ignored => {}
     }
@@ -613,11 +610,13 @@ enum PatchGrantOutcome {
     Added,
     /// The user's compared profile suppresses saving this path.
     Ignored,
-    /// The grant target overlaps protected nono state and must never be saved.
-    RefusedProtected(PathBuf),
-    /// The grant target is an existing sensitive-root directory (home, AppData,
-    /// a filesystem root, ...) and is never saved as a directory grant (WR-03).
-    RefusedOverBroad(PathBuf),
+    /// The one grant choke point refused the target (protected nono state, a
+    /// sensitive-root directory, or an unresolvable path). The reason decides
+    /// the message (R4); the canonical target is what was classified.
+    Refused {
+        reason: query_ext::RefusalReason,
+        target: PathBuf,
+    },
 }
 
 fn add_patch_grant(
@@ -628,7 +627,10 @@ fn add_patch_grant(
     ignored_denial_paths: &[PathBuf],
     protected_roots: &[PathBuf],
 ) -> PatchGrantOutcome {
-    let (flag, target) = query_ext::suggested_flag_parts(path, access);
+    // D-16/R1: ONE decision. The canonical target that is classified here is
+    // the exact value recorded below, never the raw agent-supplied spelling.
+    let decision = query_ext::decide_grant(path, access);
+    let target = decision.target().to_path_buf();
 
     // Phase 40 Plan 40-05 (D-20 manual replay of upstream 9b07bf7):
     // skip denied paths that the user's compared profile lists under
@@ -641,24 +643,26 @@ fn add_patch_grant(
         return PatchGrantOutcome::Ignored;
     }
 
-    let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
+    let is_file = match decision {
+        query_ext::GrantDecision::Grant { is_file, .. } => is_file,
+        query_ext::GrantDecision::Refused { reason, target } => {
+            return PatchGrantOutcome::Refused { reason, target };
+        }
+    };
 
     // #1941: a saved grant outlives the session, so a target inside protected
     // nono state (or a directory containing it) is refused outright. The
-    // refusal is returned so the caller can say so; it is never silently
-    // skipped. Normalized both sides by the shared primitive.
+    // choke point already applied the production protected roots; the roots
+    // the caller loaded are re-checked here as defense in depth.
     if protected_paths::profile_save_target_overlaps_protected_root(
         &target,
         is_file,
         protected_roots,
     ) {
-        return PatchGrantOutcome::RefusedProtected(target);
-    }
-
-    // WR-03: an existing sensitive-root directory (home, AppData, `/`, ...) is
-    // never saved as a directory grant, the same class rule as the CLI hint.
-    if !is_file && query_ext::suggestion_is_over_broad(path, access) {
-        return PatchGrantOutcome::RefusedOverBroad(target);
+        return PatchGrantOutcome::Refused {
+            reason: query_ext::RefusalReason::ProtectedState,
+            target,
+        };
     }
 
     match grants.get_mut(&target) {
@@ -855,11 +859,23 @@ mod tests {
     }
 
     /// WR-03: an existing AppData/config directory is never saved as a grant.
+    /// IN-08: the fixture creates its own config dir under a temp HOME, so the
+    /// assertion can never be skipped for want of a host config directory.
     #[test]
     fn existing_sensitive_directory_is_refused() {
-        let Some(config_dir) = dirs::config_dir().filter(|d| d.is_dir()) else {
-            return;
-        };
+        let _env_lock = lock_env();
+        let temp_home = TempDir::new().expect("temp home");
+        let config_dir = temp_home.path().join(".config");
+        std::fs::create_dir_all(&config_dir).expect("mkdir config");
+        let _env = EnvVarGuard::set_all(&[
+            ("HOME", temp_home.path().to_str().expect("home path")),
+            ("XDG_CONFIG_HOME", config_dir.to_str().expect("config path")),
+        ]);
+        assert_eq!(
+            dirs::config_dir().as_deref(),
+            Some(config_dir.as_path()),
+            "precondition: the injected config dir must be the one dirs resolves"
+        );
         let mut grants = BTreeMap::new();
         let outcome = add_patch_grant(
             &mut grants,
@@ -869,11 +885,90 @@ mod tests {
             &[],
             &[],
         );
+        // R4: a sensitive root is NOT "protected nono state".
         assert!(
-            matches!(outcome, PatchGrantOutcome::RefusedOverBroad(_)),
+            matches!(
+                outcome,
+                PatchGrantOutcome::Refused {
+                    reason: query_ext::RefusalReason::SensitiveRoot,
+                    ..
+                }
+            ),
             "got {outcome:?}"
         );
         assert!(grants.is_empty(), "a refused grant must not be recorded");
+    }
+
+    /// R1 (REVIEW-2 CR-01): the saved key is the CANONICAL target, so an agent
+    /// symlink cannot be re-pointed after the operator approved it.
+    #[test]
+    fn saved_grant_is_canonical_not_the_symlink_spelling() {
+        let _env_lock = lock_env();
+        let temp_home = TempDir::new().expect("temp home");
+        let home = temp_home.path().canonicalize().expect("canon");
+        let _env = EnvVarGuard::set_all(&[("HOME", home.to_str().expect("home path"))]);
+        let real = home.join("elsewhere");
+        std::fs::create_dir_all(&real).expect("mkdir real");
+        std::fs::create_dir_all(home.join("ws")).expect("mkdir ws");
+        std::os::unix::fs::symlink(&real, home.join("ws").join("l")).expect("ln");
+
+        for raw in [
+            home.join("ws").join("l"),
+            home.join("ws").join("l").join("new"),
+        ] {
+            let mut grants = BTreeMap::new();
+            let outcome = add_patch_grant(
+                &mut grants,
+                &raw,
+                AccessMode::Write,
+                "path_not_granted",
+                &[],
+                &[],
+            );
+            assert_eq!(outcome, PatchGrantOutcome::Added, "{raw:?}");
+            assert!(
+                grants.contains_key(&real),
+                "saved key must be the canonical target {real:?}, got {:?}",
+                grants.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                grants.keys().all(|k| !k.starts_with(home.join("ws"))),
+                "the link spelling must never be persisted: {:?}",
+                grants.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// R2 / IN-01 (REVIEW-2): a `..` that survives canonicalization is refused,
+    /// never saved in its raw spelling.
+    #[test]
+    fn unresolvable_parent_dir_is_refused_not_saved() {
+        let _env_lock = lock_env();
+        let temp_home = TempDir::new().expect("temp home");
+        let home = temp_home.path().canonicalize().expect("canon");
+        let _env = EnvVarGuard::set_all(&[("HOME", home.to_str().expect("home path"))]);
+        std::fs::create_dir_all(home.join("proj")).expect("mkdir");
+        let raw = home.join("proj").join("nope").join("..").join("x");
+        let mut grants = BTreeMap::new();
+        let outcome = add_patch_grant(
+            &mut grants,
+            &raw,
+            AccessMode::Write,
+            "path_not_granted",
+            &[],
+            &[],
+        );
+        assert!(
+            matches!(
+                outcome,
+                PatchGrantOutcome::Refused {
+                    reason: query_ext::RefusalReason::Unresolvable,
+                    ..
+                }
+            ),
+            "got {outcome:?}"
+        );
+        assert!(grants.is_empty(), "nothing may be recorded for a `..` path");
     }
 
     #[test]
@@ -888,7 +983,13 @@ mod tests {
             &[],
             &roots,
         );
-        assert!(matches!(outcome, PatchGrantOutcome::RefusedProtected(_)));
+        assert!(matches!(
+            outcome,
+            PatchGrantOutcome::Refused {
+                reason: query_ext::RefusalReason::ProtectedState,
+                ..
+            }
+        ));
         assert!(grants.is_empty(), "a refused grant must not be recorded");
     }
 
@@ -906,7 +1007,13 @@ mod tests {
             &[],
             &roots,
         );
-        assert!(matches!(outcome, PatchGrantOutcome::RefusedProtected(_)));
+        assert!(matches!(
+            outcome,
+            PatchGrantOutcome::Refused {
+                reason: query_ext::RefusalReason::ProtectedState,
+                ..
+            }
+        ));
         assert!(grants.is_empty());
     }
 

@@ -55,6 +55,10 @@ pub enum QueryResult {
         source: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint_rules: Option<Vec<crate::sandbox_state::EndpointRuleState>>,
+        /// Human-readable caveat (never a machine code). `reason` stays a
+        /// stable code; anything free-text goes here (WR-04).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// The operation is denied
     #[serde(rename = "denied")]
@@ -152,6 +156,7 @@ pub fn query_path(
 
     if let Some(cap) = best_sufficient {
         return Ok(QueryResult::Allowed {
+            note: None,
             reason: "granted_path".to_string(),
             granted_path: Some(cap.resolved.display().to_string()),
             access: Some(cap.access.to_string()),
@@ -168,6 +173,7 @@ pub fn query_path(
     #[cfg(not(windows))]
     if let (Some(read_cap), Some(write_cap)) = (covering.best_read, covering.best_write) {
         return Ok(QueryResult::Allowed {
+            note: None,
             reason: "granted_path".to_string(),
             granted_path: Some(format!(
                 "{} (read) + {} (write)",
@@ -180,15 +186,23 @@ pub fn query_path(
         });
     }
 
+    // D-16: every grant suggestion goes through the one choke point. On every
+    // platform an over-broad, protected or unresolvable target gets a
+    // refusal note instead of a copy-paste flag.
+    let decision = decide_grant(&strip_verbatim_prefix(&canonical), requested);
+
     if let Some(cap) = best_covering {
         return Ok(QueryResult::Denied {
             reason: "insufficient_access".to_string(),
-            details: Some(format!(
-                "Path is covered by '{}', which grants {} access from {} but {} was requested",
-                cap.resolved.display(),
-                cap.access,
-                cap.source,
-                requested
+            details: Some(with_refusal_note(
+                format!(
+                    "Path is covered by '{}', which grants {} access from {} but {} was requested",
+                    cap.resolved.display(),
+                    cap.access,
+                    cap.source,
+                    requested
+                ),
+                &decision,
             )),
             policy_source: None,
             matching_capability: Some(CapabilityMatch {
@@ -203,30 +217,35 @@ pub fn query_path(
             // the sensitive-path check). The helper is identity-no-op on
             // non-Windows; platform dispatch is internal — no `#[cfg]` gate
             // needed at this call site.
-            suggested_flag: Some(suggested_flag_for_path(
-                &strip_verbatim_prefix(&canonical),
-                requested,
-            )),
+            suggested_flag: decision.flag_string(),
             endpoint_rules: None,
         });
     }
 
     Ok(QueryResult::Denied {
         reason: "path_not_granted".to_string(),
-        details: Some(format!(
-            "Path is not covered by any capability: {}",
-            canonical.display()
+        details: Some(with_refusal_note(
+            format!(
+                "Path is not covered by any capability: {}",
+                canonical.display()
+            ),
+            &decision,
         )),
         policy_source: None,
         matching_capability: None,
         // See comment above on Plan 35-03 D-35-C1: strip_verbatim_prefix
         // removes Windows UNC verbatim prefix before deriving the flag.
-        suggested_flag: Some(suggested_flag_for_path(
-            &strip_verbatim_prefix(&canonical),
-            requested,
-        )),
+        suggested_flag: decision.flag_string(),
         endpoint_rules: None,
     })
+}
+
+/// Append the choke point's refusal note (if any) to a `details` sentence.
+fn with_refusal_note(details: String, decision: &GrantDecision) -> String {
+    match decision.refusal_note() {
+        Some(note) => format!("{details}. {note}"),
+        None => details,
+    }
 }
 
 /// Evaluate the proxy domain filter (allow list, deny list, endpoint rules)
@@ -300,6 +319,7 @@ fn query_domain_filter(
                 (Some(de), Some(path)) => {
                     if path_matches_endpoint_rules(path, &de.endpoints) {
                         QueryResult::Allowed {
+                            note: None,
                             reason: "proxy_allowed".to_string(),
                             granted_path: None,
                             access: Some(format!(
@@ -325,6 +345,7 @@ fn query_domain_filter(
                     }
                 }
                 (Some(de), None) => QueryResult::Allowed {
+                    note: None,
                     reason: "proxy_allowed".to_string(),
                     granted_path: None,
                     access: Some(format!(
@@ -338,6 +359,7 @@ fn query_domain_filter(
                     endpoint_rules: Some(de.endpoints.clone()),
                 },
                 (None, _) => QueryResult::Allowed {
+                    note: None,
                     reason: "proxy_allowed".to_string(),
                     granted_path: None,
                     access: Some(format!(
@@ -450,6 +472,7 @@ pub fn query_network(
             )
         }
         nono::NetworkMode::AllowAll => QueryResult::Allowed {
+            note: None,
             reason: "network_allowed".to_string(),
             granted_path: None,
             access: Some(format!(
@@ -617,9 +640,13 @@ pub fn print_result(result: &QueryResult) {
             access,
             source,
             endpoint_rules,
+            note,
         } => {
             println!("{}", "ALLOWED".green().bold());
             println!("  Reason: {}", reason);
+            if let Some(note) = note {
+                println!("  Note: {}", note);
+            }
             if let Some(path) = granted_path {
                 println!("  Granted by: {}", path);
             }
@@ -699,57 +726,173 @@ pub fn print_result(result: &QueryResult) {
     }
 }
 
-/// Format a flag for a known grant target (file vs directory).
-// Only called from diagnostic/formatter.rs which is Unix-only in this fork.
+/// Why the grant choke point refused to produce a grant (R4: each reason has
+/// its own truthful message; `ProtectedState` is used ONLY for protected roots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefusalReason {
+    /// A `..` survived canonicalization, or the sensitive roots could not be
+    /// resolved: the target cannot be classified, so it is refused.
+    Unresolvable,
+    /// The target overlaps protected nono state (a root, or a directory
+    /// containing one).
+    ProtectedState,
+    /// The target is a directory that is, or contains, a home / filesystem /
+    /// application-data root.
+    SensitiveRoot,
+}
+
+impl RefusalReason {
+    /// Human-readable, flag-free explanation (never part of a machine code).
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            RefusalReason::Unresolvable => {
+                "it cannot be safely resolved (an unresolved `..`, or the sensitive roots could not be verified), so no grant is suggested"
+            }
+            RefusalReason::ProtectedState => {
+                "it overlaps protected nono state and cannot be granted or saved to a profile"
+            }
+            RefusalReason::SensitiveRoot => {
+                "it would cover a home, system or application-data root; narrow the existing broad grant to the specific directory this command needs"
+            }
+        }
+    }
+}
+
+/// The ONE decision every grant suggestion and every profile-save grant goes
+/// through (D-16). The `target` is the CANONICAL value that was classified, and
+/// is the only value ever emitted or persisted (R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantDecision {
+    Grant {
+        flag: &'static str,
+        target: PathBuf,
+        is_file: bool,
+    },
+    Refused {
+        reason: RefusalReason,
+        target: PathBuf,
+    },
+}
+
+impl GrantDecision {
+    /// The copy-paste flag text. The only place a path grant flag is formatted.
+    pub(crate) fn flag_string(&self) -> Option<String> {
+        match self {
+            GrantDecision::Grant { flag, target, .. } => {
+                Some(format!("{flag} {}", target.display()))
+            }
+            GrantDecision::Refused { .. } => None,
+        }
+    }
+
+    /// The canonical target that was classified (granted or refused).
+    #[cfg(any(test, not(target_os = "windows")))]
+    pub(crate) fn target(&self) -> &Path {
+        match self {
+            GrantDecision::Grant { target, .. } | GrantDecision::Refused { target, .. } => target,
+        }
+    }
+
+    /// The refusal reason, or `None` when a grant is allowed.
+    pub(crate) fn refusal(&self) -> Option<RefusalReason> {
+        match self {
+            GrantDecision::Grant { .. } => None,
+            GrantDecision::Refused { reason, .. } => Some(*reason),
+        }
+    }
+
+    /// Plain-text note explaining a refusal (no flag), for `nono why` details.
+    pub(crate) fn refusal_note(&self) -> Option<String> {
+        match self {
+            GrantDecision::Grant { .. } => None,
+            GrantDecision::Refused { reason, target } => Some(format!(
+                "No grant suggested for {}: {}",
+                target.display(),
+                reason.describe()
+            )),
+        }
+    }
+}
+
+/// Decide the grant for an existing grant target of known kind (file vs
+/// directory), with production roots. No widening happens here.
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn suggested_flag_for_existing_target(
+pub(crate) fn decide_existing_grant(
     target: &Path,
     is_file: bool,
     requested: AccessMode,
-) -> Option<String> {
+) -> GrantDecision {
     let (roots, unresolved) = production_sensitive_roots();
-    suggested_flag_for_existing_target_with(target, is_file, requested, &roots, unresolved)
+    decide_existing_grant_with(target, is_file, requested, &roots, unresolved)
 }
 
-/// Pure form of [`suggested_flag_for_existing_target`] with injected roots.
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn suggested_flag_for_existing_target_with(
+/// Route a batch of observed `(path, is_file, access)` grants (learn output)
+/// through the one choke point, computing the production roots once. Returns
+/// the CANONICAL granted targets; a refused entry is dropped with a warning
+/// (fail closed) rather than echoed as a flag.
+pub(crate) fn grantable_targets(
+    items: impl IntoIterator<Item = (PathBuf, bool, AccessMode)>,
+) -> Vec<(PathBuf, bool, AccessMode)> {
+    let (roots, unresolved) = production_sensitive_roots();
+    let mut out = Vec::new();
+    for (path, is_file, access) in items {
+        match decide_existing_grant_with(&path, is_file, access, &roots, unresolved) {
+            GrantDecision::Grant {
+                target, is_file, ..
+            } => out.push((target, is_file, access)),
+            GrantDecision::Refused { reason, target } => {
+                tracing::warn!(
+                    path = %target.display(),
+                    "not suggesting a grant for an observed path: {}",
+                    reason.describe()
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Pure form of [`decide_existing_grant`] with injected roots.
+pub(crate) fn decide_existing_grant_with(
     target: &Path,
     is_file: bool,
     requested: AccessMode,
     roots: &SensitiveRoots,
     unresolved: bool,
-) -> Option<String> {
-    // D-26 (same class rule as D-16): an existing grant on a sensitive root
-    // (home, a filesystem root, AppData, a protected nono root, or a directory
-    // containing one) is never re-stated as a copy-paste flag. The caller
-    // prints a "narrow the existing broad grant" message instead.
-    if is_over_broad_parent(target, roots, unresolved) {
-        return None;
+) -> GrantDecision {
+    if unresolved || target.as_os_str().is_empty() {
+        return GrantDecision::Refused {
+            reason: RefusalReason::Unresolvable,
+            target: target.to_path_buf(),
+        };
     }
-    let flag = if is_file {
-        match requested {
-            AccessMode::Read => "--read-file",
-            AccessMode::Write => "--write-file",
-            AccessMode::ReadWrite => "--allow-file",
-        }
-    } else {
-        match requested {
-            AccessMode::Read => "--read",
-            AccessMode::Write => "--write",
-            AccessMode::ReadWrite => "--allow",
-        }
-    };
-
-    Some(format!("{flag} {}", target.display()))
+    // R1: classify the canonical value and emit that same value.
+    let canonical = canonical_for_classification(target);
+    // R2: a `..` that survives canonicalization is never emitted.
+    if has_parent_dir(&canonical) {
+        return GrantDecision::Refused {
+            reason: RefusalReason::Unresolvable,
+            target: canonical,
+        };
+    }
+    check_target(canonical, is_file, requested, roots)
 }
 
-/// True when a directory grant on `path` would be over-broad (production roots).
-// Only called from the Unix-only formatter and profile-save modules.
+/// Map a remediation to a grant decision when it is a path grant.
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
-    let (roots, unresolved) = production_sensitive_roots();
-    is_over_broad_parent(path, &roots, unresolved)
+pub(crate) fn remediation_grant_decision(rem: &nono::NonoRemediation) -> Option<GrantDecision> {
+    match rem {
+        nono::NonoRemediation::GrantPath {
+            path,
+            access,
+            is_file,
+        } => Some(if *is_file && !path.exists() {
+            decide_grant(path, *access)
+        } else {
+            decide_existing_grant(path, *is_file, *access)
+        }),
+        _ => None,
+    }
 }
 
 /// Map a remediation to a CLI flag string when one applies.
@@ -757,16 +900,8 @@ pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn suggested_flag_for_remediation(rem: &nono::NonoRemediation) -> Option<String> {
     match rem {
-        nono::NonoRemediation::GrantPath {
-            path,
-            access,
-            is_file,
-        } => {
-            if *is_file && !path.exists() {
-                Some(suggested_flag_for_path(path, *access))
-            } else {
-                suggested_flag_for_existing_target(path, *is_file, *access)
-            }
+        nono::NonoRemediation::GrantPath { .. } => {
+            remediation_grant_decision(rem).and_then(|d| d.flag_string())
         }
         nono::NonoRemediation::GrantUnixSocket { path, bind } => {
             let flag = if *bind {
@@ -785,11 +920,6 @@ pub(crate) fn suggested_flag_for_remediation(rem: &nono::NonoRemediation) -> Opt
         | nono::NonoRemediation::AdjustRollbackBudget { .. }
         | nono::NonoRemediation::ClearStaleLayerResidue { .. } => None,
     }
-}
-
-pub(crate) fn suggested_flag_for_path(path: &Path, requested: AccessMode) -> String {
-    let (flag, target) = suggested_flag_parts(path, requested);
-    format!("{flag} {}", target.display())
 }
 
 /// Roots that a copy-paste grant suggestion must never widen to.
@@ -887,26 +1017,12 @@ fn has_parent_dir(path: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// Decide whether suggesting a grant on `parent` would be over-broad.
-///
-/// Fail closed: with `unresolved` roots, or an empty parent, every widening is
-/// refused so the suggestion falls back to the exact path.
-pub(crate) fn is_over_broad_parent(
-    parent: &Path,
-    roots: &SensitiveRoots,
-    unresolved: bool,
-) -> bool {
-    if unresolved || parent.as_os_str().is_empty() {
-        return true;
-    }
-
-    // CR-02: classify the RESOLVED path. `..` and symlinks in a
-    // child-controlled path must not hide a sensitive root. Resolution walks
-    // the nearest existing ancestor, so `a/link/..` follows the real
-    // filesystem rather than being collapsed lexically. Anything still
-    // carrying `..` afterwards could not be resolved: refuse it (fail secure).
-    // The raw spelling is also checked structurally: a drive-relative `C:`
-    // would otherwise canonicalize to the process working directory.
+/// True when a directory grant on `parent` covers a sensitive root: a
+/// filesystem root, or a directory equal to or containing a home, AppData or
+/// extra root. Classifies the RESOLVED path (CR-02): `..` and symlinks in a
+/// child-controlled path must not hide a sensitive root, and anything still
+/// carrying `..` afterwards is refused.
+fn is_sensitive_root_dir(parent: &Path, roots: &SensitiveRoots) -> bool {
     if is_filesystem_root_path(&strip_verbatim_prefix(parent)) {
         return true;
     }
@@ -917,18 +1033,28 @@ pub(crate) fn is_over_broad_parent(
 
     // A parent equal to, or CONTAINING, a home / AppData / extra root is just
     // as broad as the root itself (`C:\Users` contains the home directory).
-    let covers_root = roots
+    roots
         .fs_roots_extra
         .iter()
         .chain(roots.home.iter())
         .chain(roots.app_data.iter())
-        .any(|root| is_same_or_ancestor(&parent, root));
-    if covers_root {
+        .any(|root| is_same_or_ancestor(&parent, root))
+}
+
+/// Decide whether suggesting a grant on `parent` would be over-broad.
+///
+/// Fail closed: with `unresolved` roots, or an empty parent, every widening is
+/// refused so the suggestion falls back to the exact path.
+#[cfg(test)]
+fn is_over_broad_parent(parent: &Path, roots: &SensitiveRoots, unresolved: bool) -> bool {
+    if unresolved || parent.as_os_str().is_empty() {
         return true;
     }
-
+    if is_sensitive_root_dir(parent, roots) {
+        return true;
+    }
     crate::protected_paths::profile_save_target_overlaps_protected_root(
-        &parent,
+        &canonical_for_classification(parent),
         false,
         &roots.protected,
     )
@@ -1038,80 +1164,96 @@ fn grant_flag(requested: AccessMode, is_file: bool) -> &'static str {
     }
 }
 
-/// True when `path` is an existing target (or has no parent), so no parent
-/// widening decision is needed.
-fn is_existing_or_rootless(path: &Path) -> bool {
-    path.exists() || path.is_dir() || path.parent().is_none()
+/// Classify one canonical grant target and build the decision. The target is
+/// the value that was classified; it is the value emitted (R1).
+fn check_target(
+    target: PathBuf,
+    is_file: bool,
+    requested: AccessMode,
+    roots: &SensitiveRoots,
+) -> GrantDecision {
+    // R4: "protected nono state" is reported ONLY for a protected-root overlap.
+    // A target INSIDE a protected root is checked first; a sensitive-root
+    // directory that merely contains one (`~/.config` contains
+    // `~/.config/nono`) is reported as the sensitive root it is.
+    let protected = &roots.protected;
+    let refuse = |reason: RefusalReason, target: PathBuf| GrantDecision::Refused { reason, target };
+    if crate::protected_paths::profile_save_target_overlaps_protected_root(&target, true, protected)
+    {
+        return refuse(RefusalReason::ProtectedState, target);
+    }
+    // R3: a sensitive-root directory is refused whether or not it exists, on
+    // every platform.
+    if !is_file {
+        if is_sensitive_root_dir(&target, roots) {
+            return refuse(RefusalReason::SensitiveRoot, target);
+        }
+        if crate::protected_paths::profile_save_target_overlaps_protected_root(
+            &target, false, protected,
+        ) {
+            return refuse(RefusalReason::ProtectedState, target);
+        }
+    }
+    GrantDecision::Grant {
+        flag: grant_flag(requested, is_file),
+        target,
+        is_file,
+    }
 }
 
-pub(crate) fn suggested_flag_parts_with(
+/// Decide the grant for an agent-supplied path (production roots). A target
+/// that does not exist yet is widened to its parent directory only when that
+/// parent is acceptable; otherwise the exact path is granted as a file.
+pub(crate) fn decide_grant(path: &Path, requested: AccessMode) -> GrantDecision {
+    let (roots, unresolved) = production_sensitive_roots();
+    decide_grant_with(path, requested, &roots, unresolved)
+}
+
+/// Pure form of [`decide_grant`] with injected roots (D-33).
+pub(crate) fn decide_grant_with(
     path: &Path,
     requested: AccessMode,
     roots: &SensitiveRoots,
     unresolved: bool,
-) -> (&'static str, PathBuf) {
-    if is_existing_or_rootless(path) {
-        return (grant_flag(requested, path.is_file()), path.to_path_buf());
+) -> GrantDecision {
+    if unresolved || path.as_os_str().is_empty() {
+        return GrantDecision::Refused {
+            reason: RefusalReason::Unresolvable,
+            target: path.to_path_buf(),
+        };
     }
-
-    // The target does not exist yet. Widen to the parent directory only when
-    // that parent is not a root-class directory (D-16); otherwise suggest the
-    // exact path with the file flag variant.
-    //
-    // CR-02: a `..` that survives canonicalization cannot be classified, so it
-    // is never widened; one that resolves is replaced by its resolved form so
-    // the suggestion cannot carry `..` into a grant.
-    let resolved = canonical_for_classification(path);
-    if has_parent_dir(&resolved) {
-        return (grant_flag(requested, true), path.to_path_buf());
+    // The drive-relative `C:` spelling would canonicalize to the process
+    // working directory; classify the raw spelling structurally first.
+    if is_filesystem_root_path(&strip_verbatim_prefix(path)) {
+        return GrantDecision::Refused {
+            reason: RefusalReason::SensitiveRoot,
+            target: path.to_path_buf(),
+        };
     }
-    let path = if has_parent_dir(path) {
-        resolved.as_path()
-    } else {
-        path
-    };
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            if is_over_broad_parent(parent, roots, unresolved) {
-                (grant_flag(requested, true), path.to_path_buf())
-            } else {
-                (grant_flag(requested, false), parent.to_path_buf())
+    // R1: canonicalize ONCE (nearest existing ancestor); classify and emit that.
+    let canonical = canonical_for_classification(path);
+    // R2: a surviving `..` is never emitted, raw or resolved.
+    if has_parent_dir(&canonical) {
+        return GrantDecision::Refused {
+            reason: RefusalReason::Unresolvable,
+            target: canonical,
+        };
+    }
+    if canonical.exists() || canonical.is_dir() {
+        let is_file = canonical.is_file();
+        return check_target(canonical, is_file, requested, roots);
+    }
+    // The target does not exist yet (D-16): widen to the parent directory only
+    // when that parent is not refused; otherwise grant the exact path as a file.
+    if let Some(parent) = canonical.parent() {
+        if !parent.as_os_str().is_empty() {
+            let widened = check_target(parent.to_path_buf(), false, requested, roots);
+            if widened.refusal().is_none() {
+                return widened;
             }
         }
-        _ => (grant_flag(requested, true), path.to_path_buf()),
     }
-}
-
-/// True when the grant `suggested_flag_parts_with` would emit is a DIRECTORY
-/// grant on a sensitive root (WR-03). The nonexistent-target branch already
-/// narrows to a file flag; an existing directory target is the case this
-/// catches, and callers must then print a narrow-the-grant message (or refuse
-/// to save) instead of a flag.
-#[cfg(any(test, not(target_os = "windows")))]
-pub(crate) fn suggestion_is_over_broad_with(
-    path: &Path,
-    requested: AccessMode,
-    roots: &SensitiveRoots,
-    unresolved: bool,
-) -> bool {
-    let (flag, target) = suggested_flag_parts_with(path, requested, roots, unresolved);
-    let is_file_flag = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
-    !is_file_flag && is_over_broad_parent(&target, roots, unresolved)
-}
-
-/// Production-roots form of [`suggestion_is_over_broad_with`].
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn suggestion_is_over_broad(path: &Path, requested: AccessMode) -> bool {
-    let (roots, unresolved) = production_sensitive_roots();
-    suggestion_is_over_broad_with(path, requested, &roots, unresolved)
-}
-
-pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'static str, PathBuf) {
-    if is_existing_or_rootless(path) {
-        return suggested_flag_parts_with(path, requested, &SensitiveRoots::default(), false);
-    }
-    let (roots, unresolved) = production_sensitive_roots();
-    suggested_flag_parts_with(path, requested, &roots, unresolved)
+    check_target(canonical, true, requested, roots)
 }
 
 /// Strip the Windows NT verbatim / device prefixes (`\\?\`, `\\?\UNC\`, `\??\`)
@@ -1198,8 +1340,9 @@ mod tests {
         // No `#[cfg]` gate needed — the helper handles platform dispatch.
         let canonical = nono::try_canonicalize(&path);
         let stripped = strip_verbatim_prefix(&canonical);
-        let (flag, target) = suggested_flag_parts(&stripped, AccessMode::Read);
-        let expected_flag = format!("{flag} {}", target.display());
+        let expected_flag = decide_grant(&stripped, AccessMode::Read)
+            .flag_string()
+            .expect("an ordinary missing path gets a suggestion");
 
         let result = query_path(&path, AccessMode::Read, &caps, &[]).expect("Query failed");
         match result {
@@ -1805,6 +1948,28 @@ mod tests {
         }
     }
 
+    /// Test helper: the `(flag, target)` of a decision that must be a grant.
+    fn grant_parts(
+        path: &Path,
+        requested: AccessMode,
+        roots: &SensitiveRoots,
+        unresolved: bool,
+    ) -> (&'static str, PathBuf) {
+        match decide_grant_with(path, requested, roots, unresolved) {
+            GrantDecision::Grant { flag, target, .. } => (flag, target),
+            refused => panic!("expected a grant for {path:?}, got {refused:?}"),
+        }
+    }
+
+    fn refusal_of(
+        path: &Path,
+        requested: AccessMode,
+        roots: &SensitiveRoots,
+        unresolved: bool,
+    ) -> Option<RefusalReason> {
+        decide_grant_with(path, requested, roots, unresolved).refusal()
+    }
+
     /// WR-03: an EXISTING directory that is a sensitive root must not become a
     /// copy-paste grant; an existing ordinary directory or file still can.
     #[test]
@@ -1816,38 +1981,32 @@ mod tests {
         std::fs::write(base.join("appdata").join("f.txt"), "x").expect("write");
         let roots = real_roots(&base);
 
-        assert!(suggestion_is_over_broad_with(
-            &base.join("appdata"),
-            AccessMode::Read,
-            &roots,
-            false
-        ));
-        assert!(suggestion_is_over_broad_with(
-            &base.join("home"),
-            AccessMode::Read,
-            &roots,
-            false
-        ));
-        assert!(!suggestion_is_over_broad_with(
-            &base.join("home").join("proj"),
-            AccessMode::Read,
-            &roots,
-            false
-        ));
+        let refused = |p: &Path| {
+            refusal_of(p, AccessMode::Read, &roots, false) == Some(RefusalReason::SensitiveRoot)
+        };
+        assert!(refused(&base.join("appdata")));
+        assert!(refused(&base.join("home")));
+        assert!(!refused(&base.join("home").join("proj")));
         // A file inside AppData is an exact-file grant, not a widening.
-        assert!(!suggestion_is_over_broad_with(
-            &base.join("appdata").join("f.txt"),
-            AccessMode::Read,
-            &roots,
-            false
-        ));
-        // Unresolved roots fail closed for directories.
-        assert!(suggestion_is_over_broad_with(
-            &base.join("home").join("proj"),
-            AccessMode::Read,
-            &roots,
-            true
-        ));
+        assert_eq!(
+            refusal_of(
+                &base.join("appdata").join("f.txt"),
+                AccessMode::Read,
+                &roots,
+                false
+            ),
+            None
+        );
+        // Unresolved roots fail closed.
+        assert_eq!(
+            refusal_of(
+                &base.join("home").join("proj"),
+                AccessMode::Read,
+                &roots,
+                true
+            ),
+            Some(RefusalReason::Unresolvable)
+        );
     }
 
     /// CR-02: a `..` in a child-controlled stderr path must not hide the
@@ -1867,7 +2026,7 @@ mod tests {
         );
 
         let missing = base.join("appdata").join("gh").join("..").join("newfile");
-        let (flag, target) = suggested_flag_parts_with(&missing, AccessMode::Write, &roots, false);
+        let (flag, target) = grant_parts(&missing, AccessMode::Write, &roots, false);
         assert_eq!(flag, "--write-file", "must not widen to the AppData root");
         assert!(
             !target
@@ -1891,8 +2050,23 @@ mod tests {
         let roots = real_roots(&base);
 
         let path = base.join("appdata").join("nope").join("..").join("x");
-        let (flag, _target) = suggested_flag_parts_with(&path, AccessMode::Write, &roots, false);
-        assert_eq!(flag, "--write-file");
+        // R2: whatever the platform does with the surviving `..` (Unix keeps it
+        // and refuses; Windows collapses it lexically), no grant may carry it.
+        match decide_grant_with(&path, AccessMode::Write, &roots, false) {
+            GrantDecision::Grant { flag, target, .. } => {
+                assert_eq!(flag, "--write-file");
+                assert!(!has_parent_dir(&target), "grant carries `..`: {target:?}");
+            }
+            GrantDecision::Refused { reason, target } => {
+                assert_eq!(reason, RefusalReason::Unresolvable);
+                assert!(has_parent_dir(&target) || cfg!(windows));
+            }
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            refusal_of(&path, AccessMode::Write, &roots, false),
+            Some(RefusalReason::Unresolvable)
+        );
         assert!(is_over_broad_parent(
             &base.join("appdata").join("nope").join(".."),
             &roots,
@@ -1912,14 +2086,178 @@ mod tests {
         let roots = real_roots(&base);
 
         let path = base.join("ws").join("l").join("new");
-        let (flag, target) = suggested_flag_parts_with(&path, AccessMode::Write, &roots, false);
+        let (flag, target) = grant_parts(&path, AccessMode::Write, &roots, false);
         assert_eq!(flag, "--write-file");
-        assert_eq!(target, path);
+        // R1: the emitted target is the canonical value that was classified,
+        // never the symlink-bearing spelling.
+        assert_eq!(target, base.join("appdata").join("new"));
         assert!(is_over_broad_parent(
             &base.join("ws").join("l"),
             &roots,
             false
         ));
+    }
+
+    /// R1 (REVIEW-2 CR-01): the value that is classified is exactly the value
+    /// that is emitted, so an existing target is emitted in canonical form,
+    /// never in the raw spelling the agent supplied.
+    #[test]
+    fn decision_emits_canonical_value_for_existing_target() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        let sub = base.join("proj").join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::create_dir_all(base.join("home")).expect("mkdir");
+        let roots = real_roots(&base);
+
+        // An alias spelling that resolves to `sub`: `sub/../sub` on Unix (Rust
+        // collapses `..` lexically on verbatim Windows paths, so a differently
+        // cased spelling is the Windows alias). The emitted target must be the
+        // canonical `sub`, never the alias.
+        #[cfg(windows)]
+        let raw = base.join("PROJ").join("SUB");
+        #[cfg(not(windows))]
+        let raw = sub.join("..").join("sub");
+        match decide_grant_with(&raw, AccessMode::Write, &roots, false) {
+            GrantDecision::Grant {
+                flag,
+                target,
+                is_file,
+            } => {
+                assert_eq!(flag, "--write");
+                assert!(!is_file);
+                assert_eq!(strip_verbatim_prefix(&target), strip_verbatim_prefix(&sub));
+                assert!(!has_parent_dir(&target), "raw spelling leaked: {target:?}");
+            }
+            other => panic!("expected a grant, got {other:?}"),
+        }
+        let existing = decide_existing_grant_with(&raw, false, AccessMode::Write, &roots, false);
+        assert_eq!(
+            strip_verbatim_prefix(existing.target()),
+            strip_verbatim_prefix(&sub)
+        );
+    }
+
+    /// R1 (REVIEW-2 CR-01): an agent-writable symlink to an ordinary directory
+    /// is never persisted or suggested by its link spelling, so re-pointing the
+    /// link later cannot change what was approved.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_spelling_is_never_emitted() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        let real = base.join("elsewhere");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        std::fs::create_dir_all(base.join("ws")).expect("mkdir");
+        std::os::unix::fs::symlink(&real, base.join("ws").join("l")).expect("ln");
+        let roots = real_roots(&base);
+
+        // Existing symlink target.
+        let existing =
+            decide_grant_with(&base.join("ws").join("l"), AccessMode::Write, &roots, false);
+        assert_eq!(existing.target(), real.as_path(), "{existing:?}");
+        assert_eq!(existing.refusal(), None);
+
+        // Nonexistent child behind the symlink widens to the CANONICAL parent.
+        let child = base.join("ws").join("l").join("new");
+        let missing = decide_grant_with(&child, AccessMode::Write, &roots, false);
+        assert_eq!(missing.target(), real.as_path(), "{missing:?}");
+        assert!(
+            !missing
+                .flag_string()
+                .expect("grant")
+                .contains(&base.join("ws").display().to_string()),
+            "link spelling leaked: {missing:?}"
+        );
+    }
+
+    /// R2 / IN-01 (REVIEW-2): a `..` that survives canonicalization yields NO
+    /// grant at all, not the raw path.
+    #[cfg(unix)]
+    #[test]
+    fn surviving_parent_dir_emits_no_grant() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("proj")).expect("mkdir");
+        let roots = real_roots(&base);
+
+        let path = base.join("proj").join("nope").join("..").join("x");
+        let decision = decide_grant_with(&path, AccessMode::Write, &roots, false);
+        assert_eq!(decision.refusal(), Some(RefusalReason::Unresolvable));
+        assert_eq!(decision.flag_string(), None, "{decision:?}");
+        assert!(decision.refusal_note().is_some());
+    }
+
+    /// R3 + R4 (REVIEW-2 WR-01/WR-02): sensitive-root refusal covers existing
+    /// and missing targets, and each refusal has its own truthful reason.
+    #[test]
+    fn refusal_reasons_are_distinct_and_truthful() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("appdata").join("nono")).expect("mkdir");
+        std::fs::create_dir_all(base.join("home").join("proj")).expect("mkdir");
+        let roots = real_roots(&base);
+        let reason = |p: PathBuf| refusal_of(&p, AccessMode::Write, &roots, false);
+
+        // An existing AppData root CONTAINS the protected root but is not itself
+        // protected state: it is a sensitive root (not "protected nono state").
+        assert_eq!(
+            reason(base.join("appdata")),
+            Some(RefusalReason::SensitiveRoot)
+        );
+        assert_eq!(
+            reason(base.join("home")),
+            Some(RefusalReason::SensitiveRoot)
+        );
+        // Inside the protected root (existing or not) IS protected nono state.
+        assert_eq!(
+            reason(base.join("appdata").join("nono")),
+            Some(RefusalReason::ProtectedState)
+        );
+        assert_eq!(
+            reason(base.join("appdata").join("nono").join("new")),
+            Some(RefusalReason::ProtectedState)
+        );
+        // An ordinary project directory and a missing child of home are grantable.
+        assert_eq!(reason(base.join("home").join("proj")), None);
+        assert_eq!(reason(base.join("home").join("newfile")), None);
+
+        let protected = RefusalReason::ProtectedState.describe();
+        let broad = RefusalReason::SensitiveRoot.describe();
+        let unresolved = RefusalReason::Unresolvable.describe();
+        assert!(protected.contains("protected nono state"));
+        assert!(!broad.contains("protected nono state"), "{broad}");
+        assert!(!unresolved.contains("protected nono state"), "{unresolved}");
+        assert!(broad.contains("narrow the existing broad grant"));
+    }
+
+    /// R3 (REVIEW-2 WR-02): `nono why` (the Windows surface) on an EXISTING
+    /// sensitive-root directory offers no directory flag, on every platform.
+    #[test]
+    fn query_path_on_existing_sensitive_root_suggests_no_flag() {
+        let home =
+            dirs::home_dir().expect("precondition: the test host must have a home directory");
+        assert!(
+            home.is_dir(),
+            "precondition: home {home:?} must exist so the existing-target branch is exercised"
+        );
+        let result =
+            query_path(&home, AccessMode::Write, &CapabilitySet::new(), &[]).expect("query_path");
+        match result {
+            QueryResult::Denied {
+                suggested_flag,
+                details,
+                ..
+            } => {
+                assert_eq!(suggested_flag, None, "home must not be offered as a grant");
+                let details = details.expect("details");
+                assert!(
+                    details.contains("narrow the existing broad grant"),
+                    "details: {details}"
+                );
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1930,8 +2268,7 @@ mod tests {
         let missing = PathBuf::from("/nono-test-missing-x.txt");
         assert!(!missing.exists(), "fixture must be missing");
 
-        let (flag, target) =
-            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        let (flag, target) = grant_parts(&missing, AccessMode::Write, &fake_roots(), false);
         assert_eq!(target, missing, "must suggest the exact path, not a root");
         assert_eq!(
             flag, "--write-file",
@@ -1942,8 +2279,7 @@ mod tests {
     #[test]
     fn suggested_flag_home_child() {
         let missing = fake_home().join("newfile");
-        let (flag, target) =
-            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        let (flag, target) = grant_parts(&missing, AccessMode::Write, &fake_roots(), false);
         assert_eq!(target, missing, "must not widen to the home directory");
         assert_eq!(flag, "--write-file");
     }
@@ -1955,8 +2291,7 @@ mod tests {
             .expect("home has a parent")
             .to_path_buf();
         let missing = users.join("nono-test-missing-user");
-        let (flag, target) =
-            suggested_flag_parts_with(&missing, AccessMode::ReadWrite, &fake_roots(), false);
+        let (flag, target) = grant_parts(&missing, AccessMode::ReadWrite, &fake_roots(), false);
         assert_eq!(target, missing, "must not widen to the home parent");
         assert_eq!(flag, "--allow-file");
     }
@@ -2006,52 +2341,30 @@ mod tests {
     fn existing_target_sensitive_root_returns_none() {
         let roots = fake_roots();
         let home = fake_home();
+        let flag = |target: &Path, unresolved: bool| {
+            decide_existing_grant_with(target, false, AccessMode::Write, &roots, unresolved)
+                .flag_string()
+        };
         // D-26: an existing grant on a sensitive root is never echoed as a flag.
+        assert_eq!(flag(&home, false), None);
+        assert_eq!(flag(Path::new("/"), false), None);
+        // R4: a protected root is a protected-state refusal.
         assert_eq!(
-            suggested_flag_for_existing_target_with(&home, false, AccessMode::Write, &roots, false),
-            None
-        );
-        assert_eq!(
-            suggested_flag_for_existing_target_with(
-                Path::new("/"),
-                false,
-                AccessMode::Write,
-                &roots,
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            suggested_flag_for_existing_target_with(
+            decide_existing_grant_with(
                 &home.join(".nono"),
                 false,
                 AccessMode::Write,
                 &roots,
                 false
-            ),
-            None
+            )
+            .refusal(),
+            Some(RefusalReason::ProtectedState)
         );
         // Unresolved roots fail closed.
-        assert_eq!(
-            suggested_flag_for_existing_target_with(
-                Path::new("/srv/proj"),
-                false,
-                AccessMode::Write,
-                &roots,
-                true
-            ),
-            None
-        );
+        assert_eq!(flag(Path::new("/srv/proj"), true), None);
         // A project directory still gets the upgrade flag.
         assert_eq!(
-            suggested_flag_for_existing_target_with(
-                &home.join("proj"),
-                false,
-                AccessMode::Write,
-                &roots,
-                false
-            )
-            .as_deref(),
+            flag(&home.join("proj"), false).as_deref(),
             Some("--write /home/nono-test-home/proj")
         );
     }
@@ -2063,24 +2376,25 @@ mod tests {
         std::fs::create_dir_all(&project).expect("create nested dir");
         let missing = project.join("new.txt");
 
-        let (flag, target) =
-            suggested_flag_parts_with(&missing, AccessMode::Write, &fake_roots(), false);
+        let (flag, target) = grant_parts(&missing, AccessMode::Write, &fake_roots(), false);
         assert_eq!(target, project, "a non-sensitive parent still widens");
         assert_eq!(flag, "--write");
     }
 
     #[test]
-    fn guard_unresolved_roots_fail_closed_to_exact() {
+    fn guard_unresolved_roots_fail_closed() {
         let dir = tempdir().expect("tempdir");
         let missing = dir.path().join("new.txt");
-        let (flag, target) = suggested_flag_parts_with(
-            &missing,
-            AccessMode::Write,
-            &SensitiveRoots::default(),
-            true,
+        // Unresolved roots: no classification is possible, so nothing is emitted.
+        assert_eq!(
+            refusal_of(
+                &missing,
+                AccessMode::Write,
+                &SensitiveRoots::default(),
+                true
+            ),
+            Some(RefusalReason::Unresolvable)
         );
-        assert_eq!(target, missing, "unresolved roots must never widen");
-        assert_eq!(flag, "--write-file");
         assert!(is_over_broad_parent(
             dir.path(),
             &SensitiveRoots::default(),
@@ -2431,8 +2745,8 @@ mod tests {
         SuggestionSite {
             file: "nono-cli/src/query_ext.rs",
             marker: "format!(\"{flag} {}\", target.display())",
-            guard: Some("if is_over_broad_parent(target, roots, unresolved)"),
-            why: "suggested_flag_for_path widens only through the guarded suggested_flag_parts_with; suggested_flag_for_existing_target_with returns None for a sensitive-root target before echoing it",
+            guard: Some("flag: grant_flag(requested, is_file),"),
+            why: "GrantDecision::flag_string is the ONLY path-grant flag formatter; a Grant is built only by check_target, from the canonical target it classified",
         },
         SuggestionSite {
             file: "nono-cli/src/query_ext.rs",
@@ -2445,12 +2759,6 @@ mod tests {
             marker: "--allow-domain",
             guard: Some("is_shell_safe_hostname(domain)"),
             why: "allow_domain_suggestion gates host and URL path on the shell-safe alphabet",
-        },
-        SuggestionSite {
-            file: "nono-cli/src/diagnostic/formatter.rs",
-            marker: "nono run {flag} {grant_target}",
-            guard: Some("is_over_broad_grant_target(parent)"),
-            why: "Unix formatter: the resolved binary directory is guarded; an over-broad directory falls back to --read-file on the binary",
         },
         SuggestionSite {
             file: "nono-cli/src/diagnostic/formatter.rs",
@@ -2567,14 +2875,13 @@ mod tests {
     }
 
     /// D-04/D-18: every production line that formats a grant flag is either a
-    /// named exact-path echo or routes through a named guard.
-    #[test]
-    fn suggestion_sites_are_guarded() {
-        let files = scan_source_files();
+    /// named exact-path echo or routes through a named guard. Part of
+    /// `grant_sites_route_through_choke_point`.
+    fn flag_site_violations(files: &[(String, Vec<String>)]) -> Vec<String> {
         let mut violations = Vec::new();
         let mut matched = vec![0usize; SUGGESTION_SITES.len()];
 
-        for (label, lines) in &files {
+        for (label, lines) in files {
             for line in lines {
                 if !formats_grant_flag(line) {
                     continue;
@@ -2617,9 +2924,159 @@ mod tests {
             }
         }
 
+        violations
+    }
+
+    /// Lower-level classification primitives that only the choke point may use.
+    /// A site that calls one directly classifies a value other than the one it
+    /// emits (REVIEW-2 CR-01/WR-02 class).
+    const CHOKE_POINT_PRIVATES: &[&str] = &[
+        "canonical_for_classification",
+        "is_over_broad_parent",
+        "is_sensitive_root_dir",
+        "check_target(",
+        "grant_flag(",
+        "production_sensitive_roots",
+        "suggested_flag_parts",
+        "suggested_flag_for_path",
+        "is_over_broad_grant_target",
+        "suggestion_is_over_broad",
+        "suggested_flag_for_existing_target",
+    ];
+
+    /// Every suggestion or profile-save site and the choke-point entry it must
+    /// call (file suffix, required production token).
+    const CHOKE_POINT_USERS: &[(&str, &str)] = &[
+        (
+            "nono-cli/src/query_ext.rs",
+            "decide_grant(&strip_verbatim_prefix(&canonical), requested)",
+        ),
+        ("nono-cli/src/query_ext.rs", "remediation_grant_decision("),
+        ("nono-cli/src/diagnostic/formatter.rs", "decide_grant("),
+        (
+            "nono-cli/src/diagnostic/formatter.rs",
+            "decide_existing_grant(",
+        ),
+        (
+            "nono-cli/src/diagnostic/formatter.rs",
+            "remediation_grant_decision(",
+        ),
+        (
+            "nono-cli/src/profile_save_runtime.rs",
+            "query_ext::decide_grant(path, access)",
+        ),
+        ("nono-cli/src/learn.rs", "query_ext::grantable_targets("),
+        (
+            "nono-cli/src/learn_windows.rs",
+            "query_ext::grantable_targets(",
+        ),
+    ];
+
+    /// D-16 class test: every grant suggestion and every profile-save grant goes
+    /// through the ONE choke point (`decide_grant` / `decide_existing_grant`).
+    /// Walks the source tree and asserts (1) each site calls the choke point,
+    /// (2) nothing outside `query_ext.rs` touches a classification primitive,
+    /// and (3) the profile-save map is written in exactly one place, from the
+    /// decision's canonical target.
+    #[test]
+    fn grant_sites_route_through_choke_point() {
+        let files = scan_source_files();
+        let mut violations = flag_site_violations(&files);
+
+        for (suffix, token) in CHOKE_POINT_USERS {
+            let found = files
+                .iter()
+                .filter(|(label, _)| label.ends_with(suffix))
+                .any(|(_, lines)| lines.iter().any(|l| l.contains(token)));
+            if !found {
+                violations.push(format!("{suffix}: missing choke-point call `{token}`"));
+            }
+        }
+
+        for (label, lines) in &files {
+            if label.ends_with("nono-cli/src/query_ext.rs") {
+                continue;
+            }
+            for line in lines {
+                for private in CHOKE_POINT_PRIVATES {
+                    if line.contains(private) {
+                        violations.push(format!(
+                            "{label}: bypasses the choke point via `{private}`: `{}`",
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let save = files
+            .iter()
+            .find(|(label, _)| label.ends_with("nono-cli/src/profile_save_runtime.rs"));
+        match save {
+            None => violations.push("profile_save_runtime.rs not scanned".to_string()),
+            Some((_, lines)) => {
+                let start = lines
+                    .iter()
+                    .position(|l| l.starts_with("fn add_patch_grant("));
+                let end = start.and_then(|s| {
+                    lines[s + 1..]
+                        .iter()
+                        .position(|l| l.starts_with("fn ") || l.starts_with("pub fn "))
+                        .map(|e| s + 1 + e)
+                });
+                match (start, end) {
+                    (Some(start), Some(end)) => {
+                        let body = &lines[start..end];
+                        let writes: Vec<usize> = lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| {
+                                l.contains("grants.insert(") || l.contains("grants.get_mut(")
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if writes.is_empty() || writes.iter().any(|i| *i < start || *i >= end) {
+                            violations.push(
+                                "profile-save grants map is written outside add_patch_grant"
+                                    .to_string(),
+                            );
+                        }
+                        let decide = body
+                            .iter()
+                            .position(|l| l.contains("query_ext::decide_grant(path, access)"));
+                        let first_write = body.iter().position(|l| {
+                            l.contains("grants.get_mut(") || l.contains("grants.insert(")
+                        });
+                        if decide.is_none() || decide > first_write {
+                            violations.push(
+                                "add_patch_grant records a grant before the choke-point decision"
+                                    .to_string(),
+                            );
+                        }
+                        let compact: String = body
+                            .join(
+                                "
+",
+                            )
+                            .split_whitespace()
+                            .collect();
+                        // The map key must be the decision's canonical `target`.
+                        let raw_insert = compact.contains("grants.insert(path")
+                            || compact.contains("get_mut(path)")
+                            || !compact.contains("grants.insert(target,");
+                        if raw_insert {
+                            violations
+                                .push("add_patch_grant records the raw agent path".to_string());
+                        }
+                    }
+                    _ => violations.push("add_patch_grant not found".to_string()),
+                }
+            }
+        }
+
         assert!(
             violations.is_empty(),
-            "grant-suggestion sites escaped the guard class:\n{}",
+            "grant sites escaped the D-16 choke point:\n{}",
             violations.join("\n")
         );
     }
