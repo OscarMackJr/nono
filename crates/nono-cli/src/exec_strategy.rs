@@ -3458,9 +3458,52 @@ fn run_supervisor_loop(
     seccomp_fd: Option<&OwnedFd>,
     proxy_seccomp_fd: Option<&OwnedFd>,
     initial_caps: &[supervisor_linux::InitialCapability],
+    trust_interceptor: Option<crate::trust_intercept::TrustInterceptor>,
+    pty: Option<&mut crate::pty_proxy::PtyProxy>,
+    killed_by_timeout: &mut bool,
+) -> Result<(
+    WaitStatus,
+    Vec<DenialRecord>,
+    Vec<nono::diagnostic::IpcDenialRecord>,
+)> {
+    // Budget for recording denied network syscalls individually (#2047 Linux
+    // slice; defaults equal the former shared limiter). Enforcement is never
+    // throttled, only denial bookkeeping.
+    let mut network_throttle = supervisor_linux::NetworkDenialThrottle::new(10, 5);
+    let result = run_supervisor_loop_inner(
+        child,
+        sock,
+        config,
+        startup_timeout,
+        seccomp_fd,
+        proxy_seccomp_fd,
+        initial_caps,
+        trust_interceptor,
+        pty,
+        killed_by_timeout,
+        &mut network_throttle,
+    );
+    // The loop has several exits (orphan reaping, startup timeout, errors), so
+    // report denials that were enforced but not individually recorded here,
+    // where every exit passes, rather than at any one of them.
+    supervisor_linux::flush_suppressed_network_denials(config, &mut network_throttle);
+    result
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_supervisor_loop_inner(
+    child: Pid,
+    sock: &mut SupervisorSocket,
+    config: &SupervisorConfig<'_>,
+    startup_timeout: Option<StartupTimeoutConfig<'_>>,
+    seccomp_fd: Option<&OwnedFd>,
+    proxy_seccomp_fd: Option<&OwnedFd>,
+    initial_caps: &[supervisor_linux::InitialCapability],
     mut trust_interceptor: Option<crate::trust_intercept::TrustInterceptor>,
     mut pty: Option<&mut crate::pty_proxy::PtyProxy>,
     killed_by_timeout: &mut bool,
+    network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
 ) -> Result<(
     WaitStatus,
     Vec<DenialRecord>,
@@ -3496,7 +3539,7 @@ fn run_supervisor_loop(
             drain_pending_network_notifications(
                 proxy_notify_raw_fd,
                 config,
-                &mut rate_limiter,
+                &mut *network_throttle,
                 &mut denials,
                 &mut ipc_denials,
             );
@@ -3626,7 +3669,7 @@ fn run_supervisor_loop(
                             if let Err(e) = supervisor_linux::handle_network_notification(
                                 pfd,
                                 config,
-                                &mut rate_limiter,
+                                &mut *network_throttle,
                                 &mut denials,
                                 &mut ipc_denials,
                             ) {
@@ -3742,7 +3785,7 @@ fn run_supervisor_loop(
     drain_pending_network_notifications(
         proxy_notify_raw_fd,
         config,
-        &mut rate_limiter,
+        &mut *network_throttle,
         &mut denials,
         &mut ipc_denials,
     );
@@ -3755,7 +3798,7 @@ fn run_supervisor_loop(
 fn drain_pending_network_notifications(
     proxy_notify_raw_fd: Option<std::os::fd::RawFd>,
     config: &SupervisorConfig<'_>,
-    rate_limiter: &mut supervisor_linux::RateLimiter,
+    network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
 ) {
@@ -3776,7 +3819,7 @@ fn drain_pending_network_notifications(
         if let Err(err) = supervisor_linux::handle_network_notification(
             fd,
             config,
-            rate_limiter,
+            network_throttle,
             denials,
             ipc_denials,
         ) {

@@ -30,7 +30,9 @@ enum InitialCapabilityMatch<'a> {
 /// Token-bucket rate limiter for supervisor expansion requests.
 ///
 /// Prevents a compromised agent from flooding the terminal with approval prompts.
-/// Defaults to 10 requests/second with a burst of 5.
+/// Defaults to 10 requests/second with a burst of 5. It must only gate
+/// decisions that can reach an interactive prompt: applying it to fixed policy
+/// decisions makes allowed operations fail under bursty load (#2047).
 pub(super) struct RateLimiter {
     /// Maximum tokens (burst capacity)
     capacity: u32,
@@ -999,7 +1001,7 @@ fn canonicalize_unix_socket_bind_path(
 pub(super) fn handle_network_notification(
     notify_fd: std::os::fd::RawFd,
     config: &SupervisorConfig<'_>,
-    rate_limiter: &mut RateLimiter,
+    network_throttle: &mut NetworkDenialThrottle,
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
 ) -> nono::error::Result<()> {
@@ -1165,32 +1167,24 @@ pub(super) fn handle_network_notification(
         return Ok(());
     }
 
-    // Rate limit: guard AF_UNIX mediation decisions and proxy-mode decisions
-    // against notification flooding from a compromised child.
-    if !rate_limiter.try_acquire() {
-        debug!("Rate limited network seccomp notification, denying");
-        let _ = deny_notif(notify_fd, notif.id);
-        return Ok(());
-    }
-
     // TOCTOU check
     if !notif_id_valid(notify_fd, notif.id)? {
         debug!("Network seccomp notification expired (TOCTOU check)");
         return Ok(());
     }
 
-    for sockaddr in &sockaddrs {
-        match decide_network_notification(notif.pid, notif.data.nr, sockaddr, config) {
-            NetworkDecision::Allow => {}
-            NetworkDecision::Deny => {
-                record_af_unix_ipc_denial(sockaddr, notif.pid, notif.data.nr, denials, ipc_denials);
-                respond_notif_errno(notify_fd, notif.id, libc::EACCES)?;
-                if let Err(err) = record_network_audit_denial(config, sockaddr, notif.data.nr) {
-                    warn!("Failed to record network denial audit event: {}", err);
-                }
-                return Ok(());
-            }
-        }
+    if evaluate_network_sockaddrs(
+        notif.pid,
+        notif.data.nr,
+        &sockaddrs,
+        config,
+        network_throttle,
+        denials,
+        ipc_denials,
+    ) == NetworkOutcome::DenyEacces
+    {
+        respond_notif_errno(notify_fd, notif.id, libc::EACCES)?;
+        return Ok(());
     }
 
     if let Err(e) = continue_notif(notify_fd, notif.id) {
@@ -1222,16 +1216,19 @@ fn evaluate_network_sockaddrs(
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
 ) -> NetworkOutcome {
-    if !throttle.limiter.try_acquire() {
-        return NetworkOutcome::DenyEacces;
-    }
     for sockaddr in sockaddrs {
         match decide_network_notification(child_pid, syscall, sockaddr, config) {
             NetworkDecision::Allow => {}
             NetworkDecision::Deny => {
-                record_af_unix_ipc_denial(sockaddr, child_pid, syscall, denials, ipc_denials);
-                if let Err(err) = record_network_audit_denial(config, sockaddr, syscall) {
-                    warn!("Failed to record network denial audit event: {}", err);
+                // Enforcement is unconditional: the throttle only bounds how
+                // much bookkeeping this denial may create. A throttled denial
+                // is still a denial (D-02).
+                if throttle.admit() {
+                    flush_suppressed_network_denials(config, throttle);
+                    record_af_unix_ipc_denial(sockaddr, child_pid, syscall, denials, ipc_denials);
+                    if let Err(err) = record_network_audit_denial(config, sockaddr, syscall) {
+                        warn!("Failed to record network denial audit event: {}", err);
+                    }
                 }
                 return NetworkOutcome::DenyEacces;
             }
@@ -1241,12 +1238,29 @@ fn evaluate_network_sockaddrs(
 }
 
 /// Emit one summary event for denials that were enforced but not recorded
-/// individually, then reset the counter.
+/// individually, then reset the counter. Failures are logged, never fatal.
 pub(super) fn flush_suppressed_network_denials(
     config: &SupervisorConfig<'_>,
     throttle: &mut NetworkDenialThrottle,
 ) {
-    let _ = (config, throttle);
+    let count = throttle.take_suppressed();
+    if count == 0 {
+        return;
+    }
+    let event = network_denial_event(
+        "network syscalls (suppressed)".to_string(),
+        None,
+        format!(
+            "{count} network syscall denials were enforced but not individually recorded \
+             (audit rate limit exceeded)"
+        ),
+    );
+    if let Err(err) = push_network_audit_event(config, event) {
+        warn!(
+            "Failed to record suppressed network denial summary: {}",
+            err
+        );
+    }
 }
 
 fn record_af_unix_ipc_denial(
@@ -1364,7 +1378,20 @@ fn record_network_audit_denial(
 ) -> nono::Result<()> {
     let target = network_audit_target(sockaddr);
     let reason = network_audit_denial_reason(sockaddr, syscall);
-    let event = nono::undo::NetworkAuditEvent {
+    let port = if sockaddr.port == 0 {
+        None
+    } else {
+        Some(sockaddr.port)
+    };
+    push_network_audit_event(config, network_denial_event(target, port, reason))
+}
+
+fn network_denial_event(
+    target: String,
+    port: Option<u16>,
+    reason: String,
+) -> nono::undo::NetworkAuditEvent {
+    nono::undo::NetworkAuditEvent {
         timestamp_unix_ms: current_unix_millis(),
         mode: nono::undo::NetworkAuditMode::Connect,
         decision: nono::undo::NetworkAuditDecision::Deny,
@@ -1377,17 +1404,18 @@ fn record_network_audit_denial(
         spiffe_context: None,
         capture_context: None,
         target,
-        port: if sockaddr.port == 0 {
-            None
-        } else {
-            Some(sockaddr.port)
-        },
+        port,
         method: None,
         path: None,
         status: None,
         reason: Some(reason),
-    };
+    }
+}
 
+fn push_network_audit_event(
+    config: &SupervisorConfig<'_>,
+    event: nono::undo::NetworkAuditEvent,
+) -> nono::Result<()> {
     if let Some(events_mutex) = config.network_audit_events {
         let mut events = events_mutex
             .lock()
