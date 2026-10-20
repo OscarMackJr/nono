@@ -2049,6 +2049,21 @@ mod tests {
             &verbatim_home,
             false
         ));
+        // The other direction: a verbatim parent against a plain stored home.
+        let plain_home = SensitiveRoots {
+            home: vec![PathBuf::from(r"C:\Users\nono-test-home")],
+            ..SensitiveRoots::default()
+        };
+        assert!(is_over_broad_parent(
+            Path::new(r"\\?\C:\Users\nono-test-home"),
+            &plain_home,
+            false
+        ));
+        assert!(is_over_broad_parent(
+            Path::new(r"\\?\C:\Users"),
+            &plain_home,
+            false
+        ));
     }
 
     #[cfg(windows)]

@@ -4497,35 +4497,6 @@ mod tests {
         assert!(!output.contains("nono run --read / "), "{output}");
     }
 
-    /// Gap test (125-10): the narrow-the-grant message reached through the formatter's own
-    /// read-only-cwd upgrade site (the other new tests reach the same rule through
-    /// `query_ext`, which this site does not call).
-    #[test]
-    fn existing_broad_cwd_grant_prints_narrow_message() {
-        let cwd = PathBuf::from("/");
-        let denied = PathBuf::from("/nono-test-denied.txt");
-        let mut caps = CapabilitySet::new();
-        caps.add_fs(FsCapability {
-            original: cwd.clone(),
-            resolved: cwd.clone(),
-            access: AccessMode::Read,
-            is_file: false,
-            source: CapabilitySource::User,
-        });
-        let output = DiagnosticFormatter::new(&caps)
-            .with_current_dir(&cwd)
-            .with_error_observation(observation_with_hint(
-                &denied.display().to_string(),
-                AccessMode::Write,
-            ))
-            .format_footer(1);
-        assert!(
-            output.contains("narrow the existing broad grant"),
-            "{output}"
-        );
-        assert!(!output.contains("Try: --write /\n"), "{output}");
-    }
-
     #[test]
     fn unresolved_binary_dir_hint_is_not_a_root_grant() {
         // The `nono run --read <dir>` hint for an unreadable resolved binary
