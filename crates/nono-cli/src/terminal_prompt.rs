@@ -418,10 +418,31 @@ mod windows_console {
         ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_WINDOW_INPUT,
     };
 
-    /// CONIN$ opened read+write (FlushConsoleInputBuffer needs GENERIC_WRITE).
+    /// CONIN$ opened read+write (FlushConsoleInputBuffer needs GENERIC_WRITE) and the matching
+    /// CONOUT$. The prompt is written to CONOUT$ so it appears on the same console it is read
+    /// from, even when the process stderr is redirected (WR-06).
     pub(super) struct WindowsConsole {
         conin: std::fs::File,
+        conout: std::fs::File,
         saved: Option<u32>,
+    }
+
+    fn open_conout() -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(r"\\.\CONOUT$")
+    }
+
+    #[cfg(test)]
+    impl WindowsConsole {
+        pub(super) fn from_files_for_test(conin: std::fs::File, conout: std::fs::File) -> Self {
+            Self {
+                conin,
+                conout,
+                saved: None,
+            }
+        }
     }
 
     fn open_conin() -> std::io::Result<std::fs::File> {
@@ -438,6 +459,10 @@ mod windows_console {
     }
 
     pub(super) fn available() -> bool {
+        // A prompt that cannot be shown on the console must not be offered (D-02).
+        if open_conout().is_err() {
+            return false;
+        }
         let Ok(f) = open_conin() else {
             return false;
         };
@@ -452,7 +477,15 @@ mod windows_console {
         let conin = open_conin().map_err(|e| {
             NonoError::SandboxInit(format!("Failed to open CONIN$ for approval prompt: {e}"))
         })?;
-        Ok(WindowsConsole { conin, saved: None })
+        // No CONOUT$ means the prompt cannot be shown: deny rather than prompt blind (D-02).
+        let conout = open_conout().map_err(|e| {
+            NonoError::SandboxInit(format!("Failed to open CONOUT$ for approval prompt: {e}"))
+        })?;
+        Ok(WindowsConsole {
+            conin,
+            conout,
+            saved: None,
+        })
     }
 
     /// Compute the guarded input mode: line input with echo and processing, and none of the
@@ -486,9 +519,11 @@ mod windows_console {
         }
 
         fn write_str(&mut self, s: &str) -> nono::Result<()> {
-            let mut err = std::io::stderr();
-            err.write_all(s.as_bytes())
-                .and_then(|()| err.flush())
+            // WR-06: CONOUT$, not stderr. A redirected stderr would hide the prompt
+            // while the answer is still read from CONIN$.
+            self.conout
+                .write_all(s.as_bytes())
+                .and_then(|()| self.conout.flush())
                 .map_err(NonoError::Io)
         }
 
@@ -524,6 +559,36 @@ mod windows_console {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::{Read, Seek};
+
+        /// WR-06: the prompt goes to the console output handle, never to the
+        /// process stderr (which may be redirected away from the operator).
+        #[test]
+        fn write_str_goes_to_the_console_output_handle() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let open = |name: &str| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(dir.path().join(name))
+                    .expect("open")
+            };
+            let mut console = WindowsConsole::from_files_for_test(open("in"), open("out"));
+            console
+                .write_str("share the directory? [y/N] ")
+                .expect("write");
+            let mut out = open_for_read(&dir.path().join("out"));
+            out.rewind().expect("rewind");
+            let mut text = String::new();
+            out.read_to_string(&mut text).expect("read");
+            assert_eq!(text, "share the directory? [y/N] ");
+        }
+
+        fn open_for_read(path: &std::path::Path) -> std::fs::File {
+            std::fs::File::open(path).expect("open for read")
+        }
 
         #[test]
         fn guarded_mode_forces_line_echo_processed_and_clears_raw_modes() {
