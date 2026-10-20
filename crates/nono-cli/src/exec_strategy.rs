@@ -3197,6 +3197,7 @@ fn run_supervisor_loop(
                             &mut denials,
                             &mut seen_request_ids,
                             trust_interceptor.as_mut(),
+                            pty.as_deref_mut(),
                         ) {
                             warn!("Error handling supervisor message: {}", e);
                         }
@@ -3436,9 +3437,11 @@ fn direct_child_pids() -> Vec<i32> {
 /// - PTY relay (real terminal <-> PTY master), when present
 /// - child process exit via non-blocking `waitpid()`
 ///
-/// When a seccomp notification requires interactive approval, the relay is
-/// paused (terminal restored to canonical mode) so the user can type a response.
-/// After the prompt, raw mode is re-entered and relay resumes.
+/// When a seccomp notification or a supervisor-socket request requires
+/// interactive approval, the relay is paused through
+/// `request_approval_with_relay_paused` (pending child output drained,
+/// terminal restored to canonical mode) so the user can type a response.
+/// After the prompt, raw mode is re-entered and the relay resumes.
 ///
 /// The relay is optional: when `capability_elevation` is off, no PTY is
 /// allocated but the supervisor loop still runs for trust interception over
@@ -3578,6 +3581,7 @@ fn run_supervisor_loop(
                                 &mut denials,
                                 &mut seen_request_ids,
                                 trust_interceptor.as_mut(),
+                                pty.as_deref_mut(),
                             ) {
                                 warn!("Error handling supervisor message: {}", e);
                             }
@@ -3603,9 +3607,12 @@ fn run_supervisor_loop(
                                 child,
                                 config,
                                 initial_caps,
-                                &mut rate_limiter,
-                                &mut denials,
-                                trust_interceptor.as_mut(),
+                                supervisor_linux::SeccompNotificationState {
+                                    rate_limiter: &mut rate_limiter,
+                                    denials: &mut denials,
+                                    trust_interceptor: trust_interceptor.as_mut(),
+                                    pty: pty.as_deref_mut(),
+                                },
                             ) {
                                 debug!("Error handling seccomp notification: {}", e);
                             }
@@ -3816,12 +3823,27 @@ impl PromptRelay for crate::pty_proxy::PtyProxy {
 fn request_approval_via_relay<R: PromptRelay>(
     backend: &dyn ApprovalBackend,
     request: &nono::CapabilityRequest,
-    _relay: Option<&mut R>,
+    relay: Option<&mut R>,
 ) -> Result<ApprovalDecision> {
-    backend.request_capability(request)
+    // D-02: when there is no relay (or it cannot be paused) the request still
+    // goes to the backend, whose own guarded prompt denies if it cannot arm.
+    let mut relay = relay;
+    if let Some(r) = relay.as_deref_mut() {
+        let _ = r.pause_for_prompt();
+    }
+    let result = backend.request_capability(request);
+    // Resume on every exit path, including a backend error.
+    if let Some(r) = relay {
+        let _ = r.resume_after_prompt();
+    }
+    result
 }
 
 /// Ask the approval backend with the PTY relay paused around the prompt.
+///
+/// The single place a Unix capability approval is requested: child output is
+/// drained and the terminal released before the prompt, and the relay is
+/// resumed afterwards whatever the backend returns.
 pub(crate) fn request_approval_with_relay_paused(
     backend: &dyn ApprovalBackend,
     request: &nono::CapabilityRequest,
@@ -3838,6 +3860,7 @@ pub(crate) fn request_approval_with_relay_paused(
 /// 3. If granted, open the path and send the fd via `SCM_RIGHTS`
 /// 4. Send the decision response
 /// 5. Record denials for diagnostic footer
+#[allow(clippy::too_many_arguments)]
 fn handle_supervisor_message(
     sock: &mut SupervisorSocket,
     msg: SupervisorMessage,
@@ -3846,6 +3869,7 @@ fn handle_supervisor_message(
     denials: &mut Vec<DenialRecord>,
     seen_request_ids: &mut HashSet<String>,
     mut trust_interceptor: Option<&mut crate::trust_intercept::TrustInterceptor>,
+    mut pty: Option<&mut crate::pty_proxy::PtyProxy>,
 ) -> Result<()> {
     match msg {
         SupervisorMessage::Request(request) => {
@@ -3915,7 +3939,11 @@ fn handle_supervisor_message(
                         // Stash the verified digest for TOCTOU re-check at open time
                         verified_digest = Some(verified.digest);
                         // Instruction file verified — proceed to approval backend
-                        match config.approval_backend.request_capability(&request) {
+                        match request_approval_with_relay_paused(
+                            config.approval_backend,
+                            &request,
+                            pty.as_deref_mut(),
+                        ) {
                             Ok(d) => {
                                 if d.is_denied() {
                                     record_denial(
@@ -3967,7 +3995,7 @@ fn handle_supervisor_message(
                 }
             } else {
                 // 3. Delegate to approval backend (non-instruction files)
-                match config.approval_backend.request_capability(&request) {
+                match request_approval_with_relay_paused(config.approval_backend, &request, pty) {
                     Ok(d) => {
                         if d.is_denied() {
                             record_denial(
@@ -4848,11 +4876,8 @@ mod tests {
                 events: std::sync::Arc::clone(&relay.events),
                 fail,
             };
-            let result = request_approval_via_relay(
-                &backend,
-                &test_capability_request(),
-                Some(&mut relay),
-            );
+            let result =
+                request_approval_via_relay(&backend, &test_capability_request(), Some(&mut relay));
             assert_eq!(result.is_err(), fail);
             let events = relay.events.lock().expect("lock").clone();
             assert_eq!(events, vec!["pause", "backend", "resume"], "fail={fail}");
@@ -4866,11 +4891,8 @@ mod tests {
             events: std::sync::Arc::clone(&events),
             fail: false,
         };
-        let result = request_approval_via_relay::<FakeRelay>(
-            &backend,
-            &test_capability_request(),
-            None,
-        );
+        let result =
+            request_approval_via_relay::<FakeRelay>(&backend, &test_capability_request(), None);
         assert!(result.is_ok());
         assert_eq!(*events.lock().expect("lock"), vec!["backend"]);
     }

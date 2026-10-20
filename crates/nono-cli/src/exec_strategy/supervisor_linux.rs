@@ -186,15 +186,28 @@ fn open_proc_comm_for_access(
 /// The initial_caps parameter contains the static capabilities applied to the
 /// sandbox, allowing the supervisor to distinguish "path not granted" from
 /// "path granted, but only with a narrower access mode".
+/// Per-notification mutable state for [`handle_seccomp_notification`], grouped
+/// to keep the handler's arity within clippy limits (behaviour unchanged).
+pub(super) struct SeccompNotificationState<'a> {
+    pub(super) rate_limiter: &'a mut RateLimiter,
+    pub(super) denials: &'a mut Vec<DenialRecord>,
+    pub(super) trust_interceptor: Option<&'a mut TrustInterceptor>,
+    pub(super) pty: Option<&'a mut crate::pty_proxy::PtyProxy>,
+}
+
 pub(super) fn handle_seccomp_notification(
     notify_fd: std::os::fd::RawFd,
     child: Pid,
     config: &SupervisorConfig<'_>,
     initial_caps: &[InitialCapability],
-    rate_limiter: &mut RateLimiter,
-    denials: &mut Vec<DenialRecord>,
-    mut trust_interceptor: Option<&mut TrustInterceptor>,
+    state: SeccompNotificationState<'_>,
 ) -> Result<()> {
+    let SeccompNotificationState {
+        rate_limiter,
+        denials,
+        mut trust_interceptor,
+        pty,
+    } = state;
     use nono::sandbox::{
         classify_access_from_flags, continue_notif, deny_notif, inject_fd, notif_id_valid,
         read_notif_path, read_open_how, recv_notif, resolve_notif_path, respond_notif_errno,
@@ -565,34 +578,35 @@ pub(super) fn handle_seccomp_notification(
         access_mask: 0,
     };
 
-    let decision = match config.approval_backend.request_capability(&request) {
-        Ok(d) => {
-            if d.is_denied() {
+    let decision =
+        match super::request_approval_with_relay_paused(config.approval_backend, &request, pty) {
+            Ok(d) => {
+                if d.is_denied() {
+                    record_denial(
+                        denials,
+                        DenialRecord {
+                            path: canonicalized.clone(),
+                            access,
+                            reason: DenialReason::UserDenied,
+                        },
+                    );
+                }
+                d
+            }
+            Err(e) => {
+                warn!("Approval backend error for seccomp notification: {}", e);
                 record_denial(
                     denials,
                     DenialRecord {
                         path: canonicalized.clone(),
                         access,
-                        reason: DenialReason::UserDenied,
+                        reason: DenialReason::BackendError,
                     },
                 );
+                let _ = deny_notif(notify_fd, notif.id);
+                return Ok(());
             }
-            d
-        }
-        Err(e) => {
-            warn!("Approval backend error for seccomp notification: {}", e);
-            record_denial(
-                denials,
-                DenialRecord {
-                    path: canonicalized.clone(),
-                    access,
-                    reason: DenialReason::BackendError,
-                },
-            );
-            let _ = deny_notif(notify_fd, notif.id);
-            return Ok(());
-        }
-    };
+        };
 
     // 9. Second TOCTOU check before acting on the decision
     if !notif_id_valid(notify_fd, notif.id)? {
