@@ -96,6 +96,7 @@ mod pty_proxy;
 #[path = "pty_proxy_windows.rs"]
 mod pty_proxy;
 mod query_ext;
+mod request_ids;
 // Phase 118 Plan 09: `nono receipt list|show|verify` (D-10) — the read side
 // of the receipt sink(s). Cross-platform command surface, NOT gated
 // (D-18's pattern: the clap definitions and this module compile everywhere;

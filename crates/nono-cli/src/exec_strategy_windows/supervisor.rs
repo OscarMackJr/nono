@@ -2744,6 +2744,44 @@ mod capability_handler_tests {
     }
 
     #[test]
+    fn replay_cache_cap_denies() {
+        let backend = CountingDenyBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen: HashSet<String> = (0..crate::request_ids::MAX_TRACKED_REQUEST_IDS)
+            .map(|i| format!("pre-{i}"))
+            .collect();
+        let mut audit_log = Vec::new();
+
+        let request = make_request("the-token");
+        handle_windows_supervisor_message(
+            &mut supervisor,
+            nono::supervisor::SupervisorMessage::Request(request),
+            &backend,
+            nono::BrokerTargetProcess::current(),
+            &mut seen,
+            &mut audit_log,
+            "the-token",
+            "testaipc12345678",
+            std::ptr::null_mut(),
+            &AipcResolvedAllowlist::default(),
+            None,
+        )
+        .expect("handle");
+
+        assert_eq!(backend.calls(), 0, "full cache must not reach the backend");
+        assert_eq!(seen.len(), crate::request_ids::MAX_TRACKED_REQUEST_IDS);
+        assert!(!seen.contains("cap-req-001"));
+        assert_eq!(audit_log.len(), 1, "denial must still be audited");
+        match &audit_log[0].decision {
+            nono::ApprovalDecision::Denied { reason } => {
+                assert!(reason.contains("cache is full"), "reason: {reason}")
+            }
+            other => panic!("expected denial, got {other:?}"),
+        }
+        let _ = child.recv_response().expect("drain");
+    }
+
+    #[test]
     fn handle_rejects_replay_with_valid_token() {
         let backend = CountingDenyBackend::new();
         let (mut supervisor, mut child) = new_pair();

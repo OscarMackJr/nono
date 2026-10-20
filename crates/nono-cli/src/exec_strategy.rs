@@ -4761,6 +4761,26 @@ fn open_canonical_path_no_symlinks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unique_request_id_unique_under_concurrency() {
+        use std::collections::HashSet;
+        const THREADS: usize = 8;
+        const CALLS: usize = 1000;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(|| (0..CALLS).map(|_| unique_request_id()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all = HashSet::new();
+        for h in handles {
+            for id in h.join().expect("thread") {
+                assert!(all.insert(id), "duplicate request id");
+            }
+        }
+        assert_eq!(all.len(), THREADS * CALLS);
+    }
     use nix::sys::termios::{
         ControlFlags, InputFlags, LocalFlags, OutputFlags, SpecialCharacterIndices,
     };

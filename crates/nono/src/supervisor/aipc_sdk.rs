@@ -553,6 +553,31 @@ fn reconstruct_socket_from_blob(blob: &[u8]) -> Result<RawSocket> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn request_ids_unique_under_concurrency() {
+        use std::collections::HashSet;
+        const THREADS: usize = 8;
+        const CALLS: usize = 1000;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..CALLS)
+                        .map(|_| generate_request_id().expect("id"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all = HashSet::new();
+        for h in handles {
+            for id in h.join().expect("thread") {
+                assert_eq!(id.len(), 32);
+                assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(all.insert(id), "duplicate request id");
+            }
+        }
+        assert_eq!(all.len(), THREADS * CALLS);
+    }
+
     #[cfg(not(target_os = "windows"))]
     mod sdk_returns_unsupported_platform_on_non_windows {
         use super::*;

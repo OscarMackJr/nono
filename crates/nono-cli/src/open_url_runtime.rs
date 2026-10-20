@@ -5,6 +5,11 @@ use nono::{NonoError, Result};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 
+/// Build the request id for an OpenUrl message.
+fn open_url_request_id() -> Result<String> {
+    Ok(format!("url-{}", std::process::id()))
+}
+
 /// Internal helper invoked via BROWSER env var (Linux) or PATH shim (macOS).
 ///
 /// Reads the supervisor socket fd from `NONO_SUPERVISOR_FD`, sends an
@@ -28,7 +33,7 @@ pub(crate) fn run_open_url_helper(args: OpenUrlHelperArgs) -> Result<()> {
     let mut socket = SupervisorSocket::from_stream(stream);
 
     let request = UrlOpenRequest {
-        request_id: format!("url-{}", std::process::id()),
+        request_id: open_url_request_id()?,
         url: args.url.clone(),
         child_pid: std::process::id(),
         session_id: String::new(),
@@ -52,5 +57,19 @@ pub(crate) fn run_open_url_helper(args: OpenUrlHelperArgs) -> Result<()> {
         other => Err(NonoError::SandboxInit(format!(
             "Unexpected supervisor response: {other:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_url_request_ids_are_random() {
+        let a = open_url_request_id().expect("id a");
+        let b = open_url_request_id().expect("id b");
+        assert_ne!(a, b);
+        assert_ne!(a, format!("url-{}", std::process::id()));
+        assert_ne!(b, format!("url-{}", std::process::id()));
     }
 }
