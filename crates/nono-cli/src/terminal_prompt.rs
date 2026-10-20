@@ -432,13 +432,21 @@ mod windows_console {
     /// The real CONOUT$ handle.
     struct ConsoleOutput(std::fs::File);
 
+    /// Length of the next `WriteConsoleW` chunk: at most `WRITE_CHUNK_UNITS`,
+    /// and never ending on a high surrogate, so a surrogate pair is never split
+    /// across two console writes. A lone unit is never shortened to zero, so
+    /// every call makes progress.
+    pub(super) fn console_chunk_len(units: &[u16]) -> usize {
+        let mut len = units.len().min(WRITE_CHUNK_UNITS);
+        if len > 1 && (0xD800..0xDC00).contains(&units[len - 1]) {
+            len -= 1;
+        }
+        len
+    }
+
     impl Utf16Sink for ConsoleOutput {
         fn write_units(&mut self, units: &[u16]) -> std::io::Result<usize> {
-            let mut len = units.len().min(WRITE_CHUNK_UNITS);
-            // Never split a surrogate pair across two console writes.
-            if len > 1 && (0xD800..0xDC00).contains(&units[len - 1]) {
-                len -= 1;
-            }
+            let len = console_chunk_len(units);
             let h = self.0.as_raw_handle() as HANDLE;
             let mut written = 0u32;
             // SAFETY: `h` is a valid console output handle owned by `self.0`;
@@ -687,6 +695,39 @@ mod windows_console {
             for max in [1usize, 2, 3, 5] {
                 assert_eq!(recorded(max, prompt), prompt, "max {max}");
             }
+        }
+
+        /// REVIEW-3 IN-02: one `WriteConsoleW` call never ends on a high
+        /// surrogate, so a supplementary-plane character straddling the chunk
+        /// boundary is never split across two console writes.
+        #[test]
+        fn console_chunk_never_ends_on_a_high_surrogate() {
+            // 8191 ASCII units, then U+1F4C1 (a surrogate pair at 8191..8193).
+            let mut text = "a".repeat(WRITE_CHUNK_UNITS - 1);
+            text.push('\u{1f4c1}');
+            text.push_str("tail");
+            let units: Vec<u16> = text.encode_utf16().collect();
+            assert!((0xD800..0xDC00).contains(&units[WRITE_CHUNK_UNITS - 1]));
+            // Contrast: a plain `min(len, WRITE_CHUNK_UNITS)` cut would end the
+            // first write on the high surrogate.
+            let naive = units.len().min(WRITE_CHUNK_UNITS);
+            assert!((0xD800..0xDC00).contains(&units[naive - 1]));
+
+            let first = console_chunk_len(&units);
+            assert_eq!(first, WRITE_CHUNK_UNITS - 1);
+            assert!(!(0xD800..0xDC00).contains(&units[first - 1]));
+            // The next chunk starts with the complete pair.
+            let second = console_chunk_len(&units[first..]);
+            assert_eq!(second, units.len() - first);
+            assert!(String::from_utf16(&units[first..first + 2]).is_ok());
+
+            // Short and empty inputs, and a lone high surrogate as the only
+            // unit (cannot be shortened to zero: progress is still made).
+            assert_eq!(console_chunk_len(&units[..10]), 10);
+            assert_eq!(console_chunk_len(&[]), 0);
+            assert_eq!(console_chunk_len(&[0xD83D]), 1);
+            // A pair that fits entirely inside the chunk is not trimmed.
+            assert_eq!(console_chunk_len(&units[first..first + 2]), 2);
         }
 
         /// WR-05: a sink that accepts nothing fails the prompt (deny) instead of
