@@ -2480,6 +2480,97 @@ fn stdin_is_console() -> bool {
     unsafe { GetConsoleMode(h, &mut mode) != 0 }
 }
 
+/// One console input record, reduced to what the pump's queue decision needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueEvent {
+    /// Key-down carrying a character (`UnicodeChar != 0`).
+    KeyDown(u16),
+    /// Key-up, or a key-down with no character (modifier, arrow).
+    KeyOther,
+    /// Focus, mouse, menu or window-buffer-size record.
+    Other,
+}
+
+/// What the pump does with the current input queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuePlan {
+    /// A line (or, outside line mode, a keystroke) is ready: read and forward it.
+    Forward,
+    /// Consume this many leading records that can never form input.
+    Drain(usize),
+    /// Nothing to do yet.
+    Wait,
+}
+
+/// Pure queue decision (WR-01). `window_full` means the queue holds more records than were
+/// inspected.
+fn plan_queue(events: &[QueueEvent], line_mode: bool, window_full: bool) -> QueuePlan {
+    let ready = events.iter().any(|e| match e {
+        QueueEvent::KeyDown(ch) => !line_mode || *ch == 0x0D,
+        QueueEvent::KeyOther | QueueEvent::Other => false,
+    });
+    if ready {
+        return QueuePlan::Forward;
+    }
+    // Records ahead of the first character can never form input, and a console read
+    // discards them anyway; consuming them keeps them from piling up behind a slow typist.
+    let leading = events
+        .iter()
+        .take_while(|e| !matches!(e, QueueEvent::KeyDown(_)))
+        .count();
+    if leading > 0 {
+        return QueuePlan::Drain(leading);
+    }
+    if window_full {
+        // Characters with no line terminator in a window this large: drop them (input is
+        // lost, nothing is forwarded or granted) rather than wedge the queue for the session.
+        return QueuePlan::Drain(events.len());
+    }
+    QueuePlan::Wait
+}
+
+/// Outcome of handing a line to the child-input writer thread.
+#[derive(Debug, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    /// The writer is busy; the bytes are handed back so the pump can retry later.
+    Full(Vec<u8>),
+    /// The writer has stopped (child pipe closed).
+    Closed,
+}
+
+/// Owns the write end of the child's stdin on its own thread so a child that is not draining
+/// its pipe can never block the pump loop (WR-02).
+struct ChildInputWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl ChildInputWriter {
+    /// Spawn the writer thread. At most one line is queued behind the one being written, so
+    /// a stalled child bounds memory instead of growing it.
+    fn spawn<W: std::io::Write + Send + 'static>(mut sink: W) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        std::thread::spawn(move || {
+            while let Ok(bytes) = rx.recv() {
+                if sink.write_all(&bytes).and_then(|()| sink.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    /// Hand a line to the writer without ever blocking.
+    fn try_send(&mut self, bytes: Vec<u8>) -> SendOutcome {
+        use std::sync::mpsc::TrySendError;
+        match self.tx.try_send(bytes) {
+            Ok(()) => SendOutcome::Sent,
+            Err(TrySendError::Full(bytes)) => SendOutcome::Full(bytes),
+            Err(TrySendError::Disconnected(_)) => SendOutcome::Closed,
+        }
+    }
+}
+
 /// Polling pump for a console stdin (D-14b, D-31).
 ///
 /// A blocking console read would steal the operator's answer to an approval prompt, so this
@@ -2487,6 +2578,15 @@ fn stdin_is_console() -> bool {
 /// when a complete line (key-down carriage return) is already queued, and parks (acknowledging
 /// through `token`) whenever a prompt is live. The prompt waits for that acknowledgement
 /// before it flushes and reads, and denies the request if it never arrives.
+///
+/// The whole queue is inspected (up to `MAX_PEEK_RECORDS`) so a long line cannot hide its
+/// terminator, and records that can never form input are consumed so they cannot accumulate
+/// (WR-01). Lines are handed to a writer thread, so a child that stops draining its stdin
+/// cannot stop the pump from acknowledging a prompt (WR-02).
+///
+/// Known limits (HUMAN-UAT): in line mode the console echoes characters only while a read is
+/// pending, so the operator types without echo until Enter; outside line mode each keystroke
+/// is forwarded as it arrives.
 ///
 /// Residual (D-14c): the shared-console arms (BrokerLaunch and direct) have no pump; the child
 /// reads the console itself. The prompt's input flush removes queued type-ahead only, and
@@ -2496,17 +2596,24 @@ fn console_stdin_pump(token: crate::terminal_prompt::PumpToken, child_stdin: &mu
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{
-        GetStdHandle, PeekConsoleInputW, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
+        GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle, PeekConsoleInputW,
+        ReadConsoleInputW, ENABLE_LINE_INPUT, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
     };
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     const PARK_POLL: Duration = Duration::from_millis(20);
-    const MAX_PEEK: usize = 512;
+    const MAX_PEEK_RECORDS: usize = 65_536;
+    // The writer thread owns a duplicate of the child's stdin handle.
+    let Ok(writer_file) = child_stdin.try_clone() else {
+        return;
+    };
+    let mut writer = ChildInputWriter::spawn(writer_file);
+    let mut pending: Option<Vec<u8>> = None;
     // SAFETY: GetStdHandle has no preconditions.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     // SAFETY: INPUT_RECORD is plain old data; the all-zero pattern is a valid value.
     let zero: INPUT_RECORD = unsafe { std::mem::zeroed() };
-    let mut records: Vec<INPUT_RECORD> = vec![zero; MAX_PEEK];
+    let mut records: Vec<INPUT_RECORD> = vec![zero; 512];
     let mut stdin = std::io::stdin();
     let mut buf = [0u8; 4096];
     loop {
@@ -2518,6 +2625,18 @@ fn console_stdin_pump(token: crate::terminal_prompt::PumpToken, child_stdin: &mu
             }
             PumpAction::PollRead => token.ack_parked(false),
         }
+        // Deliver a line read earlier before reading another; never block on the child.
+        if let Some(bytes) = pending.take() {
+            match writer.try_send(bytes) {
+                SendOutcome::Sent => {}
+                SendOutcome::Full(bytes) => {
+                    pending = Some(bytes);
+                    std::thread::sleep(PARK_POLL);
+                    continue;
+                }
+                SendOutcome::Closed => break,
+            }
+        }
         // SAFETY: `h` is the process stdin handle, valid for the life of the process.
         let waited = unsafe { WaitForSingleObject(h, 50) };
         if waited == WAIT_TIMEOUT {
@@ -2526,35 +2645,73 @@ fn console_stdin_pump(token: crate::terminal_prompt::PumpToken, child_stdin: &mu
         if waited != WAIT_OBJECT_0 {
             break;
         }
-        let mut count = 0u32;
-        // SAFETY: `records` holds MAX_PEEK initialized records and `count` is writable.
-        let peeked =
-            unsafe { PeekConsoleInputW(h, records.as_mut_ptr(), MAX_PEEK as u32, &mut count) };
-        if peeked == 0 {
+        let mut queued = 0u32;
+        // SAFETY: `h` is the process stdin handle and `queued` is a valid writable u32.
+        if unsafe { GetNumberOfConsoleInputEvents(h, &mut queued) } == 0 {
             break;
         }
-        let ready = records.iter().take(count as usize).any(|r| {
-            // SAFETY: the union member read is selected by EventType == KEY_EVENT.
-            r.EventType == KEY_EVENT as u16
-                && unsafe {
-                    r.Event.KeyEvent.bKeyDown != 0 && r.Event.KeyEvent.uChar.UnicodeChar == 0x0D
-                }
-        });
-        if !ready {
-            // Partial line or non-key events keep the handle signalled; do not spin.
+        let window = (queued as usize).min(MAX_PEEK_RECORDS);
+        if window == 0 {
             std::thread::sleep(PARK_POLL);
             continue;
         }
-        // A complete line is queued, so this returns immediately. If a prompt began since the
-        // check above, it is still waiting for our acknowledgement, so the line read here is
-        // pre-prompt type-ahead, never the operator's answer.
-        match stdin.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if child_stdin.write_all(&buf[..n]).is_err() {
+        if records.len() < window {
+            records.resize(window, zero);
+        }
+        let mut count = 0u32;
+        // SAFETY: `records` holds at least `window` initialized records and `count` is writable.
+        let peeked =
+            unsafe { PeekConsoleInputW(h, records.as_mut_ptr(), window as u32, &mut count) };
+        if peeked == 0 {
+            break;
+        }
+        let events: Vec<QueueEvent> = records
+            .iter()
+            .take(count as usize)
+            .map(|r| {
+                if r.EventType != KEY_EVENT as u16 {
+                    return QueueEvent::Other;
+                }
+                // SAFETY: the union member read is selected by EventType == KEY_EVENT.
+                let (down, ch) = unsafe {
+                    (
+                        r.Event.KeyEvent.bKeyDown != 0,
+                        r.Event.KeyEvent.uChar.UnicodeChar,
+                    )
+                };
+                if down && ch != 0 {
+                    QueueEvent::KeyDown(ch)
+                } else {
+                    QueueEvent::KeyOther
+                }
+            })
+            .collect();
+        let mut mode = 0u32;
+        // SAFETY: `h` is the process stdin handle and `mode` is a valid writable u32.
+        let line_mode =
+            unsafe { GetConsoleMode(h, &mut mode) } == 0 || mode & ENABLE_LINE_INPUT != 0;
+        match plan_queue(&events, line_mode, queued as usize > window) {
+            QueuePlan::Wait => {
+                // Partial line: the handle stays signalled, so do not spin.
+                std::thread::sleep(PARK_POLL);
+            }
+            QueuePlan::Drain(n) => {
+                let mut read = 0u32;
+                // SAFETY: the `n` leading records were just peeked, so this does not block;
+                // `records` holds at least `n` records and `read` is writable.
+                let ok = unsafe { ReadConsoleInputW(h, records.as_mut_ptr(), n as u32, &mut read) };
+                if ok == 0 {
                     break;
                 }
-                let _ = child_stdin.flush();
+            }
+            QueuePlan::Forward => {
+                // A complete line is queued, so this returns immediately. If a prompt began
+                // since the check above, it is still waiting for our acknowledgement, so the
+                // line read here is pre-prompt type-ahead, never the operator's answer.
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => pending = Some(buf[..n].to_vec()),
+                }
             }
         }
     }
@@ -2594,6 +2751,116 @@ mod tests {
             drop(session);
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
         });
+    }
+
+    fn down(c: char) -> QueueEvent {
+        QueueEvent::KeyDown(c as u16)
+    }
+
+    /// WR-01: a CR beyond the old 512-record window, and non-key records at the head, must
+    /// never wedge the queue.
+    #[test]
+    fn plan_queue_forwards_a_line_past_the_old_window() {
+        let mut events = vec![QueueEvent::Other; 10];
+        for _ in 0..600 {
+            events.push(down('a'));
+            events.push(QueueEvent::KeyOther);
+        }
+        events.push(QueueEvent::KeyDown(0x0D));
+        assert_eq!(plan_queue(&events, true, false), QueuePlan::Forward);
+    }
+
+    #[test]
+    fn plan_queue_drains_leading_non_input_records() {
+        let events = [
+            QueueEvent::KeyOther,
+            QueueEvent::Other,
+            QueueEvent::Other,
+            down('a'),
+            QueueEvent::KeyOther,
+        ];
+        assert_eq!(plan_queue(&events, true, false), QueuePlan::Drain(3));
+    }
+
+    #[test]
+    fn plan_queue_waits_for_an_incomplete_line() {
+        let events = [down('a'), QueueEvent::KeyOther, down('b')];
+        assert_eq!(plan_queue(&events, true, false), QueuePlan::Wait);
+        assert_eq!(plan_queue(&[], true, false), QueuePlan::Wait);
+    }
+
+    /// WR-01 (c): outside line mode any character keystroke is forwarded.
+    #[test]
+    fn plan_queue_forwards_a_keystroke_outside_line_mode() {
+        let events = [down('x'), QueueEvent::KeyOther];
+        assert_eq!(plan_queue(&events, false, false), QueuePlan::Forward);
+        assert_eq!(plan_queue(&events, true, false), QueuePlan::Wait);
+    }
+
+    /// An oversized queue with no input-bearing head is drained rather than wedging.
+    #[test]
+    fn plan_queue_drains_an_oversized_window() {
+        let events = vec![down('a'); 64];
+        assert_eq!(plan_queue(&events, true, true), QueuePlan::Drain(64));
+    }
+
+    /// A sink that blocks inside `write` until released, reporting entry on an event channel.
+    struct BlockingSink {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl std::io::Write for BlockingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// WR-02: a child that is not draining its stdin must never block the caller of
+    /// `try_send`, so the pump can always return to its park check.
+    #[test]
+    fn child_input_writer_never_blocks_the_pump() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let mut writer = ChildInputWriter::spawn(BlockingSink {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        // First line is taken by the writer thread, which then blocks inside write.
+        let (done_tx, done_rx) = channel();
+        let caller = std::thread::spawn(move || {
+            let mut outcomes = Vec::new();
+            outcomes.push(writer.try_send(b"one\r\n".to_vec()));
+            // Wait for the writer to be stuck inside the sink before filling the queue.
+            let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+            outcomes.push(writer.try_send(b"two\r\n".to_vec()));
+            outcomes.push(writer.try_send(b"three\r\n".to_vec()));
+            let _ = done_tx.send(outcomes);
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(3));
+        // Release the sink whatever happened so no thread outlives the test.
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        let _ = caller.join();
+        match result {
+            Ok(outcomes) => {
+                assert_eq!(outcomes[0], SendOutcome::Sent);
+                assert_eq!(outcomes[1], SendOutcome::Sent);
+                assert_eq!(outcomes[2], SendOutcome::Full(b"three\r\n".to_vec()));
+            }
+            Err(RecvTimeoutError::Timeout) => panic!("try_send blocked on a stuck child pipe"),
+            Err(e) => panic!("{e:?}"),
+        }
     }
 
     #[test]
