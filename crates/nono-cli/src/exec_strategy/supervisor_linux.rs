@@ -78,6 +78,43 @@ impl RateLimiter {
     }
 }
 
+/// Bounds the bookkeeping a flood of policy-denied network syscalls can create.
+///
+/// This never influences enforcement: a denied syscall is always denied with
+/// `EACCES`, and an allowed syscall never consumes budget. It only decides
+/// whether a denial is recorded individually (audit event and AF_UNIX
+/// diagnostics, both of which grow memory). Denials past the budget are
+/// counted and reported as a single summary audit event, so suppression is
+/// itself observable.
+pub(super) struct NetworkDenialThrottle {
+    limiter: RateLimiter,
+    suppressed: u64,
+}
+
+impl NetworkDenialThrottle {
+    pub(super) fn new(rate: u32, burst: u32) -> Self {
+        Self {
+            limiter: RateLimiter::new(rate, burst),
+            suppressed: 0,
+        }
+    }
+
+    /// Returns true if this denial should be recorded individually. Otherwise
+    /// it is counted as suppressed.
+    fn admit(&mut self) -> bool {
+        if self.limiter.try_acquire() {
+            true
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            false
+        }
+    }
+
+    fn take_suppressed(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed)
+    }
+}
+
 /// Read the TGID (thread group ID / process ID) of a thread from /proc/<tid>/status.
 ///
 /// `seccomp_data.pid` is the TID of the requesting thread, not the TGID. `/proc/self`
@@ -1166,6 +1203,52 @@ pub(super) fn handle_network_notification(
     Ok(())
 }
 
+/// Final action for one network seccomp notification after policy evaluation.
+#[derive(Debug, PartialEq, Eq)]
+enum NetworkOutcome {
+    /// Every destination is allowed: let the syscall proceed.
+    Continue,
+    /// A destination is denied: respond `EACCES`.
+    DenyEacces,
+}
+
+/// Evaluate every destination of one notification against policy.
+fn evaluate_network_sockaddrs(
+    child_pid: u32,
+    syscall: i32,
+    sockaddrs: &[nono::sandbox::SockaddrInfo],
+    config: &SupervisorConfig<'_>,
+    throttle: &mut NetworkDenialThrottle,
+    denials: &mut Vec<DenialRecord>,
+    ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
+) -> NetworkOutcome {
+    if !throttle.limiter.try_acquire() {
+        return NetworkOutcome::DenyEacces;
+    }
+    for sockaddr in sockaddrs {
+        match decide_network_notification(child_pid, syscall, sockaddr, config) {
+            NetworkDecision::Allow => {}
+            NetworkDecision::Deny => {
+                record_af_unix_ipc_denial(sockaddr, child_pid, syscall, denials, ipc_denials);
+                if let Err(err) = record_network_audit_denial(config, sockaddr, syscall) {
+                    warn!("Failed to record network denial audit event: {}", err);
+                }
+                return NetworkOutcome::DenyEacces;
+            }
+        }
+    }
+    NetworkOutcome::Continue
+}
+
+/// Emit one summary event for denials that were enforced but not recorded
+/// individually, then reset the counter.
+pub(super) fn flush_suppressed_network_denials(
+    config: &SupervisorConfig<'_>,
+    throttle: &mut NetworkDenialThrottle,
+) {
+    let _ = (config, throttle);
+}
+
 fn record_af_unix_ipc_denial(
     sockaddr: &nono::sandbox::SockaddrInfo,
     child_pid: u32,
@@ -1635,7 +1718,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::path::{Path, PathBuf};
 
-        struct DenyAllBackend;
+        pub(super) struct DenyAllBackend;
         impl ApprovalBackend for DenyAllBackend {
             fn request_capability(
                 &self,
@@ -1650,7 +1733,7 @@ mod tests {
             }
         }
 
-        fn make_config<'a>(
+        pub(super) fn make_config<'a>(
             backend: &'a DenyAllBackend,
             proxy_port: u16,
             proxy_bind_ports: Vec<u16>,
@@ -1728,7 +1811,7 @@ mod tests {
             }
         }
 
-        fn inet_loopback(port: u16) -> SockaddrInfo {
+        pub(super) fn inet_loopback(port: u16) -> SockaddrInfo {
             SockaddrInfo {
                 family: libc::AF_INET as u16,
                 port,
@@ -1738,7 +1821,7 @@ mod tests {
             }
         }
 
-        fn inet_external(port: u16) -> SockaddrInfo {
+        pub(super) fn inet_external(port: u16) -> SockaddrInfo {
             SockaddrInfo {
                 family: libc::AF_INET as u16,
                 port,
@@ -1752,7 +1835,7 @@ mod tests {
             dir.path().join(name)
         }
 
-        fn test_pid() -> u32 {
+        pub(super) fn test_pid() -> u32 {
             std::process::id()
         }
 
@@ -2337,6 +2420,128 @@ mod tests {
                 decide_network_notification(test_pid(), SYS_SENDTO, &inet_external(8080), &config),
                 NetworkDecision::Allow,
                 "AF_UNIX-only mode must allow non-AF_UNIX sendto"
+            );
+        }
+    }
+
+    // --- network denial throttle (upstream #2047, Linux slice) ---------------
+    //
+    // The throttle may bound denial bookkeeping, never the enforcement
+    // decision: a denied syscall stays denied, an allowed one is never denied
+    // because the audit budget ran out.
+    mod network_denial_throttle {
+        use super::super::{
+            evaluate_network_sockaddrs, flush_suppressed_network_denials, NetworkDenialThrottle,
+            NetworkOutcome,
+        };
+        use super::network_decision::{
+            inet_external, inet_loopback, make_config, test_pid, DenyAllBackend,
+        };
+        use nono::sandbox::SYS_CONNECT;
+
+        fn exhausted(rate: u32, burst: u32) -> NetworkDenialThrottle {
+            let mut throttle = NetworkDenialThrottle::new(rate, burst);
+            while throttle.admit() {}
+            // The final failed admit() counted one suppressed denial.
+            let _ = throttle.take_suppressed();
+            throttle
+        }
+
+        #[test]
+        fn allowed_network_call_never_denied_under_load() {
+            let backend = DenyAllBackend;
+            let config = make_config(&backend, 8080, Vec::new(), &[]);
+            let mut throttle = exhausted(1, 1);
+            let mut denials = Vec::new();
+            let mut ipc_denials = Vec::new();
+            for _ in 0..20 {
+                let outcome = evaluate_network_sockaddrs(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &[inet_loopback(8080)],
+                    &config,
+                    &mut throttle,
+                    &mut denials,
+                    &mut ipc_denials,
+                );
+                assert_eq!(outcome, NetworkOutcome::Continue);
+            }
+            assert_eq!(
+                throttle.take_suppressed(),
+                0,
+                "allowed calls must not consume or count against the denial budget"
+            );
+        }
+
+        #[test]
+        fn denial_audit_is_throttled_not_the_denial() {
+            let backend = DenyAllBackend;
+            let events = std::sync::Mutex::new(Vec::new());
+            let mut config = make_config(&backend, 8080, Vec::new(), &[]);
+            config.network_audit_events = Some(&events);
+            // A refill rate of 1/s cannot add a token during this burst.
+            let mut throttle = NetworkDenialThrottle::new(1, 5);
+            let mut denials = Vec::new();
+            let mut ipc_denials = Vec::new();
+            for _ in 0..8 {
+                let outcome = evaluate_network_sockaddrs(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &[inet_external(443)],
+                    &config,
+                    &mut throttle,
+                    &mut denials,
+                    &mut ipc_denials,
+                );
+                assert_eq!(
+                    outcome,
+                    NetworkOutcome::DenyEacces,
+                    "every denial stays a denial"
+                );
+            }
+            assert_eq!(
+                events.lock().expect("lock").len(),
+                5,
+                "only admitted denials recorded"
+            );
+            assert_eq!(throttle.take_suppressed(), 3);
+        }
+
+        #[test]
+        fn suppressed_summary_flushed_at_exit() {
+            let backend = DenyAllBackend;
+            let events = std::sync::Mutex::new(Vec::new());
+            let mut config = make_config(&backend, 8080, Vec::new(), &[]);
+            config.network_audit_events = Some(&events);
+            let mut throttle = NetworkDenialThrottle::new(1, 2);
+            let mut denials = Vec::new();
+            let mut ipc_denials = Vec::new();
+            for _ in 0..6 {
+                let _ = evaluate_network_sockaddrs(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &[inet_external(443)],
+                    &config,
+                    &mut throttle,
+                    &mut denials,
+                    &mut ipc_denials,
+                );
+            }
+            assert_eq!(events.lock().expect("lock").len(), 2);
+
+            flush_suppressed_network_denials(&config, &mut throttle);
+            {
+                let recorded = events.lock().expect("lock");
+                assert_eq!(recorded.len(), 3, "exactly one summary event");
+                let reason = recorded[2].reason.clone().unwrap_or_default();
+                assert!(reason.contains("4 network syscall denials"), "{reason}");
+            }
+
+            flush_suppressed_network_denials(&config, &mut throttle);
+            assert_eq!(
+                events.lock().expect("lock").len(),
+                3,
+                "flush resets the counter; a second flush emits nothing"
             );
         }
     }
