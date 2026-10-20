@@ -94,6 +94,29 @@ pub(crate) fn consent_prompt_available() -> bool {
 ///
 /// `full_prompt` is the entire prompt text (a single trailing space is appended). Any error
 /// means the caller must treat the request as denied.
+#[cfg(windows)]
+pub(crate) fn read_consent_line(full_prompt: &str) -> nono::Result<String> {
+    // The session is created before the console so it drops last: console mode restored
+    // first, then held child output released (D-14a).
+    run_consent_prompt_in_session(
+        || {
+            PromptSession::begin(
+                global_gate(),
+                Box::new(std::io::stdout()),
+                PUMP_PARK_TIMEOUT,
+            )
+        },
+        platform::console,
+        full_prompt,
+        CONSENT_INPUT_DELAY,
+        &std::thread::sleep,
+    )
+}
+
+/// Read a consent line after arming the console and discarding type-ahead.
+///
+/// Unix takes no session here: the relay pause owns Unix output arbitration.
+#[cfg(not(windows))]
 pub(crate) fn read_consent_line(full_prompt: &str) -> nono::Result<String> {
     let mut console = platform::console()?;
     run_consent_prompt(
@@ -166,13 +189,39 @@ impl OutputGate {
         sink: &mut dyn std::io::Write,
         buf: &[u8],
     ) -> std::io::Result<()> {
-        sink.write_all(buf)?;
-        sink.flush()
+        let mut st = self.lock_state();
+        if !st.prompt_active {
+            // Written while holding the lock so a session cannot begin mid-write.
+            sink.write_all(buf)?;
+            sink.flush()?;
+            if let Some(&last) = buf.last() {
+                st.last_byte_nl = last == b'\n';
+            }
+            return Ok(());
+        }
+        // Prompt live: copy into the bounded buffer and return. The echo thread never waits
+        // on the prompt; the session log already has every byte.
+        let room = MAX_HELD.saturating_sub(st.held.len());
+        let take = room.min(buf.len());
+        st.held.extend_from_slice(&buf[..take]);
+        st.dropped = st
+            .dropped
+            .saturating_add(u64::try_from(buf.len() - take).unwrap_or(u64::MAX));
+        Ok(())
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Register a stdin pump that must park before a prompt reads.
     pub(crate) fn register_input_pump(&self) -> PumpToken {
         let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.registry
+            .pumps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(parked.clone());
         PumpToken {
             registry: self.registry.clone(),
             parked,
@@ -198,8 +247,33 @@ impl PumpToken {
     pub(crate) fn ack_parked(&self, parked: bool) {
         self.parked
             .store(parked, std::sync::atomic::Ordering::SeqCst);
+        // Take the registry lock so a waiting begin cannot miss the wake-up.
+        let _guard = self
+            .registry
+            .pumps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.registry.cv.notify_all();
     }
 }
+
+#[cfg(windows)]
+impl Drop for PumpToken {
+    fn drop(&mut self) {
+        let mut pumps = self
+            .registry
+            .pumps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pumps.retain(|p| !std::sync::Arc::ptr_eq(p, &self.parked));
+        self.registry.cv.notify_all();
+    }
+}
+
+/// Process-wide prompt lock (D-15/D-32): one prompt is live at a time. Poison-tolerant, as in
+/// `test_env.rs`: a panicked prompt must not wedge every later approval.
+#[cfg(windows)]
+static PROMPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Process-wide gate used by production code.
 #[cfg(windows)]
@@ -219,6 +293,8 @@ pub(crate) fn register_input_pump() -> PumpToken {
 pub(crate) struct PromptSession<'a> {
     gate: &'a OutputGate,
     sink: Box<dyn std::io::Write + 'a>,
+    // Declared last: released after Drop::drop has flushed held output and after `sink`.
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(windows)]
@@ -226,16 +302,84 @@ impl<'a> PromptSession<'a> {
     pub(crate) fn begin(
         gate: &'a OutputGate,
         sink: Box<dyn std::io::Write + 'a>,
-        _park_timeout: Duration,
+        park_timeout: Duration,
     ) -> nono::Result<Self> {
-        Ok(Self { gate, sink })
+        use std::sync::atomic::Ordering;
+        let lock = PROMPT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut st = gate.lock_state();
+            st.prompt_active = true;
+            gate.registry.active.store(true, Ordering::SeqCst);
+        }
+        // From here an early return drops the session, which clears the gate and flushes.
+        let mut session = Self {
+            gate,
+            sink,
+            _lock: lock,
+        };
+        let fresh_line = !session.gate.lock_state().last_byte_nl;
+        if fresh_line {
+            session
+                .sink
+                .write_all(b"\r\n")
+                .and_then(|()| session.sink.flush())
+                .map_err(nono::NonoError::Io)?;
+            session.gate.lock_state().last_byte_nl = true;
+        }
+        // Handshake: every pump must confirm it is parked. Reset first so a stale
+        // acknowledgement from an earlier prompt cannot satisfy this one.
+        let pumps = gate
+            .registry
+            .pumps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for p in pumps.iter() {
+            p.store(false, Ordering::SeqCst);
+        }
+        let (pumps, _) = gate
+            .registry
+            .cv
+            .wait_timeout_while(pumps, park_timeout, |ps| {
+                !ps.iter().all(|p| p.load(Ordering::SeqCst))
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        let all_parked = pumps.iter().all(|p| p.load(Ordering::SeqCst));
+        drop(pumps);
+        if !all_parked {
+            return Err(nono::NonoError::SandboxInit(
+                "console input pump did not park before the approval prompt; request denied"
+                    .to_string(),
+            ));
+        }
+        Ok(session)
     }
 }
 
 #[cfg(windows)]
 impl Drop for PromptSession<'_> {
     fn drop(&mut self) {
-        let _ = (&self.gate, &mut self.sink);
+        // Best effort from here on: the prompt is over and the answer is already decided.
+        let mut st = self.gate.lock_state();
+        st.prompt_active = false;
+        self.gate
+            .registry
+            .active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let held = std::mem::take(&mut st.held);
+        let dropped = std::mem::take(&mut st.dropped);
+        // Written while still holding the gate lock so a new echo write cannot jump ahead.
+        if !held.is_empty() {
+            let _ = self.sink.write_all(&held);
+            st.last_byte_nl = held.last() == Some(&b'\n');
+        }
+        if dropped > 0 {
+            let line = format!(
+                "[nono] {dropped} bytes of child output were not shown during the prompt; see the session log\r\n"
+            );
+            let _ = self.sink.write_all(line.as_bytes());
+            st.last_byte_nl = true;
+        }
+        let _ = self.sink.flush();
     }
 }
 
