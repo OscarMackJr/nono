@@ -405,45 +405,13 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Structural check: is `p` a drive root, UNC share root or bare root?
-///
-/// Carries no policy content (the library stays policy-free): it only looks at
-/// the path shape, after stripping verbatim prefixes.
-pub(crate) fn is_filesystem_root(p: &Path) -> bool {
-    let normalized = normalize_windows_path(p);
-    let raw = normalized.as_os_str().to_string_lossy();
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
-        // A UNC server or share root carries at most two segments; anything
-        // deeper lives inside a share.
-        return raw
-            .split(['\\', '/'])
-            .filter(|segment| !segment.is_empty())
-            .count()
-            <= 2;
-    }
-
-    let mut saw_root_part = false;
-    for component in normalized.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => saw_root_part = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::Normal(_) => return false,
-        }
-    }
-    saw_root_part
-}
-
 /// Least-privilege fix hint for an executable or interpreter that the policy
-/// does not cover. Coverage checks `Read` only, so the hint is `--read`, never
-/// a read-write `--allow`; and when the parent is a filesystem root it names
-/// the exact file instead of a drive-root grant.
+/// does not cover. Coverage checks `Read` only, so the hint is a read grant,
+/// never a read-write `--allow`; and it always names the exact file. The
+/// library is policy-free, so it cannot tell a home, AppData or drive-root
+/// parent from a project directory, and therefore never widens to the parent.
 fn launch_coverage_hint(path: &Path) -> String {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() && !is_filesystem_root(parent) => {
-            format!("--read {}", parent.display())
-        }
-        _ => format!("--read-file {}", path.display()),
-    }
+    format!("--read-file {}", path.display())
 }
 
 pub(crate) fn windows_paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
@@ -4716,10 +4684,13 @@ mod tests {
             "error must mention the wrapper program; got: {msg}"
         );
         // D-07: message must contain a least-privilege fix hint (Phase 125
-        // D-27: coverage checks Read only, so the hint is --read, not --allow).
+        // D-27/APPR-04: coverage checks Read only and the hint names the exact
+        // interpreter, never its parent and never a read-write --allow).
         assert!(
-            msg.contains("`--read ") && !msg.contains("--allow"),
-            "error must contain a --read fix hint and no --allow; got: {msg}"
+            msg.contains("`--read-file ")
+                && msg.contains("python.exe`")
+                && !msg.contains("--allow"),
+            "error must contain an exact --read-file fix hint and no --allow; got: {msg}"
         );
         // D-07: must mention partial confinement
         assert!(
@@ -4728,34 +4699,6 @@ mod tests {
                 || msg.contains("not cover"),
             "error must reference partial confinement risk; got: {msg}"
         );
-    }
-
-    #[test]
-    fn is_filesystem_root_classifies() {
-        for root in [
-            r"C:\",
-            "C:",
-            r"\\srv\share\",
-            r"\\srv\share",
-            r"\\?\C:\",
-            r"\\?\UNC\srv\share\",
-            "/",
-            r"\",
-        ] {
-            assert!(is_filesystem_root(Path::new(root)), "{root} is a root");
-        }
-        for not_root in [
-            r"C:\Users",
-            r"C:\Windows\System32",
-            r"\\srv\share\dir",
-            r"\\?\C:\Users",
-            r"\\?\UNC\srv\share\dir",
-        ] {
-            assert!(
-                !is_filesystem_root(Path::new(not_root)),
-                "{not_root} is not a root"
-            );
-        }
     }
 
     #[test]
@@ -4798,7 +4741,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_hint_non_root_suggests_read_not_allow() {
+    fn launch_hint_non_root_suggests_read_file_not_parent() {
         let allowed = tempdir().expect("allowed");
         let outside = tempdir().expect("outside");
         let program = outside.path().join("tool.exe");
@@ -4815,13 +4758,72 @@ mod tests {
         let normalized = normalize_windows_path(&canonical);
         let parent = normalized.parent().expect("program parent");
         assert!(
-            msg.contains(&format!("`--read {}`", parent.display())),
-            "non-root hint must be least-privilege --read <parent>; got: {msg}"
+            msg.contains(&format!("`--read-file {}`", normalized.display())),
+            "hint must name the exact executable; got: {msg}"
+        );
+        assert!(
+            !msg.contains(&format!("--read {}", parent.display())),
+            "hint must never widen to the parent directory; got: {msg}"
         );
         assert!(
             !msg.contains("--allow"),
             "coverage checks Read only, so a read-write --allow hint is over-broad; got: {msg}"
         );
+    }
+
+    /// APPR-04: the library cannot tell a home or AppData directory from a
+    /// project directory (it is policy-free), so the hint never widens at all.
+    /// An exe sitting directly in a home-like or AppData-like directory must
+    /// not produce `--read C:\Users\<user>` or `--read ...\AppData\Roaming`.
+    #[test]
+    fn launch_hint_never_widens_to_home_or_appdata_parent() {
+        let allowed = tempdir().expect("allowed");
+        let caps = CapabilitySet::new()
+            .allow_path(allowed.path(), AccessMode::ReadWrite)
+            .expect("allow path");
+        let policy = compile_filesystem_policy(&caps);
+        let covered = allowed.path().join("engine.exe");
+        std::fs::write(&covered, "binary").expect("write program");
+
+        for exe in [
+            r"C:\Users\nono-hint-probe-user\tool.exe",
+            r"C:\Users\nono-hint-probe-user\AppData\Roaming\tool.exe",
+            r"C:\Users\nono-hint-probe-user\AppData\Local\tool.exe",
+        ] {
+            let exe = PathBuf::from(exe);
+            let parent = exe.parent().expect("parent");
+
+            let msg = validate_launch_paths(&policy, &exe, allowed.path(), &[])
+                .expect_err("uncovered program must be refused")
+                .to_string();
+            assert!(
+                msg.contains(&format!("--read-file {}", exe.display())),
+                "program hint must name the exact file; got: {msg}"
+            );
+            assert!(
+                !msg.contains(&format!("--read {}", parent.display())),
+                "program hint must not widen to {}; got: {msg}",
+                parent.display()
+            );
+
+            let msg = validate_launch_paths(
+                &policy,
+                &covered,
+                allowed.path(),
+                std::slice::from_ref(&exe),
+            )
+            .expect_err("uncovered interpreter must be refused")
+            .to_string();
+            assert!(
+                msg.contains(&format!("--read-file {}", exe.display())),
+                "interpreter hint must name the exact file; got: {msg}"
+            );
+            assert!(
+                !msg.contains(&format!("--read {}", parent.display())),
+                "interpreter hint must not widen to {}; got: {msg}",
+                parent.display()
+            );
+        }
     }
 
     #[test]

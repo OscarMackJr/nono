@@ -3127,14 +3127,8 @@ mod tests {
         SuggestionSite {
             file: "nono/src/sandbox/windows.rs",
             marker: "--read-file {}",
-            guard: Some("is_filesystem_root("),
-            why: "core launch-coverage hint: root parents name the exact file",
-        },
-        SuggestionSite {
-            file: "nono/src/sandbox/windows.rs",
-            marker: "--read {}",
-            guard: Some("is_filesystem_root("),
-            why: "core launch-coverage hint: least-privilege read of a non-root parent",
+            guard: None,
+            why: "core launch-coverage hint: exact echo of the uncovered exe/interpreter, never its parent",
         },
     ];
 
