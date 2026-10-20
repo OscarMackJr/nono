@@ -807,31 +807,102 @@ impl PtyProxy {
 
     /// Temporarily restore the local terminal so the parent can prompt.
     ///
+    /// Child output already queued on the PTY master is relayed first so it
+    /// cannot appear after (or on top of) the prompt. The area-clear slice of
+    /// upstream #1527 (`prepare_parent_output_area`) is deliberately not
+    /// ported (it depends on the unabsorbed upstream f782ddcd); a stale
+    /// partial-line artifact is a HUMAN-UAT visual check.
+    ///
     /// Returns true when a terminal-backed client was paused and must later
     /// be resumed with [`Self::resume_terminal_after_prompt`].
     pub fn pause_terminal_for_prompt(&mut self) -> bool {
-        if self
+        if !self
             .client
             .as_ref()
             .is_some_and(AttachedClient::is_terminal)
         {
-            leave_attach_screen();
-            self.restore_terminal();
-            true
-        } else {
-            false
+            return false;
         }
+
+        self.relay_ready_master_output_once();
+
+        // A failed terminal write may detach the client while draining;
+        // do not claim the terminal was paused in that case.
+        if !self
+            .client
+            .as_ref()
+            .is_some_and(AttachedClient::is_terminal)
+        {
+            return false;
+        }
+
+        let in_alt_screen = self.screen.alternate_screen_active();
+        leave_attach_screen();
+        self.restore_terminal();
+        if !in_alt_screen {
+            let (_row, col) = self.screen.cursor_position();
+            if col > 0 {
+                let _ = write_all_fd(libc::STDOUT_FILENO, b"\n");
+            }
+        }
+        true
     }
 
     /// Re-enter relay terminal mode after a supervisor-owned prompt.
     ///
     /// Returns true when a terminal-backed client was resumed.
     pub fn resume_terminal_after_prompt(&mut self) -> bool {
-        false
+        if !self
+            .client
+            .as_ref()
+            .is_some_and(AttachedClient::is_terminal)
+        {
+            return false;
+        }
+
+        if self.saved_termios.is_none() {
+            self.saved_termios = set_terminal_raw();
+        }
+        self.reenter_screen_for_resume();
+        // Output produced while the prompt was up appears now.
+        self.relay_ready_master_output_once();
+        true
     }
 
     /// Relay one immediately ready child-output chunk before a parent prompt.
-    fn relay_ready_master_output_once(&mut self) {}
+    ///
+    /// A zero-timeout readiness check keeps approval prompts responsive, and
+    /// reading a single chunk stops a continuously writing child from delaying
+    /// them.
+    fn relay_ready_master_output_once(&mut self) {
+        let mut pfd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+
+        // SAFETY: `pfd` points to one initialized pollfd that borrows the PTY
+        // master fd for this synchronous, zero-timeout readiness check.
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret <= 0 {
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    debug!("PTY proxy: prompt relay poll failed: {}", err);
+                }
+            }
+            return;
+        }
+
+        if pfd.revents & libc::POLLNVAL == 0
+            && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            // The bool only reports whether the master is still open; the run
+            // loop observes EOF on its next iteration, so discarding it is
+            // deliberate here.
+            let _ = self.proxy_master_to_client();
+        }
+    }
 
     /// Restore terminal settings.
     pub(crate) fn restore_terminal(&mut self) {

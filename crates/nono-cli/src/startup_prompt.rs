@@ -46,6 +46,7 @@ pub(crate) fn notify_startup_termination_for_child(
         // Restore the terminal from raw mode so the message renders cleanly.
         proxy.pause_terminal_for_prompt();
         notify_startup_termination(timeout_cfg, has_output);
+        proxy.resume_terminal_after_prompt();
         return;
     }
 
