@@ -868,8 +868,9 @@ pub(crate) fn decide_existing_grant_with(
     }
     // R1: classify the canonical value and emit that same value.
     let canonical = canonical_for_classification(target);
-    // R2: a `..` that survives canonicalization is never emitted.
-    if has_parent_dir(&canonical) {
+    // R2: a `..` that survives canonicalization is never emitted; neither is a
+    // dangling symlink leaf (REVIEW-3 WR-04).
+    if has_parent_dir(&canonical) || is_unresolved_symlink(&canonical) {
         return GrantDecision::Refused {
             reason: RefusalReason::Unresolvable,
             target: canonical,
@@ -1009,6 +1010,15 @@ fn canonical_for_classification(path: &Path) -> PathBuf {
         }
     }
     strip_verbatim_prefix(&nono::try_canonicalize(&stripped))
+}
+
+/// True when the canonicalized leaf is itself still a symlink: a dangling link
+/// that `canonicalize` could not resolve. It could later be re-pointed at any
+/// existing file, so it is never emitted or saved by its link spelling.
+fn is_unresolved_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 /// True when any component is `..` (unresolved after canonicalization).
@@ -1232,8 +1242,9 @@ pub(crate) fn decide_grant_with(
     }
     // R1: canonicalize ONCE (nearest existing ancestor); classify and emit that.
     let canonical = canonical_for_classification(path);
-    // R2: a surviving `..` is never emitted, raw or resolved.
-    if has_parent_dir(&canonical) {
+    // R2: a surviving `..` is never emitted, raw or resolved; neither is a
+    // dangling symlink leaf (REVIEW-3 WR-04).
+    if has_parent_dir(&canonical) || is_unresolved_symlink(&canonical) {
         return GrantDecision::Refused {
             reason: RefusalReason::Unresolvable,
             target: canonical,
@@ -2186,6 +2197,32 @@ mod tests {
         assert_eq!(decision.refusal(), Some(RefusalReason::Unresolvable));
         assert_eq!(decision.flag_string(), None, "{decision:?}");
         assert!(decision.refusal_note().is_some());
+    }
+
+    /// R1 residual (REVIEW-3 WR-04): a DANGLING symlink leaf is neither
+    /// emitted nor saved by its link spelling, because the link could later be
+    /// re-pointed at any existing file.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_leaf_is_refused_not_emitted() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("home")).expect("mkdir");
+        std::fs::create_dir_all(base.join("ws")).expect("mkdir");
+        let roots = real_roots(&base);
+        let gone = base.join("outside").join("gone");
+        // Dangling link directly in a sensitive root (the fallback would emit
+        // `--write-file <home>/dangling`), and one in an ordinary directory.
+        for parent in ["home", "ws"] {
+            let link = base.join(parent).join("dangling");
+            std::os::unix::fs::symlink(&gone, &link).expect("ln");
+            let fresh = decide_grant_with(&link, AccessMode::Write, &roots, false);
+            assert_eq!(fresh.refusal(), Some(RefusalReason::Unresolvable), "{fresh:?}");
+            assert_eq!(fresh.flag_string(), None, "{fresh:?}");
+            let known = decide_existing_grant_with(&link, true, AccessMode::Write, &roots, false);
+            assert_eq!(known.refusal(), Some(RefusalReason::Unresolvable), "{known:?}");
+            assert_eq!(known.flag_string(), None, "{known:?}");
+        }
     }
 
     /// R3 + R4 (REVIEW-2 WR-01/WR-02): sensitive-root refusal covers existing
