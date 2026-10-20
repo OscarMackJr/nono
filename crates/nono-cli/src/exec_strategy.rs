@@ -169,8 +169,6 @@ const MAX_KEYRING_THREADS: usize = 4;
 const MAX_CRYPTO_THREADS: usize = 12;
 /// Hard cap on retained denial records to prevent memory exhaustion.
 const MAX_DENIAL_RECORDS: usize = 1000;
-/// Hard cap on request IDs tracked for replay detection.
-
 struct ProfileSaveOffer<'a> {
     policy_explanations: &'a [crate::diagnostic::PolicyExplanation],
     error_observation: &'a crate::diagnostic::ErrorObservation,
