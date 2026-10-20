@@ -29,9 +29,9 @@ Phase 125 is closed on paper: every in-scope upstream change has a symbol-level 
 | cross tests (container) | NOT re-run; cited from plans 01-10 per-plan results |
 | `git status --porcelain crates/`; `git diff --stat abe3bb7f..HEAD -- bindings/c` | both empty |
 
-## Operator review items (all APPROVED 2026-10-19)
+## Operator review items (APPROVED 2026-10-19: D-09/D-24, D-25, D-26, D-27 only)
 
-D-09/D-24 (`[y/N]`, `default_yes` removed), D-25 (Windows single-cap; Phase 126 WPATH), D-26 (narrow-broad-grant message), D-27 (core error string `--read` / `--read-file`), D-21/D-25 Windows asymmetry (deny matching case/verbatim-prefix-sensitive vs refused read+write union).
+D-09/D-24 (`[y/N]`, `default_yes` removed), D-25 (Windows single-cap; Phase 126 WPATH), D-26 (narrow-broad-grant message), D-27 (core error string `--read` / `--read-file`). Informational, not operator-approved: D-21/D-25 Windows asymmetry (deny matching case/verbatim-prefix-sensitive vs refused read+write union); D-12c (hygiene).
 
 ## Carry-forwards
 

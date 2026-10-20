@@ -40,12 +40,14 @@ Format follows 122-NETH05-DISPOSITIONS.md. Evidence is symbol-level (re-located 
 
 ## Operator review
 
-All approved by Oscar Mack Jr on 2026-10-19:
+Approved by Oscar Mack Jr on 2026-10-19 (these four only):
 
 - D-09 / D-24: `[Y/n]` flipped to `[y/N]`; `default_yes` removed from `confirm` and `promote_confirm`; Enter now declines everywhere.
 - D-25: Windows single-cap sufficiency, union `cfg(not(windows))`, Phase 126 WPATH carry-forward.
 - D-26: narrow-the-existing-broad-grant message (no flag suggestion for sensitive-root targets).
 - D-27: core library error string change (`--read` / `--read-file` hints in `sandbox/windows.rs`).
+Informational, NOT operator-approved items (recorded for review, no decision was requested):
+
 - D-12c: hygiene only; Unix OpenUrl never consults the replay set.
 - D-21 / D-25 asymmetry on Windows: deny matching stays case- and verbatim-prefix-sensitive, so `nono why` may over-report ALLOWED for an exotically spelled denied path, while the read+write union is refused (over-deny). Both are Phase 126 carry-forwards.
 - The prompt gates are NOT widened (D-37).
