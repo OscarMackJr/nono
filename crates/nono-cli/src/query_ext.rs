@@ -745,8 +745,6 @@ pub(crate) fn suggested_flag_for_existing_target_with(
 }
 
 /// True when a directory grant on `path` would be over-broad (production roots).
-// Only called from diagnostic/formatter.rs which is Unix-only in this fork.
-#[cfg(not(target_os = "windows"))]
 pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
     let (roots, unresolved) = production_sensitive_roots();
     is_over_broad_parent(path, &roots, unresolved)
@@ -1080,6 +1078,28 @@ pub(crate) fn suggested_flag_parts_with(
         }
         _ => (grant_flag(requested, true), path.to_path_buf()),
     }
+}
+
+/// True when the grant `suggested_flag_parts_with` would emit is a DIRECTORY
+/// grant on a sensitive root (WR-03). The nonexistent-target branch already
+/// narrows to a file flag; an existing directory target is the case this
+/// catches, and callers must then print a narrow-the-grant message (or refuse
+/// to save) instead of a flag.
+pub(crate) fn suggestion_is_over_broad_with(
+    path: &Path,
+    requested: AccessMode,
+    roots: &SensitiveRoots,
+    unresolved: bool,
+) -> bool {
+    let (flag, target) = suggested_flag_parts_with(path, requested, roots, unresolved);
+    let is_file_flag = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
+    !is_file_flag && is_over_broad_parent(&target, roots, unresolved)
+}
+
+/// Production-roots form of [`suggestion_is_over_broad_with`].
+pub(crate) fn suggestion_is_over_broad(path: &Path, requested: AccessMode) -> bool {
+    let (roots, unresolved) = production_sensitive_roots();
+    suggestion_is_over_broad_with(path, requested, &roots, unresolved)
 }
 
 pub(crate) fn suggested_flag_parts(path: &Path, requested: AccessMode) -> (&'static str, PathBuf) {
@@ -1779,6 +1799,51 @@ mod tests {
             protected: vec![base.join("appdata").join("nono")],
             home: vec![base.join("home")],
         }
+    }
+
+    /// WR-03: an EXISTING directory that is a sensitive root must not become a
+    /// copy-paste grant; an existing ordinary directory or file still can.
+    #[test]
+    fn existing_sensitive_directory_suggestion_is_over_broad() {
+        let dir = tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canon");
+        std::fs::create_dir_all(base.join("appdata")).expect("mkdir");
+        std::fs::create_dir_all(base.join("home").join("proj")).expect("mkdir");
+        std::fs::write(base.join("appdata").join("f.txt"), "x").expect("write");
+        let roots = real_roots(&base);
+
+        assert!(suggestion_is_over_broad_with(
+            &base.join("appdata"),
+            AccessMode::Read,
+            &roots,
+            false
+        ));
+        assert!(suggestion_is_over_broad_with(
+            &base.join("home"),
+            AccessMode::Read,
+            &roots,
+            false
+        ));
+        assert!(!suggestion_is_over_broad_with(
+            &base.join("home").join("proj"),
+            AccessMode::Read,
+            &roots,
+            false
+        ));
+        // A file inside AppData is an exact-file grant, not a widening.
+        assert!(!suggestion_is_over_broad_with(
+            &base.join("appdata").join("f.txt"),
+            AccessMode::Read,
+            &roots,
+            false
+        ));
+        // Unresolved roots fail closed for directories.
+        assert!(suggestion_is_over_broad_with(
+            &base.join("home").join("proj"),
+            AccessMode::Read,
+            &roots,
+            true
+        ));
     }
 
     /// CR-02: a `..` in a child-controlled stderr path must not hide the

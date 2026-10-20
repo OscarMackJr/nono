@@ -2021,6 +2021,11 @@ impl<'a> DiagnosticFormatter<'a> {
     fn is_path_suggestion_protected(&self, path: &Path, access: AccessMode) -> bool {
         let (flag, target) = crate::query_ext::suggested_flag_parts(path, access);
         let is_file = matches!(flag, "--read-file" | "--write-file" | "--allow-file");
+        // WR-03: an existing sensitive-root directory is never offered as a
+        // directory grant either (same class rule as the nonexistent branch).
+        if crate::query_ext::suggestion_is_over_broad(path, access) {
+            return true;
+        }
         let Ok(roots) = crate::protected_paths::ProtectedRoots::from_defaults() else {
             return true;
         };
@@ -2109,6 +2114,14 @@ impl<'a> DiagnosticFormatter<'a> {
         };
 
         if !path.starts_with(current_dir) {
+            return false;
+        }
+
+        // WR-03: `--allow-cwd` grants the whole working directory, so it is
+        // never offered when that directory is itself a sensitive root (home,
+        // AppData, a filesystem root, ...). The guarded per-path suggestion
+        // is used instead.
+        if crate::query_ext::is_over_broad_grant_target(current_dir) {
             return false;
         }
 
@@ -3217,6 +3230,35 @@ mod tests {
         assert!(output.contains(&format!("{} (write)", denied.display())));
         assert!(output.contains(&format!("--write {}", canonical_temp.display())));
         assert!(!output.contains(&format!("--allow-file {}", denied.display())));
+    }
+
+    /// WR-03: `--allow-cwd` must not be offered when the CWD is itself a
+    /// sensitive root (here the home directory).
+    #[test]
+    fn test_footer_never_suggests_allow_cwd_for_sensitive_cwd() {
+        let Some(cwd) = dirs::home_dir().filter(|d| d.is_dir()) else {
+            return;
+        };
+        let denied = cwd.join("nono-wr03-missing-file.txt");
+        let caps = CapabilitySet::new();
+        let formatter = DiagnosticFormatter::new(&caps)
+            .with_current_dir(&cwd)
+            .with_error_observation(ErrorObservation {
+                primary_verdict: Some(ErrorVerdict::LikelySandbox(ObservedPathHint {
+                    path: denied.clone(),
+                    access: AccessMode::Write,
+                })),
+                blocked_protected_file: None,
+                path_hints: vec![ObservedPathHint {
+                    path: denied.clone(),
+                    access: AccessMode::Write,
+                }],
+                missing_paths: Vec::new(),
+                non_sandbox_failure: None,
+                network_blocked_hint: false,
+            });
+        let output = formatter.format_footer(1);
+        assert!(!output.contains("--allow-cwd"), "{output}");
     }
 
     #[test]

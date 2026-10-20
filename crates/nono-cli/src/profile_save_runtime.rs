@@ -593,11 +593,16 @@ fn build_run_profile_patch(
 /// Tell the user a grant was refused because it overlaps protected nono state.
 /// The path is printed with `{:?}` so control characters are escaped.
 fn note_protected_refusal(outcome: &PatchGrantOutcome) {
-    if let PatchGrantOutcome::RefusedProtected(target) = outcome {
-        prompt_println(&format!(
+    match outcome {
+        PatchGrantOutcome::RefusedProtected(target) => prompt_println(&format!(
             "[nono] Not saving a grant for {:?}: it overlaps protected nono state.",
             target
-        ));
+        )),
+        PatchGrantOutcome::RefusedOverBroad(target) => prompt_println(&format!(
+            "[nono] Not saving a grant for {:?}: it would cover a home, system or application-data root. Grant a narrower path instead.",
+            target
+        )),
+        PatchGrantOutcome::Added | PatchGrantOutcome::Ignored => {}
     }
 }
 
@@ -610,6 +615,9 @@ enum PatchGrantOutcome {
     Ignored,
     /// The grant target overlaps protected nono state and must never be saved.
     RefusedProtected(PathBuf),
+    /// The grant target is an existing sensitive-root directory (home, AppData,
+    /// a filesystem root, ...) and is never saved as a directory grant (WR-03).
+    RefusedOverBroad(PathBuf),
 }
 
 fn add_patch_grant(
@@ -645,6 +653,12 @@ fn add_patch_grant(
         protected_roots,
     ) {
         return PatchGrantOutcome::RefusedProtected(target);
+    }
+
+    // WR-03: an existing sensitive-root directory (home, AppData, `/`, ...) is
+    // never saved as a directory grant, the same class rule as the CLI hint.
+    if !is_file && query_ext::suggestion_is_over_broad(path, access) {
+        return PatchGrantOutcome::RefusedOverBroad(target);
     }
 
     match grants.get_mut(&target) {
@@ -838,6 +852,28 @@ mod tests {
         let protected = home.join(".nono");
         std::fs::create_dir_all(protected.join("sub")).expect("mkdir protected");
         (temp, home, vec![protected])
+    }
+
+    /// WR-03: an existing AppData/config directory is never saved as a grant.
+    #[test]
+    fn existing_sensitive_directory_is_refused() {
+        let Some(config_dir) = dirs::config_dir().filter(|d| d.is_dir()) else {
+            return;
+        };
+        let mut grants = BTreeMap::new();
+        let outcome = add_patch_grant(
+            &mut grants,
+            &config_dir,
+            AccessMode::Read,
+            "path_not_granted",
+            &[],
+            &[],
+        );
+        assert!(
+            matches!(outcome, PatchGrantOutcome::RefusedOverBroad(_)),
+            "got {outcome:?}"
+        );
+        assert!(grants.is_empty(), "a refused grant must not be recorded");
     }
 
     #[test]
