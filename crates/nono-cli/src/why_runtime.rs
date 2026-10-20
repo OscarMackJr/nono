@@ -111,7 +111,7 @@ fn resolve_domain_endpoints(profile: &profile::Profile) -> Vec<sandbox_state::Do
 }
 
 pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
-    use query_ext::{print_result, query_network, query_path, query_scope, QueryResult};
+    use query_ext::{print_result, query_network, query_scope, QueryResult};
     use sandbox_state::load_sandbox_state;
 
     let ctx: WhyContext = if args.self_query {

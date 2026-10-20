@@ -745,6 +745,8 @@ pub(crate) fn suggested_flag_for_existing_target_with(
 }
 
 /// True when a directory grant on `path` would be over-broad (production roots).
+// Only called from the Unix-only formatter and profile-save modules.
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
     let (roots, unresolved) = production_sensitive_roots();
     is_over_broad_parent(path, &roots, unresolved)
@@ -1085,6 +1087,7 @@ pub(crate) fn suggested_flag_parts_with(
 /// narrows to a file flag; an existing directory target is the case this
 /// catches, and callers must then print a narrow-the-grant message (or refuse
 /// to save) instead of a flag.
+#[cfg(any(test, not(target_os = "windows")))]
 pub(crate) fn suggestion_is_over_broad_with(
     path: &Path,
     requested: AccessMode,
@@ -1097,6 +1100,7 @@ pub(crate) fn suggestion_is_over_broad_with(
 }
 
 /// Production-roots form of [`suggestion_is_over_broad_with`].
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn suggestion_is_over_broad(path: &Path, requested: AccessMode) -> bool {
     let (roots, unresolved) = production_sensitive_roots();
     suggestion_is_over_broad_with(path, requested, &roots, unresolved)
