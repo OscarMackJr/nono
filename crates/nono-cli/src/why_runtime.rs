@@ -328,13 +328,32 @@ fn path_verdict(
     }
     let mut verdict = query_ext::query_path(path, op, caps, overridden)?;
     if !deny_enforced {
-        if let (query_ext::QueryResult::Allowed { reason, .. }, Some(rule)) =
-            (&mut verdict, matching_deny_path(path, deny_paths))
-        {
-            reason.push_str(&format!(
-                "; NOTE: a filesystem.deny rule ({}) names this path but is not enforced on this platform",
+        if let Some(rule) = matching_deny_path(path, deny_paths) {
+            let text = format!(
+                "A filesystem.deny rule ({}) names this path but is not enforced on this platform",
                 rule.display()
-            ));
+            );
+            match &mut verdict {
+                // WR-04: the stable `reason` code is untouched; the caveat is
+                // its own human-readable field.
+                query_ext::QueryResult::Allowed { note, .. } => *note = Some(text),
+                // WR-03: never print a grant flag that would void the user's
+                // own deny rule; say what covers the path and suggest nothing.
+                query_ext::QueryResult::Denied {
+                    details,
+                    suggested_flag,
+                    ..
+                } => {
+                    *suggested_flag = None;
+                    let covered =
+                        format!("{text}; granting it would expose it, so no grant is suggested");
+                    *details = Some(match details.take() {
+                        Some(existing) => format!("{existing}. {covered}"),
+                        None => covered,
+                    });
+                }
+                _ => {}
+            }
         }
     }
     Ok(verdict)
@@ -471,11 +490,87 @@ mod tests {
         )
         .expect("verdict");
         match verdict {
-            query_ext::QueryResult::Allowed { reason, .. } => {
-                assert!(reason.contains("not enforced"), "reason: {reason}");
-                assert!(reason.contains("filesystem.deny"), "reason: {reason}");
+            query_ext::QueryResult::Allowed { reason, note, .. } => {
+                // WR-04: the machine-readable code stays clean.
+                assert_eq!(reason, "granted_path");
+                let note = note.expect("note");
+                assert!(note.contains("not enforced"), "note: {note}");
+                assert!(note.contains("filesystem.deny"), "note: {note}");
             }
             other => panic!("expected Allowed with note, got {other:?}"),
+        }
+    }
+
+    /// WR-04: `nono why --json` keeps `reason` a bare code and carries the
+    /// caveat in its own field; an allowed result with no caveat has no field.
+    #[test]
+    fn unenforced_deny_json_keeps_reason_code_stable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let denied = root.join("secret");
+        std::fs::create_dir(&denied).expect("mkdir");
+        let caps = caps_allowing(&root);
+        let verdict = path_verdict(
+            &denied.join("x.env"),
+            AccessMode::Read,
+            &caps,
+            &[],
+            std::slice::from_ref(&denied),
+            false,
+        )
+        .expect("verdict");
+        let json: serde_json::Value = serde_json::to_value(&verdict).expect("json");
+        assert_eq!(json["status"], "allowed");
+        assert_eq!(json["reason"], "granted_path");
+        assert!(
+            json["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("filesystem.deny") && n.contains("not enforced")),
+            "json: {json}"
+        );
+
+        let plain = path_verdict(
+            &root.join("ok.txt"),
+            AccessMode::Read,
+            &caps,
+            &[],
+            &[],
+            false,
+        )
+        .expect("verdict");
+        let json: serde_json::Value = serde_json::to_value(&plain).expect("json");
+        assert_eq!(json["reason"], "granted_path");
+        assert!(json.get("note").is_none(), "json: {json}");
+    }
+
+    /// WR-03: a not-enforced deny rule on an UNGRANTED path must not print a
+    /// grant flag that would void the user's own deny rule.
+    #[test]
+    fn unenforced_deny_on_ungranted_path_suggests_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let denied = root.join("secret.env");
+        let verdict = path_verdict(
+            &denied,
+            AccessMode::Read,
+            &CapabilitySet::new(),
+            &[],
+            std::slice::from_ref(&denied),
+            false,
+        )
+        .expect("verdict");
+        match verdict {
+            query_ext::QueryResult::Denied {
+                suggested_flag,
+                details,
+                ..
+            } => {
+                assert_eq!(suggested_flag, None, "a grant would void the deny rule");
+                let details = details.expect("details");
+                assert!(details.contains("filesystem.deny"), "details: {details}");
+                assert!(details.contains("not enforced"), "details: {details}");
+            }
+            other => panic!("expected Denied, got {other:?}"),
         }
     }
 
