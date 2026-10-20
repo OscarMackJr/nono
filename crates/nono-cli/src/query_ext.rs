@@ -104,6 +104,21 @@ pub fn query_path(
     caps: &CapabilitySet,
     overridden_paths: &[std::path::PathBuf],
 ) -> Result<QueryResult> {
+    query_path_avoiding(path, requested, caps, overridden_paths, &[])
+}
+
+/// [`query_path`], but never suggesting a grant whose target overlaps one of
+/// `unenforced_denies` in either direction (REVIEW-3 WR-02). Used where
+/// `filesystem.deny` is not enforced inside an allow: a suggested directory
+/// that merely CONTAINS a deny rule would expose the denied path just as a
+/// grant on the denied path itself would.
+pub fn query_path_avoiding(
+    path: &Path,
+    requested: AccessMode,
+    caps: &CapabilitySet,
+    overridden_paths: &[std::path::PathBuf],
+    unenforced_denies: &[std::path::PathBuf],
+) -> Result<QueryResult> {
     // Canonicalize the path for proper comparison using ancestor-walk fallback
     // so that macOS symlinks (/tmp → /private/tmp) are resolved correctly even
     // when the leaf path doesn't exist yet.
@@ -190,11 +205,35 @@ pub fn query_path(
     // platform an over-broad, protected or unresolvable target gets a
     // refusal note instead of a copy-paste flag.
     let decision = decide_grant(&strip_verbatim_prefix(&canonical), requested);
+    // WR-02 (REVIEW-3): the decision TARGET (possibly a widened parent or an
+    // existing directory) is tested against every unenforced deny rule in
+    // both directions, not just the queried path.
+    let overlapping_deny = decision.flag_string().and_then(|_| {
+        let target = decision.target();
+        unenforced_denies.iter().find(|deny| {
+            let deny = strip_verbatim_prefix(&try_canonicalize(deny));
+            target.starts_with(&deny) || deny.starts_with(target)
+        })
+    });
+    let suggested_flag = match overlapping_deny {
+        Some(_) => None,
+        None => decision.flag_string(),
+    };
+    let deny_note = |details: String| {
+        match overlapping_deny {
+        Some(deny) => format!(
+            "{details}. A filesystem.deny rule ({}) overlaps the grant that would be suggested ({}) but is not enforced on this platform; granting it would expose the denied path, so no grant is suggested",
+            deny.display(),
+            decision.target().display()
+        ),
+        None => details,
+    }
+    };
 
     if let Some(cap) = best_covering {
         return Ok(QueryResult::Denied {
             reason: "insufficient_access".to_string(),
-            details: Some(with_refusal_note(
+            details: Some(deny_note(with_refusal_note(
                 format!(
                     "Path is covered by '{}', which grants {} access from {} but {} was requested",
                     cap.resolved.display(),
@@ -203,7 +242,7 @@ pub fn query_path(
                     requested
                 ),
                 &decision,
-            )),
+            ))),
             policy_source: None,
             matching_capability: Some(CapabilityMatch {
                 path: cap.resolved.display().to_string(),
@@ -217,25 +256,25 @@ pub fn query_path(
             // the sensitive-path check). The helper is identity-no-op on
             // non-Windows; platform dispatch is internal — no `#[cfg]` gate
             // needed at this call site.
-            suggested_flag: decision.flag_string(),
+            suggested_flag,
             endpoint_rules: None,
         });
     }
 
     Ok(QueryResult::Denied {
         reason: "path_not_granted".to_string(),
-        details: Some(with_refusal_note(
+        details: Some(deny_note(with_refusal_note(
             format!(
                 "Path is not covered by any capability: {}",
                 canonical.display()
             ),
             &decision,
-        )),
+        ))),
         policy_source: None,
         matching_capability: None,
         // See comment above on Plan 35-03 D-35-C1: strip_verbatim_prefix
         // removes Windows UNC verbatim prefix before deriving the flag.
-        suggested_flag: decision.flag_string(),
+        suggested_flag,
         endpoint_rules: None,
     })
 }
@@ -795,7 +834,6 @@ impl GrantDecision {
     }
 
     /// The canonical target that was classified (granted or refused).
-    #[cfg(any(test, not(target_os = "windows")))]
     pub(crate) fn target(&self) -> &Path {
         match self {
             GrantDecision::Grant { target, .. } | GrantDecision::Refused { target, .. } => target,

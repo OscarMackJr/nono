@@ -326,7 +326,13 @@ fn path_verdict(
             return Ok(denied);
         }
     }
-    let mut verdict = query_ext::query_path(path, op, caps, overridden)?;
+    // WR-02 (REVIEW-3): where deny is not enforced, a suggested grant that
+    // CONTAINS a deny rule is suppressed too, not only one under it.
+    let mut verdict = if deny_enforced {
+        query_ext::query_path(path, op, caps, overridden)?
+    } else {
+        query_ext::query_path_avoiding(path, op, caps, overridden, deny_paths)?
+    };
     if !deny_enforced {
         if let Some(rule) = matching_deny_path(path, deny_paths) {
             let text = format!(
@@ -345,12 +351,20 @@ fn path_verdict(
                     ..
                 } => {
                     *suggested_flag = None;
-                    let covered =
-                        format!("{text}; granting it would expose it, so no grant is suggested");
-                    *details = Some(match details.take() {
-                        Some(existing) => format!("{existing}. {covered}"),
-                        None => covered,
-                    });
+                    // query_path_avoiding may already have named the rule
+                    // (WR-02); say it once.
+                    let already = details
+                        .as_deref()
+                        .is_some_and(|d| d.contains("filesystem.deny rule"));
+                    if !already {
+                        let covered = format!(
+                            "{text}; granting it would expose it, so no grant is suggested"
+                        );
+                        *details = Some(match details.take() {
+                            Some(existing) => format!("{existing}. {covered}"),
+                            None => covered,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -569,6 +583,64 @@ mod tests {
                 let details = details.expect("details");
                 assert!(details.contains("filesystem.deny"), "details: {details}");
                 assert!(details.contains("not enforced"), "details: {details}");
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    /// REVIEW-3 WR-02: a suggested grant whose target CONTAINS an unenforced
+    /// deny rule would expose the denied path, so nothing is suggested. Covers
+    /// a missing target widened to its parent and an existing directory.
+    #[test]
+    fn unenforced_deny_inside_suggested_target_suggests_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).expect("mkdir");
+        let denied = proj.join(".env");
+        std::fs::write(&denied, "SECRET=1").expect("write");
+        for query in [proj.join("new.txt"), proj.clone()] {
+            let verdict = path_verdict(
+                &query,
+                AccessMode::Read,
+                &CapabilitySet::new(),
+                &[],
+                std::slice::from_ref(&denied),
+                false,
+            )
+            .expect("verdict");
+            match verdict {
+                query_ext::QueryResult::Denied {
+                    suggested_flag,
+                    details,
+                    ..
+                } => {
+                    assert_eq!(
+                        suggested_flag, None,
+                        "{query:?}: the suggested grant would expose the deny rule"
+                    );
+                    let details = details.expect("details");
+                    assert!(details.contains("filesystem.deny"), "details: {details}");
+                    assert!(details.contains("not enforced"), "details: {details}");
+                }
+                other => panic!("expected Denied, got {other:?}"),
+            }
+        }
+
+        // Control: a deny rule OUTSIDE the suggested target leaves the flag.
+        let elsewhere = root.join("other").join(".env");
+        let verdict = path_verdict(
+            &proj.join("new.txt"),
+            AccessMode::Read,
+            &CapabilitySet::new(),
+            &[],
+            std::slice::from_ref(&elsewhere),
+            false,
+        )
+        .expect("verdict");
+        match verdict {
+            query_ext::QueryResult::Denied { suggested_flag, .. } => {
+                assert!(suggested_flag.is_some(), "control lost its flag");
             }
             other => panic!("expected Denied, got {other:?}"),
         }
