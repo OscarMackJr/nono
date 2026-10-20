@@ -2235,6 +2235,9 @@ mod tests {
     /// sensitive-root directory offers no directory flag, on every platform.
     #[test]
     fn query_path_on_existing_sensitive_root_suggests_no_flag() {
+        // Reads the process HOME (directly and via production_sensitive_roots);
+        // serialise against the tests that swap HOME (REVIEW-3 WR-05).
+        let _env_lock = crate::test_env::lock_env();
         let home =
             dirs::home_dir().expect("precondition: the test host must have a home directory");
         assert!(
