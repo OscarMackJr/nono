@@ -244,10 +244,14 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
             Some(WhyOp::ReadWrite) => AccessMode::ReadWrite,
             None => AccessMode::Read,
         };
-        match deny_verdict(path, &ctx.deny_paths) {
-            Some(denied) => denied,
-            None => query_path(path, op, &ctx.caps, &ctx.overridden_paths)?,
-        }
+        path_verdict(
+            path,
+            op,
+            &ctx.caps,
+            &ctx.overridden_paths,
+            &ctx.deny_paths,
+            FILESYSTEM_DENY_ENFORCED,
+        )?
     } else if let Some(ref host) = args.host {
         query_network(
             host,
@@ -287,7 +291,8 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
 /// `try_canonicalize`: case-sensitive component compare, verbatim-prefix
 /// sensitive). Refining Windows deny matching (case folding, `\\?\`
 /// normalisation) is Phase 126 WPATH-03; until then a missed match can only
-/// over-report ALLOWED for exotic spellings of a denied path.
+/// over-report ALLOWED for exotic spellings of a denied path. That is the
+/// truthful direction here because deny paths are not enforced off macOS.
 fn matching_deny_path<'a>(
     path: &std::path::Path,
     deny_paths: &'a [std::path::PathBuf],
@@ -297,6 +302,43 @@ fn matching_deny_path<'a>(
         .iter()
         .filter(|deny| resolved.starts_with(nono::try_canonicalize(deny)))
         .max_by_key(|deny| deny.as_os_str().len())
+}
+
+/// Whether the platform sandbox engine enforces `filesystem.deny` inside a
+/// broader allow grant. Only Seatbelt can express deny-within-allow; Landlock
+/// is allow-list only and the Windows backend does not yet carry deny paths
+/// into `Sandbox::apply` (see `policy::validate_deny_overlaps`).
+const FILESYSTEM_DENY_ENFORCED: bool = cfg!(target_os = "macos");
+
+/// Answer a path query. A `filesystem.deny` match short-circuits to DENIED only
+/// where the engine really enforces it. Elsewhere the allow-list answer is
+/// reported (the truthful one) and annotated when a deny rule is ignored, so
+/// the diagnostic never claims protection the sandbox does not provide.
+fn path_verdict(
+    path: &std::path::Path,
+    op: AccessMode,
+    caps: &CapabilitySet,
+    overridden: &[std::path::PathBuf],
+    deny_paths: &[std::path::PathBuf],
+    deny_enforced: bool,
+) -> Result<query_ext::QueryResult> {
+    if deny_enforced {
+        if let Some(denied) = deny_verdict(path, deny_paths) {
+            return Ok(denied);
+        }
+    }
+    let mut verdict = query_ext::query_path(path, op, caps, overridden)?;
+    if !deny_enforced {
+        if let (query_ext::QueryResult::Allowed { reason, .. }, Some(rule)) =
+            (&mut verdict, matching_deny_path(path, deny_paths))
+        {
+            reason.push_str(&format!(
+                "; NOTE: a filesystem.deny rule ({}) names this path but is not enforced on this platform",
+                rule.display()
+            ));
+        }
+    }
+    Ok(verdict)
 }
 
 /// Denied verdict for a path covered by an explicit filesystem deny, if any.
@@ -373,6 +415,87 @@ mod tests {
         let denied = dir.path().join("blocked");
         let sibling = dir.path().join("blocked-backup");
         assert!(matching_deny_path(&sibling, &[denied]).is_none());
+    }
+
+    fn caps_allowing(dir: &std::path::Path) -> CapabilitySet {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(nono::FsCapability {
+            original: dir.to_path_buf(),
+            resolved: dir.to_path_buf(),
+            access: AccessMode::ReadWrite,
+            is_file: false,
+            source: nono::CapabilitySource::User,
+        });
+        caps
+    }
+
+    /// CR-01: where the engine does not enforce `filesystem.deny`, an allowed
+    /// parent plus a deny child must report ALLOWED with a not-enforced note,
+    /// never DENIED.
+    #[test]
+    fn unenforced_deny_reports_allowed_with_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let denied = root.join("secret");
+        std::fs::create_dir(&denied).expect("mkdir");
+        let caps = caps_allowing(&root);
+        let verdict = path_verdict(
+            &denied.join("x.env"),
+            AccessMode::Read,
+            &caps,
+            &[],
+            std::slice::from_ref(&denied),
+            false,
+        )
+        .expect("verdict");
+        match verdict {
+            query_ext::QueryResult::Allowed { reason, .. } => {
+                assert!(reason.contains("not enforced"), "reason: {reason}");
+                assert!(reason.contains("filesystem.deny"), "reason: {reason}");
+            }
+            other => panic!("expected Allowed with note, got {other:?}"),
+        }
+    }
+
+    /// Seatbelt (enforced) keeps the DENIED short-circuit.
+    #[test]
+    fn enforced_deny_still_short_circuits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let denied = root.join("secret");
+        let caps = caps_allowing(&root);
+        let verdict = path_verdict(
+            &denied.join("x.env"),
+            AccessMode::Read,
+            &caps,
+            &[],
+            std::slice::from_ref(&denied),
+            true,
+        )
+        .expect("verdict");
+        assert!(matches!(
+            verdict,
+            query_ext::QueryResult::Denied { ref reason, .. } if reason == "filesystem_deny"
+        ));
+    }
+
+    /// Linux edge: deny == the allowed directory itself (skipped by
+    /// `validate_deny_overlaps`, not enforced by Landlock) is still ALLOWED.
+    #[test]
+    fn unenforced_deny_equal_to_allowed_dir_reports_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canon");
+        let caps = caps_allowing(&root);
+        let verdict = path_verdict(
+            &root.join("f"),
+            AccessMode::Read,
+            &caps,
+            &[],
+            std::slice::from_ref(&root),
+            false,
+        )
+        .expect("verdict");
+        assert!(matches!(verdict, query_ext::QueryResult::Allowed { .. }));
     }
 
     #[test]
