@@ -3796,6 +3796,40 @@ fn request_path(request: &nono::CapabilityRequest) -> &std::path::Path {
     }
 }
 
+/// Terminal-relay control used around an interactive approval prompt.
+trait PromptRelay {
+    /// Release the terminal for a prompt; true when it was paused.
+    fn pause_for_prompt(&mut self) -> bool;
+    /// Re-enter relay mode after the prompt.
+    fn resume_after_prompt(&mut self) -> bool;
+}
+
+impl PromptRelay for crate::pty_proxy::PtyProxy {
+    fn pause_for_prompt(&mut self) -> bool {
+        self.pause_terminal_for_prompt()
+    }
+    fn resume_after_prompt(&mut self) -> bool {
+        self.resume_terminal_after_prompt()
+    }
+}
+
+fn request_approval_via_relay<R: PromptRelay>(
+    backend: &dyn ApprovalBackend,
+    request: &nono::CapabilityRequest,
+    _relay: Option<&mut R>,
+) -> Result<ApprovalDecision> {
+    backend.request_capability(request)
+}
+
+/// Ask the approval backend with the PTY relay paused around the prompt.
+pub(crate) fn request_approval_with_relay_paused(
+    backend: &dyn ApprovalBackend,
+    request: &nono::CapabilityRequest,
+    pty: Option<&mut crate::pty_proxy::PtyProxy>,
+) -> Result<ApprovalDecision> {
+    request_approval_via_relay(backend, request, pty)
+}
+
 /// Handle a single supervisor IPC message.
 ///
 /// Flow:
@@ -4751,6 +4785,121 @@ fn open_canonical_path_no_symlinks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct FakeRelay {
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+    impl PromptRelay for FakeRelay {
+        fn pause_for_prompt(&mut self) -> bool {
+            self.events.lock().expect("lock").push("pause");
+            true
+        }
+        fn resume_after_prompt(&mut self) -> bool {
+            self.events.lock().expect("lock").push("resume");
+            true
+        }
+    }
+
+    struct RecordingBackend {
+        events: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        fail: bool,
+    }
+    impl ApprovalBackend for RecordingBackend {
+        fn request_capability(
+            &self,
+            _req: &nono::supervisor::CapabilityRequest,
+        ) -> nono::Result<ApprovalDecision> {
+            self.events.lock().expect("lock").push("backend");
+            if self.fail {
+                Err(nono::NonoError::SandboxInit("boom".to_string()))
+            } else {
+                Ok(ApprovalDecision::Denied {
+                    reason: "test".to_string(),
+                })
+            }
+        }
+        fn backend_name(&self) -> &str {
+            "recording-test"
+        }
+    }
+
+    fn test_capability_request() -> nono::CapabilityRequest {
+        #[allow(deprecated)]
+        nono::CapabilityRequest {
+            request_id: "relay-test".to_string(),
+            path: PathBuf::from("/tmp/x"),
+            access: nono::AccessMode::Read,
+            reason: None,
+            child_pid: 1,
+            session_id: "s".to_string(),
+            session_token: String::new(),
+            kind: nono::supervisor::types::HandleKind::File,
+            target: None,
+            access_mask: 0,
+        }
+    }
+
+    #[test]
+    fn approval_pauses_relay() {
+        for fail in [false, true] {
+            let mut relay = FakeRelay::default();
+            let backend = RecordingBackend {
+                events: std::sync::Arc::clone(&relay.events),
+                fail,
+            };
+            let result = request_approval_via_relay(
+                &backend,
+                &test_capability_request(),
+                Some(&mut relay),
+            );
+            assert_eq!(result.is_err(), fail);
+            let events = relay.events.lock().expect("lock").clone();
+            assert_eq!(events, vec!["pause", "backend", "resume"], "fail={fail}");
+        }
+    }
+
+    #[test]
+    fn approval_without_relay_still_asks_backend() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = RecordingBackend {
+            events: std::sync::Arc::clone(&events),
+            fail: false,
+        };
+        let result = request_approval_via_relay::<FakeRelay>(
+            &backend,
+            &test_capability_request(),
+            None,
+        );
+        assert!(result.is_ok());
+        assert_eq!(*events.lock().expect("lock"), vec!["backend"]);
+    }
+
+    #[test]
+    fn approvals_route_through_relay_wrapper() {
+        let sources = [
+            ("exec_strategy.rs", include_str!("exec_strategy.rs")),
+            (
+                "supervisor_linux.rs",
+                include_str!("exec_strategy/supervisor_linux.rs"),
+            ),
+        ];
+        let needle = concat!(".request_", "capability(");
+        let mut total = 0;
+        for (name, src) in sources {
+            let end = src.find("\nmod tests {").unwrap_or(src.len());
+            total += src[..end].matches(needle).count();
+            if name == "supervisor_linux.rs" {
+                assert_eq!(
+                    src[..end].matches(needle).count(),
+                    0,
+                    "direct approval in {name}"
+                );
+            }
+        }
+        // Exactly one direct call: inside request_approval_via_relay.
+        assert_eq!(total, 1, "approvals must route through the relay wrapper");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

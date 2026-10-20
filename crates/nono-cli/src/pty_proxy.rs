@@ -823,6 +823,16 @@ impl PtyProxy {
         }
     }
 
+    /// Re-enter relay terminal mode after a supervisor-owned prompt.
+    ///
+    /// Returns true when a terminal-backed client was resumed.
+    pub fn resume_terminal_after_prompt(&mut self) -> bool {
+        false
+    }
+
+    /// Relay one immediately ready child-output chunk before a parent prompt.
+    fn relay_ready_master_output_once(&mut self) {}
+
     /// Restore terminal settings.
     pub(crate) fn restore_terminal(&mut self) {
         if let Some(ref termios) = self.saved_termios {
@@ -2895,6 +2905,88 @@ mod tests {
 
         assert!(proxy.proxy_client_to_master());
         assert!(proxy.client.is_none());
+    }
+
+    #[test]
+    fn relay_ready_master_output_once_forwards_pending_output() {
+        let (master_reader, mut master_writer) = UnixStream::pair().expect("socket pair");
+        master_writer
+            .write_all(b"pending child stderr line\r\n")
+            .expect("write PTY output");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+
+        proxy.relay_ready_master_output_once();
+
+        assert!(proxy
+            .screen_plaintext()
+            .contains("pending child stderr line"));
+    }
+
+    #[test]
+    fn relay_ready_master_output_once_processes_one_chunk() {
+        let (master_reader, mut master_writer) = UnixStream::pair().expect("socket pair");
+        let output = vec![b'x'; 8192];
+        master_writer.write_all(&output).expect("write PTY output");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+
+        proxy.relay_ready_master_output_once();
+
+        assert!(!proxy.scrollback.is_empty());
+        assert!(proxy.scrollback.len() < output.len());
+    }
+
+    #[test]
+    fn relay_ready_master_output_once_does_not_block_when_idle() {
+        // No pending output: the zero-timeout poll must return immediately
+        // (a blocking read here would hang the test until the harness timeout).
+        let (master_reader, _master_writer) = UnixStream::pair().expect("socket pair");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            proxy.relay_ready_master_output_once();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "relay_ready_master_output_once blocked on an idle master"
+        );
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn resume_terminal_after_prompt_is_noop_without_terminal_client() {
+        let mut proxy = build_test_proxy(&DEFAULT_DETACH_SEQUENCE);
+
+        assert!(!proxy.resume_terminal_after_prompt());
+        assert!(proxy.saved_termios.is_none());
+    }
+
+    #[test]
+    fn resume_terminal_after_prompt_reports_resumed_with_terminal_client() {
+        let mut proxy = build_test_proxy_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+
+        assert!(proxy.resume_terminal_after_prompt());
+    }
+
+    #[test]
+    fn pause_drains_pending_output_before_leaving_relay() {
+        let (master_reader, mut master_writer) = UnixStream::pair().expect("socket pair");
+        master_writer
+            .write_all(b"output before prompt\r\n")
+            .expect("write PTY output");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+        proxy.client = Some(AttachedClient::terminal(
+            libc::STDIN_FILENO,
+            libc::STDOUT_FILENO,
+        ));
+
+        assert!(proxy.pause_terminal_for_prompt());
+
+        assert!(proxy.screen_plaintext().contains("output before prompt"));
     }
 
     #[test]
