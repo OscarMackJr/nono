@@ -11,6 +11,18 @@ use std::collections::HashSet;
 /// Maximum number of request ids remembered for replay detection.
 pub(crate) const MAX_TRACKED_REQUEST_IDS: usize = 4096;
 
+/// Denial text for a full cache.
+///
+/// Accepted ceiling (WR-05): the cache is never pruned. Request ids are chosen
+/// by the sandboxed peer, not by the supervisor, so they are not unpredictable
+/// and an evicted id could be re-presented by anyone holding a captured valid
+/// request; time- or size-based eviction would therefore reopen exactly the
+/// replay window this cache closes. The cache stays fail-closed: after
+/// `MAX_TRACKED_REQUEST_IDS` accepted requests in one session every new id is
+/// denied. Only requests that pass the session-token check are recorded
+/// (Windows), so an unauthenticated peer cannot consume slots.
+pub(crate) const CACHE_FULL_REASON: &str = "Request replay cache is full (session request limit of 4096 reached); refusing request. Replay protection cannot evict, so restart the session to continue";
+
 /// Decide whether `id` may proceed, recording it when it may.
 ///
 /// Returns `Err(reason)` for a replayed id or when the cache is full. A full
@@ -20,7 +32,7 @@ pub(crate) fn check_and_record(seen: &mut HashSet<String>, id: &str) -> Result<(
         return Err("Duplicate request_id rejected (replay detected)");
     }
     if seen.len() >= MAX_TRACKED_REQUEST_IDS {
-        return Err("Request replay cache is full; refusing request");
+        return Err(CACHE_FULL_REASON);
     }
     seen.insert(id.to_string());
     Ok(())
@@ -50,7 +62,11 @@ mod tests {
         assert_eq!(seen.len(), MAX_TRACKED_REQUEST_IDS);
         assert_eq!(
             check_and_record(&mut seen, "brand-new"),
-            Err("Request replay cache is full; refusing request")
+            Err(CACHE_FULL_REASON)
+        );
+        assert!(
+            CACHE_FULL_REASON.contains("limit of 4096") && CACHE_FULL_REASON.contains("restart"),
+            "the denial must say what the ceiling is and how to recover: {CACHE_FULL_REASON}"
         );
         assert_eq!(seen.len(), MAX_TRACKED_REQUEST_IDS, "bound must hold");
         assert!(!seen.contains("brand-new"));

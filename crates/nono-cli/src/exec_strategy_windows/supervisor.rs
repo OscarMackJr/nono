@@ -2083,15 +2083,14 @@ fn handle_windows_supervisor_message_inner(
     match msg {
         nono::supervisor::SupervisorMessage::Request(request) => {
             let started_at = Instant::now();
-            // D-29: record the id BEFORE the session-token check, matching the
-            // Unix ordering. A cap-fill by an unauthenticated peer is a
-            // deny-only DoS, never a grant; the capability pipe DACL limits
-            // who can connect. A full cache denies new ids (D-02).
-            if let Err(reason) =
-                crate::request_ids::check_and_record(seen_request_ids, &request.request_id)
-            {
+            // Constant-time token check BEFORE any approval backend is
+            // consulted. Mismatch or empty token is a hard denial.
+            if !constant_time_eq(
+                request.session_token.as_bytes(),
+                expected_session_token.as_bytes(),
+            ) {
                 let decision = nono::ApprovalDecision::Denied {
-                    reason: reason.to_string(),
+                    reason: "Invalid session token".to_string(),
                 };
                 let entry = audit_entry_with_redacted_token(
                     &request,
@@ -2107,14 +2106,17 @@ fn handle_windows_supervisor_message_inner(
                 });
             }
 
-            // Constant-time token check BEFORE any approval backend is
-            // consulted. Mismatch or empty token is a hard denial.
-            if !constant_time_eq(
-                request.session_token.as_bytes(),
-                expected_session_token.as_bytes(),
-            ) {
+            // WR-05 (supersedes the D-29 ordering): the id is recorded only
+            // AFTER the session-token check. A bad-token request is denied
+            // without a replay entry, so an unauthenticated peer cannot fill
+            // the cache; no accepted id is ever left unrecorded, so this opens
+            // no replay window. A full cache denies new ids (D-02) and never
+            // evicts (see `request_ids::CACHE_FULL_REASON`).
+            if let Err(reason) =
+                crate::request_ids::check_and_record(seen_request_ids, &request.request_id)
+            {
                 let decision = nono::ApprovalDecision::Denied {
-                    reason: "Invalid session token".to_string(),
+                    reason: reason.to_string(),
                 };
                 let entry = audit_entry_with_redacted_token(
                     &request,
@@ -2981,6 +2983,41 @@ mod capability_handler_tests {
             other => panic!("expected denial, got {other:?}"),
         }
         let _ = child.recv_response().expect("drain");
+    }
+
+    /// WR-05: a request that fails the session-token check is denied without
+    /// being recorded, so unauthenticated junk cannot fill the replay cache.
+    #[test]
+    fn bad_token_requests_do_not_consume_replay_slots() {
+        let backend = CountingDenyBackend::new();
+        let (mut supervisor, mut child) = new_pair();
+        let mut seen = HashSet::new();
+        let mut audit_log = Vec::new();
+        for i in 0..3 {
+            let mut request = make_request("wrong-token");
+            request.request_id = format!("junk-{i}");
+            handle_windows_supervisor_message(
+                &mut supervisor,
+                nono::supervisor::SupervisorMessage::Request(request),
+                &backend,
+                nono::BrokerTargetProcess::current(),
+                &mut seen,
+                &mut audit_log,
+                "the-token",
+                "testaipc12345678",
+                std::ptr::null_mut(),
+                &AipcResolvedAllowlist::default(),
+                None,
+            )
+            .expect("handle");
+            let _ = child.recv_response().expect("drain");
+        }
+        assert!(
+            seen.is_empty(),
+            "bad-token ids must not be recorded: {seen:?}"
+        );
+        assert_eq!(backend.calls(), 0);
+        assert!(audit_log.iter().all(|e| e.decision.is_denied()));
     }
 
     #[test]
