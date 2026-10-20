@@ -706,7 +706,20 @@ pub(crate) fn suggested_flag_for_existing_target(
     target: &Path,
     is_file: bool,
     requested: AccessMode,
-) -> String {
+) -> Option<String> {
+    let (roots, unresolved) = production_sensitive_roots();
+    suggested_flag_for_existing_target_with(target, is_file, requested, &roots, unresolved)
+}
+
+/// Pure form of [`suggested_flag_for_existing_target`] with injected roots.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn suggested_flag_for_existing_target_with(
+    target: &Path,
+    is_file: bool,
+    requested: AccessMode,
+    _roots: &SensitiveRoots,
+    _unresolved: bool,
+) -> Option<String> {
     let flag = if is_file {
         match requested {
             AccessMode::Read => "--read-file",
@@ -721,7 +734,15 @@ pub(crate) fn suggested_flag_for_existing_target(
         }
     };
 
-    format!("{flag} {}", target.display())
+    Some(format!("{flag} {}", target.display()))
+}
+
+/// True when a directory grant on `path` would be over-broad (production roots).
+// Only called from diagnostic/formatter.rs which is Unix-only in this fork.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn is_over_broad_grant_target(path: &Path) -> bool {
+    let _ = path;
+    false
 }
 
 /// Map a remediation to a CLI flag string when one applies.
@@ -737,7 +758,7 @@ pub(crate) fn suggested_flag_for_remediation(rem: &nono::NonoRemediation) -> Opt
             if *is_file && !path.exists() {
                 Some(suggested_flag_for_path(path, *access))
             } else {
-                Some(suggested_flag_for_existing_target(path, *is_file, *access))
+                suggested_flag_for_existing_target(path, *is_file, *access)
             }
         }
         nono::NonoRemediation::GrantUnixSocket { path, bind } => {
@@ -1733,6 +1754,61 @@ mod tests {
             suggested_flag_parts_with(&missing, AccessMode::ReadWrite, &fake_roots(), false);
         assert_eq!(target, missing, "must not widen to the home parent");
         assert_eq!(flag, "--allow-file");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn existing_target_sensitive_root_returns_none() {
+        let roots = fake_roots();
+        let home = fake_home();
+        // D-26: an existing grant on a sensitive root is never echoed as a flag.
+        assert_eq!(
+            suggested_flag_for_existing_target_with(&home, false, AccessMode::Write, &roots, false),
+            None
+        );
+        assert_eq!(
+            suggested_flag_for_existing_target_with(
+                Path::new("/"),
+                false,
+                AccessMode::Write,
+                &roots,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            suggested_flag_for_existing_target_with(
+                &home.join(".nono"),
+                false,
+                AccessMode::Write,
+                &roots,
+                false
+            ),
+            None
+        );
+        // Unresolved roots fail closed.
+        assert_eq!(
+            suggested_flag_for_existing_target_with(
+                Path::new("/srv/proj"),
+                false,
+                AccessMode::Write,
+                &roots,
+                true
+            ),
+            None
+        );
+        // A project directory still gets the upgrade flag.
+        assert_eq!(
+            suggested_flag_for_existing_target_with(
+                &home.join("proj"),
+                false,
+                AccessMode::Write,
+                &roots,
+                false
+            )
+            .as_deref(),
+            Some("--write /home/nono-test-home/proj")
+        );
     }
 
     #[test]

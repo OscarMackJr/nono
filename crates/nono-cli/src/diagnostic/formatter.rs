@@ -1956,11 +1956,7 @@ impl<'a> DiagnosticFormatter<'a> {
             _ => requested,
         };
 
-        Some(crate::query_ext::suggested_flag_for_existing_target(
-            &target,
-            cap.is_file,
-            requested,
-        ))
+        crate::query_ext::suggested_flag_for_existing_target(&target, cap.is_file, requested)
     }
 
     fn observed_hint_points_to_ungranted_cwd(&self, path: &Path) -> bool {
@@ -4163,5 +4159,153 @@ mod tests {
             output.contains("[save skipped]"),
             "suppression via precomputed canonical path should annotate [save skipped]:\n{output}"
         );
+    }
+
+    fn build_denial(path: &str, access: AccessMode) -> Vec<DenialRecord> {
+        vec![DenialRecord {
+            path: PathBuf::from(path),
+            access,
+            reason: DenialReason::InsufficientAccess,
+        }]
+    }
+
+    fn observation_with_hint(path: &str, access: AccessMode) -> ErrorObservation {
+        ErrorObservation {
+            primary_verdict: Some(ErrorVerdict::LikelySandbox(ObservedPathHint {
+                path: PathBuf::from(path),
+                access,
+            })),
+            blocked_protected_file: None,
+            path_hints: vec![ObservedPathHint {
+                path: PathBuf::from(path),
+                access,
+            }],
+            missing_paths: Vec::new(),
+            non_sandbox_failure: None,
+            network_blocked_hint: false,
+        }
+    }
+
+    #[test]
+    fn grant_help_requires_observed_path_evidence() {
+        let caps = make_test_caps();
+        let bare = DiagnosticFormatter::new(&caps).format_footer(1);
+        assert!(!bare.contains("To grant additional access"), "{bare}");
+        assert!(!bare.contains("--allow <path>"), "{bare}");
+
+        let denials = build_denial("/test/project/build", AccessMode::Write);
+        let formatter = DiagnosticFormatter::new(&caps).with_denials(&denials);
+        let output = format_footer_with_session_report(formatter, 1);
+        assert!(
+            output.contains("To grant additional access, re-run with:"),
+            "{output}"
+        );
+        assert!(output.contains("--allow <path>"), "{output}");
+        assert!(!output.contains("--allow-net"), "{output}");
+    }
+
+    #[test]
+    fn network_grant_help_only_with_network_evidence() {
+        let caps = make_test_caps();
+        let mut observation = observation_with_hint("/unused", AccessMode::Read);
+        observation.primary_verdict = None;
+        observation.path_hints = Vec::new();
+        let quiet = DiagnosticFormatter::new(&caps)
+            .with_mode(DiagnosticMode::Supervised)
+            .with_error_observation(observation)
+            .format_footer(1);
+        assert!(!quiet.contains("--allow-net"), "{quiet}");
+        assert!(!quiet.contains("--allow <path>"), "{quiet}");
+
+        let mut observation = observation_with_hint("/unused", AccessMode::Read);
+        observation.primary_verdict = None;
+        observation.path_hints = Vec::new();
+        observation.network_blocked_hint = true;
+        let output = DiagnosticFormatter::new(&caps)
+            .with_mode(DiagnosticMode::Supervised)
+            .with_error_observation(observation)
+            .format_footer(1);
+        assert!(output.contains("To grant additional access"), "{output}");
+        assert!(output.contains("--allow-net"), "{output}");
+        assert!(!output.contains("--allow <path>"), "{output}");
+    }
+
+    #[test]
+    fn no_bare_next_steps_header() {
+        let caps = make_test_caps();
+        let denials = build_denial("/test/project/build", AccessMode::Write);
+        let formatter = DiagnosticFormatter::new(&caps).with_denials(&denials);
+        let output = format_footer_with_session_report(formatter, 1);
+        assert!(output.contains("--allow <path>"), "{output}");
+        assert!(!output.contains("Next steps:"), "{output}");
+    }
+
+    #[test]
+    fn existing_broad_grant_prints_narrow_message() {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability {
+            original: PathBuf::from("/"),
+            resolved: PathBuf::from("/"),
+            access: AccessMode::Read,
+            is_file: false,
+            source: CapabilitySource::User,
+        });
+        let output = DiagnosticFormatter::new(&caps)
+            .with_error_observation(observation_with_hint(
+                "/srv/nono-test/denied.txt",
+                AccessMode::Write,
+            ))
+            .format_footer(1);
+        assert!(
+            output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+        assert!(
+            !output.contains(
+                "--write /
+"
+            ),
+            "{output}"
+        );
+        assert!(
+            !output.lines().any(|l| l.trim_end().ends_with("--write /")),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn existing_narrow_grant_still_upgrades() {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability {
+            original: PathBuf::from("/srv/nono-test/project"),
+            resolved: PathBuf::from("/srv/nono-test/project"),
+            access: AccessMode::Read,
+            is_file: false,
+            source: CapabilitySource::User,
+        });
+        let output = DiagnosticFormatter::new(&caps)
+            .with_error_observation(observation_with_hint(
+                "/srv/nono-test/project/out.txt",
+                AccessMode::Write,
+            ))
+            .format_footer(1);
+        assert!(
+            output.contains("--write /srv/nono-test/project"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("narrow the existing broad grant"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn unresolved_binary_dir_hint_is_not_a_root_grant() {
+        // The `nono run --read <dir>` hint for an unreadable resolved binary
+        // must not be a filesystem-root grant when the binary sits in `/`.
+        assert!(crate::query_ext::is_over_broad_grant_target(Path::new("/")));
+        assert!(!crate::query_ext::is_over_broad_grant_target(Path::new(
+            "/opt/bin"
+        )));
     }
 }
