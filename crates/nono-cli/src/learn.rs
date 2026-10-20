@@ -34,20 +34,25 @@ use tracing::{debug, info, warn};
 use tracing::{debug, info, warn};
 
 /// Result of learning file access patterns
+///
+/// The six grant sets are private and written ONLY through
+/// [`LearnResult::record_observed`], which takes grant choke-point output
+/// (D-16, REVIEW-3 WR-01): no caller can put a raw observed path into the
+/// learn grant text or the saved profile.
 #[derive(Debug)]
 pub struct LearnResult {
     /// Paths that need read access
-    pub read_paths: BTreeSet<PathBuf>,
+    read_paths: BTreeSet<PathBuf>,
     /// Files that need read access
-    pub read_files: BTreeSet<PathBuf>,
+    read_files: BTreeSet<PathBuf>,
     /// Paths that need write access
-    pub write_paths: BTreeSet<PathBuf>,
+    write_paths: BTreeSet<PathBuf>,
     /// Files that need write access
-    pub write_files: BTreeSet<PathBuf>,
+    write_files: BTreeSet<PathBuf>,
     /// Paths that need read+write access
-    pub readwrite_paths: BTreeSet<PathBuf>,
+    readwrite_paths: BTreeSet<PathBuf>,
     /// Files that need read+write access
-    pub readwrite_files: BTreeSet<PathBuf>,
+    readwrite_files: BTreeSet<PathBuf>,
     /// Paths that were accessed but are already covered by system paths
     pub system_covered: BTreeSet<PathBuf>,
     /// Paths that were accessed but are already covered by profile
@@ -92,6 +97,30 @@ impl LearnResult {
     /// Check if any network activity was observed
     pub fn has_network_activity(&self) -> bool {
         !self.outbound_connections.is_empty() || !self.listening_ports.is_empty()
+    }
+
+    /// Record grant choke-point output: accepted entries go into the grant
+    /// set for their access and kind; refusals are kept for the summary.
+    /// This is the ONLY way into the six grant sets (D-16).
+    pub(crate) fn record_observed(&mut self, grants: crate::query_ext::ObservedGrants) {
+        for (path, is_file, access) in grants.granted {
+            self.grant_set_mut(access, is_file).insert(path);
+        }
+        self.record_refusals(grants.refused);
+    }
+
+    /// The grant set for `(access, is_file)`. Private: only
+    /// [`Self::record_observed`] calls it.
+    fn grant_set_mut(&mut self, access: nono::AccessMode, is_file: bool) -> &mut BTreeSet<PathBuf> {
+        use nono::AccessMode;
+        match (access, is_file) {
+            (AccessMode::Read, true) => &mut self.read_files,
+            (AccessMode::Read, false) => &mut self.read_paths,
+            (AccessMode::Write, true) => &mut self.write_files,
+            (AccessMode::Write, false) => &mut self.write_paths,
+            (AccessMode::ReadWrite, true) => &mut self.readwrite_files,
+            (AccessMode::ReadWrite, false) => &mut self.readwrite_paths,
+        }
     }
 
     /// Record observed paths the grant choke point refused, so the summary
@@ -1642,29 +1671,7 @@ fn process_accesses(
             .into_iter()
             .map(|(path, entry)| (path, entry.is_file, entry.access)),
     );
-    result.record_refusals(grantable.refused);
-    for (path, is_file, access) in grantable.granted {
-        match (access, is_file) {
-            (AccessMode::Read, true) => {
-                result.read_files.insert(path);
-            }
-            (AccessMode::Read, false) => {
-                result.read_paths.insert(path);
-            }
-            (AccessMode::Write, true) => {
-                result.write_files.insert(path);
-            }
-            (AccessMode::Write, false) => {
-                result.write_paths.insert(path);
-            }
-            (AccessMode::ReadWrite, true) => {
-                result.readwrite_files.insert(path);
-            }
-            (AccessMode::ReadWrite, false) => {
-                result.readwrite_paths.insert(path);
-            }
-        }
-    }
+    result.record_observed(grantable);
 
     Ok(result)
 }

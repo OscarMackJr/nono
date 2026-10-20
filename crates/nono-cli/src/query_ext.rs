@@ -2925,6 +2925,12 @@ mod tests {
         why: &'static str,
     }
 
+    /// Why the learn summary lines cannot widen a grant.
+    const LEARN_SUMMARY_WHY: &str = "learn summary: prints the private LearnResult grant sets, which only record_observed -> grant_set_mut fills, from choke-point output (sink check: learn_sink_violations)";
+
+    /// Why the core legacy `IpcDenialRecord::suggested_flag` cannot widen.
+    const CORE_LEGACY_WHY: &str = "core legacy (deprecated) IpcDenialRecord::suggested_flag: exact echo of the caller-built GrantPath (suggested_flag_parts returns the input path unchanged); the library is policy-free and IpcDenialRecord::new is fed only socket remediations today";
+
     const SUGGESTION_SITES: &[SuggestionSite] = &[
         SuggestionSite {
             file: "nono-cli/src/query_ext.rs",
@@ -2969,6 +2975,102 @@ mod tests {
             why: "echoes the operator own missing CLI grant argument verbatim",
         },
         SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--read","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--read-file","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--write","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--write-file","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--allow","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"            "--allow-file","#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"format!("  {} {}", dir_flag, path.display())"#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/learn.rs",
+            marker: r#"format!("  {} {}", file_flag, path.display())"#,
+            guard: Some("fn grant_set_mut("),
+            why: LEARN_SUMMARY_WHY,
+        },
+        SuggestionSite {
+            file: "nono-cli/src/query_ext.rs",
+            marker: r#"=> "--"#,
+            guard: Some("fn grant_flag(requested: AccessMode, is_file: bool)"),
+            why: "grant_flag: the choke point's own flag table, used only by check_target",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/diagnostic/formatter.rs",
+            marker: r#"file_type.is_dir() => "--read","#,
+            guard: None,
+            why: "flag chosen for the fixed macOS login keychain path (see the `{flag} {display_path}` site)",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/diagnostic/formatter.rs",
+            marker: r#"_ => "--read-file","#,
+            guard: None,
+            why: "flag chosen for the fixed macOS login keychain path (see the `{flag} {display_path}` site)",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/cli_bootstrap.rs",
+            marker: r#"Some("--allow-domain"), None)"#,
+            guard: None,
+            why: "deprecated-flag alias table: names the replacement flag, formats no value",
+        },
+        SuggestionSite {
+            file: "nono-cli/src/trust_cmd.rs",
+            marker: r#"sign-policy{keyref_flag} {}"#,
+            guard: None,
+            why: "trust signing key-reference flag, not a filesystem or network grant",
+        },
+        SuggestionSite {
+            file: "nono/src/diagnostic/codes.rs",
+            marker: r#"=> "--"#,
+            guard: Some("(flag, path.to_path_buf())"),
+            why: CORE_LEGACY_WHY,
+        },
+        SuggestionSite {
+            file: "nono/src/diagnostic/codes.rs",
+            marker: r#"format!("{flag} {}", target.display())"#,
+            guard: Some("(flag, path.to_path_buf())"),
+            why: CORE_LEGACY_WHY,
+        },
+        SuggestionSite {
+            file: "nono/src/diagnostic/codes.rs",
+            marker: r#"format!("{flag} {}", path.display())"#,
+            guard: None,
+            why: "core legacy unix-socket remediation: exact echo of the denied socket path",
+        },
+        SuggestionSite {
             file: "nono/src/sandbox/windows.rs",
             marker: "--read-file {}",
             guard: Some("is_filesystem_root("),
@@ -2982,20 +3084,62 @@ mod tests {
         },
     ];
 
-    /// True when `code` formats a grant flag with a runtime value.
+    /// Path-grant flag literals (`--allow-domain` is the network sibling).
+    const GRANT_FLAGS: [&str; 7] = [
+        "--allow",
+        "--allow-file",
+        "--read",
+        "--read-file",
+        "--write",
+        "--write-file",
+        "--allow-domain",
+    ];
+
+    /// True when `code` formats a grant flag with a runtime value, or hands a
+    /// grant-flag literal to a formatter (REVIEW-3 WR-01: the learn summary
+    /// passed `"--read"` as an argument and formatted `"  {} {}", dir_flag`,
+    /// neither of which the first heuristic saw). Over-matching is fine:
+    /// every hit must then be allowlisted with a reason (fail closed).
     fn formats_grant_flag(code: &str) -> bool {
-        const FLAGS: [&str; 7] = [
-            "--allow",
-            "--allow-file",
-            "--read",
-            "--read-file",
-            "--write",
-            "--write-file",
-            "--allow-domain",
-        ];
-        if code.contains("{flag} {") || code.contains("{flag}{") {
-            return true;
+        // 1. A placeholder named `...flag` followed by a value: `{flag} {`,
+        //    `{dir_flag} {`, `{flag}{`, `{flag}={`, `{flag} \"{`.
+        let mut rest = code;
+        while let Some(i) = rest.find("flag}") {
+            let before = &rest[..i];
+            let open = before.rfind('{');
+            let ident_ok = open.is_some_and(|o| {
+                before[o + 1..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            let after = &rest[i + "flag}".len()..];
+            if ident_ok
+                && (after.starts_with(" {")
+                    || after.starts_with('{')
+                    || after.starts_with("={")
+                    || after.starts_with(" \\\"{")
+                    || after.starts_with(" '{"))
+            {
+                return true;
+            }
+            rest = after;
         }
+        // 2. A `format!`/`push` whose arguments include a variable named
+        //    `...flag` (`format!("  {} {}", dir_flag, path.display())`).
+        if code.contains("format!(") {
+            if let Some(args_at) = code.find("\",") {
+                let args = &code[args_at + 2..];
+                let names_flag = args
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|tok| tok == "flag" || tok.ends_with("_flag"));
+                if names_flag {
+                    return true;
+                }
+            }
+        }
+        // 3. A flag literal followed by a value: `--read {`, `--read={`,
+        //    `--read \"{`, `--allow-domain https://{`; or the bare literal as a
+        //    whole string argument / concat prefix: `"--read"`, `"--read "`.
         let mut rest = code;
         while let Some(i) = rest.find("--") {
             let tail = &rest[i..];
@@ -3005,8 +3149,14 @@ mod tests {
                 .unwrap_or(tail.len());
             let ident = &tail[..end];
             let after = &tail[end..];
-            if FLAGS.contains(&ident)
-                && (after.starts_with(" {") || after.starts_with(" https://{"))
+            let quoted_whole =
+                rest[..i].ends_with('"') && (after.starts_with('"') || after.starts_with(" \""));
+            if GRANT_FLAGS.contains(&ident)
+                && (after.starts_with(" {")
+                    || after.starts_with("={")
+                    || after.starts_with(" \\\"{")
+                    || after.starts_with(" https://{")
+                    || quoted_whole)
             {
                 return true;
             }
@@ -3015,19 +3165,65 @@ mod tests {
         false
     }
 
+    /// REVIEW-3 WR-01 perturbation proof for the flag-shape detector: each
+    /// shape the first heuristic missed is now seen, and plain prose is not.
+    #[test]
+    fn grant_flag_detector_sees_every_formatting_shape() {
+        for hit in [
+            r#"        lines.push(format!("  {} {}", dir_flag, path.display()));"#,
+            r#"            "--read","#,
+            r#"            "--allow-file","#,
+            r#"    let s = format!("{dir_flag} {}", p.display());"#,
+            r#"    let s = format!("--read={}", p.display());"#,
+            r#"    let s = format!("--read \"{}\"", p.display());"#,
+            r#"    let s = String::from("--write ") + &p;"#,
+            r#"    let s = format!("{}{}", "--read ", p);"#,
+            r#"    let s = format!("{flag} {}", target.display());"#,
+            r#"    let s = format!("--allow-domain https://{domain}");"#,
+        ] {
+            assert!(formats_grant_flag(hit), "missed grant-flag site: {hit}");
+        }
+        for miss in [
+            r#"    /// use --read to grant"#,
+            r#"    "To use these paths, use --read/--write/--allow flags.""#,
+            r#"    let x = format!("{} {}", a, b);"#,
+            r#"    #[arg(long = "read")]"#,
+        ] {
+            assert!(!formats_grant_flag(miss), "false positive: {miss}");
+        }
+    }
+
     fn scan_source_files() -> Vec<(String, Vec<String>)> {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(manifest.join("src"))
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
-            // The scanner itself holds block-comment delimiters in string
-            // literals that its own tokenizer cannot classify; it formats no
-            // grant flags.
-            .filter(|e| e.file_name() != "cfg_test_regions.rs")
-            .map(|e| e.into_path())
-            .collect();
-        files.push(manifest.join("..").join("nono/src/sandbox/windows.rs"));
+        // REVIEW-3 WR-01: every crate that could format a grant flag, not just
+        // the CLI (core `diagnostic/codes.rs` was outside the first scan).
+        let roots = [
+            manifest.join("src"),
+            manifest.join("..").join("nono").join("src"),
+            manifest.join("..").join("nono-proxy").join("src"),
+            manifest.join("..").join("nono-shell-broker").join("src"),
+            manifest
+                .join("..")
+                .join("..")
+                .join("bindings")
+                .join("c")
+                .join("src"),
+        ];
+        let mut files: Vec<PathBuf> = Vec::new();
+        for root in &roots {
+            assert!(root.is_dir(), "scan root missing: {}", root.display());
+            files.extend(
+                walkdir::WalkDir::new(root)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+                    // The scanner itself holds block-comment delimiters in
+                    // string literals that its own tokenizer cannot classify;
+                    // it formats no grant flags.
+                    .filter(|e| e.file_name() != "cfg_test_regions.rs")
+                    .map(|e| e.into_path()),
+            );
+        }
 
         let mut out = Vec::new();
         for file in files {
@@ -3111,6 +3307,159 @@ mod tests {
         violations
     }
 
+    /// `LearnResult`'s six grant sets. They feed both the learn grant text and
+    /// the saved profile JSON, so they are grant sinks.
+    const LEARN_GRANT_SETS: [&str; 6] = [
+        "read_paths",
+        "read_files",
+        "write_paths",
+        "write_files",
+        "readwrite_paths",
+        "readwrite_files",
+    ];
+
+    /// True when `line` WRITES one of the learn grant sets (insert, extend,
+    /// assignment, struct-literal init, or a `&mut` borrow).
+    fn writes_learn_grant_set(line: &str) -> bool {
+        let trimmed = line.trim();
+        LEARN_GRANT_SETS.iter().any(|set| {
+            // The struct field declaration itself is not a write.
+            if trimmed == format!("{set}: BTreeSet<PathBuf>,") {
+                return false;
+            }
+            let field = format!(".{set}");
+            let after_field = |suffix: &str| line.contains(&format!("{field}{suffix}"));
+            after_field(".insert(")
+                || after_field(".extend(")
+                || after_field(".append(")
+                || after_field(".retain(")
+                || after_field(".remove(")
+                || after_field(".clear(")
+                || after_field(" = ")
+                || line.contains(&format!("&mut self.{set}"))
+                || (line.contains("&mut ") && line.contains(&field))
+                // Struct-literal field init (`read_paths: x,` / shorthand).
+                || trimmed.starts_with(&format!("{set}:"))
+                || trimmed == format!("{set},")
+        })
+    }
+
+    /// D-16 per-sink check (REVIEW-3 WR-01): outside `#[cfg(test)]`, the learn
+    /// grant sets are written ONLY inside `LearnResult::grant_set_mut` (which
+    /// `record_observed` calls with choke-point output) and initialised empty
+    /// in `LearnResult::new`. A token-presence check could not see that
+    /// `learn_windows.rs` copied five sets straight past the choke point.
+    fn learn_sink_violations(files: &[(String, Vec<String>)]) -> Vec<String> {
+        let mut violations = Vec::new();
+        for (label, lines) in files {
+            let in_learn = label.ends_with("nono-cli/src/learn.rs");
+            let fn_span = |name: &str| -> Option<(usize, usize)> {
+                let start = lines.iter().position(|l| l.contains(name))?;
+                let end = lines[start + 1..]
+                    .iter()
+                    .position(|l| {
+                        let t = l.trim_start();
+                        t.starts_with("fn ")
+                            || t.starts_with("pub fn ")
+                            || t.starts_with("pub(crate) fn ")
+                    })
+                    .map_or(lines.len(), |e| start + 1 + e);
+                Some((start, end))
+            };
+            let sink = if in_learn {
+                fn_span("fn grant_set_mut(")
+            } else {
+                None
+            };
+            let init = if in_learn {
+                fn_span("fn new() -> Self")
+            } else {
+                None
+            };
+            if in_learn && sink.is_none() {
+                violations.push(format!("{label}: LearnResult::grant_set_mut not found"));
+            }
+            for (idx, line) in lines.iter().enumerate() {
+                if !writes_learn_grant_set(line) {
+                    continue;
+                }
+                let inside = |span: Option<(usize, usize)>| {
+                    span.is_some_and(|(start, end)| idx > start && idx < end)
+                };
+                if inside(sink) || (inside(init) && line.contains("BTreeSet::new()")) {
+                    continue;
+                }
+                violations.push(format!(
+                    "{label}: learn grant set written outside the choke-point sink: `{}`",
+                    line.trim()
+                ));
+            }
+        }
+        violations
+    }
+
+    /// REVIEW-3 WR-01 perturbations P5/P6, as permanent synthetic cases: a raw
+    /// write to any learn grant set, in learn.rs or learn_windows.rs, is RED.
+    #[test]
+    fn learn_sink_check_rejects_raw_set_writes() {
+        let learn = |extra: &str| -> Vec<(String, Vec<String>)> {
+            let mut lines: Vec<String> = [
+                "impl LearnResult {",
+                "    pub(crate) fn new() -> Self {",
+                "        Self {",
+                "            read_paths: BTreeSet::new(),",
+                "        }",
+                "    }",
+                "    fn grant_set_mut(&mut self, access: AccessMode, is_file: bool) -> &mut BTreeSet<PathBuf> {",
+                "            (AccessMode::Read, true) => &mut self.read_files,",
+                "    }",
+                "    pub(crate) fn record_observed(&mut self, grants: ObservedGrants) {",
+                "    }",
+                "}",
+            ]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+            if !extra.is_empty() {
+                lines.push(extra.to_string());
+            }
+            vec![("x/crates/nono-cli/src/learn.rs".to_string(), lines)]
+        };
+        assert!(learn_sink_violations(&learn("")).is_empty());
+        // P6: a raw insert in learn.rs.
+        assert!(!learn_sink_violations(&learn("        result.read_paths.insert(p);")).is_empty());
+        // P5: one Windows set copied past the choke point (struct literal),
+        // a raw ETW insert, and a `&mut` borrow.
+        for raw in [
+            "        read_files: std::mem::take(&mut guard.result.read_files),",
+            "    state.result.readwrite_paths.insert(win32_path);",
+            "        let set = &mut result.write_files;",
+            "        readwrite_paths,",
+            "        result.write_paths = other;",
+        ] {
+            let files = vec![(
+                "x/crates/nono-cli/src/learn_windows.rs".to_string(),
+                vec![raw.to_string()],
+            )];
+            assert!(!learn_sink_violations(&files).is_empty(), "missed: {raw}");
+        }
+        // The field declaration is not a write; reads are fine.
+        let files = vec![(
+            "x/crates/nono-cli/src/learn.rs".to_string(),
+            vec![
+                "    fn grant_set_mut(&mut self) {".to_string(),
+                "    }".to_string(),
+                "    read_paths: BTreeSet<PathBuf>,".to_string(),
+            ],
+        )];
+        assert!(learn_sink_violations(&files).is_empty());
+        let files = vec![(
+            "x/crates/nono-cli/src/learn_windows.rs".to_string(),
+            vec!["    if result.read_paths.is_empty() {".to_string()],
+        )];
+        assert!(learn_sink_violations(&files).is_empty());
+    }
+
     /// Lower-level classification primitives that only the choke point may use.
     /// A site that calls one directly classifies a value other than the one it
     /// emits (REVIEW-2 CR-01/WR-02 class).
@@ -3181,8 +3530,12 @@ mod tests {
             }
         }
 
+        violations.extend(learn_sink_violations(&files));
+
         for (label, lines) in &files {
-            if label.ends_with("nono-cli/src/query_ext.rs") {
+            // The primitives are CLI-module names; core has its own,
+            // unrelated `suggested_flag_parts` (an allowlisted exact echo).
+            if label.ends_with("nono-cli/src/query_ext.rs") || !label.contains("nono-cli/src/") {
                 continue;
             }
             for line in lines {

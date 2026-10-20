@@ -27,7 +27,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::{TraceTrait, UserTrace};
 use ferrisetw::EventRecord;
 use nono::{NonoError, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -62,7 +62,10 @@ pub(crate) const NON_ADMIN_ERROR: &str = "nono learn requires administrator priv
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) struct LearnState {
     pub tracked_pids: HashSet<u32>,
-    pub result: LearnResult,
+    /// Raw observed file paths (ETW). NOT grants: every entry goes through
+    /// the grant choke point in `run_learn` before it can reach a
+    /// `LearnResult` (D-16, REVIEW-3 WR-01).
+    pub observed_paths: BTreeSet<PathBuf>,
     pub volume_map: HashMap<String, String>,
     /// Deduplicating accumulator for outbound TCP connections (WR-02).
     /// Key: (remote_ip, remote_port); value: event count.
@@ -84,7 +87,7 @@ impl LearnState {
     pub fn new(volume_map: HashMap<String, String>) -> Self {
         Self {
             tracked_pids: HashSet::new(),
-            result: LearnResult::new(),
+            observed_paths: BTreeSet::new(),
             volume_map,
             outbound_counts: HashMap::new(),
             listening_counts: HashMap::new(),
@@ -295,7 +298,7 @@ pub(crate) fn classify_and_record_file_access(state: &mut LearnState, pid: u32, 
         debug!(nt_path, "learn_windows: skipping non-drive NT path");
         return;
     };
-    state.result.readwrite_paths.insert(win32_path);
+    state.observed_paths.insert(win32_path);
 }
 
 // ---------------------------------------------------------------------------
@@ -697,57 +700,45 @@ pub fn run_learn(args: &LearnArgs) -> Result<LearnResult> {
     let mut guard = state.lock().map_err(|e| {
         NonoError::LearnError(format!("LearnState mutex poisoned at end of run: {e}"))
     })?;
-    // D-16: every observed path goes through the one grant choke point; only
-    // the CANONICAL target is kept and sensitive-root entries are dropped.
-    let classified = crate::query_ext::grantable_targets(
-        std::mem::take(&mut guard.result.readwrite_paths)
-            .into_iter()
-            .map(|path| {
-                let is_file = path.is_file();
-                (path, is_file, nono::AccessMode::ReadWrite)
-            }),
-    );
-    let readwrite_paths: std::collections::BTreeSet<PathBuf> = classified
-        .granted
-        .into_iter()
-        .map(|(path, _, _)| path)
-        .collect();
-    let mut result = LearnResult {
-        read_paths: std::mem::take(&mut guard.result.read_paths),
-        read_files: std::mem::take(&mut guard.result.read_files),
-        write_paths: std::mem::take(&mut guard.result.write_paths),
-        write_files: std::mem::take(&mut guard.result.write_files),
-        readwrite_paths,
-        readwrite_files: std::mem::take(&mut guard.result.readwrite_files),
-        system_covered: std::mem::take(&mut guard.result.system_covered),
-        profile_covered: std::mem::take(&mut guard.result.profile_covered),
-        // WR-02: convert dedup HashMap accumulators to Vec<NetworkConnectionSummary>.
-        outbound_connections: std::mem::take(&mut guard.outbound_counts)
-            .into_iter()
-            .map(|((addr, port), count)| NetworkConnectionSummary {
-                endpoint: NetworkEndpoint {
-                    addr,
-                    port,
-                    hostname: None,
-                },
-                count,
-            })
-            .collect(),
-        listening_ports: std::mem::take(&mut guard.listening_counts)
-            .into_iter()
-            .map(|((addr, port), count)| NetworkConnectionSummary {
-                endpoint: NetworkEndpoint {
-                    addr,
-                    port,
-                    hostname: None,
-                },
-                count,
-            })
-            .collect(),
-        refused: std::collections::BTreeMap::new(),
-    };
+    // D-16: every observed path goes through the one grant choke point, and
+    // a LearnResult's grant sets can only be filled from its output; only the
+    // CANONICAL target is kept (a file stays a file) and every refusal is
+    // reported in the summary.
+    let observed = std::mem::take(&mut guard.observed_paths);
+    let outbound_counts = std::mem::take(&mut guard.outbound_counts);
+    let listening_counts = std::mem::take(&mut guard.listening_counts);
     drop(guard);
-    result.record_refusals(classified.refused);
+
+    let mut result = LearnResult::new();
+    result.record_observed(crate::query_ext::grantable_targets(
+        observed.into_iter().map(|path| {
+            let is_file = path.is_file();
+            (path, is_file, nono::AccessMode::ReadWrite)
+        }),
+    ));
+    // WR-02: convert dedup HashMap accumulators to Vec<NetworkConnectionSummary>.
+    result.outbound_connections = outbound_counts
+        .into_iter()
+        .map(|((addr, port), count)| NetworkConnectionSummary {
+            endpoint: NetworkEndpoint {
+                addr,
+                port,
+                hostname: None,
+            },
+            count,
+        })
+        .collect();
+    result.listening_ports = listening_counts
+        .into_iter()
+        .map(|((addr, port), count)| NetworkConnectionSummary {
+            endpoint: NetworkEndpoint {
+                addr,
+                port,
+                hostname: None,
+            },
+            count,
+        })
+        .collect();
     Ok(result)
 }
 
@@ -943,14 +934,14 @@ mod tests {
             9999, // not tracked
             "\\Device\\HarddiskVolume3\\Users\\x.txt",
         );
-        assert!(state.result.readwrite_paths.is_empty());
+        assert!(state.observed_paths.is_empty());
     }
 
     #[test]
     fn test_classify_unconvertible_path_is_noop() {
         let mut state = state_with_map(1234);
         classify_and_record_file_access(&mut state, 1234, "\\Device\\NamedPipe\\chrome.1234");
-        assert!(state.result.readwrite_paths.is_empty());
+        assert!(state.observed_paths.is_empty());
     }
 
     #[test]
@@ -961,10 +952,9 @@ mod tests {
             1234,
             "\\Device\\HarddiskVolume3\\Users\\alice\\data.json",
         );
-        assert_eq!(state.result.readwrite_paths.len(), 1);
+        assert_eq!(state.observed_paths.len(), 1);
         assert!(state
-            .result
-            .readwrite_paths
+            .observed_paths
             .contains(&PathBuf::from("C:\\Users\\alice\\data.json")));
     }
 
@@ -975,7 +965,7 @@ mod tests {
         classify_and_record_file_access(&mut state, 1234, p);
         classify_and_record_file_access(&mut state, 1234, p);
         classify_and_record_file_access(&mut state, 1234, p);
-        assert_eq!(state.result.readwrite_paths.len(), 1);
+        assert_eq!(state.observed_paths.len(), 1);
     }
 
     #[test]
@@ -991,7 +981,7 @@ mod tests {
             1234,
             "\\Device\\HarddiskVolume3\\Users\\alice\\b.txt",
         );
-        assert_eq!(state.result.readwrite_paths.len(), 2);
+        assert_eq!(state.observed_paths.len(), 2);
     }
 
     #[test]
@@ -999,7 +989,7 @@ mod tests {
         let mut state = state_with_map(1234);
         state.on_process_create(1234, 5678); // child becomes tracked
         classify_and_record_file_access(&mut state, 5678, "\\Device\\HarddiskVolume3\\child.log");
-        assert_eq!(state.result.readwrite_paths.len(), 1);
+        assert_eq!(state.observed_paths.len(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -1139,19 +1129,17 @@ mod tests {
         );
         // The clean path must be present.
         assert!(state
-            .result
-            .readwrite_paths
+            .observed_paths
             .iter()
             .any(|p| p.ends_with("kernel32.dll")));
         // No :Zone.Identifier entries anywhere.
         assert!(
             !state
-                .result
-                .readwrite_paths
+                .observed_paths
                 .iter()
                 .any(|p| p.to_string_lossy().contains(":Zone.Identifier")),
-            "ADS suffix leaked into readwrite_paths: {:?}",
-            state.result.readwrite_paths
+            "ADS suffix leaked into observed_paths: {:?}",
+            state.observed_paths
         );
     }
 }
