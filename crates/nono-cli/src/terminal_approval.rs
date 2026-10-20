@@ -26,6 +26,12 @@ use std::io::{IsTerminal, Write};
 /// Returns `Denied` automatically if no interactive terminal is available.
 pub struct TerminalApproval;
 
+/// Denial reason for a consent-prompt guard failure (WR-02). The cause is kept in the reason so
+/// an operator can tell a stuck input pump from a missing console.
+fn consent_failure_reason(error: &nono::NonoError) -> String {
+    format!("Interactive approval unavailable (console prompt guard failed): {error}")
+}
+
 impl ApprovalBackend for TerminalApproval {
     fn request_capability(&self, request: &CapabilityRequest) -> Result<ApprovalDecision> {
         let stderr = std::io::stderr();
@@ -51,7 +57,7 @@ impl ApprovalBackend for TerminalApproval {
             Err(e) => {
                 tracing::warn!("TerminalApproval: consent prompt guard failed: {e}");
                 return Ok(ApprovalDecision::Denied {
-                    reason: "No console available for interactive approval".to_string(),
+                    reason: consent_failure_reason(&e),
                 });
             }
         };
@@ -381,6 +387,18 @@ pub(crate) fn format_capability_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WR-02: a stuck input pump must not be reported as a missing console.
+    #[test]
+    fn guard_failure_reason_names_the_cause() {
+        let pump = nono::NonoError::SandboxInit(
+            "console input pump did not park before the approval prompt; request denied"
+                .to_string(),
+        );
+        let reason = consent_failure_reason(&pump);
+        assert!(reason.contains("did not park"), "reason: {reason}");
+        assert!(!reason.contains("No console available"), "reason: {reason}");
+    }
 
     #[test]
     fn test_terminal_approval_backend_name() {
