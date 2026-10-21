@@ -1133,6 +1133,42 @@ fn glob_link_dir_target(link: &Path, pattern: &str) -> Result<Option<PathBuf>> {
     }
 }
 
+/// True when the rule `(target, segments[state..])` derived through a link is
+/// already covered by the rule `(rule_root, segments)` whose walk met the
+/// link (R4 WR-02): `target` lies under `rule_root` (both canonical) and the
+/// pattern can be at position `state` after `target`'s components below the
+/// root, so every match of the derived rule is a match of the parent rule at
+/// its real location. The parent walk reaches that location (canonical paths
+/// cross no links), so its existing matches and its links are handled there.
+/// A non-UTF-8 component is never treated as covered (fail closed: the link
+/// is extended and counted).
+fn derived_rule_is_subsumed(
+    rule_root: &Path,
+    target: &Path,
+    segments: &[String],
+    state: usize,
+    windows: bool,
+) -> Result<bool> {
+    if !nono::paths_start_with(target, rule_root) {
+        return Ok(false);
+    }
+    let skip = rule_root
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    let mut parts: Vec<&str> = Vec::new();
+    for c in target.components() {
+        if let std::path::Component::Normal(name) = c {
+            match name.to_str() {
+                Some(s) => parts.push(s),
+                None => return Ok(false),
+            }
+        }
+    }
+    let below = parts.get(skip..).unwrap_or(&[]);
+    Ok(glob_states_after(segments, below, windows)?.contains(&state))
+}
+
 /// Derive and expand a glob root for every directory link under a glob root
 /// through which a match could exist (R3 CR-04), following links found under
 /// derived roots too. Bounded by [`nono::path::MAX_SYMLINK_HOPS`] derived
@@ -1175,7 +1211,19 @@ fn expand_glob_links(
                 target.display()
             )));
         }
+        // The root of the rule whose walk met this link: the walk builds the
+        // link path as that root joined with the components of `rel`.
+        let rule_root = link.ancestors().nth(parts.len());
         for state in states {
+            // R4 WR-02: a link back into the same rule's subtree (pnpm's
+            // `node_modules/pkg -> node_modules/.pnpm/...`) adds nothing the
+            // parent rule does not already cover; it is neither expanded nor
+            // counted against the cap. Links pointing outside still are.
+            if let Some(r) = rule_root {
+                if derived_rule_is_subsumed(r, &target, &segs, state, windows)? {
+                    continue;
+                }
+            }
             let rest: Vec<String> = segs[state..].to_vec();
             let rest_text = rest.join("/");
             if seen
@@ -6666,6 +6714,60 @@ mod tests {
         let err = glob_deny_default(&format!("{}/*/*.key", wide.display()))
             .expect_err("more derived roots than the cap must refuse");
         assert!(err.to_string().contains("directory links"), "{err}");
+    }
+
+    /// R4 WR-02: a pnpm-shaped workspace (more than the cap of links, each
+    /// pointing back inside the same `**` root) expands without refusing,
+    /// and a match reachable through those links is still denied at its real
+    /// location. A link pointing outside the root is still extended.
+    #[test]
+    fn glob_deny_links_back_into_the_root_do_not_count_toward_the_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        let ws = root.join("ws");
+        let nm = ws.join("node_modules");
+        for i in 0..=nono::path::MAX_SYMLINK_HOPS {
+            let real = nm
+                .join(".pnpm")
+                .join(format!("pkg{i}@1.0.0"))
+                .join("node_modules")
+                .join(format!("pkg{i}"));
+            std::fs::create_dir_all(&real).expect("mkdir");
+            cr04_dir_link(&nm.join(format!("pkg{i}")), &real);
+        }
+        let env0 = nm
+            .join(".pnpm")
+            .join("pkg0@1.0.0")
+            .join("node_modules")
+            .join("pkg0")
+            .join(".env");
+        std::fs::write(&env0, b"x").expect("write");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        cr04_dir_link(&ws.join("ext"), &outside);
+
+        let deny = glob_deny_default(&format!("{}/**/.env", ws.display()))
+            .expect("links back into the root must not hit the cap");
+        assert!(glob_deny_has(&deny, &env0), "real-location match denied");
+        let derived: Vec<_> = deny
+            .glob_roots()
+            .iter()
+            .filter(|g| g.via_link.is_some())
+            .collect();
+        assert_eq!(
+            derived.len(),
+            1,
+            "only the outside link derives: {derived:?}"
+        );
+        assert!(nono::paths_eq(&derived[0].root, &outside), "{derived:?}");
+        assert!(
+            cr04_refuses(&deny, &outside),
+            "grant of the outside target refuses"
+        );
+        assert!(
+            cr04_refuses(&deny, env0.parent().expect("parent")),
+            "grant of an in-root link target refuses"
+        );
     }
 
     #[test]
