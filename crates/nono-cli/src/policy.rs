@@ -863,6 +863,60 @@ fn add_deny_entry_inner(
             "glob deny entry {path_str:?} must be an absolute pattern (got {pattern:?})"
         )));
     }
+    #[cfg(target_os = "linux")]
+    warn!(
+        "glob deny entry {pattern:?} is a launch-time assertion only: files created after          launch that match it are not blocked by Landlock"
+    );
+
+    let entry_pattern = pattern.clone();
+    let (links, segments) = expand_glob_pattern(
+        pattern,
+        None,
+        caps,
+        deny,
+        max_entries,
+        max_depth,
+        windows,
+        read_dir,
+    )?;
+
+    // R3 CR-04: the walk does not follow links, so a directory link under
+    // the root through which a match could exist (`proj/app -> other/app`
+    // with `proj/*/secrets/*.key`) left the link's target unguarded: a grant
+    // of `other/app` exposed `proj/app/secrets/a.key` without crossing any
+    // hop. Each such link's canonical target becomes a derived glob root
+    // with the rest of the pattern (existing matches under it are denied
+    // literally too), so the overlap check refuses a grant reaching the
+    // target exactly as the literal deny of the same path refuses.
+    expand_glob_links(
+        &entry_pattern,
+        links,
+        segments,
+        caps,
+        deny,
+        max_entries,
+        max_depth,
+        windows,
+        read_dir,
+    )
+}
+
+/// Expand one absolute glob pattern at launch (D-11): split it at its
+/// literal prefix, canonicalize that prefix as the root, walk the root,
+/// deny each existing match literally and record the root rule. Returns the
+/// links met under the root (not followed) with their `/`-joined relative
+/// paths, and the remainder's segments, for [`expand_glob_links`].
+#[allow(clippy::too_many_arguments)]
+fn expand_glob_pattern(
+    pattern: String,
+    via_link: Option<PathBuf>,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+    max_entries: usize,
+    max_depth: usize,
+    windows: bool,
+    read_dir: ReadDirFn<'_>,
+) -> Result<(GlobLinks, Vec<String>)> {
     let Some((prefix, remainder)) = crate::deny_model::split_literal_prefix(&pattern, windows)
     else {
         return Err(NonoError::ConfigParse(format!(
@@ -925,7 +979,7 @@ fn add_deny_entry_inner(
         nono::try_canonicalize(&root_path)
     };
 
-    let matches = if exists {
+    let (matches, links) = if exists {
         walk_glob_matches(
             &canonical_root,
             &matcher,
@@ -936,22 +990,40 @@ fn add_deny_entry_inner(
             read_dir,
         )?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
-    #[cfg(target_os = "linux")]
-    warn!(
-        "glob deny entry {pattern:?} is a launch-time assertion only: files created after \
-         launch that match it are not blocked by Landlock"
-    );
-
+    let segments = remainder_segments(remainder, windows);
     let glob_root = GlobDenyRoot {
-        pattern,
+        pattern: pattern.clone(),
         root: canonical_root,
+        via_link,
     };
+    deny_glob_matches(&glob_root, matches, caps, deny, windows)?;
+    deny.push_glob_root(glob_root);
+    Ok((links, segments))
+}
+
+/// The non-empty separator-delimited segments of a glob remainder.
+fn remainder_segments(remainder: &str, windows: bool) -> Vec<String> {
+    remainder
+        .split(|c: char| c == '/' || (windows && c == '\\'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Deny each existing match of `glob_root` literally, after checking that
+/// the expansion walk and the root matcher agree (if they do not, later
+/// launch-time checks would be unsound, so refuse).
+fn deny_glob_matches(
+    glob_root: &GlobDenyRoot,
+    matches: Vec<PathBuf>,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+    windows: bool,
+) -> Result<()> {
     for m in matches {
-        // The expansion walk and the root matcher must agree; if they do not,
-        // later launch-time checks would be unsound, so refuse.
         if !glob_root.matches_with(&m, windows) {
             return Err(NonoError::ConfigParse(format!(
                 "glob deny entry {:?}: expansion matched {} but the glob-root matcher \
@@ -962,13 +1034,182 @@ fn add_deny_entry_inner(
         }
         add_deny_access_rules(&m.to_string_lossy(), caps, deny.paths_mut())?;
     }
-    deny.push_glob_root(glob_root);
+    Ok(())
+}
+
+/// The pattern positions (indices into `segments`, all `< segments.len()`)
+/// a match can still be at after its first components spelled `parts`
+/// (R3 CR-04). Empty when no match can pass through that path. `*` matches
+/// one component, `**` zero or more, as in the compiled matcher.
+fn glob_states_after(segments: &[String], parts: &[&str], windows: bool) -> Result<Vec<usize>> {
+    fn close(segments: &[String], states: &mut Vec<usize>) {
+        let mut i = 0;
+        while i < states.len() {
+            let s = states[i];
+            if s < segments.len() && segments[s] == "**" && !states.contains(&(s + 1)) {
+                states.push(s + 1);
+            }
+            i += 1;
+        }
+    }
+    let n = segments.len();
+    let mut states = vec![0usize];
+    close(segments, &mut states);
+    for part in parts {
+        let mut next: Vec<usize> = Vec::new();
+        for &s in &states {
+            if s >= n {
+                continue;
+            }
+            let advance = if segments[s] == "**" {
+                Some(s)
+            } else if crate::deny_model::compile_remainder(&segments[s], windows)?.is_match(part) {
+                Some(s + 1)
+            } else {
+                None
+            };
+            if let Some(t) = advance {
+                if !next.contains(&t) {
+                    next.push(t);
+                }
+            }
+        }
+        close(segments, &mut next);
+        states = next;
+        if states.is_empty() {
+            break;
+        }
+    }
+    states.retain(|&s| s < n);
+    states.sort_unstable();
+    states.dedup();
+    Ok(states)
+}
+
+/// Canonical target of a link met by the glob walk, or `None` for a link to
+/// a non-directory (nothing can match below it). A dangling link is treated
+/// as a directory link to where it points (fail closed).
+fn glob_link_dir_target(link: &Path, pattern: &str) -> Result<Option<PathBuf>> {
+    let refuse = |what: &str, e: &dyn std::fmt::Display| {
+        NonoError::ConfigParse(format!(
+            "glob deny entry {pattern:?}: cannot {what} link {} under its root: {e}; \
+             refusing rather than skip it",
+            link.display()
+        ))
+    };
+    match std::fs::metadata(link) {
+        Ok(meta) if meta.is_dir() => link
+            .canonicalize()
+            .map(Some)
+            .map_err(|e| refuse("canonicalize", &e)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let target = std::fs::read_link(link).map_err(|e| refuse("read", &e))?;
+            let absolute = if target.is_absolute() || target.has_root() {
+                target
+            } else {
+                link.parent()
+                    .map(|parent| parent.join(&target))
+                    .unwrap_or(target)
+            };
+            Ok(Some(nono::try_canonicalize(&absolute)))
+        }
+        Err(e) => Err(refuse("inspect", &e)),
+    }
+}
+
+/// Derive and expand a glob root for every directory link under a glob root
+/// through which a match could exist (R3 CR-04), following links found under
+/// derived roots too. Bounded by [`nono::path::MAX_SYMLINK_HOPS`] derived
+/// roots per entry; a repeated `(target, rest of pattern)` pair is expanded
+/// once, so link cycles terminate.
+#[allow(clippy::too_many_arguments)]
+fn expand_glob_links(
+    entry_pattern: &str,
+    links: Vec<(PathBuf, String)>,
+    segments: Vec<String>,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+    max_entries: usize,
+    max_depth: usize,
+    windows: bool,
+    read_dir: ReadDirFn<'_>,
+) -> Result<()> {
+    let mut queue: Vec<(PathBuf, String, Vec<String>)> = links
+        .into_iter()
+        .map(|(link, rel)| (link, rel, segments.clone()))
+        .collect();
+    let mut seen: Vec<(PathBuf, String)> = Vec::new();
+    while let Some((link, rel, segs)) = queue.pop() {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let states = glob_states_after(&segs, &parts, windows)?;
+        if states.is_empty() {
+            continue;
+        }
+        let Some(target) = glob_link_dir_target(&link, entry_pattern)? else {
+            continue;
+        };
+        for state in states {
+            let rest: Vec<String> = segs[state..].to_vec();
+            let rest_text = rest.join("/");
+            if seen
+                .iter()
+                .any(|(root, r)| *r == rest_text && nono::paths_eq(root, &target))
+            {
+                continue;
+            }
+            seen.push((target.clone(), rest_text.clone()));
+            if seen.len() > nono::path::MAX_SYMLINK_HOPS {
+                return Err(NonoError::ConfigParse(format!(
+                    "glob deny entry {entry_pattern:?}: more than {} directory links under its \
+                     root could lead to a match; refusing (narrow the pattern or remove the links)",
+                    nono::path::MAX_SYMLINK_HOPS
+                )));
+            }
+            let target_text = target.to_str().ok_or_else(|| {
+                NonoError::ConfigParse(format!(
+                    "glob deny entry {entry_pattern:?}: link {} points to a non-UTF-8 path; refusing",
+                    link.display()
+                ))
+            })?;
+            if target_text.contains('*') {
+                return Err(NonoError::ConfigParse(format!(
+                    "glob deny entry {entry_pattern:?}: link {} points to {target_text:?}, whose \
+                     name contains '*'; the rule cannot be extended through it, refusing",
+                    link.display()
+                )));
+            }
+            let derived_pattern =
+                format!("{}/{rest_text}", target_text.trim_end_matches(['/', '\\']));
+            if !rest_text.contains('*') {
+                // The rest of the pattern is literal: it names one path under
+                // the target, denied like any literal entry.
+                add_deny_access_rules(&derived_pattern, caps, deny.paths_mut())?;
+                continue;
+            }
+            let (nested, nested_segments) = expand_glob_pattern(
+                derived_pattern,
+                Some(link.clone()),
+                caps,
+                deny,
+                max_entries,
+                max_depth,
+                windows,
+                read_dir,
+            )?;
+            for (nested_link, nested_rel) in nested {
+                queue.push((nested_link, nested_rel, nested_segments.clone()));
+            }
+        }
+    }
     Ok(())
 }
 
 /// Bounded, link-non-following walk of `root`, returning entries whose
-/// `/`-joined relative path matches `matcher`. Any I/O error, cap overflow or
-/// non-UTF-8 name refuses (never skips).
+/// `/`-joined relative path matches `matcher`, plus every link that does not
+/// itself match, with its relative path (R3 CR-04: the caller extends the
+/// rule through links instead of silently not following them). Any I/O
+/// error, cap overflow or non-UTF-8 name refuses (never skips).
 fn walk_glob_matches(
     root: &Path,
     matcher: &globset::GlobMatcher,
@@ -977,10 +1218,10 @@ fn walk_glob_matches(
     max_entries: usize,
     pattern: &str,
     read_dir: ReadDirFn<'_>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<GlobWalk> {
     let meta = match std::fs::symlink_metadata(root) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => {
             return Err(NonoError::ConfigParse(format!(
                 "glob deny entry {pattern:?}: cannot stat root {}: {e}",
@@ -989,10 +1230,11 @@ fn walk_glob_matches(
         }
     };
     if !meta.is_dir() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut out = Vec::new();
+    let mut links: Vec<(PathBuf, String)> = Vec::new();
     let mut visited: usize = 0;
     // (directory, depth of its children, relative prefix)
     let mut stack: Vec<(PathBuf, usize, String)> = vec![(root.to_path_buf(), 1, String::new())];
@@ -1030,7 +1272,8 @@ fn walk_glob_matches(
                 format!("{rel_prefix}/{name}")
             };
             let path = entry.path();
-            if matcher.is_match(&rel) {
+            let matched = matcher.is_match(&rel);
+            if matched {
                 out.push(path.clone());
             }
             let file_type = entry.file_type().map_err(|e| {
@@ -1039,7 +1282,13 @@ fn walk_glob_matches(
                     path.display()
                 ))
             })?;
-            // Links are matched but never followed.
+            // Links are matched but never followed. A matching link is
+            // denied as a literal path (its target is resolved there); a
+            // non-matching one is handed back so the caller can extend the
+            // rule to its target (R3 CR-04).
+            if file_type.is_symlink() && !matched {
+                links.push((path.clone(), rel.clone()));
+            }
             if file_type.is_dir() && !file_type.is_symlink() {
                 if depth < depth_limit {
                     stack.push((path, depth + 1, rel));
@@ -1052,8 +1301,16 @@ fn walk_glob_matches(
             }
         }
     }
-    Ok(out)
+    Ok((out, links))
 }
+
+/// Links met by a glob walk, each with its `/`-joined path relative to the
+/// walked root.
+type GlobLinks = Vec<(PathBuf, String)>;
+
+/// Result of [`walk_glob_matches`]: the matching entries, and the
+/// non-matching links met.
+type GlobWalk = (Vec<PathBuf>, GlobLinks);
 
 /// Add deny.access rules, collecting the expanded path for validation.
 ///
@@ -4572,6 +4829,7 @@ mod tests {
         let glob = GlobDenyRoot {
             pattern: format!("{}/*.key", r.display()),
             root: r.clone(),
+            via_link: None,
         };
         let mut deny = DenySet::from_parts(Vec::new(), vec![glob]);
         let mut caps = CapabilitySet::new();
@@ -4596,6 +4854,7 @@ mod tests {
         let glob = GlobDenyRoot {
             pattern: format!("{}/*.key", b.display()),
             root: b.clone(),
+            via_link: None,
         };
         let mut deny = DenySet::from_parts(vec![b.join("x.key")], vec![glob]);
         let mut caps = CapabilitySet::new();
@@ -5946,6 +6205,166 @@ mod tests {
         assert!(!glob_deny_has(&deny, &late));
         assert!(deny.glob_roots()[0].matches(&late));
         assert!(!deny.glob_roots()[0].matches(&secrets.join("late.txt")));
+    }
+
+    /// Directory link for the CR-04 tests: junction on Windows, symlink
+    /// elsewhere.
+    fn cr04_dir_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(out.status.success(), "mklink /J failed: {out:?}");
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
+    /// `(tmp, canonical root, proj, other/app)` with `proj/app -> other/app`
+    /// and an existing `other/app/secrets/a.key`.
+    fn cr04_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        let proj = root.join("proj");
+        let app = root.join("other").join("app");
+        std::fs::create_dir_all(&proj).expect("mkdir");
+        std::fs::create_dir_all(app.join("secrets")).expect("mkdir");
+        std::fs::create_dir_all(app.join("src")).expect("mkdir");
+        std::fs::write(app.join("secrets").join("a.key"), b"x").expect("write");
+        cr04_dir_link(&proj.join("app"), &app);
+        (tmp, root, proj, app)
+    }
+
+    fn cr04_refuses(deny: &DenySet, grant: &Path) -> bool {
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(nono::FsCapability::new_dir(grant, AccessMode::Read).expect("grant"));
+        crate::deny_model::validate_deny_overlaps(deny, &caps).is_err()
+    }
+
+    /// R3 CR-04 (the review's repro): `proj/app -> other/app` with the glob
+    /// `proj/*/secrets/*.key`. A grant of the link TARGET `other/app` crosses
+    /// no hop and resolves outside the root, yet `proj/app/secrets/a.key`
+    /// is reachable through it. The literal deny of the same file refuses
+    /// that grant; the glob must refuse it too. The existing match through
+    /// the link is denied literally, and the link's target becomes a derived
+    /// glob root naming the link.
+    #[test]
+    fn glob_deny_extends_through_dir_link_under_root() {
+        let (_tmp, root, proj, app) = cr04_fixture();
+        let pattern = format!("{}/*/secrets/*.key", proj.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(
+            glob_deny_has(&deny, &app.join("secrets").join("a.key")),
+            "existing match through the link must be denied: {:?}",
+            deny.paths()
+        );
+        let derived: Vec<_> = deny
+            .glob_roots()
+            .iter()
+            .filter(|g| g.via_link.is_some())
+            .collect();
+        assert_eq!(derived.len(), 1, "{:?}", deny.glob_roots());
+        assert!(
+            nono::paths_eq(
+                derived[0].via_link.as_deref().expect("link"),
+                &proj.join("app")
+            ),
+            "{derived:?}"
+        );
+        // A derived root's rule is consistent with its own pattern.
+        assert!(derived[0].matches(&app.join("secrets").join("late.key")));
+        assert!(!derived[0].matches(&app.join("src").join("late.key")));
+
+        // Literal mirror: the literal deny of the same file refuses the
+        // same grant; the glob agrees.
+        let mut literal = DenySet::default();
+        add_deny_access_rules(
+            &proj
+                .join("app")
+                .join("secrets")
+                .join("a.key")
+                .to_string_lossy(),
+            &mut CapabilitySet::new(),
+            literal.paths_mut(),
+        )
+        .expect("literal");
+        let refuses = cfg!(any(target_os = "linux", target_os = "windows"));
+        for grant in [app.clone(), app.join("secrets"), root.join("other")] {
+            assert_eq!(cr04_refuses(&deny, &grant), refuses, "glob {grant:?}");
+            assert_eq!(cr04_refuses(&literal, &grant), refuses, "literal {grant:?}");
+        }
+        // A sibling of the target that cannot expose a match still runs.
+        std::fs::create_dir_all(root.join("other").join("unrelated")).expect("mkdir");
+        assert!(!cr04_refuses(&deny, &root.join("other").join("unrelated")));
+    }
+
+    /// R3 CR-04: a link whose name cannot lead to a match is not extended,
+    /// a link whose target is a file is not extended, links found under a
+    /// derived root are followed, `**` patterns extend through links at any
+    /// depth, and the rest of a pattern that is literal is denied literally.
+    #[test]
+    fn glob_deny_link_extension_rules() {
+        let (_tmp, root, proj, app) = cr04_fixture();
+        let refuses = cfg!(any(target_os = "linux", target_os = "windows"));
+
+        // `node` does not match `*.d`: no derived root, the target runs.
+        let node = root.join("node");
+        std::fs::create_dir_all(&node).expect("mkdir");
+        cr04_dir_link(&proj.join("node"), &node);
+        let deny =
+            glob_deny_default(&format!("{}/*.d/secrets/*.key", proj.display())).expect("expand");
+        assert!(deny.glob_roots().iter().all(|g| g.via_link.is_none()));
+        assert!(!cr04_refuses(&deny, &node));
+
+        // Nested: other/app/inner -> far/inner, pattern proj/*/inner/*.key.
+        let far = root.join("far").join("inner");
+        std::fs::create_dir_all(&far).expect("mkdir");
+        cr04_dir_link(&app.join("inner"), &far);
+        let deny = glob_deny_default(&format!("{}/*/inner/*.key", proj.display())).expect("expand");
+        assert_eq!(cr04_refuses(&deny, &far), refuses, "nested link target");
+
+        // `**` extends through a link at any depth.
+        let deny = glob_deny_default(&format!("{}/**/*.key", proj.display())).expect("expand");
+        assert!(glob_deny_has(&deny, &app.join("secrets").join("a.key")));
+        assert_eq!(cr04_refuses(&deny, &app.join("src")), refuses, "globstar");
+
+        // Literal rest: `proj/*/secrets` names other/app/secrets literally.
+        let deny = glob_deny_default(&format!("{}/*/secrets", proj.display())).expect("expand");
+        assert!(
+            glob_deny_has(&deny, &app.join("secrets")),
+            "{:?}",
+            deny.paths()
+        );
+    }
+
+    /// R3 CR-04: a link cycle under a `**` root terminates, and more derived
+    /// roots than the hop cap refuse instead of being truncated.
+    #[test]
+    fn glob_deny_link_extension_is_bounded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).expect("mkdir");
+        cr04_dir_link(&proj.join("loop"), &proj);
+        glob_deny_default(&format!("{}/**/*.key", proj.display()))
+            .expect("a cycle through the root terminates");
+
+        let wide = root.join("wide");
+        std::fs::create_dir_all(&wide).expect("mkdir");
+        for i in 0..=nono::path::MAX_SYMLINK_HOPS {
+            let target = root.join(format!("t{i}"));
+            std::fs::create_dir_all(&target).expect("mkdir");
+            cr04_dir_link(&wide.join(format!("l{i}")), &target);
+        }
+        let err = glob_deny_default(&format!("{}/*/*.key", wide.display()))
+            .expect_err("more derived roots than the cap must refuse");
+        assert!(err.to_string().contains("directory links"), "{err}");
     }
 
     #[test]

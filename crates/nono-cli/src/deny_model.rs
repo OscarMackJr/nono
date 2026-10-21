@@ -22,6 +22,11 @@ pub struct GlobDenyRoot {
     pub pattern: String,
     /// Canonical form of the pattern's literal prefix directory.
     pub root: PathBuf,
+    /// For a rule derived from a directory link found under another glob
+    /// root (R3 CR-04): the link's location. The rule then covers the link's
+    /// canonical target with the rest of the pattern, because a path under
+    /// the target is reachable at a matching name through the link.
+    pub via_link: Option<PathBuf>,
 }
 
 /// Literal deny paths plus glob-root rules.
@@ -501,11 +506,17 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 // gets the directory rule (CR-02), not the point rule.
                 let covers = glob_covers_grant(glob, cap.is_file, loc, via.is_some(), spelling);
                 if covers {
+                    let root_note = glob
+                        .via_link
+                        .as_ref()
+                        .map(|l| format!(", reached through link '{}'", l.display()))
+                        .unwrap_or_default();
                     fatal_conflicts.push(format!(
-                        "deny glob '{}' (root '{}') overlaps allowed '{}'{} (source: {}); \
+                        "deny glob '{}' (root '{}'{}) overlaps allowed '{}'{} (source: {}); \
                          narrow the allow so it cannot expose a path matching the glob",
                         glob.pattern,
                         glob.root.display(),
+                        root_note,
                         loc.display(),
                         via_note,
                         cap.source,
@@ -585,6 +596,7 @@ mod tests {
         GlobDenyRoot {
             pattern: pattern.to_string(),
             root: PathBuf::from(root),
+            via_link: None,
         }
     }
 
@@ -734,6 +746,7 @@ mod tests {
         GlobDenyRoot {
             pattern: pattern.to_string(),
             root: r.to_path_buf(),
+            via_link: None,
         }
     }
 
@@ -1397,6 +1410,7 @@ mod tests {
         let g = GlobDenyRoot {
             pattern: r"C:\w\..\p\*.key".to_string(),
             root: PathBuf::from(r"C:\p"),
+            via_link: None,
         };
         assert!(g.matches_with(Path::new(r"C:\p\a.key"), true));
         assert!(!g.matches_with(Path::new(r"C:\p\sub\a.key"), true));

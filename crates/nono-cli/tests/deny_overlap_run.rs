@@ -295,6 +295,67 @@ fn run_relative_grant_through_link_in_deny_region_fails_closed() {
     }
 }
 
+/// R3 CR-04 (the review's end-to-end repro): `proj/app` links to
+/// `other/app`, which holds `secrets/a.key`; the profile denies
+/// `$WORKDIR/*/secrets/*.key`. A grant of the link TARGET crosses no hop, but
+/// the file is reachable at the matching name `proj/app/secrets/a.key`. The
+/// literal deny of that name refuses the same grant, so the glob must too.
+#[test]
+fn run_grant_of_link_target_under_glob_root_fails_closed() {
+    let (_tmp, home, _workspace) = setup_isolated_home();
+    let base = home.parent().expect("tmp root").to_path_buf();
+    let proj = base.join("proj");
+    let other_app = base.join("other").join("app");
+    fs::create_dir_all(&proj).expect("create proj");
+    fs::create_dir_all(other_app.join("secrets")).expect("create secrets");
+    fs::write(
+        other_app.join("secrets").join("a.key"),
+        "fake-test-secret\n",
+    )
+    .expect("write key");
+    make_dir_link(&proj.join("app"), &other_app);
+
+    for (name, deny) in [
+        ("glob", "$WORKDIR/*/secrets/*.key"),
+        ("literal", "$WORKDIR/app/secrets/a.key"),
+    ] {
+        let profile = home.join(format!("r3-cr04-{name}.json"));
+        fs::write(
+            &profile,
+            serde_json::json!({
+                "meta": { "name": format!("r3-cr04-{name}") },
+                "policy": { "add_deny_access": [deny] }
+            })
+            .to_string(),
+        )
+        .expect("write profile");
+        let mut args: Vec<String> = vec![
+            "run".to_string(),
+            "--profile".to_string(),
+            profile.to_string_lossy().into_owned(),
+            "--read".to_string(),
+            other_app.to_string_lossy().into_owned(),
+            "--dry-run".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(read_command("secrets/a.key"));
+        let output = run_nono(&args, &home, &proj);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{name}: a grant of the link target must be refused\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("conflict with an allowed path"),
+            "{name}: expected the deny-overlap refusal, got:\n{stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("fake-test-secret"),
+            "{name}: secret leaked"
+        );
+    }
+}
+
 /// A glob deny whose literal prefix sits under the `--allow-cwd` grant is
 /// refused too (D-10): files created beneath the prefix mid-session could
 /// match, so the launch-time expansion alone is not enough.
