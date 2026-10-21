@@ -1823,13 +1823,20 @@ fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()>
         }
     }
 
-    let allow_fields: [(&str, &Vec<String>); 6] = [
-        ("allow", &fs.allow),
-        ("read", &fs.read),
-        ("write", &fs.write),
-        ("allow_file", &fs.allow_file),
-        ("read_file", &fs.read_file),
-        ("write_file", &fs.write_file),
+    let allow_fields: [(&str, &Vec<String>); 9] = [
+        ("filesystem.allow", &fs.allow),
+        ("filesystem.read", &fs.read),
+        ("filesystem.write", &fs.write),
+        ("filesystem.allow_file", &fs.allow_file),
+        ("filesystem.read_file", &fs.read_file),
+        ("filesystem.write_file", &fs.write_file),
+        // WR-02: the policy-level grant patches are allow fields too.
+        ("policy.add_allow_read", &profile.policy.add_allow_read),
+        ("policy.add_allow_write", &profile.policy.add_allow_write),
+        (
+            "policy.add_allow_readwrite",
+            &profile.policy.add_allow_readwrite,
+        ),
     ];
     for (field, entries) in allow_fields {
         for entry in entries {
@@ -1839,7 +1846,7 @@ fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()>
                 .unwrap_or(entry);
             if body.contains(GLOB_META) {
                 return Err(NonoError::ProfileParse(format!(
-                    "filesystem.{field} entry {entry:?}: glob is deny-only (D-18); \
+                    "{field} entry {entry:?}: glob is deny-only (D-18); \
                      wildcard characters are not permitted in grants"
                 )));
             }
@@ -5184,6 +5191,9 @@ mod tests {
             "allow_file",
             "read_file",
             "write_file",
+            "add_allow_read",
+            "add_allow_write",
+            "add_allow_readwrite",
         ] {
             let mut p = Profile::default();
             let v = vec!["/tmp/x*".to_string()];
@@ -5193,10 +5203,15 @@ mod tests {
                 "write" => p.filesystem.write = v,
                 "allow_file" => p.filesystem.allow_file = v,
                 "read_file" => p.filesystem.read_file = v,
-                _ => p.filesystem.write_file = v,
+                "write_file" => p.filesystem.write_file = v,
+                // WR-02: policy-level grant patches.
+                "add_allow_read" => p.policy.add_allow_read = v,
+                "add_allow_write" => p.policy.add_allow_write = v,
+                _ => p.policy.add_allow_readwrite = v,
             }
             let e = pp_err(&p, false);
             assert!(e.contains("glob is deny-only"), "{field}: {e}");
+            assert!(e.contains(field), "{field}: error must name the field: {e}");
         }
     }
 
