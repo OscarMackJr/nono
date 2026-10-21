@@ -645,6 +645,15 @@ pub(crate) fn prepare_sandbox_with_context(
     // re-run validate_deny_overlaps after CWD/pack grants are added below,
     // because Landlock cannot enforce a deny that lives under a later allow.
     let prepared_deny_paths = prepared.deny_paths;
+    // Glob-root deny rules are carried through preparation; the overlap
+    // assertion that consumes them lands in a later plan.
+    let prepared_glob_roots = prepared.glob_roots;
+    if !prepared_glob_roots.is_empty() {
+        tracing::debug!(
+            "{} glob deny root(s) carried through preparation",
+            prepared_glob_roots.len()
+        );
+    }
     // User grants silently blocked by deny groups (macOS); folded into the
     // capability summary instead of emitting one warning per path.
     let blocked_grants = prepared.blocked_grants;

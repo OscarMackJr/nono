@@ -639,6 +639,10 @@ pub struct PreparedCaps {
     pub caps: CapabilitySet,
     pub needs_unlink_overrides: bool,
     pub deny_paths: Vec<PathBuf>,
+    /// Glob-root deny rules (WPATH-01): the literal prefix of each glob deny
+    /// entry, recorded distinctly from `deny_paths` (never a literal deny).
+    /// Consumed by the overlap assertion in a later plan.
+    pub glob_roots: Vec<crate::deny_model::GlobDenyRoot>,
     /// User-granted paths (macOS) that a deny group silently blocks, paired
     /// with the deny group that blocks each. Surfaced as a single folded line
     /// in the capability summary; `(path, Some(group_name))`.
@@ -763,9 +767,11 @@ impl CapabilitySetExt for CapabilitySet {
 
         let blocked_grants = finalize_caps(&mut caps, &mut resolved, &loaded_policy, args, &[])?;
 
+        let glob_roots = resolved.deny.glob_roots().to_vec();
         Ok(PreparedCaps {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
+            glob_roots,
             deny_paths: resolved.deny.into_paths(),
             blocked_grants,
         })
@@ -1256,9 +1262,11 @@ impl CapabilitySetExt for CapabilitySet {
             &profile_overrides,
         )?;
 
+        let glob_roots = resolved.deny.glob_roots().to_vec();
         Ok(PreparedCaps {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
+            glob_roots,
             deny_paths: resolved.deny.into_paths(),
             blocked_grants,
         })
@@ -1282,6 +1290,13 @@ fn finalize_caps(
     // CLI `--bypass-protection` flags are applied on top.
     policy::apply_deny_overrides(profile_bypass_protection, resolved.deny.paths_mut(), caps)?;
     policy::apply_deny_overrides(&args.bypass_protection, resolved.deny.paths_mut(), caps)?;
+
+    if !resolved.deny.glob_roots().is_empty() {
+        tracing::debug!(
+            "{} glob deny root(s) recorded (launch-time assertion)",
+            resolved.deny.glob_roots().len()
+        );
+    }
 
     // Remove exact file grants for the deny paths that remain after overrides.
     // This lets profile deny patches override inherited file capabilities while
@@ -2092,6 +2107,61 @@ mod tests {
 
     /// Regression test for the `--allow-cwd` deny-bypass bug.
     ///
+    /// WPATH-01: a glob `add_deny_access` entry in a profile expands to literal
+    /// matches in `PreparedCaps::deny_paths` and is recorded as a distinct
+    /// glob root (never as a literal deny of the prefix directory).
+    #[test]
+    fn test_prepared_caps_glob_deny_entry_yields_matches_and_root() {
+        let dir = tempdir().expect("tmpdir");
+        let workdir = dir.path().join("project");
+        let secrets = workdir.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir secrets");
+        std::fs::write(secrets.join("a.key"), b"x").expect("write a.key");
+        std::fs::write(secrets.join("b.txt"), b"x").expect("write b.txt");
+        let canonical_secrets = secrets.canonicalize().expect("canonicalize");
+
+        let pattern = format!("{}/*.key", secrets.display());
+        let profile_json = serde_json::json!({
+            "meta": { "name": "glob-deny" },
+            "policy": {
+                "exclude_groups": ["system_write_linux"],
+                "add_deny_access": [pattern]
+            }
+        });
+        let profile_path = dir.path().join("glob-deny.json");
+        std::fs::write(&profile_path, profile_json.to_string()).expect("write profile");
+        let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+
+        with_env_lock(|| {
+            let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args())
+                .expect("profile builds");
+            assert!(
+                prepared
+                    .deny_paths
+                    .iter()
+                    .any(|p| nono::paths_eq(p, &canonical_secrets.join("a.key"))),
+                "glob match must be a literal deny path: {:?}",
+                prepared.deny_paths
+            );
+            assert!(!prepared
+                .deny_paths
+                .iter()
+                .any(|p| nono::paths_eq(p, &canonical_secrets.join("b.txt"))));
+            assert!(
+                !prepared
+                    .deny_paths
+                    .iter()
+                    .any(|p| nono::paths_eq(p, &canonical_secrets)),
+                "glob root must not be a literal deny path"
+            );
+            assert_eq!(prepared.glob_roots.len(), 1);
+            assert!(nono::paths_eq(
+                &prepared.glob_roots[0].root,
+                &canonical_secrets
+            ));
+        });
+    }
+
     /// A profile that denies `$WORKDIR/.ssh` must not be silently neutralised
     /// when the caller adds the workdir as an allow path *after* `from_profile`
     /// returns (which is what `--allow-cwd` does in `prepare_sandbox`). The

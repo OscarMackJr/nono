@@ -43,7 +43,6 @@ impl DenySet {
         &mut self.paths
     }
 
-    #[allow(dead_code)] // consumed by plan 126-03 (overlap assertion / apply_deny_overrides)
     /// Glob-root rules.
     #[must_use]
     pub fn glob_roots(&self) -> &[GlobDenyRoot] {
