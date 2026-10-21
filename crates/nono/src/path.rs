@@ -57,7 +57,9 @@ pub(crate) fn try_canonicalize_ancestor_walk(path: &Path) -> PathBuf {
 /// prefixes and compared component by component with ASCII case folding
 /// (D-22; callers canonicalize first so on-disk case is canonical). UNC paths
 /// are compared on their redirector form (D-12); no 8.3 or junction
-/// resolution is assumed. On other targets this is exactly
+/// resolution is assumed. `..` components are resolved lexically, as Win32
+/// path normalization does, never above the root. On other targets this is
+/// exactly
 /// [`Path::starts_with`]. Never a string-prefix comparison.
 #[must_use]
 pub fn paths_start_with(path: &Path, prefix: &Path) -> bool {
@@ -113,14 +115,33 @@ fn normalize_verbatim(path: &Path) -> PathBuf {
         path.to_path_buf()
     };
 
+    // `..` is resolved lexically, as Win32 `GetFullPathNameW` does (WR-03):
+    // it pops the previous normal component and never climbs above the root.
+    // A path without a root (relative, or drive-relative `C:..`) keeps an
+    // unpoppable `..` as a component, since its base is not known here.
     let mut normalized = PathBuf::new();
+    let mut normals = 0usize;
+    let mut rooted = false;
     for component in stripped.components() {
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR.to_string()),
+            Component::RootDir => {
+                rooted = true;
+                normalized.push(std::path::MAIN_SEPARATOR.to_string());
+            }
             Component::CurDir => {}
-            Component::ParentDir => normalized.push(".."),
-            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                if normals > 0 {
+                    normalized.pop();
+                    normals -= 1;
+                } else if !rooted {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(part) => {
+                normals += 1;
+                normalized.push(part);
+            }
         }
     }
     normalized
@@ -395,6 +416,27 @@ mod tests {
             Path::new(r"C:\Users\X\a"),
             Path::new(r"\\?\c:\users\x")
         ));
+    }
+
+    /// WR-03: `..` is resolved lexically as Win32 does, so a `..` spelling
+    /// cannot look inside a directory it actually escapes.
+    #[cfg(windows)]
+    #[test]
+    fn paths_start_with_resolves_parent_dir_lexically() {
+        let escaped = Path::new(r"C:\work\..\Users\X\.ssh\id_rsa");
+        assert!(!paths_start_with(escaped, Path::new(r"C:\work")));
+        assert!(paths_start_with(escaped, Path::new(r"C:\Users\X\.ssh")));
+        // Never climbs above the root.
+        assert!(paths_start_with(
+            Path::new(r"C:\..\..\a\b"),
+            Path::new(r"C:\a")
+        ));
+        // Deny spelled with `..` against a canonical grant.
+        assert!(paths_start_with(
+            Path::new(r"\\?\C:\Users\X\.ssh"),
+            Path::new(r"C:\Users\X\tmp\..")
+        ));
+        assert!(paths_eq(Path::new(r"C:\a\b\..\c"), Path::new(r"c:\A\C")));
     }
 
     #[cfg(windows)]
