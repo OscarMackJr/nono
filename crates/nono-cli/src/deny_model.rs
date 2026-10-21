@@ -201,16 +201,22 @@ impl GlobDenyRoot {
 /// (`validate_deny_overlaps`, Linux/Windows) and the report path
 /// (`find_denied_user_grants`, macOS).
 ///
-/// A directory grant overlaps when the deny lies at or under it (equality
-/// included, F-6). A file grant overlaps when it lies at or under the deny
-/// (equality included, D-05/D-22). Comparison is component-wise and
-/// Windows-aware via [`nono::paths_start_with`].
+/// A directory grant overlaps in BOTH directions: when the deny lies at or
+/// under it (equality included, F-6), and when the grant itself lies inside
+/// the denied path (a subtree of a denied directory is still denied). A file
+/// grant overlaps when it lies at or under the deny (equality included,
+/// D-05/D-22). Comparison is component-wise and Windows-aware via
+/// [`nono::paths_start_with`].
+///
+/// This is the single classification rule for "does a grant overlap a
+/// deny"; `query_ext::grant_target_overlaps_deny` delegates here.
 #[must_use]
 pub fn grant_overlaps_deny(grant: &Path, grant_is_file: bool, deny: &Path) -> bool {
     if grant_is_file {
         nono::paths_start_with(grant, deny)
     } else {
-        nono::paths_start_with(deny, grant)
+        // Deny at/under the allowed dir, OR the allowed dir at/under the deny.
+        nono::paths_start_with(deny, grant) || nono::paths_start_with(grant, deny)
     }
 }
 
@@ -277,6 +283,15 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 if point_like {
                     fatal_conflicts.push(format!(
                         "deny '{}' covers granted path '{}'{} (source: {})",
+                        deny_path.display(),
+                        loc.display(),
+                        via_note,
+                        cap.source,
+                    ));
+                } else if nono::paths_start_with(loc, deny_path) && !nono::paths_eq(loc, deny_path)
+                {
+                    fatal_conflicts.push(format!(
+                        "deny '{}' covers allowed directory '{}'{} (source: {})",
                         deny_path.display(),
                         loc.display(),
                         via_note,
@@ -518,7 +533,40 @@ mod tests {
         assert!(grant_overlaps_deny(a, false, Path::new("/srv/a/sub")));
         assert!(grant_overlaps_deny(a, false, Path::new("/srv/a")));
         assert!(!grant_overlaps_deny(a, false, Path::new("/srv/a-other")));
-        assert!(!grant_overlaps_deny(a, false, Path::new("/srv")));
+        assert!(!grant_overlaps_deny(a, false, Path::new("/srv/b")));
+    }
+
+    /// CR-01: a directory grant strictly inside a denied directory overlaps
+    /// (the other direction of the directory rule).
+    #[test]
+    fn predicate_dir_grant_inside_deny_overlaps() {
+        let deny = Path::new("/srv/a");
+        assert!(grant_overlaps_deny(Path::new("/srv/a/keys"), false, deny));
+        assert!(grant_overlaps_deny(
+            Path::new("/srv/a/keys/deep"),
+            false,
+            deny
+        ));
+        assert!(!grant_overlaps_deny(
+            Path::new("/srv/a-other/keys"),
+            false,
+            deny
+        ));
+    }
+
+    /// CR-01 end to end: a directory grant inside a denied directory refuses.
+    #[test]
+    fn dir_grant_inside_denied_dir_conflicts() {
+        let (_t, root) = canon_dir();
+        let denied = root.join("denied");
+        let keys = denied.join("keys");
+        std::fs::create_dir_all(&keys).expect("mkdir");
+        if let Some(msg) = expect_conflict(
+            &deny_of(vec![denied.clone()]),
+            &caps_of(vec![dir_cap(&keys)]),
+        ) {
+            assert!(msg.contains("keys"), "{msg}");
+        }
     }
 
     #[test]

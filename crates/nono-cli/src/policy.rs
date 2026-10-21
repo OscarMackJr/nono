@@ -3058,10 +3058,14 @@ mod tests {
                 // Landlock is purely additive: if a path is allowed, denying
                 // that same path or any child has no effect. This covers both
                 // child overlaps (deny starts_with allow) and exact matches.
+                // CR-01: an allowed directory INSIDE a denied directory
+                // defeats the deny for that subtree too, so the sweep uses
+                // the shared (bidirectional) launch predicate.
                 assert!(
-                    !deny_path.starts_with(allow_path),
+                    !grant_overlaps_deny(allow_path, false, deny_path),
                     "Deny-within-allow overlap on Linux: deny '{}' (group: {}) \
-                     is under or equal to allowed '{}' (group: {}). Landlock \
+                     overlaps allowed '{}' (group: {}) (deny at/under the \
+                     allow, or the allow inside the deny). Landlock \
                      cannot enforce this. Narrow the allow path or move the \
                      deny into a separate explicit grant path.",
                     deny_path.display(),
@@ -3555,6 +3559,19 @@ mod tests {
                 "grant_overlaps_deny",
                 Kind::Under,
                 Box::new(|deny, query| crate::deny_model::grant_overlaps_deny(query, true, deny)),
+            ),
+            // CR-01: the predicate in DIRECTORY mode, both directions. A
+            // directory grant inside a denied directory overlaps ...
+            (
+                "grant_overlaps_deny(dir grant inside deny)",
+                Kind::Under,
+                Box::new(|deny, query| crate::deny_model::grant_overlaps_deny(query, false, deny)),
+            ),
+            // ... and a directory grant containing a deny overlaps.
+            (
+                "grant_overlaps_deny(deny inside dir grant)",
+                Kind::Under,
+                Box::new(|deny, query| crate::deny_model::grant_overlaps_deny(deny, false, query)),
             ),
         ];
 
@@ -4544,7 +4561,9 @@ mod tests {
             (token.clone(), true, token.clone(), true),
             (other.clone(), false, secrets.clone(), false),
             (token.clone(), true, other.clone(), false),
-            (secrets.clone(), false, a.clone(), false),
+            // CR-01: a directory grant inside a denied directory overlaps.
+            (secrets.clone(), false, a.clone(), true),
+            (other.clone(), false, a.clone(), false),
         ];
         for (grant, is_file, deny, expected) in fixtures {
             let cap = if is_file {

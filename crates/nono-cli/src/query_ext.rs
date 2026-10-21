@@ -291,10 +291,12 @@ pub(crate) fn cap_covers_path(cap: &FsCapability, canonical: &Path) -> bool {
 }
 
 /// Whether a suggested grant `target` overlaps an unenforced `deny` rule in
-/// either direction.
+/// either direction. Delegates to the shared directory-grant rule
+/// ([`crate::deny_model::grant_overlaps_deny`] with `grant_is_file = false`)
+/// so the suggestion path and the launch refusal classify identically.
 pub(crate) fn grant_target_overlaps_deny(target: &Path, deny: &Path) -> bool {
     let deny = strip_verbatim_prefix(&try_canonicalize(deny));
-    nono::paths_start_with(target, &deny) || nono::paths_start_with(&deny, target)
+    crate::deny_model::grant_overlaps_deny(target, false, &deny)
 }
 
 /// Append the choke point's refusal note (if any) to a `details` sentence.
@@ -1427,6 +1429,36 @@ mod tests {
     use super::*;
     use nono::CapabilitySource;
     use tempfile::tempdir;
+
+    /// CR-01 class rule: the suggestion-side overlap check and the launch
+    /// predicate in directory mode classify every (target, deny) pair the
+    /// same way, in both directions, on every platform.
+    #[test]
+    fn grant_target_overlap_agrees_with_launch_predicate_both_directions() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        let root = strip_verbatim_prefix(&root);
+        let denied = root.join("denied");
+        let inside = denied.join("keys");
+        let sibling = root.join("denied-other");
+        for d in [&inside, &sibling] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        // (target, deny, expected overlap)
+        let table = [
+            (&root, &denied, true),     // deny under the allowed dir
+            (&denied, &denied, true),   // equal
+            (&inside, &denied, true),   // allowed dir inside the deny
+            (&sibling, &denied, false), // sibling
+            (&denied, &sibling, false), // sibling, reversed
+        ];
+        for (target, deny, expected) in table {
+            let suggested = grant_target_overlaps_deny(target, deny);
+            let launch = crate::deny_model::grant_overlaps_deny(target, false, deny);
+            assert_eq!(suggested, expected, "query_ext {target:?} vs {deny:?}");
+            assert_eq!(launch, expected, "launch predicate {target:?} vs {deny:?}");
+        }
+    }
 
     /// Phase 126 D-08: the three query_ext comparisons use the shared helper.
     #[cfg(windows)]
