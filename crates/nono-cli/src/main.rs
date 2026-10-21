@@ -163,6 +163,7 @@ mod trust_scan;
 // compile on Linux and macOS.
 pub(crate) mod telemetry;
 mod update_check;
+mod validated_caps;
 mod why_runtime;
 #[cfg(target_os = "windows")]
 mod windows_wfp_contract;
