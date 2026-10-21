@@ -731,7 +731,7 @@ mod windows_impl {
         // Step 5: Spawn the confined process in SUSPENDED state.
         let psid: PSID = owned_sid.as_psid();
         let (process_handle_raw, thread_handle_raw) =
-            spawn_appcontainer_process_suspended(&exe, &args, psid)?;
+            spawn_appcontainer_process_suspended(&exe, &args, psid, &workspace)?;
 
         // Step 6: Assign the process to the job (fail-secure: terminate on failure).
         if let Err(e) = assign_process_to_agent_job(job_guard.0, process_handle_raw) {
@@ -2445,6 +2445,7 @@ mod windows_impl {
         exe: &std::path::Path,
         args: &[String],
         package_sid_psid: PSID,
+        workspace: &std::path::Path,
     ) -> nono::Result<(HANDLE, HANDLE)> {
         // D-30: the force-unavailable seam only exists when built with
         // `--features layer-fault-injection` — in a default build this
@@ -2544,6 +2545,23 @@ mod windows_impl {
                 .collect()
         };
 
+        // Phase 126 D-20 / D-15: explicit environment block and working
+        // directory. The block is the daemon's own environment passed through
+        // the SAME `finalize_child_cwd_env` as the direct launch path, so a
+        // stale PWD / hidden `=X:` drive variable cannot name a directory other
+        // than the granted per-tenant workspace.
+        let mut env_pairs = daemon_child_env_pairs(std::env::vars_os());
+        crate::child_env::finalize_child_cwd_env(&mut env_pairs, workspace);
+        let environment_block = crate::child_env::encode_environment_block(&env_pairs);
+        let cwd_wide: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            workspace
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0u16))
+                .collect()
+        };
+
         let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
         si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si_ex.lpAttributeList = attr_list_ptr;
@@ -2551,8 +2569,11 @@ mod windows_impl {
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
         let ok = unsafe {
-            // SAFETY: `app_name_wide` and `cmd_line` are null-terminated UTF-16
-            // strings. `si_ex` carries a valid attribute list. `sec_caps` and
+            // SAFETY: `app_name_wide`, `cmd_line` and `cwd_wide` are
+            // null-terminated UTF-16 strings; `environment_block` is a
+            // double-NUL-terminated UTF-16 block (CREATE_UNICODE_ENVIRONMENT is
+            // set). All four buffers outlive this call (same stack frame).
+            // `si_ex` carries a valid attribute list. `sec_caps` and
             // `_attr_guard` outlive this call (declared in the same stack frame).
             CreateProcessW(
                 app_name_wide.as_ptr(),
@@ -2561,8 +2582,8 @@ mod windows_impl {
                 std::ptr::null(), // lpThreadAttributes
                 0,                // bInheritHandles = FALSE
                 CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                std::ptr::null_mut(), // lpEnvironment (inherit)
-                std::ptr::null(),     // lpCurrentDirectory (inherit)
+                environment_block.as_ptr().cast(),
+                cwd_wide.as_ptr(),
                 &si_ex as *const STARTUPINFOEXW as *const STARTUPINFOW,
                 &mut pi,
             )
@@ -2577,6 +2598,19 @@ mod windows_impl {
 
         // `_attr_guard` drops here → DeleteProcThreadAttributeList.
         Ok((pi.hProcess, pi.hThread))
+    }
+
+    /// Convert the daemon's own environment to `(String, String)` pairs for the
+    /// agent child, dropping any entry whose key or value is not valid Unicode
+    /// (fail closed: a lossy conversion could alter what the child sees, and
+    /// the block is encoded as `CREATE_UNICODE_ENVIRONMENT`). The caller runs
+    /// the result through `child_env::finalize_child_cwd_env`.
+    fn daemon_child_env_pairs(
+        vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Vec<(String, String)> {
+        vars.into_iter()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
     }
 
     /// Build a null-terminated UTF-16 command line from `exe` + `args`.
@@ -2619,6 +2653,90 @@ mod windows_impl {
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    /// Phase 126 D-20 / D-15 — the daemon child's environment and working
+    /// directory are explicit and go through the shared finalizer.
+    #[cfg(test)]
+    mod child_env_tests {
+        use super::*;
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        fn os(s: &str) -> OsString {
+            OsString::from(s)
+        }
+
+        /// A key/value that is not valid Unicode (lone surrogate).
+        fn non_unicode() -> OsString {
+            OsString::from_wide(&[0x0061, 0xD800, 0x0062])
+        }
+
+        #[test]
+        fn non_unicode_entries_are_dropped_and_the_rest_kept() {
+            let pairs = daemon_child_env_pairs(vec![
+                (os("Path"), os("p")),
+                (non_unicode(), os("v")),
+                (os("K"), non_unicode()),
+                (os("PWD"), os("/c/other")),
+            ]);
+            let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, vec!["Path", "PWD"]);
+        }
+
+        #[test]
+        fn daemon_env_block_has_pwd_rewritten_and_only_the_workspace_drive_var() {
+            let workspace = std::path::Path::new(r"C:\Users\x\nono-agents\0123456789abcdef");
+            let mut pairs = daemon_child_env_pairs(vec![
+                (os("PWD"), os("/c/other")),
+                (os("=D:"), os(r"D:\elsewhere")),
+                (os("=C:"), os(r"C:\stale")),
+                (os("SystemRoot"), os(r"C:\Windows")),
+            ]);
+            crate::child_env::finalize_child_cwd_env(&mut pairs, workspace);
+            let block = crate::child_env::encode_environment_block(&pairs);
+            let lines: Vec<String> = block
+                .split(|u| *u == 0)
+                .filter(|c| !c.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            let ws = workspace.display().to_string();
+            assert!(lines.contains(&format!("PWD={ws}")), "{lines:?}");
+            assert!(lines.contains(&format!("=C:={ws}")), "{lines:?}");
+            assert!(lines.iter().all(|l| !l.starts_with("=D:")), "{lines:?}");
+            assert!(
+                lines.iter().any(|l| l == r"SystemRoot=C:\Windows"),
+                "required Windows system vars must be preserved: {lines:?}"
+            );
+        }
+
+        /// CreateProcessW accepts the explicit environment block and the
+        /// workspace as lpCurrentDirectory for a real AppContainer child.
+        #[test]
+        fn real_appcontainer_spawn_accepts_explicit_env_and_cwd() {
+            let tenant_id = generate_tenant_id().expect("generate_tenant_id");
+            let profile_name = format!("nono.envtest.{}", &tenant_id[..16]);
+            let _profile = nono::create_app_container_profile(&profile_name)
+                .expect("create_app_container_profile");
+            let owned_sid =
+                nono::derive_app_container_sid(&profile_name).expect("derive_app_container_sid");
+            let psid: PSID = owned_sid.as_psid();
+            let workspace = tempfile::tempdir().expect("workspace tempdir");
+
+            let (process, thread) = spawn_appcontainer_process_suspended(
+                std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
+                &["/c".to_string(), "exit".to_string(), "0".to_string()],
+                psid,
+                workspace.path(),
+            )
+            .expect("spawn with explicit env + cwd must succeed");
+            // SAFETY: both handles are valid, owned by this test.
+            unsafe {
+                TerminateProcess(process, 1);
+                CloseHandle(process);
+                CloseHandle(thread);
+            }
+        }
+    }
+
     /// CINT-03 forced-unavailable regression (Phase 117-07). Only compiled
     /// with `--features layer-fault-injection`; a default build contains
     /// neither `force_daemon_app_container_unavailable` nor this test.
@@ -2642,6 +2760,7 @@ mod windows_impl {
                 std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
                 &[],
                 std::ptr::null_mut(),
+                std::path::Path::new(r"C:\Windows\System32"),
             );
             // Always reset the flag, even on assertion failure, so this test
             // cannot leak state into other tests in the same binary.
@@ -2730,6 +2849,7 @@ mod windows_impl {
                 std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
                 &["/c".to_string(), "exit".to_string(), "0".to_string()],
                 psid,
+                std::path::Path::new(r"C:\Windows\System32"),
             )
             .expect("spawn_appcontainer_process_suspended");
 
@@ -2825,6 +2945,7 @@ mod windows_impl {
                 std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
                 &["/c".to_string(), "exit".to_string(), "0".to_string()],
                 psid,
+                std::path::Path::new(r"C:\Windows\System32"),
             )
             .expect("spawn_appcontainer_process_suspended");
 
@@ -3302,6 +3423,7 @@ mod windows_impl {
                     std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
                     &["/c".to_string(), "exit".to_string(), "0".to_string()],
                     psid,
+                    std::path::Path::new(r"C:\Windows\System32"),
                 )
                 .expect("spawn_appcontainer_process_suspended");
 

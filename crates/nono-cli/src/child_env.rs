@@ -8,6 +8,7 @@
 //! This file is std-only (no crate-internal imports) so the daemon binary can
 //! `#[path]`-include it.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Strip a leading `\\?\` verbatim prefix (disk form only) from a path string.
@@ -62,9 +63,46 @@ pub(crate) fn finalize_child_cwd_env(env_pairs: &mut Vec<(String, String)>, work
     }
 }
 
+/// Encode `env_pairs` as a `CreateProcessW` UTF-16 environment block.
+///
+/// Keys are de-duplicated case-insensitively (the LAST occurrence wins, which
+/// is how overrides appended after the inherited environment take effect) and
+/// the block is sorted case-insensitively by key, as Windows requires. The
+/// block is `KEY=VALUE` entries each terminated by a NUL, followed by a final NUL.
+///
+/// This is the single block encoder for every Windows launch path
+/// (`exec_strategy_windows` and `nono-agentd`).
+pub(crate) fn encode_environment_block(env_pairs: &[(String, String)]) -> Vec<u16> {
+    let mut deduped = Vec::with_capacity(env_pairs.len());
+    let mut seen_keys = HashSet::with_capacity(env_pairs.len());
+    for (key, value) in env_pairs.iter().rev() {
+        let folded = key.to_ascii_lowercase();
+        if seen_keys.insert(folded) {
+            deduped.push((key.clone(), value.clone()));
+        }
+    }
+    deduped.reverse();
+
+    let mut sorted = deduped;
+    sorted.sort_by(|left, right| {
+        left.0
+            .to_ascii_lowercase()
+            .cmp(&right.0.to_ascii_lowercase())
+    });
+
+    let mut block = Vec::new();
+    for (key, value) in sorted {
+        let pair = format!("{key}={value}");
+        block.extend(pair.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(test)]
 mod tests {
-    use super::finalize_child_cwd_env;
+    use super::{encode_environment_block, finalize_child_cwd_env};
     use std::path::Path;
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -140,5 +178,49 @@ mod tests {
         let once = env.clone();
         finalize_child_cwd_env(&mut env, Path::new(r"C:\work"));
         assert_eq!(env, once);
+    }
+
+    fn decode_block(block: &[u16]) -> Vec<String> {
+        block
+            .split(|u| *u == 0)
+            .filter(|chunk| !chunk.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
+    #[test]
+    fn block_is_double_nul_terminated() {
+        let block = encode_environment_block(&pairs(&[("A", "1")]));
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        assert_eq!(decode_block(&block), vec!["A=1".to_string()]);
+        assert_eq!(encode_environment_block(&[]), vec![0u16]);
+    }
+
+    #[test]
+    fn block_sorts_case_insensitively_and_dedupes_last_wins() {
+        let block = encode_environment_block(&pairs(&[
+            ("b", "1"),
+            ("A", "2"),
+            ("B", "3"),
+            ("=C:", r"C:\w"),
+        ]));
+        assert_eq!(
+            decode_block(&block),
+            vec![
+                r"=C:=C:\w".to_string(),
+                "A=2".to_string(),
+                "B=3".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn block_after_finalize_carries_rewritten_cwd_vars() {
+        let mut env = pairs(&[("PWD", "/c/other"), ("=D:", r"D:\x"), ("Path", "p")]);
+        finalize_child_cwd_env(&mut env, Path::new(r"C:\work"));
+        let lines = decode_block(&encode_environment_block(&env));
+        assert!(lines.contains(&r"PWD=C:\work".to_string()), "{lines:?}");
+        assert!(lines.contains(&r"=C:=C:\work".to_string()), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.starts_with("=D:")), "{lines:?}");
     }
 }

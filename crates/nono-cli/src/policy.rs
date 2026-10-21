@@ -3190,6 +3190,96 @@ mod tests {
         }
     }
 
+    /// Phase 126 D-15 / D-20 class test: the child cwd/env finalizer runs on
+    /// EVERY Windows launch path (direct and daemon), and the daemon spawn no
+    /// longer hands `CreateProcessW` a NULL environment or current directory.
+    /// Scans the production halves (comments and `cfg(test)` regions removed),
+    /// so a comment naming the call cannot satisfy it.
+    #[test]
+    fn child_env_rule_applies_on_every_windows_launch_path() {
+        use crate::cfg_test_regions::scan_production;
+
+        fn production(label: &str, src: &str) -> String {
+            let scan = scan_production(src);
+            assert!(
+                scan.unterminated_block_comment.is_none() && scan.unclosed_regions.is_empty(),
+                "{label}: scanner could not split the file cleanly"
+            );
+            scan.assert_split_is_correct(label);
+            scan.lines
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        }
+
+        let direct = production(
+            "exec_strategy_windows/launch.rs",
+            include_str!("exec_strategy_windows/launch.rs"),
+        );
+        let daemon = production(
+            "agent_daemon/launch.rs",
+            include_str!("agent_daemon/launch.rs"),
+        );
+        assert!(
+            direct.contains("finalize_child_cwd_env("),
+            "direct launch path must call finalize_child_cwd_env"
+        );
+        assert!(
+            daemon.contains("finalize_child_cwd_env("),
+            "daemon launch path must call finalize_child_cwd_env"
+        );
+
+        // Split the argument list of every `CreateProcessW(` call in the
+        // daemon file and require arg 6 (lpEnvironment) and arg 7
+        // (lpCurrentDirectory) to be explicit buffers, not NULL.
+        let mut calls = 0usize;
+        let mut from = 0usize;
+        while let Some(rel) = daemon[from..].find("CreateProcessW(") {
+            let start = from + rel + "CreateProcessW(".len();
+            from = start;
+            let mut depth = 1i32;
+            let mut args: Vec<String> = vec![String::new()];
+            for ch in daemon[start..].chars() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if ch == ',' && depth == 1 {
+                    args.push(String::new());
+                } else if let Some(last) = args.last_mut() {
+                    last.push(ch);
+                }
+            }
+            // Mentions inside format strings (`"CreateProcessW({:?}) failed"`)
+            // are not calls; a real call has the full 10-argument shape.
+            if args.len() < 8 {
+                continue;
+            }
+            calls += 1;
+            for (idx, what) in [(6usize, "lpEnvironment"), (7, "lpCurrentDirectory")] {
+                assert!(
+                    !args[idx].contains("null"),
+                    "daemon CreateProcessW {what} must be explicit, got {:?}",
+                    args[idx].trim()
+                );
+            }
+        }
+        assert!(
+            calls >= 1,
+            "daemon launch.rs has no CreateProcessW call to check"
+        );
+    }
+
     /// Windows sibling of `test_all_groups_no_deny_within_allow_overlap`
     /// (kept byte-stable above). For EVERY built-in profile, as resolved by
     /// the real profile finalizer (default + own groups + excludes), the

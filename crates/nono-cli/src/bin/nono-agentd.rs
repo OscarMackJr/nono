@@ -87,6 +87,12 @@ mod deny_model;
 #[path = "../validated_caps.rs"]
 mod validated_caps;
 
+// The child cwd/env finalizer and block encoder (std-only), shared with the
+// direct launch path so D-15 applies identically on the daemon path.
+#[cfg(target_os = "windows")]
+#[path = "../child_env.rs"]
+mod child_env;
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::OsString;

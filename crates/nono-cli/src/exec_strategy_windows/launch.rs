@@ -1324,31 +1324,7 @@ fn prepare_low_integrity_runtime_root(path: &Path) -> bool {
 }
 
 pub(super) fn build_windows_environment_block(env_pairs: &[(String, String)]) -> Vec<u16> {
-    let mut deduped = Vec::with_capacity(env_pairs.len());
-    let mut seen_keys = HashSet::with_capacity(env_pairs.len());
-    for (key, value) in env_pairs.iter().rev() {
-        let folded = key.to_ascii_lowercase();
-        if seen_keys.insert(folded) {
-            deduped.push((key.clone(), value.clone()));
-        }
-    }
-    deduped.reverse();
-
-    let mut sorted = deduped;
-    sorted.sort_by(|left, right| {
-        left.0
-            .to_ascii_lowercase()
-            .cmp(&right.0.to_ascii_lowercase())
-    });
-
-    let mut block = Vec::new();
-    for (key, value) in sorted {
-        let pair = format!("{key}={value}");
-        block.extend(OsStr::new(&pair).encode_wide());
-        block.push(0);
-    }
-    block.push(0);
-    block
+    crate::child_env::encode_environment_block(env_pairs)
 }
 
 /// Legacy `&str` quoting algorithm. Retained ONLY as the differential-test

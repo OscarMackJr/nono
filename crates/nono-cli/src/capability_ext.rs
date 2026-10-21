@@ -2395,7 +2395,11 @@ mod tests {
         // 3. The typestate is minted exactly twice (manifest + CLI branch), both in sandbox_prepare.
         expect(
             hits(&|l| l.contains(mint.as_str()) && !l.contains("fn ")),
-            &[("sandbox_prepare.rs", 2), ("validated_caps.rs", 1)],
+            &[
+                ("agent_daemon/mod.rs", 1),
+                ("sandbox_prepare.rs", 2),
+                ("validated_caps.rs", 1),
+            ],
             "mint sites",
         );
         // (Only sandbox_prepare.rs is counted: a PreparedSandbox built elsewhere
@@ -2451,6 +2455,16 @@ mod tests {
             hits(&|l| l.contains(launch_agent.as_str()) && !l.contains("fn ")),
             EXEMPT_DAEMON,
             "daemon launch_agent callers (plan 08/09)",
+        );
+        // Phase 126 plan 08: the daemon route is no longer an unchecked exemption.
+        // `launch_agent` only accepts ValidatedCaps, so the daemon's single mint
+        // site (agent_daemon/mod.rs, counted above) is the only way to launch.
+        let validated_param = ["caps: crate::validated_caps::", "ValidatedCaps,"].concat();
+        assert!(
+            production["agent_daemon/launch.rs"]
+                .iter()
+                .any(|l| l.trim() == validated_param),
+            "launch_agent must take ValidatedCaps"
         );
     }
 
