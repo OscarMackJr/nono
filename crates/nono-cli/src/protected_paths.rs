@@ -83,12 +83,13 @@ pub fn validate_requested_path_against_protected_roots(
     // Perf (upstream be384ee4): protected_roots are already resolved at
     // construction time via ProtectedRoots::from_defaults → resolve_path,
     // so iterate them directly instead of re-resolving per call. Fork's
-    // path_starts_with handles component-wise comparison safely on Windows.
+    // nono::paths_start_with handles component-wise comparison safely on Windows.
     let requested_path = resolve_path(path);
 
     for protected_root in protected_roots {
-        let inside_protected = path_starts_with(&requested_path, protected_root);
-        let parent_of_protected = !is_file && path_starts_with(protected_root, &requested_path);
+        let inside_protected = nono::paths_start_with(&requested_path, protected_root);
+        let parent_of_protected =
+            !is_file && nono::paths_start_with(protected_root, &requested_path);
         // Being inside a protected root is always an error.
         // Being a parent of a protected root is only blocked when the caller
         // has not explicitly opted in (e.g., unix socket directory grants
@@ -123,8 +124,9 @@ pub fn overlapping_protected_root(
     let requested_path = resolve_path(path);
 
     for protected_root in protected_roots {
-        let inside_protected = path_starts_with(&requested_path, protected_root);
-        let parent_of_protected = !is_file && path_starts_with(protected_root, &requested_path);
+        let inside_protected = nono::paths_start_with(&requested_path, protected_root);
+        let parent_of_protected =
+            !is_file && nono::paths_start_with(protected_root, &requested_path);
         if inside_protected || parent_of_protected {
             return Some(protected_root.clone());
         }
@@ -146,12 +148,12 @@ pub(crate) fn profile_save_target_overlaps_protected_root(
     // Upstream's bare `try_canonicalize` returns `\\?\` paths on Windows that
     // never match the stripped stored roots (CR-03 shape), so BOTH sides go
     // through `resolve_path`, which strips verbatim prefixes. Containment is
-    // component-wise (`path_starts_with`), never a string prefix.
+    // component-wise (`nono::paths_start_with`), never a string prefix.
     let requested = resolve_path(path);
     roots.iter().any(|root| {
         let root = resolve_path(root);
-        let inside_protected = path_starts_with(&requested, &root);
-        let parent_of_protected = !is_file && path_starts_with(&root, &requested);
+        let inside_protected = nono::paths_start_with(&requested, &root);
+        let parent_of_protected = !is_file && nono::paths_start_with(&root, &requested);
         inside_protected || parent_of_protected
     })
 }
@@ -255,44 +257,6 @@ pub(crate) fn emit_deny_rules_for_path(path: &Path, caps: &mut CapabilitySet) ->
     crate::policy::emit_macos_deny_rules_for_path(path, caps)
 }
 
-#[cfg(target_os = "windows")]
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
-    let mut path_components = path.components();
-    let mut prefix_components = prefix.components();
-
-    loop {
-        match (path_components.next(), prefix_components.next()) {
-            (_, None) => return true,
-            (None, Some(_)) => return false,
-            (Some(left), Some(right)) => {
-                let left = left.as_os_str().to_string_lossy();
-                let right = right.as_os_str().to_string_lossy();
-                if !left.eq_ignore_ascii_case(&right) {
-                    return false;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn path_starts_with(path: &Path, prefix: &Path) -> bool {
-    path.starts_with(prefix)
-}
-
-// Used in Windows cfg(test) — dead_code lint does not count test-only callers.
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    path_starts_with(left, right) && path_starts_with(right, left)
-}
-
-#[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    left == right
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,7 +331,7 @@ mod tests {
         // violation on Windows, where canonicalize returns a `\\?\`-verbatim
         // path while resolve_path STRIPS that prefix from the requested side.
         // The two then disagree at the first component (`\\?\C:` vs `C:`),
-        // path_starts_with reports no overlap, and the guard returns Ok --
+        // paths_start_with reports no overlap, and the guard returns Ok --
         // failing OPEN. That is why this test was red on every Windows host.
         let protected = resolve_path(&protected_raw);
 
@@ -412,7 +376,7 @@ mod tests {
             roots
                 .as_paths()
                 .iter()
-                .any(|root| paths_equal(root, &expected)),
+                .any(|root| nono::paths_eq(root, &expected)),
             "protected roots should include current Windows state dir, got: {:?}",
             roots.as_paths()
         );
@@ -435,7 +399,7 @@ mod tests {
         let normalized_protected = resolve_path(&protected);
 
         assert!(
-            path_starts_with(&normalized_requested, &normalized_protected),
+            nono::paths_start_with(&normalized_requested, &normalized_protected),
             "normalized requested path should stay inside protected root:\nrequested={}\nprotected={}",
             normalized_requested.display(),
             normalized_protected.display()

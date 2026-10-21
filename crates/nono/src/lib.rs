@@ -93,7 +93,10 @@ pub use machine_policy::{
     read_machine_egress_policy, MachineEgressPolicy, TelemetryConfig, TelemetrySeverity,
 };
 pub use net_filter::{FilterResult, HostFilter};
-pub use path::try_canonicalize;
+pub use path::{
+    paths_eq, paths_start_with, try_canonicalize, windows_path_syntax_violation,
+    WindowsPathViolation,
+};
 pub use receipt::{
     EnforcementReceipt, EntryPath, LayerId, LayerReceiptRow, SessionOutcome, TokenArm,
 };

@@ -415,46 +415,11 @@ fn launch_coverage_hint(path: &Path) -> String {
 }
 
 pub(crate) fn windows_paths_equal_case_insensitive(left: &Path, right: &Path) -> bool {
-    let left = normalize_windows_path(left);
-    let right = normalize_windows_path(right);
-
-    let mut left_components = left.components();
-    let mut right_components = right.components();
-
-    loop {
-        match (left_components.next(), right_components.next()) {
-            (None, None) => return true,
-            (None, Some(_)) | (Some(_), None) => return false,
-            (Some(left_component), Some(right_component)) => {
-                let left_component = left_component.as_os_str().to_string_lossy();
-                let right_component = right_component.as_os_str().to_string_lossy();
-                if !left_component.eq_ignore_ascii_case(&right_component) {
-                    return false;
-                }
-            }
-        }
-    }
+    crate::path::paths_eq(left, right)
 }
 
 pub(crate) fn windows_paths_start_with_case_insensitive(path: &Path, prefix: &Path) -> bool {
-    let path = normalize_windows_path(path);
-    let prefix = normalize_windows_path(prefix);
-    let mut path_components = path.components();
-    let mut prefix_components = prefix.components();
-
-    loop {
-        match (path_components.next(), prefix_components.next()) {
-            (_, None) => return true,
-            (None, Some(_)) => return false,
-            (Some(path_component), Some(prefix_component)) => {
-                let path_component = path_component.as_os_str().to_string_lossy();
-                let prefix_component = prefix_component.as_os_str().to_string_lossy();
-                if !path_component.eq_ignore_ascii_case(&prefix_component) {
-                    return false;
-                }
-            }
-        }
-    }
+    crate::path::paths_start_with(path, prefix)
 }
 
 fn low_integrity_runtime_prefixes() -> Vec<PathBuf> {
