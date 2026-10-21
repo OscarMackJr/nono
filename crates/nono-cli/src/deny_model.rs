@@ -163,6 +163,19 @@ pub fn compile_remainder(remainder: &str, windows: bool) -> Result<GlobMatcher> 
     Ok(glob.compile_matcher())
 }
 
+/// True when `path` has a `.` or `..` component (R3 CR-03).
+///
+/// Such a spelling cannot be judged lexically: the glob matcher counts
+/// normal components to find the path relative to a root, and on Unix a
+/// `..` after a link is resolved physically, so no lexical reading is
+/// correct. Every glob predicate treats such a candidate as matching (fail
+/// closed), and `validate_deny_overlaps` refuses such a hop spelling outright.
+#[must_use]
+pub fn has_dot_components(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
 /// Number of normal (non prefix, non root) components in `path`.
 fn normal_component_count(path: &Path) -> usize {
     path.components()
@@ -204,9 +217,17 @@ impl GlobDenyRoot {
     ///
     /// Fails closed (WR-07): an unparseable or uncompilable pattern matches
     /// every candidate, and so does a candidate under the root whose relative
-    /// part is not valid UTF-8 (the matcher cannot evaluate it).
+    /// part is not valid UTF-8 (the matcher cannot evaluate it), and so does
+    /// a candidate with a `.`/`..` component (R3 CR-03,
+    /// [`has_dot_components`]). A base spelled with `.`/`..` (the pattern's
+    /// original prefix) is skipped: its normal-component count does not give
+    /// the candidate's path relative to it; the canonical root (dot-free)
+    /// still covers every canonical candidate.
     #[must_use]
     pub fn matches_with(&self, candidate: &Path, windows: bool) -> bool {
+        if has_dot_components(candidate) {
+            return true;
+        }
         let Some((prefix, remainder)) = split_literal_prefix(&self.pattern, windows) else {
             return true;
         };
@@ -219,6 +240,9 @@ impl GlobDenyRoot {
             PathBuf::from(prefix)
         };
         for base in [self.root.as_path(), original.as_path()] {
+            if has_dot_components(base) {
+                continue;
+            }
             if nono::paths_start_with(candidate, base) {
                 let skip = normal_component_count(base);
                 let non_utf8 = candidate
@@ -254,9 +278,13 @@ impl GlobDenyRoot {
     /// has fewer segments below the root than the directory's depth (every
     /// descendant is deeper than any match), or exactly as many and the
     /// directory itself does not match (every descendant is one level too
-    /// deep). An unparseable pattern refuses (fail closed).
+    /// deep). An unparseable pattern refuses (fail closed), and so does a
+    /// directory spelled with `.`/`..` (R3 CR-03, [`has_dot_components`]).
     #[must_use]
     pub fn may_match_under_dir_with(&self, dir: &Path, windows: bool) -> bool {
+        if has_dot_components(dir) || has_dot_components(&self.root) {
+            return true;
+        }
         if nono::paths_start_with(&self.root, dir) {
             return true;
         }
@@ -396,6 +424,24 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
         let mut locations: Vec<(PathBuf, Option<PathBuf>, PathBuf)> =
             vec![(cap.resolved.clone(), None, cap.resolved.clone())];
         for (hop, spelling) in nono::path::collect_link_hop_spellings(&cap.original)? {
+            // R3 CR-03: hop locations are canonical, but on Unix a `..` that
+            // follows a link in the grant's spelling stays in the spelling
+            // (it is physical there, so no lexical reading is correct). Such
+            // a spelling cannot be judged against any deny, literal or glob,
+            // so it refuses under both alike instead of letting the two
+            // checks read it differently.
+            if has_dot_components(&hop) || has_dot_components(&spelling) {
+                fatal_conflicts.push(format!(
+                    "allowed '{}' is spelled through link '{}' with a '.' or '..' after the link \
+                     ('{}'); it cannot be judged against the deny rules, spell the grant without \
+                     '..' (source: {})",
+                    cap.original.display(),
+                    hop.display(),
+                    spelling.display(),
+                    cap.source,
+                ));
+                continue;
+            }
             locations.push((hop.clone(), Some(hop), spelling));
         }
 
@@ -1315,6 +1361,132 @@ mod tests {
             assert!(msg.contains("now resolves to"), "{msg}");
         } else {
             result.expect("macOS: check is a no-op");
+        }
+    }
+
+    /// R3 CR-03: a candidate spelled with `.`/`..` cannot be read lexically
+    /// (on Unix `..` after a link is physical), so every glob predicate
+    /// answers "matches" for it (fail closed), wherever it seems to point.
+    #[test]
+    fn glob_predicates_fail_closed_on_dot_candidates() {
+        let g = root("/p/*/secrets/*.key", "/p");
+        for candidate in [
+            "/x/outside/../p/l2/secrets/a.key",
+            "/p/app/../app/secrets/a.key",
+            "/q/a/../b",
+        ] {
+            assert!(g.matches_with(Path::new(candidate), false), "{candidate}");
+            assert!(
+                g.may_match_under_dir_with(Path::new(candidate), false),
+                "{candidate}"
+            );
+        }
+        // Dot-free spellings are still judged precisely.
+        assert!(!g.matches_with(Path::new("/q/b"), false));
+        assert!(!g.may_match_under_dir_with(Path::new("/q/b"), false));
+    }
+
+    /// R3 CR-03 (Windows): a pattern whose original prefix carries `..` is
+    /// lexically "under" that base, but the base's normal-component count
+    /// (`w`, `p`) skips the wrong number of candidate components, so
+    /// `p\sub\a.key` was read as `a.key` and matched `*.key`. The dotted base
+    /// is skipped; the canonical root decides.
+    #[cfg(windows)]
+    #[test]
+    fn glob_match_ignores_dotted_original_prefix_base() {
+        let g = GlobDenyRoot {
+            pattern: r"C:\w\..\p\*.key".to_string(),
+            root: PathBuf::from(r"C:\p"),
+        };
+        assert!(g.matches_with(Path::new(r"C:\p\a.key"), true));
+        assert!(!g.matches_with(Path::new(r"C:\p\sub\a.key"), true));
+    }
+
+    /// R3 CR-03 (the review's repro): `outside/l1` is a RELATIVE symlink
+    /// `../proj/l2`, and `proj/l2` links to `other/app`. A grant of
+    /// `outside/l1` is reachable at `proj/l2`, so it refuses under both the
+    /// literal deny of `proj` and the glob `proj/*/*.key`; the same holds for
+    /// a grant spelled `proj/l2/../l2` (Windows: lexical, Unix: physical).
+    /// Windows needs the symlink privilege for a relative symlink; without
+    /// it that half is skipped with a message.
+    #[test]
+    fn relative_link_target_chain_refuses_under_both_mirrors() {
+        // Grants are spelled from the NON-canonical temp path (on Windows a
+        // verbatim (`\\?\`) base would make `PathBuf::join("..")` pop
+        // lexically and hide the spelling); deny roots are canonical, as
+        // add_deny_entry_inner records them.
+        let (t, canon_root) = canon_dir();
+        let root = t.path().to_path_buf();
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        let app = root.join("other").join("app");
+        for d in [&proj, &outside, &app] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        make_dir_link(&proj.join("l2"), &app);
+        let canon_proj = canon_root.join("proj");
+        let literal = deny_of(vec![canon_proj.clone()]);
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(
+                &format!(
+                    "{}{}*{}*.key",
+                    canon_proj.display(),
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR
+                ),
+                &canon_proj,
+            )],
+        );
+        let relative_target = Path::new("..").join("proj").join("l2");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&relative_target, outside.join("l1"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&relative_target, outside.join("l1"));
+        let mut grants = vec![proj.join("l2")];
+        // Windows removes `l2\..` lexically, so this names proj\l2 itself
+        // (on Unix it would name other/l2, which does not exist).
+        #[cfg(windows)]
+        grants.push(proj.join("l2").join("..").join("l2"));
+        match made {
+            Ok(()) => grants.push(outside.join("l1")),
+            Err(e) => eprintln!("SKIP relative symlink half: cannot create symlink: {e}"),
+        }
+        for grant in grants {
+            let caps = caps_of(vec![dir_cap(&grant)]);
+            let lit = validate_deny_overlaps(&literal, &caps).is_err();
+            let glb = validate_deny_overlaps(&glob, &caps).is_err();
+            assert_eq!(lit, glb, "{grant:?}: literal={lit} glob={glb}");
+            assert_eq!(lit, REFUSES, "{grant:?}");
+        }
+    }
+
+    /// R3 CR-03 (Unix): a `..` that follows a link in the grant's spelling
+    /// is physical, so the spelling through that link cannot be judged.
+    /// Both mirrors refuse it alike, even for a link outside the deny region.
+    #[cfg(unix)]
+    #[test]
+    fn dot_after_link_spelling_refuses_under_both_mirrors() {
+        let (_t, root) = canon_dir();
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        let app = root.join("other").join("app");
+        for d in [&proj, &outside, &app, &root.join("other").join("x")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::os::unix::fs::symlink(&app, outside.join("l")).expect("symlink");
+        let grant = outside.join("l").join("..").join("x");
+        let caps = caps_of(vec![dir_cap(&grant)]);
+        let literal = deny_of(vec![proj.clone()]);
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(&format!("{}/*/*.key", proj.display()), &proj)],
+        );
+        for (label, deny) in [("literal", &literal), ("glob", &glob)] {
+            let msg = validate_deny_overlaps(deny, &caps)
+                .expect_err("unjudgeable spelling must refuse")
+                .to_string();
+            assert!(msg.contains("cannot be judged"), "{label}: {msg}");
         }
     }
 
