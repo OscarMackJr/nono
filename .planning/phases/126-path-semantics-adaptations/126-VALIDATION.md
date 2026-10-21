@@ -49,14 +49,14 @@ Filled in by the planner (task IDs `126-NN-MM`). Requirement/decision → test m
 | D-02 | No Windows-resolved built-in profile has deny-within-allow | unit | `... policy::tests::test_all_groups_no_deny_within_allow_overlap` (+ Windows sibling) | extend | ⬜ |
 | D-03 / D-19 / D-20 | Every launch path (direct, supervised, manifest, daemon, hook, why) routes through the shared check | structural + typestate | `... launch_paths_route_through_deny_check` | ❌ W0 | ⬜ |
 | D-05..D-07 / D-22 | File grant under / equal to deny refuses; override lifts; spike artifact | unit (Windows + `cross test`) | `... policy::tests::file_grant_inside_denied_dir_is_refused` | ❌ W0 | ⬜ |
-| WPATH-01 / D-08 / D-12 | Case / `\?\` / 8.3 / junction / UNC spellings caught at every deny-matching site | unit + class | `... deny_matching_sites_agree_on_windows_spellings` | ❌ W0 | ⬜ |
+| WPATH-01 / D-08 / D-12 | Case / `\\?\` / 8.3 / junction / UNC spellings caught at every deny-matching site | unit + class | `... deny_matching_sites_agree_on_windows_spellings` | ❌ W0 | ⬜ |
 | D-09 / D-18 | ADS, `C:foo`, device/NT namespaces, `~N`, allow-side globs rejected at load | unit | `... profile::tests::path_pattern_` | ❌ W0 | ⬜ |
 | D-10 / D-11 | Glob expanded; literal-prefix root under allow refuses | unit | `... policy::tests::glob_deny_` | ❌ W0 | ⬜ |
 | WPATH-02 / D-13 / D-17 | Junction hops each deny-checked; cap 40 fails closed; non-surrogate tags plain | unit | `cargo test -p nono-sandbox path::` | ❌ W0 | ⬜ |
 | D-14 / D-21 | Unpaired-surrogate argv reaches UTF-16 command line; daemon refuses non-representable | unit | `cargo test -p nono-sandbox-cli --bin nono command_line_` | ❌ W0 | ⬜ |
 | D-15 | `PWD` rewritten, `=X:` pruned, on every env builder; `resolved_workdir` ignores `PWD` on Windows | unit | `... build_child_env` / `resolved_workdir` | ❌ W0 | ⬜ |
 | D-16 | `copy_path` keeps read-only attr; no source explicit ACE | unit (Windows) | `cargo test -p nono-sandbox-cli --bin nono package_cmd::` | ❌ W0 | ⬜ |
-| SC1 end to end | glob deny not evaded (case/8.3/ADS/`\?\`/drive-relative/junction) | integration | `cargo test -p nono-sandbox-cli --test deny_overlap_run` | extend | ⬜ |
+| SC1 end to end | glob deny not evaded (case/8.3/ADS/`\\?\`/drive-relative/junction) | integration | `cargo test -p nono-sandbox-cli --test deny_overlap_run` | extend | ⬜ |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
