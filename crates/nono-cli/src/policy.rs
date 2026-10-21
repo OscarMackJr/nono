@@ -3,7 +3,9 @@
 //! Parses `policy.json` and resolves named groups into `CapabilitySet` entries
 //! and platform-specific rules using composable, platform-aware groups.
 
-use crate::deny_model::{DenySet, GlobDenyRoot};
+// The deny/grant metacharacter predicates are shared with the daemon
+// resolver (`agent_daemon/deny_groups.rs`) through `deny_model` (R2 IN-04).
+use crate::deny_model::{body_has_glob_meta, deny_body_has_rejected_meta, DenySet, GlobDenyRoot};
 use crate::package;
 use crate::profile;
 use nono::{
@@ -764,18 +766,6 @@ pub(crate) fn add_expanded_deny_entry(
     )
 }
 
-/// Strip a `\\?\` (or `//?/`) verbatim prefix, which is not a wildcard.
-fn strip_verbatim_text(raw: &str) -> &str {
-    raw.strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix("//?/"))
-        .unwrap_or(raw)
-}
-
-/// True when a raw deny entry uses glob syntax other than `*` / `**`.
-fn deny_body_has_rejected_meta(raw: &str) -> bool {
-    strip_verbatim_text(raw).contains(['?', '[', ']', '{', '}'])
-}
-
 /// D-09 / D-11 / D-18 syntax gate for one raw (pre-expansion) path entry
 /// from a source that does not go through profile-load validation, i.e. the
 /// `--config` manifest (WR-01). Mirrors the profile rules: a deny entry is
@@ -804,7 +794,7 @@ pub(crate) fn validate_raw_path_entry(
                  '?', '[', ']', '{{' and '}}' are rejected (D-11)"
             )));
         }
-    } else if strip_verbatim_text(raw).contains(['*', '?', '[', ']', '{', '}']) {
+    } else if body_has_glob_meta(raw) {
         return Err(NonoError::ConfigParse(format!(
             "{field} entry {raw:?}: glob is deny-only (D-18); wildcard characters \
              are not permitted in grants"

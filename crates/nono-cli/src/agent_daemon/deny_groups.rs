@@ -11,7 +11,8 @@
 //! policy has none, and the daemon has no bounded-walk expander, so silently
 //! dropping one would be a fail-open.
 //!
-//! Lean by design (std, `serde_json` and `nono` only) so the same file is
+//! Lean by design (std, `serde_json`, `nono` and the shared `deny_model`
+//! metacharacter predicates only) so the same file is
 //! `#[path]`-included into the `nono` test binary, where
 //! `policy::tests::daemon_deny_resolver_matches_policy_resolver_for_every_builtin_profile`
 //! proves it equal to the CLI resolver for every built-in profile.
@@ -22,9 +23,6 @@ use std::path::{Path, PathBuf};
 
 /// Maximum `extends` chain depth (cycle guard).
 const MAX_EXTENDS_DEPTH: usize = 16;
-
-/// Characters that make a deny entry a glob pattern.
-const GLOB_METACHARS: [char; 5] = ['*', '?', '[', ']', '{'];
 
 fn err(msg: String) -> NonoError {
     NonoError::ConfigParse(format!("daemon deny resolution: {msg}"))
@@ -107,7 +105,10 @@ fn resolve_parent_symlinks(path: &Path) -> Option<PathBuf> {
 /// Push one deny entry and its kernel-resolved forms (CLI parity with
 /// `policy::add_deny_access_rules`).
 fn push_deny_entry(entry: &str, out: &mut Vec<PathBuf>) -> Result<()> {
-    if entry.contains(GLOB_METACHARS) {
+    // R2 IN-04: the same metacharacter set and verbatim-prefix handling as
+    // the CLI gate (`deny_model`), so a `\\?\` deny entry is not mistaken for a
+    // glob and `}` is not missed.
+    if crate::deny_model::body_has_glob_meta(entry) {
         return Err(err(format!(
             "deny entry {entry:?} is a glob pattern; the daemon cannot expand globs \
              (refusing rather than dropping the rule)"
@@ -333,6 +334,26 @@ mod tests {
     fn glob_entry_is_an_error_not_a_dropped_rule() {
         let e = resolve_group_denies_for_platform(&policy(), "globby", "windows");
         assert!(e.is_err(), "glob entry must refuse");
+    }
+
+    /// R2 IN-04: the daemon's glob test agrees with the CLI deny gate: a
+    /// `\\?\` verbatim prefix is not a wildcard, and every one of
+    /// `* ? [ ] { }` (including `}`) in the body is a glob.
+    #[test]
+    fn glob_detection_agrees_with_cli_deny_gate() {
+        let verbatim = r"\\?\C:\nono-test-deny\verbatim";
+        let mut out = Vec::new();
+        push_deny_entry(verbatim, &mut out).expect("verbatim prefix is not a glob");
+        assert!(!out.is_empty());
+        for body in ["*.pem", "a?b", "a[b]", "a{b", "a}b"] {
+            let entry = format!(r"C:\nono-test-deny\{body}");
+            let mut out = Vec::new();
+            let e = push_deny_entry(&entry, &mut out).expect_err("glob entry refuses");
+            assert!(e.to_string().contains("glob pattern"), "{entry}: {e}");
+            // The CLI gate classifies the same entry as glob syntax too.
+            assert!(crate::deny_model::body_has_glob_meta(&entry), "{entry}");
+        }
+        assert!(!crate::deny_model::body_has_glob_meta(verbatim));
     }
 
     #[test]

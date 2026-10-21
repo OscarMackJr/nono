@@ -85,6 +85,36 @@ impl DenySet {
     }
 }
 
+/// Glob syntax a deny entry may not use: only `*` and `**` are wildcards
+/// (D-11). Shared by every deny-entry gate (CLI groups/profile/manifest and
+/// the daemon resolver) so their character sets cannot drift (R2 IN-04).
+pub const DENY_REJECTED_META: [char; 5] = ['?', '[', ']', '{', '}'];
+
+/// Every glob character: `*` plus [`DENY_REJECTED_META`].
+pub const GLOB_META: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+
+/// Strip a `\\?\` (or `//?/`) verbatim prefix, whose `?` is not a wildcard.
+#[must_use]
+pub fn strip_verbatim_text(raw: &str) -> &str {
+    raw.strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw)
+}
+
+/// True when a raw deny entry uses glob syntax other than `*` / `**`
+/// (a verbatim prefix is ignored).
+#[must_use]
+pub fn deny_body_has_rejected_meta(raw: &str) -> bool {
+    strip_verbatim_text(raw).contains(DENY_REJECTED_META)
+}
+
+/// True when a raw entry contains any glob character, `*` included (a
+/// verbatim prefix is ignored).
+#[must_use]
+pub fn body_has_glob_meta(raw: &str) -> bool {
+    strip_verbatim_text(raw).contains(GLOB_META)
+}
+
 /// True when `c` is a path separator for glob purposes.
 fn is_sep(c: char, windows: bool) -> bool {
     c == '/' || (windows && c == '\\')

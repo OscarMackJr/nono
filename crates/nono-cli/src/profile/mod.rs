@@ -1791,9 +1791,10 @@ fn validate_profile_path_patterns(profile: &Profile) -> Result<()> {
 }
 
 fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()> {
-    const VERBATIM_PREFIX: &str = r"\\?\";
-    const GLOB_META: [char; 6] = ['*', '?', '[', ']', '{', '}'];
-    const DENY_REJECTED_META: [char; 5] = ['?', '[', ']', '{', '}'];
+    // The metacharacter predicates (verbatim `\\?\` prefix handling included)
+    // are shared with the CLI deny gate and the daemon resolver through
+    // `deny_model` (R2 IN-04).
+    use crate::deny_model::{body_has_glob_meta, deny_body_has_rejected_meta};
 
     let fs = &profile.filesystem;
     let deny_entries = fs.deny.iter().chain(profile.policy.add_deny_access.iter());
@@ -1810,12 +1811,7 @@ fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()>
                 )));
             }
         }
-        // A verbatim `\?\` prefix is not a glob metacharacter.
-        let body = pattern
-            .strip_prefix(VERBATIM_PREFIX)
-            .or_else(|| pattern.strip_prefix("//?/"))
-            .unwrap_or(pattern);
-        if body.contains(DENY_REJECTED_META) {
+        if deny_body_has_rejected_meta(pattern) {
             return Err(NonoError::ProfileParse(format!(
                 "filesystem.deny entry {pattern:?}: only '*' and '**' are supported \
                  glob wildcards; '?', '[', ']', '{{' and '}}' are rejected (D-11)"
@@ -1840,11 +1836,7 @@ fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()>
     ];
     for (field, entries) in allow_fields {
         for entry in entries {
-            let body = entry
-                .strip_prefix(VERBATIM_PREFIX)
-                .or_else(|| entry.strip_prefix("//?/"))
-                .unwrap_or(entry);
-            if body.contains(GLOB_META) {
+            if body_has_glob_meta(entry) {
                 return Err(NonoError::ProfileParse(format!(
                     "{field} entry {entry:?}: glob is deny-only (D-18); \
                      wildcard characters are not permitted in grants"
