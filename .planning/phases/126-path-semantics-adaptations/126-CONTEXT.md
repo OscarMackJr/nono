@@ -160,6 +160,27 @@ Profile path features behave correctly under Windows path rules (WPATH-01..03):
 
 </deferred>
 
+
+<post_research_decisions>
+## Post-Research Decisions (operator, 2026-10-20, during /gsd-plan-phase 126)
+
+The researcher (126-RESEARCH.md) confirmed the D-01 precondition and raised corrections. The operator answered:
+
+- **D-17:** **D-13 amended: AppExecLink is a plain file.** AppExecLink (`0x8000001B`) is NOT a name-surrogate tag, so D-13's "AppExecLink included, fails closed" is struck. Rule is now purely the name-surrogate bit: SYMLINK/MOUNT_POINT followed hop-by-hop (cap 40, matching upstream `MAX_SYMLINK_HOPS`; exceeding fails closed), all other name-surrogate tags fail closed, all non-surrogate tags (AppExecLink, cloud placeholders, dedup, WOF) are plain files.
+- **D-18:** **Globs are deny-only.** WPATH-01 is a new feature in the fork (#1580 absent; today a `*` in a deny entry is a silent literal that matches nothing). Glob metacharacters in allow entries are rejected at profile load (fail closed), naming the entry.
+- **D-19:** **F-1 fixed in 126:** the `--config` manifest branch (`sandbox_prepare.rs` ~458-525) must carry `filesystem.deny` into `deny_paths` and through the shared check, on every platform.
+- **D-20:** **F-2 fixed in 126:** the daemon (`build_daemon_capability_set`) resolves policy groups and denies so the D-03 shared check is not vacuous on the `nono agent launch` path; the daemon child gets an explicit env and cwd (no NULL `lpEnvironment`/`lpCurrentDirectory` inheritance), so D-15 applies there too.
+- **D-21:** **Daemon argv: refuse non-representable.** The daemon wire protocol stays `Vec<String>`; an argument not representable as UTF-8 on the daemon path fails closed with a clear error. Direct and supervised paths stay lossless per D-14.
+- **D-22:** **Planner defaults for the remaining research open questions** (more-restrictive choice in each case; operator may override at plan review):
+  - An explicit user file grant that EXACTLY equals a deny path refuses to start (consistent with D-05), instead of being silently dropped by `remove_exact_file_caps_for_paths`. Policy-group-originated exact matches keep today's drop behaviour.
+  - A directory grant equal to a deny path is flagged as deny-within-allow (F-6).
+  - On macOS the shared glob parser expands and emits Seatbelt deny rules for existing matches; a full Seatbelt regex port is deferred.
+  - Case folding is ASCII-insensitive after canonicalizing both sides; no new `windows-sys` feature.
+  - Deny data-model shape (single `DenySet` vs parallel field) is planner discretion, owned by one plan and imported by the rest.
+- **D-23:** **D-04 finding recorded for the operator, not fixed:** read-deny outside every allow is enforced only on the AppContainer arms (daemon AppContainer, `BrokerLaunchNoPty`); `BrokerLaunch` (PTY), `WriteRestricted`, `LowIlPrimary` bound writes only. `docs/cli/internals/security-boundary.mdx:81-87` over-claims for reads. Phase 126 writes `126-D04-FINDING.md`; the doc fix is a follow-up after an optional live AppContainer probe.
+
+</post_research_decisions>
+
 ---
 
 *Phase: 126-path-semantics-adaptations*
