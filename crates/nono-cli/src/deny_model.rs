@@ -464,7 +464,7 @@ the whole denied path must be allowed and bypassed.";
 fn overlap_message(count: usize, preview: &str, more: &str) -> String {
     format!(
         "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.\n\
-         {count} deny rule(s) cannot apply under an allowed parent directory.\n\
+         {count} deny rule(s) conflict with an allowed path.\n\
          Conflicts:\n{preview}{more}\n\
          {OVERLAP_REMEDY}"
     )
@@ -781,6 +781,10 @@ mod tests {
             assert!(msg.contains(OVERLAP_REMEDY), "{msg}");
             assert!(msg.contains("Narrow or remove the allow"), "{msg}");
             assert!(msg.contains("bypass_protection lifts only denies"), "{msg}");
+            // IN-01 (R2): the header covers every conflict kind on both
+            // platforms, not only "under an allowed parent".
+            assert!(msg.contains("conflict with an allowed path"), "{msg}");
+            assert!(!msg.contains("under an allowed parent directory"), "{msg}");
             assert!(msg.contains("overlaps allowed parent"), "{msg}");
         }
     }
