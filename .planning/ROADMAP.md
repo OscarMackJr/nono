@@ -45,7 +45,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 123: Pack, Profile, Snapshot, and Audit Integrity** — 17/17 plans (completed 2026-10-18)
 - [x] **Phase 124: Unix-Tier Security Parity** — 8/8 plans (completed 2026-10-19)
 - [x] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 11/11 plans (completed 2026-10-20)
-- [ ] **Phase 126: Path-Semantics Adaptations** — 0/? plans
+- [ ] **Phase 126: Path-Semantics Adaptations** — 10/10 plans executed; 2 review rounds fixed; verification human_needed (awaiting operator close)
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
 
 </details>
@@ -584,16 +584,16 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
   2. The #2019 spike returns yes/no, with a failing test if yes.
 **Plans**: 10 plans in 10 waves (W1: 01 core path primitive + link-hop collector · W2: 02 deny model + glob grammar + load-time gate · W3: 03 deny-within-allow check + #2019 · W4: 04 deny-matching sites + built-in sweep · W5: 05 ValidatedCaps choke point + manifest deny · W6: 06 lossless argv · W7: 07 PWD/cwd env + workdir + copy guard · W8: 08 daemon check/env · W9: 09 daemon argv refusal + structural row · W10: 10 artifacts, docs, gates)
 Plans:
-- [ ] 126-01-PLAN.md — core path-equivalence primitive, D-09 syntax predicate, fail-closed link hops
-- [ ] 126-02-PLAN.md — DenySet model, glob grammar/expansion, profile load-time gate
-- [ ] 126-03-PLAN.md — Windows-enabled deny-within-allow check, file-grant (#2019) fix
-- [ ] 126-04-PLAN.md — remaining deny-matching sites, built-in profile sweep
-- [ ] 126-05-PLAN.md — ValidatedCaps typestate, manifest filesystem.deny
-- [ ] 126-06-PLAN.md — OsString/UTF-16 argv end to end
-- [ ] 126-07-PLAN.md — PWD/=X: finalizer, workdir, copy_path guard
-- [ ] 126-08-PLAN.md — daemon deny resolution, explicit env/cwd
-- [ ] 126-09-PLAN.md — daemon argv refusal (D-21), structural launch_agent row
-- [ ] 126-10-PLAN.md — spike/finding/disposition artifacts, docs, phase gates
+- [x] 126-01-PLAN.md — core path-equivalence primitive, D-09 syntax predicate, fail-closed link hops
+- [x] 126-02-PLAN.md — DenySet model, glob grammar/expansion, profile load-time gate
+- [x] 126-03-PLAN.md — Windows-enabled deny-within-allow check, file-grant (#2019) fix
+- [x] 126-04-PLAN.md — remaining deny-matching sites, built-in profile sweep
+- [x] 126-05-PLAN.md — ValidatedCaps typestate, manifest filesystem.deny
+- [x] 126-06-PLAN.md — OsString/UTF-16 argv end to end
+- [x] 126-07-PLAN.md — PWD/=X: finalizer, workdir, copy_path guard
+- [x] 126-08-PLAN.md — daemon deny resolution, explicit env/cwd
+- [x] 126-09-PLAN.md — daemon argv refusal (D-21), structural launch_agent row
+- [x] 126-10-PLAN.md — spike/finding/disposition artifacts, docs, phase gates
 
 ### Phase 127: NEP Alignment + Release Cut
 **Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
@@ -650,5 +650,5 @@ Plans:
 | 123. Pack, Profile, Snapshot, and Audit Integrity | v3.8 | 17/17 | Complete | 2026-10-18 |
 | 124. Unix-Tier Security Parity | v3.8 | 8/8 | Complete | 2026-10-19 |
 | 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 11/11 | Complete | 2026-10-20 |
-| 126. Path-Semantics Adaptations | v3.8 | 0/? | Not started | - |
+| 126. Path-Semantics Adaptations | v3.8 | 10/10 | Executed — human_needed | - |
 | 127. NEP Alignment + Release Cut | v3.8 | 0/? | Not started | - |

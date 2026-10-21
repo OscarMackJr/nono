@@ -264,9 +264,9 @@ Phase numbering continues from Phase 114 → Phase 115+ (v3.5 owns 101–107; no
 
 ### Path-Semantics Adaptations (WPATH) — Phase 126
 
-- [ ] **WPATH-01** *(#1580)*: Glob patterns in filesystem fields behave correctly under Windows path rules; a glob deny cannot be evaded by case, 8.3 short names, ADS, `\\?\`, drive-relative forms, or junction hops (NEP-0005 path-handling list as the checklist).
-- [ ] **WPATH-02** *(#1776, #1807, #1521, #1564)*: Multi-hop links resolve as reparse chains, non-UTF-8 arguments are carried as `OsString`, and `PWD`/cwd handling is correct on Windows.
-- [ ] **WPATH-03** *(#2019 spike)*: A spike answers yes/no to "does a file grant defeat `filesystem.deny` on Windows?", with a failing test if yes.
+- [x] **WPATH-01** *(#1580)*: Glob patterns in filesystem fields behave correctly under Windows path rules; a glob deny cannot be evaded by case, 8.3 short names, ADS, `\\?\`, drive-relative forms, or junction hops (NEP-0005 path-handling list as the checklist).
+- [x] **WPATH-02** *(#1776, #1807, #1521, #1564)*: Multi-hop links resolve as reparse chains, non-UTF-8 arguments are carried as `OsString`, and `PWD`/cwd handling is correct on Windows. *(Lossless `nono run` argv is proven by unit tests only — no live non-UTF-8 run was exercised.)*
+- [x] **WPATH-03** *(#2019 spike)*: A spike answers yes/no to "does a file grant defeat `filesystem.deny` on Windows?", with a failing test if yes.
 
 ### NEP Alignment + Release Cut (RCUT) — Phase 127
 
@@ -321,9 +321,9 @@ Phase numbering continues from Phase 120 → Phase 121+ (v3.5 owns 101-107, v3.7
 | APPR-02 | Phase 125 | Pending |
 | APPR-03 | Phase 125 | Pending |
 | APPR-04 | Phase 125 | Pending |
-| WPATH-01 | Phase 126 | Pending |
-| WPATH-02 | Phase 126 | Pending |
-| WPATH-03 | Phase 126 | Pending |
+| WPATH-01 | Phase 126 | Implemented (UAT pending) |
+| WPATH-02 | Phase 126 | Implemented (UAT pending) |
+| WPATH-03 | Phase 126 | Implemented (UAT pending) |
 | RCUT-01 | Phase 127 | Pending |
 | RCUT-02 | Phase 127 | Pending |
 | RCUT-03 | Phase 127 | Pending |
