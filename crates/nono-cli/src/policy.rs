@@ -863,6 +863,20 @@ fn add_deny_entry_inner(
             "glob deny entry {path_str:?} must be an absolute pattern (got {pattern:?})"
         )));
     }
+
+    // R3 WR-01: the pattern is split at its FIRST '*' to find the literal
+    // root, so a '*' contributed by expansion (a working directory or home
+    // spelled `a*b`) would move the root and change what the entry denies,
+    // or land in the wildcard remainder and act as a wildcard. Only the '*'
+    // the user wrote may act as a wildcard: an expansion that adds one
+    // refuses (fail closed) instead of silently reshaping the rule.
+    if pattern.matches('*').count() != raw.matches('*').count() {
+        return Err(NonoError::ConfigParse(format!(
+            "glob deny entry {raw:?} expands to {pattern:?}, which contains a '*' the entry \
+             did not write (it comes from an expanded variable such as $WORKDIR or $HOME); \
+             a glob entry's expansion may not add wildcards, refusing"
+        )));
+    }
     #[cfg(target_os = "linux")]
     warn!(
         "glob deny entry {pattern:?} is a launch-time assertion only: files created after          launch that match it are not blocked by Landlock"
@@ -926,8 +940,9 @@ fn expand_glob_pattern(
     // The literal prefix is walked and compared as path text, never compiled
     // as a glob, so `[ ] { }` that come from expansion (e.g. a working
     // directory `proj [v2]`) are legal there; the raw entry was gated above
-    // (R2 WR-03). Expanded text that lands in the wildcard remainder is
-    // compiled and refused by `compile_remainder` (fail closed).
+    // (R2 WR-03). `[ ] { } ?` from expansion that land in the wildcard
+    // remainder are refused by `compile_remainder`, and a '*' added by
+    // expansion anywhere was refused above (R3 WR-01); both fail closed.
     let matcher = crate::deny_model::compile_remainder(remainder, windows)?;
 
     // Walk bound: without `**` the pattern can only match at a fixed depth.
@@ -6548,6 +6563,53 @@ mod tests {
             assert!(err.to_string().contains("only '*' and '**'"), "{err}");
             assert!(deny.paths().is_empty() && deny.glob_roots().is_empty());
         }
+    }
+
+    /// R3 WR-01: a glob entry's expansion may not add wildcards. A '*' from
+    /// an expanded working directory (`a*b`) would otherwise move the root
+    /// (`$WORKDIR/secrets/*.key` became root `/home/u` with remainder
+    /// `a*b/secrets/*.key`), and one landing in the remainder would act as a
+    /// wildcard. Both refuse with a message naming the expansion; expanded
+    /// `[ ]` in the remainder refuses too. The entry's own '*' still works.
+    #[test]
+    fn glob_entry_expansion_adding_wildcards_refuses() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonicalize");
+        let base = base.display();
+        for (raw, expanded) in [
+            (
+                "$WORKDIR/secrets/*.key",
+                format!("{base}/a*b/secrets/*.key"),
+            ),
+            ("/x/*/$X", format!("{base}/x/*/b*")),
+        ] {
+            let mut caps = CapabilitySet::new();
+            let mut deny = DenySet::default();
+            let err = add_expanded_deny_entry(raw, &expanded, &mut caps, &mut deny)
+                .expect_err("an expansion adding '*' must refuse");
+            let msg = err.to_string();
+            assert!(msg.contains("did not write"), "{raw}: {msg}");
+            assert!(msg.contains("a*b") || msg.contains("b*"), "{raw}: {msg}");
+            assert!(deny.paths().is_empty() && deny.glob_roots().is_empty());
+        }
+        // Expanded brackets in the wildcard remainder: refused, not compiled.
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        let err =
+            add_expanded_deny_entry("/x/*/$X", &format!("{base}/x/*/[b]"), &mut caps, &mut deny)
+                .expect_err("expanded brackets in the remainder must refuse");
+        assert!(err.to_string().contains("only '*' and '**'"), "{err}");
+        // The entry's own wildcard, with a star-free expansion, is a glob.
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        add_expanded_deny_entry(
+            "$WORKDIR/secrets/*.key",
+            &format!("{base}/plain/secrets/*.key"),
+            &mut caps,
+            &mut deny,
+        )
+        .expect("the entry's own '*' is a wildcard");
+        assert_eq!(deny.glob_roots().len(), 1);
     }
 
     /// WR-01: the manifest syntax gate mirrors the profile-load rules.
