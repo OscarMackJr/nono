@@ -1702,6 +1702,102 @@ fn format_timestamp(value: &str) -> String {
 mod tests {
     use super::*;
 
+    // ----- D-16: permission-preserving copy guards (Windows) -----
+
+    #[cfg(target_os = "windows")]
+    fn run_tool(program: &str, args: &[&std::ffi::OsStr]) -> String {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{program} must be available for this guard test: {e}"));
+        assert!(
+            out.status.success(),
+            "{program} failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn copy_path_preserves_readonly_and_hidden_attributes() {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        fs::write(&src, b"payload").unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        run_tool("attrib", &["+H".as_ref(), src.as_os_str()]);
+
+        let dest = dir.path().join("out").join("dest.txt");
+        copy_path(&src, &dest).unwrap();
+
+        let meta = fs::metadata(&dest).unwrap();
+        assert!(meta.permissions().readonly(), "read-only must survive");
+        assert_ne!(meta.file_attributes() & HIDDEN, 0, "hidden must survive");
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+
+        // cleanup: tempdir cannot delete read-only files
+        for p in [&src, &dest] {
+            run_tool("attrib", &["-R".as_ref(), "-H".as_ref(), p.as_os_str()]);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn copy_path_does_not_copy_explicit_source_aces() {
+        const GUESTS_SID: &str = "*S-1-5-32-546";
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        fs::write(&src, b"payload").unwrap();
+        run_tool(
+            "icacls",
+            &[
+                src.as_os_str(),
+                "/grant".as_ref(),
+                format!("{GUESTS_SID}:R").as_ref(),
+            ],
+        );
+        let src_acl = run_tool("icacls", &[src.as_os_str()]);
+        assert!(
+            src_acl.contains("Guests") || src_acl.contains("S-1-5-32-546"),
+            "marker ACE must be present on the source (test premise): {src_acl}"
+        );
+
+        let dest = dir.path().join("out").join("dest.txt");
+        copy_path(&src, &dest).unwrap();
+        let dest_acl = run_tool("icacls", &[dest.as_os_str()]);
+        eprintln!("D-16 measurement\nSOURCE:\n{src_acl}\nDEST:\n{dest_acl}");
+        assert!(
+            !(dest_acl.contains("Guests") || dest_acl.contains("S-1-5-32-546")),
+            "explicit source ACE leaked onto the destination: {dest_acl}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn copy_path_over_readonly_destination_outcome_is_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dest = dir.path().join("dest.txt");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dest, b"old").unwrap();
+        let mut perms = fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms).unwrap();
+
+        let result = copy_path(&src, &dest);
+        // Pinned current outcome: overwriting a read-only destination fails
+        // (access denied) and leaves the old content intact. A silent change
+        // in this behaviour must be reviewed.
+        assert!(result.is_err(), "overwrite of read-only dest is refused");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+
+        run_tool("attrib", &["-R".as_ref(), dest.as_os_str()]);
+    }
+
     #[test]
     fn validate_relative_path_rejects_traversal() {
         // REQ-PKGS-02 truth #5: Pack manifest with `..` traversal in `path`
