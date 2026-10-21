@@ -582,7 +582,7 @@ Wave 5 *(blocked on Wave 4 completion; runs alone)*
 **Success Criteria** (what must be TRUE):
   1. A glob deny cannot be evaded by case, 8.3 short names, ADS, `\\?\`, or junction hops.
   2. The #2019 spike returns yes/no, with a failing test if yes.
-**Plans**: 9 plans in 8 waves (W1: 01 core path primitive + link-hop collector · W2: 02 deny model + glob grammar + load-time gate · W3: 03 deny-within-allow check + #2019 · W4: 04 deny-matching sites + built-in sweep, 05 ValidatedCaps choke point + manifest deny · W5: 06 lossless argv · W6: 07 PWD/cwd env + workdir + copy guard · W7: 08 daemon check/env/argv · W8: 09 artifacts, docs, gates)
+**Plans**: 10 plans in 10 waves (W1: 01 core path primitive + link-hop collector · W2: 02 deny model + glob grammar + load-time gate · W3: 03 deny-within-allow check + #2019 · W4: 04 deny-matching sites + built-in sweep · W5: 05 ValidatedCaps choke point + manifest deny · W6: 06 lossless argv · W7: 07 PWD/cwd env + workdir + copy guard · W8: 08 daemon check/env · W9: 09 daemon argv refusal + structural row · W10: 10 artifacts, docs, gates)
 Plans:
 - [ ] 126-01-PLAN.md — core path-equivalence primitive, D-09 syntax predicate, fail-closed link hops
 - [ ] 126-02-PLAN.md — DenySet model, glob grammar/expansion, profile load-time gate
@@ -591,8 +591,9 @@ Plans:
 - [ ] 126-05-PLAN.md — ValidatedCaps typestate, manifest filesystem.deny
 - [ ] 126-06-PLAN.md — OsString/UTF-16 argv end to end
 - [ ] 126-07-PLAN.md — PWD/=X: finalizer, workdir, copy_path guard
-- [ ] 126-08-PLAN.md — daemon deny resolution, explicit env/cwd, argv refusal
-- [ ] 126-09-PLAN.md — spike/finding/disposition artifacts, docs, phase gates
+- [ ] 126-08-PLAN.md — daemon deny resolution, explicit env/cwd
+- [ ] 126-09-PLAN.md — daemon argv refusal (D-21), structural launch_agent row
+- [ ] 126-10-PLAN.md — spike/finding/disposition artifacts, docs, phase gates
 
 ### Phase 127: NEP Alignment + Release Cut
 **Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
