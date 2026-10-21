@@ -104,11 +104,15 @@ pub(super) fn system32_exe(name: &str) -> PathBuf {
     system_root.join("System32").join(format!("{name}.exe"))
 }
 
-pub fn resolve_program(program: &str) -> Result<PathBuf> {
+pub fn resolve_program(program: &std::ffi::OsStr) -> Result<PathBuf> {
     which::which(program).map_err(|e| {
         NonoError::CommandExecution(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("{}: {}", program, e),
+            format!(
+                "{}: {}",
+                crate::command_display::display_arg_escaped(program),
+                e
+            ),
         ))
     })
 }

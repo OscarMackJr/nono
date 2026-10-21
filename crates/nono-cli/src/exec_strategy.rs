@@ -147,11 +147,15 @@ pub(crate) fn spawn_linux_timeout_watchdog(
 ///
 /// # Errors
 /// Returns an error if the program cannot be found in PATH or as a valid path.
-pub fn resolve_program(program: &str) -> Result<PathBuf> {
+pub fn resolve_program(program: &std::ffi::OsStr) -> Result<PathBuf> {
     which::which(program).map_err(|e| {
         NonoError::CommandExecution(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("{}: {}", program, e),
+            format!(
+                "{}: {}",
+                crate::command_display::display_arg_escaped(program),
+                e
+            ),
         ))
     })
 }

@@ -96,6 +96,16 @@ pub(crate) fn execution_start_dir(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn argv_text_view(argv: &[std::ffi::OsString]) -> Result<Vec<String>> {
+    Ok(crate::command_display::display_argv_escaped(argv))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn argv_text_view(argv: &[std::ffi::OsString]) -> Result<Vec<String>> {
+    crate::command_display::argv_to_strings_strict(argv)
+}
+
 fn recommended_builtin_profile(program: &Path) -> Option<&'static str> {
     let name = program.file_name()?.to_str()?;
     match name {
@@ -140,24 +150,21 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         });
     }
 
-    // D-14: lossless argv for the Windows launch (CreateProcessW / broker).
-    #[cfg(target_os = "windows")]
+    // D-14 (#1521): the launch argv stays OS-native end to end.
     let command_os: Vec<std::ffi::OsString> = std::iter::once(program.clone())
         .chain(cmd_args.iter().cloned())
         .collect();
-    let command: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
-        .chain(
-            cmd_args
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned()),
-        )
-        .collect();
+    // Text view of the argv for audit / receipt / session metadata / diagnostics
+    // ONLY. Windows: the single escaped representation (total, never alters the
+    // launch). Unix: the exec path takes `String`s, so a non-UTF-8 argument is
+    // refused here with a clear error rather than lossily substituted.
+    let command: Vec<String> = argv_text_view(&command_os)?;
 
     if command.is_empty() {
         return Err(NonoError::NoCommand);
     }
 
-    let resolved_program = exec_strategy::resolve_program(&command[0])?;
+    let resolved_program = exec_strategy::resolve_program(&command_os[0])?;
     let known_builtin_profile = recommended_builtin_profile(&resolved_program);
     let recommended_profile = if flags.session.profile_name.is_none() {
         known_builtin_profile
@@ -889,6 +896,38 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::fs;
     use std::path::Path;
+
+    /// D-14: the audit / receipt text view of a non-Unicode argv is total on
+    /// Windows and carries the escaped form (never a U+FFFD substitute); the
+    /// launch argv is a separate `OsString` vector and is not touched.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn argv_text_view_escapes_unpaired_surrogate_and_never_fails() {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let argv = vec![std::ffi::OsString::from("prog"), bad.clone()];
+        let text = super::argv_text_view(&argv).expect("windows text view is total");
+        assert_eq!(text, vec!["prog".to_string(), "a\\u{D800}b".to_string()]);
+        assert!(
+            text.iter().all(|a| !a.contains('\u{FFFD}')),
+            "no lossy substitution may appear in audit text"
+        );
+        assert_eq!(argv[1], bad, "launch argv must be untouched");
+    }
+
+    /// D-14: on Unix a non-UTF-8 argument is refused (parity with the former
+    /// clap rejection), never lossily substituted.
+    #[cfg(unix)]
+    #[test]
+    fn argv_text_view_refuses_non_utf8_on_unix() {
+        use std::os::unix::ffi::OsStringExt;
+        let argv = vec![
+            std::ffi::OsString::from("prog"),
+            std::ffi::OsString::from_vec(vec![0x61, 0xFF]),
+        ];
+        let err = super::argv_text_view(&argv).expect_err("non-UTF-8 must be refused");
+        assert!(err.to_string().contains("argument 1"), "{err}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

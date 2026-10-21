@@ -47,7 +47,7 @@ fn resolve_profile_binary(
 /// (and is a user profile), use it. If the CLI also provides a trailing
 /// command, warn that the profile binary takes precedence.
 fn resolve_program_from_profile_or_cli(
-    cli_command: &[String],
+    cli_command: &[OsString],
     loaded_profile: Option<(&str, &crate::profile::Profile)>,
     silent: bool,
 ) -> Result<(OsString, Vec<OsString>)> {
@@ -59,15 +59,15 @@ fn resolve_program_from_profile_or_cli(
             crate::output::print_warning(&format!(
                 "Profile specifies binary '{}'; ignoring trailing command '{}'",
                 binary,
-                cli_command.join(" ")
+                crate::command_display::display_argv_escaped(cli_command).join(" ")
             ));
         }
         let program = OsString::from(&binary);
         Ok((program, Vec::new()))
     } else if !cli_command.is_empty() {
         let mut iter = cli_command.iter();
-        let program = OsString::from(iter.next().ok_or(NonoError::NoCommand)?);
-        let cmd_args: Vec<OsString> = iter.map(OsString::from).collect();
+        let program = iter.next().ok_or(NonoError::NoCommand)?.clone();
+        let cmd_args: Vec<OsString> = iter.cloned().collect();
         Ok((program, cmd_args))
     } else {
         Err(NonoError::NoCommand)
@@ -340,8 +340,8 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
     }
 
     let mut command_iter = command.into_iter();
-    let program = OsString::from(command_iter.next().ok_or(NonoError::NoCommand)?);
-    let cmd_args: Vec<OsString> = command_iter.map(OsString::from).collect();
+    let program = command_iter.next().ok_or(NonoError::NoCommand)?;
+    let cmd_args: Vec<OsString> = command_iter.collect();
 
     if args.dry_run {
         let prepared =
@@ -482,5 +482,24 @@ mod pack_path_tests {
             crate::test_links::write_test_pack("acme", "widget", None, false);
             assert!(packs_all_installed(&refs).expect("valid ref"));
         });
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod os_argv_tests {
+    use super::resolve_program_from_profile_or_cli;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    /// D-14: the CLI trailing command reaches (program, cmd_args) as the same
+    /// `OsString` values, including an unpaired surrogate.
+    #[test]
+    fn cli_command_is_split_into_program_and_args_without_conversion() {
+        let bad = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let cli = vec![OsString::from("prog"), bad.clone(), OsString::from("x y")];
+        let (program, args) =
+            resolve_program_from_profile_or_cli(&cli, None, true).expect("resolves");
+        assert_eq!(program, OsString::from("prog"));
+        assert_eq!(args, vec![bad, OsString::from("x y")]);
     }
 }

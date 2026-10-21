@@ -3043,8 +3043,8 @@ pub struct RunArgs {
     pub max_processes: Option<u32>,
 
     /// Command to run inside the sandbox (optional if profile specifies `binary`)
-    #[arg(hide = true)]
-    pub command: Vec<String>,
+    #[arg(hide = true, value_parser = clap::value_parser!(std::ffi::OsString))]
+    pub command: Vec<std::ffi::OsString>,
 
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
@@ -3097,8 +3097,8 @@ pub struct WrapArgs {
     pub no_diagnostics: bool,
 
     /// Command to run inside the sandbox
-    #[arg(required = true, hide = true)]
-    pub command: Vec<String>,
+    #[arg(required = true, hide = true, value_parser = clap::value_parser!(std::ffi::OsString))]
+    pub command: Vec<std::ffi::OsString>,
 
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
@@ -4472,6 +4472,50 @@ mod parser_tests {
             assert_eq!(args.sandbox.env_allow, vec!["PATH", "AWS_*", "*"]);
         } else {
             panic!("expected Run command");
+        }
+    }
+
+    /// D-14 (#1521): a non-Unicode command argument parses and reaches
+    /// `RunArgs.command` unchanged (previously clap's `String` parser rejected it).
+    #[cfg(windows)]
+    #[test]
+    fn run_and_wrap_command_accept_unpaired_surrogate_unchanged() {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        let run = Cli::try_parse_from([
+            std::ffi::OsString::from("nono"),
+            "run".into(),
+            "--allow".into(),
+            ".".into(),
+            "--".into(),
+            "prog".into(),
+            bad.clone(),
+        ])
+        .expect("run must accept a non-Unicode argument");
+        match run.command {
+            Commands::Run(args) => {
+                assert_eq!(
+                    args.command,
+                    vec![std::ffi::OsString::from("prog"), bad.clone()]
+                );
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+        let wrap = Cli::try_parse_from([
+            std::ffi::OsString::from("nono"),
+            "wrap".into(),
+            "--allow".into(),
+            ".".into(),
+            "--".into(),
+            "prog".into(),
+            bad.clone(),
+        ])
+        .expect("wrap must accept a non-Unicode argument");
+        match wrap.command {
+            Commands::Wrap(args) => {
+                assert_eq!(args.command, vec![std::ffi::OsString::from("prog"), bad]);
+            }
+            other => panic!("expected Wrap, got {other:?}"),
         }
     }
 

@@ -15,6 +15,7 @@
 //! display sites stay consistent.
 
 use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 
 /// Quote a single argument for POSIX shell display.
 ///
@@ -42,6 +43,84 @@ pub(crate) fn format_command_line(command: &[String]) -> String {
         .map(|a| quote_arg(a))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Render one OS-native argument as text for audit, receipt, session metadata
+/// and diagnostics (D-14, #1521).
+///
+/// This is the ONLY argv-to-text conversion those consumers use. It is total:
+/// valid Unicode passes through unchanged, and every unit that is not valid
+/// Unicode is rendered as an explicit escape instead of being replaced
+/// (`\u{D800}` for an unpaired UTF-16 surrogate on Windows, `\xNN` for an
+/// invalid byte on Unix). The text is for display only and must never be fed
+/// back into a launch: the child receives the original `OsString`.
+pub(crate) fn display_arg_escaped(arg: &OsStr) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut out = String::new();
+        for unit in char::decode_utf16(arg.encode_wide()) {
+            match unit {
+                Ok(ch) => out.push(ch),
+                Err(e) => out.push_str(&format!("\\u{{{:04X}}}", e.unpaired_surrogate())),
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::new();
+        let mut rest = arg.as_bytes();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(e) => {
+                    let (valid, after) = rest.split_at(e.valid_up_to());
+                    // valid_up_to() guarantees this prefix is valid UTF-8.
+                    out.push_str(&String::from_utf8_lossy(valid));
+                    let bad = e.error_len().unwrap_or(after.len());
+                    for byte in &after[..bad] {
+                        out.push_str(&format!("\\x{byte:02X}"));
+                    }
+                    rest = &after[bad..];
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Escaped text form of a whole argv (see [`display_arg_escaped`]), one
+/// `String` per element. Used to populate the `Vec<String>` command that the
+/// audit / receipt / session code records.
+pub(crate) fn display_argv_escaped(argv: &[OsString]) -> Vec<String> {
+    argv.iter().map(|a| display_arg_escaped(a)).collect()
+}
+
+/// Strict argv-to-`String` conversion for Unix targets: a non-UTF-8 argument
+/// is refused with a clear error naming its position, never substituted
+/// (parity with the former clap `String` parser rejection).
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn argv_to_strings_strict(argv: &[OsString]) -> nono::Result<Vec<String>> {
+    argv.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.to_str().map(str::to_owned).ok_or_else(|| {
+                nono::NonoError::CommandExecution(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "command argument {index} is not valid UTF-8 ({}); refusing to run a \
+                         lossy substitute",
+                        display_arg_escaped(arg)
+                    ),
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Truncate a string to at most `max_len` characters, appending an
@@ -224,5 +303,45 @@ mod tests {
         assert_eq!(s.len(), 20);
         assert_eq!(s.chars().count(), 5);
         assert_eq!(truncate_chars(&s, 10), s); // must NOT truncate
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escaped_display_renders_unpaired_surrogate_without_loss() {
+        use std::os::windows::ffi::OsStringExt;
+        let arg = OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        assert_eq!(display_arg_escaped(&arg), "a\\u{D800}b");
+        // Valid (including astral) text is untouched.
+        assert_eq!(
+            display_arg_escaped(OsStr::new("caf\u{e9} \u{1F600}")),
+            "caf\u{e9} \u{1F600}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_display_renders_invalid_bytes_without_loss() {
+        use std::os::unix::ffi::OsStringExt;
+        let arg = OsString::from_vec(vec![b'a', 0xFF, b'b']);
+        assert_eq!(display_arg_escaped(&arg), "a\\xFFb");
+    }
+
+    #[test]
+    fn escaped_display_argv_keeps_valid_arguments_verbatim() {
+        let argv = vec![OsString::from("echo"), OsString::from("foo bar")];
+        assert_eq!(display_argv_escaped(&argv), vec!["echo", "foo bar"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_conversion_refuses_non_utf8_with_position() {
+        use std::os::unix::ffi::OsStringExt;
+        let argv = vec![OsString::from("echo"), OsString::from_vec(vec![0xFF])];
+        let err = argv_to_strings_strict(&argv).expect_err("must refuse");
+        let msg = err.to_string();
+        assert!(msg.contains("argument 1"), "{msg}");
+        assert!(msg.contains("\\xFF"), "{msg}");
+        let ok = argv_to_strings_strict(&[OsString::from("a")]).expect("valid");
+        assert_eq!(ok, vec!["a"]);
     }
 }
