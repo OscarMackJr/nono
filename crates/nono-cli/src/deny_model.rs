@@ -275,6 +275,34 @@ pub fn grant_overlaps_deny(grant: &Path, grant_is_file: bool, deny: &Path) -> bo
     }
 }
 
+/// Whether glob deny rule `glob` covers a grant reachable at `spelling`
+/// (R2 WR-01): the ONE glob classification rule for every location a grant
+/// is reachable at, the resolved path and each link-hop spelling alike.
+///
+/// - A file grant is covered when its spelling matches the glob.
+/// - A directory grant is covered when a path under its spelling could match
+///   now or after mid-session creation ([`GlobDenyRoot::may_match_under_dir`]).
+/// - A link hop (`is_hop`, `loc` the link location) is additionally covered
+///   when the link name itself matches (the literal rule treats a hop at a
+///   deny as covered, D-13).
+#[must_use]
+pub fn glob_covers_grant(
+    glob: &GlobDenyRoot,
+    grant_is_file: bool,
+    loc: &Path,
+    is_hop: bool,
+    spelling: &Path,
+) -> bool {
+    if is_hop && glob.matches(loc) {
+        return true;
+    }
+    if grant_is_file {
+        glob.matches(spelling)
+    } else {
+        glob.may_match_under_dir(spelling)
+    }
+}
+
 /// Max conflicts printed before folding the rest into "... and N more".
 const PREVIEW_LIMIT: usize = 5;
 
@@ -291,7 +319,9 @@ const PREVIEW_LIMIT: usize = 5;
 /// containing a glob's root refuses, a file grant matching the glob refuses,
 /// and an allowed directory inside the root refuses whenever a file created
 /// beneath it mid-session could match (see
-/// [`GlobDenyRoot::may_match_under_dir`]).
+/// [`GlobDenyRoot::may_match_under_dir`]). The glob rules apply at every
+/// location a grant is reachable at: the grant spelled through each link hop
+/// is judged exactly like the resolved grant ([`glob_covers_grant`]).
 ///
 /// **Must be called after all paths are finalized** (groups + profile + CLI overrides + CWD).
 ///
@@ -308,12 +338,17 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
     for cap in caps.fs_capabilities() {
         // Every location through which this grant is reachable: the resolved
         // path plus each link hop of the original spelling (D-13).
-        let mut locations: Vec<(PathBuf, Option<PathBuf>)> = vec![(cap.resolved.clone(), None)];
-        for hop in nono::path::collect_link_hops(&cap.original)? {
-            locations.push((hop.clone(), Some(hop)));
+        //
+        // Each entry is `(location, hop, spelling)`: for the resolved path the
+        // spelling is the location itself; for a hop it is the full path of
+        // the grant spelled through that hop (the grant is reachable there).
+        let mut locations: Vec<(PathBuf, Option<PathBuf>, PathBuf)> =
+            vec![(cap.resolved.clone(), None, cap.resolved.clone())];
+        for (hop, spelling) in nono::path::collect_link_hop_spellings(&cap.original)? {
+            locations.push((hop.clone(), Some(hop), spelling));
         }
 
-        for (loc, via) in &locations {
+        for (loc, via, spelling) in &locations {
             // A file grant, or a link hop of any grant, is a single location:
             // it conflicts when it lies at or under a deny. (A hop that is an
             // ancestor of a deny is already caught by the resolved target.)
@@ -361,13 +396,13 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
             }
 
             for glob in deny.glob_roots() {
-                let covers = if point_like {
-                    glob.matches(loc)
-                } else {
-                    // Allowed dir contains the root, or lies inside it where
-                    // a file created mid-session could match (CR-02).
-                    glob.may_match_under_dir(loc)
-                };
+                // The glob analogue of the literal rule above, applied to the
+                // grant at every location it is reachable (R2 WR-01): a hop
+                // refuses when the link itself matches, and the grant spelled
+                // through the hop is judged exactly like the resolved grant,
+                // so a DIRECTORY reached through a link inside the glob root
+                // gets the directory rule (CR-02), not the point rule.
+                let covers = glob_covers_grant(glob, cap.is_file, loc, via.is_some(), spelling);
                 if covers {
                     fatal_conflicts.push(format!(
                         "deny glob '{}' (root '{}') overlaps allowed '{}'{} (source: {}); \
@@ -930,6 +965,120 @@ mod tests {
         let cap = dir_cap(&link);
         assert!(!nono::paths_start_with(&cap.resolved, &denied));
         expect_conflict(&deny_of(vec![denied.clone()]), &caps_of(vec![cap]));
+    }
+
+    /// Create a directory link `link -> target` (symlink on Unix, junction
+    /// on Windows), the two link kinds `collect_link_hop_spellings` follows.
+    fn make_dir_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(out.status.success(), "mklink /J failed: {out:?}");
+        }
+    }
+
+    /// Fixture for R2 WR-01: `root/proj` is a glob root, `root/other/app` a
+    /// real directory, and `<link_parent>/app` a directory link to it.
+    /// Returns `(temp guard, root, proj, link)`.
+    fn hop_fixture(link_in_proj: bool) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let (t, root) = canon_dir();
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        let target = root.join("other").join("app");
+        for d in [&proj, &outside, &target.join("secrets")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let link = if link_in_proj { &proj } else { &outside }.join("app");
+        make_dir_link(&link, &target);
+        (t, root, proj, link)
+    }
+
+    /// R2 WR-01: a DIRECTORY grant reached through a link inside a glob root
+    /// gets the directory rule at the link spelling. Deny
+    /// `proj/*/secrets/*.key` with a grant of `proj/app -> other/app`: the
+    /// resolved location is outside the root and the link name `app` does not
+    /// match, yet `proj/app/secrets/new.key` is reachable and matches.
+    #[test]
+    fn glob_root_dir_grant_through_link_inside_root_refuses() {
+        let (_t, _root, proj, link) = hop_fixture(true);
+        let cap = dir_cap(&link);
+        assert!(!nono::paths_start_with(&cap.resolved, &proj));
+        let glob = root_of(&format!("{}/*/secrets/*.key", proj.display()), &proj);
+        assert!(!glob.matches(&link), "the link name alone does not match");
+        let deny = DenySet::from_parts(Vec::new(), vec![glob]);
+        if let Some(msg) = expect_conflict(&deny, &caps_of(vec![cap])) {
+            assert!(msg.contains("deny glob"), "{msg}");
+            assert!(msg.contains("via link"), "{msg}");
+        }
+    }
+
+    /// R2 WR-01 class sibling: a FILE grant reached through a directory link
+    /// inside the glob root is judged at its spelling through the link.
+    #[test]
+    fn glob_root_file_grant_through_dir_link_inside_root_refuses() {
+        let (_t, root, proj, link) = hop_fixture(true);
+        let key = root.join("other").join("app").join("secrets").join("a.key");
+        std::fs::write(&key, b"x").expect("write");
+        let cap = file_cap(&link.join("secrets").join("a.key"));
+        let glob = root_of(&format!("{}/*/secrets/*.key", proj.display()), &proj);
+        let deny = DenySet::from_parts(Vec::new(), vec![glob.clone()]);
+        expect_conflict(&deny, &caps_of(vec![cap]));
+        // A non-matching file through the same link does not refuse.
+        let txt = root.join("other").join("app").join("secrets").join("a.txt");
+        std::fs::write(&txt, b"x").expect("write");
+        let deny = DenySet::from_parts(Vec::new(), vec![glob]);
+        validate_deny_overlaps(
+            &deny,
+            &caps_of(vec![file_cap(&link.join("secrets").join("a.txt"))]),
+        )
+        .expect("non-matching file through the link must not conflict");
+    }
+
+    /// R2 WR-01 mirror agreement: for one directory grant reached through a
+    /// link, the literal check and the glob check agree on the hop. The
+    /// deny region is `proj`, expressed once as a literal deny and once as a
+    /// glob rooted at it; a link inside the region refuses under BOTH, and a
+    /// link outside it refuses under NEITHER.
+    #[test]
+    fn literal_and_glob_checks_agree_on_directory_link_hops() {
+        for link_in_proj in [true, false] {
+            let (_t, _root, proj, link) = hop_fixture(link_in_proj);
+            let literal = deny_of(vec![proj.clone()]);
+            let glob = DenySet::from_parts(
+                Vec::new(),
+                vec![root_of(
+                    &format!("{}/*/secrets/*.key", proj.display()),
+                    &proj,
+                )],
+            );
+            let caps = caps_of(vec![dir_cap(&link)]);
+            let lit = validate_deny_overlaps(&literal, &caps).is_err();
+            let glb = validate_deny_overlaps(&glob, &caps).is_err();
+            assert_eq!(
+                lit, glb,
+                "literal={lit} glob={glb} (link in proj: {link_in_proj})"
+            );
+            assert_eq!(lit, REFUSES && link_in_proj, "link in proj: {link_in_proj}");
+            // Same agreement through the shared glob rule directly.
+            for (loc, hop, spelling) in nono::path::collect_link_hop_spellings(&link)
+                .expect("hops")
+                .into_iter()
+                .map(|(h, sp)| (h, true, sp))
+            {
+                let lit_hop = grant_overlaps_deny(&loc, true, &proj);
+                let glb_hop = glob_covers_grant(&glob.glob_roots()[0], false, &loc, hop, &spelling);
+                assert_eq!(lit_hop, glb_hop, "hop {loc:?}");
+            }
+        }
     }
 
     #[test]

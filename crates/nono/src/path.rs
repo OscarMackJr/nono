@@ -277,16 +277,35 @@ pub const fn classify_reparse_tag(tag: u32) -> ReparseKind {
 /// Returns [`NonoError::SandboxInit`] on hop-cap exhaustion, unreadable link
 /// targets, or metadata errors other than "not found".
 pub fn collect_link_hops(path: &Path) -> Result<Vec<PathBuf>> {
+    Ok(collect_link_hop_spellings(path)?
+        .into_iter()
+        .map(|(hop, _)| hop)
+        .collect())
+}
+
+/// Like [`collect_link_hops`], but pairs each hop with the full spelling of
+/// `path` through that hop: the path as it was being resolved when the hop
+/// was crossed (the hop location followed by the remaining components).
+///
+/// Every spelling is a name by which the target of `path` is reachable, so a
+/// caller asking "is this target reachable at a location inside region R"
+/// must judge each spelling, not only the hop location itself (a hop that is
+/// a strict ancestor of the target exposes the target below it).
+///
+/// # Errors
+///
+/// Same as [`collect_link_hops`].
+pub fn collect_link_hop_spellings(path: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     collect_link_hops_with(path, &|p: &Path| std::fs::read_link(p))
 }
 
 fn collect_link_hops_with(
     path: &Path,
     read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     use std::path::Component;
 
-    let mut hops: Vec<PathBuf> = Vec::new();
+    let mut hops: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut current = path.to_path_buf();
 
     'restart: loop {
@@ -329,7 +348,7 @@ fn collect_link_hops_with(
                     path.display()
                 )));
             }
-            hops.push(prefix.clone());
+            hops.push((prefix.clone(), current.clone()));
 
             let mut next = if target.is_absolute() || target.has_root() {
                 target
@@ -641,6 +660,29 @@ mod tests {
         let hops = collect_link_hops(&head).expect("chain resolves");
         let expected: Vec<PathBuf> = links.iter().rev().cloned().collect();
         assert!(same(&hops, &expected), "{hops:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn link_hop_spellings_pair_each_hop_with_the_path_through_it() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, links) = make_chain(dir.path(), 2);
+        let target = head.join("sub").join("x");
+        let pairs = collect_link_hop_spellings(&target).expect("chain resolves");
+        let hops: Vec<PathBuf> = pairs.iter().map(|(h, _)| h.clone()).collect();
+        let expected: Vec<PathBuf> = links.iter().rev().cloned().collect();
+        assert!(same(&hops, &expected), "{hops:?} vs {expected:?}");
+        for (hop, spelling) in &pairs {
+            // Each spelling is the hop followed by the untraversed tail.
+            assert!(paths_start_with(spelling, hop), "{spelling:?} / {hop:?}");
+            assert!(
+                spelling.ends_with(Path::new("sub").join("x")),
+                "{spelling:?}"
+            );
+            assert!(!paths_eq(spelling, hop), "{spelling:?}");
+        }
+        // The first spelling is the input itself.
+        assert!(paths_eq(&pairs[0].1, &target));
+        assert_eq!(collect_link_hops(&target).expect("ok"), hops);
     }
 
     #[test]
