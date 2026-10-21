@@ -173,6 +173,12 @@ mod wiring;
 
 #[cfg(test)]
 mod test_env;
+// Phase 126 D-20: the daemon's lean group-deny resolver, included here only so
+// `policy::tests::daemon_deny_resolver_matches_policy_resolver_for_every_builtin_profile`
+// can prove it equal to the CLI resolver. The file is std/serde_json/nono only.
+#[cfg(all(test, target_os = "windows"))]
+#[path = "agent_daemon/deny_groups.rs"]
+mod daemon_deny_groups_for_test;
 #[cfg(test)]
 mod test_links;
 

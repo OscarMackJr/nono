@@ -3128,6 +3128,68 @@ mod tests {
         assert_eq!(deny_allow_conflicts(&deny, &file_under).len(), 1);
     }
 
+    /// Phase 126 D-20 / T-126-08-02: the daemon's lean group-deny resolver
+    /// (`agent_daemon/deny_groups.rs`, included into this test binary) must
+    /// produce the same FULL deny set as the CLI resolver for every built-in
+    /// profile: policy-group denies plus profile-level `filesystem.deny` and
+    /// `policy.add_deny_access` entries, compared as sets after the CLI's own
+    /// canonical/parent-resolved expansion.
+    #[cfg(windows)]
+    #[test]
+    fn daemon_deny_resolver_matches_policy_resolver_for_every_builtin_profile() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".ssh")).expect("mkdir .ssh");
+        let home_str = home.path().to_string_lossy().into_owned();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("HOME", home_str.as_str()),
+            ("USERPROFILE", home_str.as_str()),
+        ]);
+
+        let policy = load_embedded_policy().expect("embedded policy must load");
+        let policy_json: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_policy_json())
+                .expect("embedded policy json parses");
+        let names = list_policy_profiles().expect("list profiles");
+        assert!(names.len() > 5, "expected the built-in profile set");
+
+        for name in names {
+            let profile = get_policy_profile(&name)
+                .expect("profile resolves")
+                .expect("profile exists");
+
+            let mut cli = resolve_deny_paths_for_groups(&policy, &profile.security.groups)
+                .unwrap_or_else(|e| panic!("cli groups for '{name}': {e}"));
+            let mut scratch = CapabilitySet::new();
+            for raw in profile
+                .filesystem
+                .deny
+                .iter()
+                .chain(&profile.policy.add_deny_access)
+            {
+                add_deny_access_rules(raw, &mut scratch, &mut cli)
+                    .unwrap_or_else(|e| panic!("cli profile deny '{raw}' for '{name}': {e}"));
+            }
+
+            let mut daemon =
+                crate::daemon_deny_groups_for_test::resolve_group_denies(&policy_json, &name)
+                    .unwrap_or_else(|e| panic!("daemon resolver for '{name}': {e}"));
+
+            cli.sort();
+            cli.dedup();
+            daemon.sort();
+            daemon.dedup();
+            assert_eq!(
+                daemon, cli,
+                "deny sets differ for built-in profile '{name}'"
+            );
+            assert!(!daemon.is_empty(), "profile '{name}' resolved no denies");
+        }
+    }
+
     /// Windows sibling of `test_all_groups_no_deny_within_allow_overlap`
     /// (kept byte-stable above). For EVERY built-in profile, as resolved by
     /// the real profile finalizer (default + own groups + excludes), the

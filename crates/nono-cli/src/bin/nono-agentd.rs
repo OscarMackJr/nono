@@ -67,6 +67,26 @@ mod telemetry_init;
 #[path = "../receipt_sink.rs"]
 mod receipt_sink;
 
+// Phase 126 D-20: the shared deny-within-allow check (deny_model +
+// validated_caps) is a pair of lean files (std, `nono`, globset only) shared
+// with `nono.exe` via #[path]-include, so the daemon launch path runs the SAME
+// check as the direct path. The daemon binary has no lib target.
+//
+// `allow(dead_code)` is scoped to these two include sites only: the files are
+// shared whole, and the daemon legitimately uses just the mint path
+// (`enforce_deny_within_allow`) plus `DenySet::from_parts`; the remaining
+// public items (revalidate_*, into_paths, ...) are exercised by the `nono`
+// binary and by these files' own tests.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[path = "../deny_model.rs"]
+mod deny_model;
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[path = "../validated_caps.rs"]
+mod validated_caps;
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::OsString;

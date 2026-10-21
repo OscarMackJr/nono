@@ -43,6 +43,10 @@ pub(crate) mod wfp_contract;
 
 // ─── Embedded policy data ─────────────────────────────────────────────────────
 
+/// Policy-group deny resolution for the daemon launch path (Phase 126 D-20).
+#[cfg(target_os = "windows")]
+pub(crate) mod deny_groups;
+
 /// Embedded policy JSON (compiled into binary by build.rs).
 ///
 /// This constant mirrors `crates/nono-cli/src/config/embedded.rs:EMBEDDED_POLICY_JSON`.
@@ -157,7 +161,7 @@ pub(crate) fn build_daemon_capability_set(
     profile_name: &str,
     resolved_exe: &std::path::Path,
     workspace: &std::path::Path,
-) -> nono::Result<nono::CapabilitySet> {
+) -> nono::Result<crate::validated_caps::ValidatedCaps> {
     use launch::resolve_exe_path;
     use nono::{AccessMode, NonoError};
 
@@ -341,7 +345,12 @@ pub(crate) fn build_daemon_capability_set(
             ))
         })?;
 
-    Ok(caps)
+    // 4. Phase 126 D-20 / D-03: resolve the engine profile's policy-group denies
+    // and run the shared deny-within-allow check AFTER the last grant. Resolution
+    // failure is fatal (fail closed): an empty deny list would mean no protection.
+    let deny_paths = deny_groups::resolve_group_denies(&policy, profile_name)?;
+    let deny = crate::deny_model::DenySet::from_parts(deny_paths, Vec::new());
+    crate::validated_caps::enforce_deny_within_allow(deny, caps)
 }
 
 use reap::AgentTenant;
@@ -610,6 +619,52 @@ mod tests {
             !policy.rules.is_empty(),
             "CapabilitySet for 'aider' profile must produce at least one filesystem rule; \
              got 0 rules (exe_parent, SystemRoot dirs, and workspace should each contribute)"
+        );
+    }
+
+    /// Phase 126 D-20 / D-03: an engine whose parent directory is the user
+    /// profile root covers every `~/...` policy-group deny, so the daemon
+    /// launch path must refuse and name the conflict (this is the proof the
+    /// shared check is not vacuous on the `nono agent launch` path).
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn build_daemon_capability_set_refuses_engine_in_profile_root() {
+        use tempfile::tempdir;
+
+        let home = crate::agent_daemon::deny_groups::resolve_group_denies(
+            &serde_json::from_str::<serde_json::Value>(EMBEDDED_POLICY_JSON).unwrap(),
+            "aider",
+        )
+        .expect("deny groups resolve");
+        assert!(!home.is_empty(), "aider must resolve a non-empty deny list");
+
+        let userprofile = std::env::var("USERPROFILE").expect("USERPROFILE set on Windows");
+        let fake_exe = std::path::Path::new(&userprofile).join("engine-in-profile-root.exe");
+        let workspace_dir = tempdir().expect("tempdir for workspace");
+
+        let err = build_daemon_capability_set("aider", &fake_exe, workspace_dir.path())
+            .expect_err("a grant covering the profile root must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("overlaps allowed parent") || msg.contains("covers granted path"),
+            "refusal must name the conflict and the covering allow: {msg}"
+        );
+    }
+
+    /// Phase 126 D-20: a normal engine directory plus workspace mints
+    /// ValidatedCaps carrying a non-empty deny set.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn build_daemon_capability_set_mints_validated_caps_with_denies() {
+        use tempfile::tempdir;
+
+        let fake_exe = std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let workspace_dir = tempdir().expect("tempdir for workspace");
+        let validated = build_daemon_capability_set("aider", &fake_exe, workspace_dir.path())
+            .expect("normal engine dir + workspace must pass the shared check");
+        assert!(
+            !validated.deny().is_empty(),
+            "the daemon must carry the resolved policy-group deny set"
         );
     }
 

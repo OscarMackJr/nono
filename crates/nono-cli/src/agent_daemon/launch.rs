@@ -635,7 +635,7 @@ mod windows_impl {
         daemon_state: Arc<DaemonState>,
         exe: PathBuf,
         args: Vec<String>,
-        caps: nono::CapabilitySet,
+        caps: crate::validated_caps::ValidatedCaps,
         engine_profile: String,
         // workspace is used by step 6.6 (DaemonDaclGuard — Plan 75-07-T2).
         // The parameter is wired here so handle_launch can pass the per-tenant
@@ -983,7 +983,7 @@ mod windows_impl {
             package_sid: package_sid.clone(),
             profile_name: profile_name.clone(),
             engine_profile: engine_profile.clone(),
-            caps,
+            caps: nono::CapabilitySet::clone(&caps),
             sink_guard,
             dacl_guard: Some(dacl_guard),
             job_handle: job_owned,
