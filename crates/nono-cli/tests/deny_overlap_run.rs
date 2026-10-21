@@ -1,4 +1,4 @@
-//! Regression test for the `--allow-cwd` deny-bypass on Linux.
+//! Regression test for the `--allow-cwd` deny-bypass on Linux and Windows.
 //!
 //! A profile that denies a path under the workdir must not be silently
 //! neutralised when the user passes `--allow-cwd`. Before the fix,
@@ -8,13 +8,16 @@
 //! did not see the CWD allow added after `from_profile` returned.
 //!
 //! After the fix, `prepare_sandbox` re-runs `validate_deny_overlaps` against
-//! the full deny set (groups + profile `add_deny_access`) once CWD has been
-//! merged in, so the binary fails closed instead of leaking the file.
+//! the full deny set (groups + profile `add_deny_access`, including glob
+//! roots) once CWD has been merged in, so the binary fails closed instead of
+//! leaking the file.
 //!
-//! Linux-only: macOS Seatbelt enforces deny-within-allow natively and
-//! `validate_deny_overlaps` is a no-op there.
+//! Linux and Windows: neither can express deny-within-allow (Landlock is
+//! allow-list only; Windows has no deny ACEs), so both refuse to start.
+//! macOS Seatbelt enforces deny-within-allow natively and the check is not
+//! applied there, so this file is not compiled for macOS.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,10 +44,25 @@ fn setup_isolated_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, home, workspace)
 }
 
-fn run_nono(args: &[&str], home: &Path, cwd: &Path) -> Output {
+/// A platform-native command that prints a file, so a leak would be visible.
+fn read_command(path: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            "cmd".to_string(),
+            "/C".to_string(),
+            "type".to_string(),
+            path.to_string(),
+        ]
+    } else {
+        vec!["/bin/cat".to_string(), path.to_string()]
+    }
+}
+
+fn run_nono(args: &[String], home: &Path, cwd: &Path) -> Output {
     nono_bin()
         .args(args)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         // Disable the detached-launch path and any interactive prompts —
         // `--allow-cwd` already pre-confirms CWD sharing, but be defensive.
@@ -61,13 +79,71 @@ fn run_nono(args: &[&str], home: &Path, cwd: &Path) -> Output {
         .expect("failed to run nono")
 }
 
+/// Run `nono run --allow-cwd --profile <profile> -- <read secret>` and assert
+/// the platform's refusal and that the secret did not leak.
+fn assert_refused(profile_json: &serde_json::Value, home: &Path, workspace: &Path, secret: &Path) {
+    let profile_path = home.join("deny-overlap-repro.json");
+    fs::write(&profile_path, profile_json.to_string()).expect("write profile");
+
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "--allow-cwd".to_string(),
+        "--profile".to_string(),
+        profile_path.to_string_lossy().into_owned(),
+        "--".to_string(),
+    ];
+    args.extend(read_command(&secret.to_string_lossy()));
+    let output = run_nono(&args, home, workspace);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "nono run must fail closed when a profile deny overlaps --allow-cwd; \
+         instead it exited successfully.\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    if cfg!(windows) {
+        assert!(
+            stderr.contains("not enforceable on Windows"),
+            "expected the Windows deny-overlap refusal in stderr, got:\n{stderr}",
+        );
+        assert!(
+            !stderr.contains("Landlock"),
+            "the Windows refusal must not mention Landlock:\n{stderr}",
+        );
+    } else {
+        // Phase 44 D-44-C1: accept either validator pre-flight ("Landlock deny-overlap")
+        // OR runtime Landlock filesystem denial ("Permission denied" + "No path
+        // denials were observed"). Both shapes prove the security guarantee — the
+        // secret is not leaked (asserted below). The validator pre-flight
+        // bug is tracked separately at
+        // .planning/todos/pending/44-class-d-validator-preflight-investigation.md.
+        let validator_message = stderr.contains("Landlock deny-overlap");
+        let runtime_denial = stderr.contains("Permission denied")
+            && stderr.contains("No path denials were observed");
+        assert!(
+            validator_message || runtime_denial,
+            "expected validator pre-flight OR runtime Landlock denial in stderr, got:\n{stderr}",
+        );
+        assert!(
+            !stderr.contains("Landlock cannot enforce deny '"),
+            "expected a single overlap summary warning, got per-deny warnings:\n{stderr}",
+        );
+    }
+    assert!(
+        !stdout.contains("fake-test-secret"),
+        "secret content leaked to stdout despite profile deny:\n{stdout}",
+    );
+}
+
 #[test]
 fn run_allow_cwd_with_profile_deny_under_workdir_fails_closed() {
     let (_tmp, home, workspace) = setup_isolated_home();
 
     // Stand up a fake .ssh/id_rsa under the workspace. The profile denies it,
     // so even though `--allow-cwd` opens up the workspace, the run must abort
-    // before the inner `cat` can read the file.
+    // before the inner command can read the file.
     let ssh_dir = workspace.join(".ssh");
     fs::create_dir_all(&ssh_dir).expect("create .ssh");
     let secret_path = ssh_dir.join("id_rsa");
@@ -79,61 +155,32 @@ fn run_allow_cwd_with_profile_deny_under_workdir_fails_closed() {
     // exercising; the implicit default groups merged in by the loader do
     // not allow $WORKDIR, so the only allow that covers `.ssh` is the one
     // injected by `--allow-cwd`.
-    let profile_path = home.join("deny-overlap-repro.json");
-    let profile_json = format!(
-        r#"{{
-            "meta": {{ "name": "deny-overlap-repro" }},
-            "policy": {{
-                "add_deny_access": ["{workspace}/.ssh"]
-            }}
-        }}"#,
-        workspace = workspace.display()
-    );
-    fs::write(&profile_path, profile_json).expect("write profile");
+    let profile_json = serde_json::json!({
+        "meta": { "name": "deny-overlap-repro" },
+        // Without a workdir access level `--allow-cwd` grants nothing.
+        "workdir": { "access": "read" },
+        "policy": { "add_deny_access": [ssh_dir.to_string_lossy()] }
+    });
+    assert_refused(&profile_json, &home, &workspace, &secret_path);
+}
 
-    let profile_arg = profile_path.to_string_lossy().into_owned();
-    let secret_arg = secret_path.to_string_lossy().into_owned();
-    let output = run_nono(
-        &[
-            "run",
-            "--allow-cwd",
-            "--profile",
-            &profile_arg,
-            "--",
-            "/bin/cat",
-            &secret_arg,
-        ],
-        &home,
-        &workspace,
-    );
+/// A glob deny whose literal prefix sits under the `--allow-cwd` grant is
+/// refused too (D-10): files created beneath the prefix mid-session could
+/// match, so the launch-time expansion alone is not enough.
+#[test]
+fn run_allow_cwd_with_glob_deny_root_under_workdir_fails_closed() {
+    let (_tmp, home, workspace) = setup_isolated_home();
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let keys_dir = workspace.join("keys");
+    fs::create_dir_all(&keys_dir).expect("create keys dir");
+    let secret_path = keys_dir.join("a.key");
+    fs::write(&secret_path, "fake-test-secret\n").expect("write fake secret");
 
-    assert!(
-        !output.status.success(),
-        "nono run must fail closed when a profile deny overlaps --allow-cwd; \
-         instead it exited successfully.\nstdout: {stdout}\nstderr: {stderr}",
-    );
-    // Phase 44 D-44-C1: accept either validator pre-flight ("Landlock deny-overlap")
-    // OR runtime Landlock filesystem denial ("Permission denied" + "No path
-    // denials were observed"). Both shapes prove the security guarantee — the
-    // secret is not leaked (asserted at #1 + #3). The validator pre-flight
-    // bug is tracked separately at
-    // .planning/todos/pending/44-class-d-validator-preflight-investigation.md.
-    let validator_message = stderr.contains("Landlock deny-overlap");
-    let runtime_denial =
-        stderr.contains("Permission denied") && stderr.contains("No path denials were observed");
-    assert!(
-        validator_message || runtime_denial,
-        "expected validator pre-flight OR runtime Landlock denial in stderr, got:\n{stderr}",
-    );
-    assert!(
-        !stderr.contains("Landlock cannot enforce deny '"),
-        "expected a single overlap summary warning, got per-deny warnings:\n{stderr}",
-    );
-    assert!(
-        !stdout.contains("fake-test-secret"),
-        "secret content leaked to stdout despite profile deny:\n{stdout}",
-    );
+    let pattern = format!("{}/*.key", keys_dir.to_string_lossy());
+    let profile_json = serde_json::json!({
+        "meta": { "name": "deny-overlap-glob-repro" },
+        "workdir": { "access": "read" },
+        "policy": { "add_deny_access": [pattern] }
+    });
+    assert_refused(&profile_json, &home, &workspace, &secret_path);
 }

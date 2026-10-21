@@ -2171,7 +2171,7 @@ mod tests {
     /// fix exposes `PreparedCaps::deny_paths` so the caller can re-run
     /// `validate_deny_overlaps` against the full set of grants and fail closed
     /// on Linux.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
     fn test_prepared_caps_deny_paths_catch_post_profile_cwd_overlap() {
         let dir = tempdir().expect("tmpdir");
@@ -2186,20 +2186,14 @@ mod tests {
         // we ever get to exercise the post-CWD validation that is the actual
         // subject of this regression.
         let profile_path = dir.path().join("post-cwd-deny.json");
-        std::fs::write(
-            &profile_path,
-            format!(
-                r#"{{
-                    "meta": {{ "name": "post-cwd-deny" }},
-                    "policy": {{
-                        "exclude_groups": ["system_write_linux"],
-                        "add_deny_access": ["{}"]
-                    }}
-                }}"#,
-                denied.display()
-            ),
-        )
-        .expect("write profile");
+        let profile_json = serde_json::json!({
+            "meta": { "name": "post-cwd-deny" },
+            "policy": {
+                "exclude_groups": ["system_write_linux"],
+                "add_deny_access": [denied.display().to_string()]
+            }
+        });
+        std::fs::write(&profile_path, profile_json.to_string()).expect("write profile");
         let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
 
         with_env_lock(|| {
@@ -2208,7 +2202,10 @@ mod tests {
                 .expect("profile builds (no CWD allow yet)");
 
             assert!(
-                prepared.deny_paths.iter().any(|p| p == &denied),
+                prepared
+                    .deny_paths
+                    .iter()
+                    .any(|p| nono::paths_eq(p, &denied.canonicalize().expect("canon denied"))),
                 "PreparedCaps::deny_paths must include profile add_deny_access entries; \
                  got {:?}",
                 prepared.deny_paths,
@@ -2231,8 +2228,13 @@ mod tests {
                 &caps,
             )
             .expect_err("post-CWD validation must fail on linux");
+            let expected = if cfg!(windows) {
+                "not enforceable on Windows"
+            } else {
+                "Landlock deny-overlap"
+            };
             assert!(
-                err.to_string().contains("Landlock deny-overlap"),
+                err.to_string().contains(expected),
                 "unexpected error: {err}"
             );
         });
