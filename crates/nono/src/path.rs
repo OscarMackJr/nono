@@ -360,7 +360,17 @@ fn collect_link_hops_with(
                     path.display()
                 )));
             }
-            hops.push((prefix.clone(), current.clone()));
+            // R3 CR-01: record the hop and its spelling in canonical form,
+            // never in the caller's raw spelling (relative, 8.3, case
+            // variant, `..`), because callers compare them against
+            // canonical deny roots component by component.
+            let tail: Vec<&Component<'_>> = components[idx + 1..]
+                .iter()
+                .filter(|c| !matches!(c, Component::CurDir))
+                .collect();
+            let location = canonical_entry_location(&prefix, path)?;
+            let spelling = canonical_spelling_through(&prefix, &location, &tail, path)?;
+            hops.push((location, spelling));
 
             let mut next = if target.is_absolute() || target.has_root() {
                 target
@@ -426,6 +436,146 @@ fn os_walk_form(path: &Path) -> Result<PathBuf> {
     {
         Ok(absolute)
     }
+}
+
+/// Canonical location of the directory entry `entry` itself, without
+/// following it when it is a link (R3 CR-01).
+///
+/// The walk only reaches a hop after checking that every earlier component
+/// is not a link, so the entry's parent chain is link-free: canonicalizing it
+/// only normalizes the spelling (`..`, case, 8.3 short names), it never
+/// relocates the entry. On Windows the entry is opened as a reparse point
+/// and its normalized long-name path is read back, which also fixes the
+/// entry's own name (an 8.3 or case-variant link name). Elsewhere the parent
+/// is canonicalized and the entry's name kept (names are case-sensitive and
+/// have no short form).
+fn canonical_entry_location(entry: &Path, walking: &Path) -> Result<PathBuf> {
+    let err = |what: &str, e: &dyn std::fmt::Display| {
+        NonoError::SandboxInit(format!(
+            "link walk cannot {what} {} while resolving {}: {e}",
+            entry.display(),
+            walking.display()
+        ))
+    };
+    #[cfg(windows)]
+    {
+        windows_entry_final_path(entry).map_err(|e| err("normalize link location", &e))
+    }
+    #[cfg(not(windows))]
+    {
+        let name = entry
+            .file_name()
+            .ok_or_else(|| err("name link location", &"no final component"))?;
+        let parent = entry
+            .parent()
+            .ok_or_else(|| err("name link location", &"no parent directory"))?;
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|e| err("canonicalize the parent of", &e))?;
+        Ok(canonical_parent.join(name))
+    }
+}
+
+/// The spelling of the walked path through the hop at `hop_entry`: the hop's
+/// canonical `location` followed by the untraversed `tail`, each tail name in
+/// its on-disk form (R3 CR-01).
+///
+/// On Windows each tail name is read back from the entry it names (opened
+/// without following it, intermediate links followed as the OS does), so an
+/// 8.3 or case-variant name is replaced by its long on-disk name; the tail
+/// has no `..` there (removed lexically by [`os_walk_form`]). Elsewhere the
+/// tail is kept as spelled: names have no short form and are case-sensitive,
+/// and a `..` (physical after a link) is left in place for the caller to
+/// treat as unevaluable (fail closed).
+fn canonical_spelling_through(
+    hop_entry: &Path,
+    location: &Path,
+    tail: &[&std::path::Component<'_>],
+    walking: &Path,
+) -> Result<PathBuf> {
+    let mut spelling = location.to_path_buf();
+    #[cfg(windows)]
+    {
+        let mut through = hop_entry.to_path_buf();
+        for component in tail {
+            through.push(component.as_os_str());
+            let on_disk = windows_entry_final_path(&through).map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "link walk cannot normalize {} while resolving {}: {e}",
+                    through.display(),
+                    walking.display()
+                ))
+            })?;
+            let name = on_disk.file_name().ok_or_else(|| {
+                NonoError::SandboxInit(format!(
+                    "link walk: {} has no final component while resolving {}",
+                    on_disk.display(),
+                    walking.display()
+                ))
+            })?;
+            spelling.push(name);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hop_entry, walking);
+        for component in tail {
+            spelling.push(component.as_os_str());
+        }
+    }
+    Ok(spelling)
+}
+
+/// Normalized (long-name, on-disk case) absolute path of `entry`, opened as
+/// a reparse point so a final link component is NOT followed (intermediate
+/// links are, as the OS does).
+#[cfg(windows)]
+fn windows_entry_final_path(entry: &Path) -> std::io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+
+    // Access 0 (attributes only), as std's canonicalize opens; BACKUP_SEMANTICS
+    // allows directories, OPEN_REPARSE_POINT opens the link itself.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(entry)?;
+    let mut buf: Vec<u16> = vec![0; 512];
+    // The first call reports the needed size if the buffer is too small; a
+    // second call with that size succeeds unless the name changed meanwhile.
+    for _ in 0..3 {
+        let capacity = u32::try_from(buf.len())
+            .map_err(|_| std::io::Error::other("final path buffer too large"))?;
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call, and `buf` is a writable buffer of exactly `capacity` u16s.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = usize::try_from(written)
+            .map_err(|_| std::io::Error::other("final path length overflow"))?;
+        if written < buf.len() {
+            buf.truncate(written);
+            return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(written, 0);
+    }
+    Err(std::io::Error::other(
+        "final path kept growing while it was read",
+    ))
 }
 
 #[cfg(test)]
@@ -731,17 +881,98 @@ mod tests {
         let expected: Vec<PathBuf> = links.iter().rev().cloned().collect();
         assert!(same(&hops, &expected), "{hops:?} vs {expected:?}");
         for (hop, spelling) in &pairs {
-            // Each spelling is the hop followed by the untraversed tail.
-            assert!(paths_start_with(spelling, hop), "{spelling:?} / {hop:?}");
-            assert!(
-                spelling.ends_with(Path::new("sub").join("x")),
-                "{spelling:?}"
-            );
-            assert!(!paths_eq(spelling, hop), "{spelling:?}");
+            // R3 WR-02: the spelling is EXACTLY the canonical hop followed by
+            // the untraversed tail (a prefix check also holds for a broken
+            // spelling), and the hop is the canonical location of the link.
+            assert_eq!(spelling, &hop.join("sub").join("x"));
+            assert_eq!(hop, &canonical_link(hop));
         }
-        // The first spelling is the input itself.
-        assert!(paths_eq(&pairs[0].1, &target));
+        // The first spelling is the input itself, in canonical form.
+        assert_eq!(pairs[0].1, canonical_link(&links[1]).join("sub").join("x"));
         assert_eq!(collect_link_hops(&target).expect("ok"), hops);
+    }
+
+    /// Canonical location of a link entry: canonical parent + its name.
+    fn canonical_link(link: &Path) -> PathBuf {
+        let parent = link
+            .parent()
+            .expect("parent")
+            .canonicalize()
+            .expect("parent");
+        parent.join(link.file_name().expect("name"))
+    }
+
+    /// R3 CR-01: hops and spellings are canonical however the input is
+    /// spelled. A case-variant spelling (ASCII and non-ASCII) and, where the
+    /// volume generates them, an 8.3 short-name spelling all yield exactly
+    /// the hop and spelling of the canonical input, so a component-wise
+    /// comparison against a canonical deny root cannot miss them.
+    #[cfg(windows)]
+    #[test]
+    fn link_hops_are_canonical_for_case_and_short_name_spellings() {
+        use crate::undo::link::fixtures::make_dir_link;
+        let dir = tempfile::tempdir().expect("test setup");
+        let region = dir.path().join("ProjectLongName\u{d6}rt");
+        let target = dir.path().join("other").join("app");
+        fs::create_dir_all(&region).expect("test setup");
+        fs::create_dir_all(target.join("sub")).expect("test setup");
+        let link = region.join("AppLinkLongName");
+        make_dir_link(&link, &target);
+        let canonical_hop = canonical_link(&link);
+        let expected = collect_link_hop_spellings(&link.join("sub")).expect("canonical");
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].0, canonical_hop);
+        assert_eq!(expected[0].1, canonical_hop.join("sub"));
+
+        // Case variants: ASCII upper case, and non-ASCII lower case (Ö -> ö)
+        // that `eq_ignore_ascii_case` does not fold.
+        let lower = dir
+            .path()
+            .join("projectlongname\u{f6}rt")
+            .join("applinklongname")
+            .join("SUB");
+        let upper = PathBuf::from(link.join("sub").to_string_lossy().to_uppercase());
+        let mut spellings = vec![lower, upper];
+        // Only a spelling whose region AND link names are short exercises
+        // the class (an ancestor's short name alone would not).
+        let short = short_path(&link.join("sub")).filter(|s| {
+            let text = s.to_string_lossy().to_lowercase();
+            !text.contains("projectlongname") && !text.contains("applinklongname")
+        });
+        match short {
+            Some(short) => spellings.push(short),
+            None => eprintln!(
+                "SKIP 8.3 spelling: the volume did not generate a short name for {}",
+                link.display()
+            ),
+        }
+        for spelling in spellings {
+            let pairs = collect_link_hop_spellings(&spelling).expect("walk");
+            assert_eq!(pairs, expected, "{spelling:?}");
+        }
+    }
+
+    /// The 8.3 short form of `path`, or `None` if the volume does not
+    /// generate one (8.3 creation disabled).
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated, `buf` holds `buf.len()` u16s.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let n = usize::try_from(n).ok()?;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        buf.truncate(n);
+        let short = PathBuf::from(OsString::from_wide(&buf));
+        let has_short_segment = short
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().contains('~'));
+        has_short_segment.then_some(short)
     }
 
     #[test]

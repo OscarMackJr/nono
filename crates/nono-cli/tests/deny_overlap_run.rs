@@ -223,6 +223,78 @@ fn run_allow_cwd_with_profile_filesystem_deny_under_workdir_fails_closed() {
     }
 }
 
+/// Create a directory link (junction on Windows, symlink elsewhere).
+fn make_dir_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+/// R3 CR-01 (the review's end-to-end repro): `proj/app` is a link to
+/// `other/app`, the profile denies `$WORKDIR/*/*.key` (glob) or `$WORKDIR`
+/// itself is reached through the link (literal), and the grant is spelled
+/// RELATIVE to the working directory (`app`, `./app`). Before the fix the hop
+/// was recorded in the raw relative spelling, never compared equal to the
+/// canonical deny root, and the run was accepted. Every spelling must be
+/// refused exactly like the absolute control.
+#[test]
+fn run_relative_grant_through_link_in_deny_region_fails_closed() {
+    let (_tmp, home, _workspace) = setup_isolated_home();
+    let base = home.parent().expect("tmp root").to_path_buf();
+    let proj = base.join("proj");
+    let other_app = base.join("other").join("app");
+    fs::create_dir_all(&proj).expect("create proj");
+    fs::create_dir_all(&other_app).expect("create other/app");
+    make_dir_link(&proj.join("app"), &other_app);
+
+    let glob_profile = home.join("r3-glob.json");
+    fs::write(
+        &glob_profile,
+        serde_json::json!({
+            "meta": { "name": "r3-glob" },
+            "policy": { "add_deny_access": ["$WORKDIR/*/*.key"] }
+        })
+        .to_string(),
+    )
+    .expect("write glob profile");
+
+    let dot_app = if cfg!(windows) { r".\app" } else { "./app" };
+    let absolute = proj.join("app").to_string_lossy().into_owned();
+    for grant in ["app", dot_app, absolute.as_str()] {
+        let mut args: Vec<String> = vec![
+            "run".to_string(),
+            "--profile".to_string(),
+            glob_profile.to_string_lossy().into_owned(),
+            "--read".to_string(),
+            grant.to_string(),
+            "--dry-run".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(read_command("x.key"));
+        let output = run_nono(&args, &home, &proj);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "grant {grant:?} through proj/app must be refused\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("deny glob") && stderr.contains("via link"),
+            "grant {grant:?}: expected the glob hop refusal, got:\n{stderr}"
+        );
+    }
+}
+
 /// A glob deny whose literal prefix sits under the `--allow-cwd` grant is
 /// refused too (D-10): files created beneath the prefix mid-session could
 /// match, so the launch-time expansion alone is not enough.

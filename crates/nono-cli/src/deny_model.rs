@@ -372,6 +372,27 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
         // Each entry is `(location, hop, spelling)`: for the resolved path the
         // spelling is the location itself; for a hop it is the full path of
         // the grant spelled through that hop (the grant is reachable there).
+        //
+        // R3 CR-01: the walk resolves `cap.original` as the OS does now
+        // (a relative spelling against the current directory). It must land
+        // on the object the grant was minted for, or its hops describe some
+        // other path (e.g. the current directory changed since the grant was
+        // created): refuse rather than judge the wrong hops.
+        let now = cap.original.canonicalize().map_err(|e| {
+            NonoError::SandboxInit(format!(
+                "grant '{}' cannot be re-resolved for the deny check: {e}",
+                cap.original.display()
+            ))
+        })?;
+        if !nono::paths_eq(&now, &cap.resolved) {
+            return Err(NonoError::SandboxInit(format!(
+                "grant '{}' now resolves to '{}', not '{}' as when it was granted; \
+                 refusing to judge its link hops",
+                cap.original.display(),
+                now.display(),
+                cap.resolved.display()
+            )));
+        }
         let mut locations: Vec<(PathBuf, Option<PathBuf>, PathBuf)> =
             vec![(cap.resolved.clone(), None, cap.resolved.clone())];
         for (hop, spelling) in nono::path::collect_link_hop_spellings(&cap.original)? {
@@ -1196,6 +1217,104 @@ mod tests {
                 );
                 assert!(msg.contains("l2"), "{label} {grant:?}: {msg}");
             }
+        }
+    }
+
+    /// The 8.3 short form of `path` (test helper), or `None` when the volume
+    /// did not generate short names for it.
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated, `buf` holds 1024 u16s.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let n = usize::try_from(n).ok()?;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        buf.truncate(n);
+        Some(PathBuf::from(OsString::from_wide(&buf)))
+    }
+
+    /// R3 CR-01 (Windows): a grant reached through a link inside the deny
+    /// region refuses under BOTH the literal and the glob deny however the
+    /// grant is spelled: canonical, ASCII upper case, non-ASCII case variant
+    /// (`Ö`/`ö`, not folded by `eq_ignore_ascii_case`), and 8.3 short names
+    /// (skipped with a message if the volume generates none).
+    #[cfg(windows)]
+    #[test]
+    fn grant_spelling_variants_through_link_in_region_refuse_under_both_mirrors() {
+        let (t, canon_root) = canon_dir();
+        let root = t.path().to_path_buf();
+        let region = root.join("ProjectLongName\u{d6}rt");
+        let target = root.join("other").join("app");
+        std::fs::create_dir_all(&region).expect("mkdir");
+        std::fs::create_dir_all(target.join("secrets")).expect("mkdir");
+        let link = region.join("AppLinkLongName");
+        make_dir_link(&link, &target);
+        let canon_region = canon_root.join("ProjectLongName\u{d6}rt");
+        let literal = deny_of(vec![canon_region.clone()]);
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(
+                &format!(r"{}\*\secrets\*.key", canon_region.display()),
+                &canon_region,
+            )],
+        );
+
+        let mut spellings = vec![
+            link.clone(),
+            PathBuf::from(link.to_string_lossy().to_uppercase()),
+            root.join("projectlongname\u{f6}rt").join("applinklongname"),
+        ];
+        match short_path(&link).filter(|s| {
+            let text = s.to_string_lossy().to_lowercase();
+            !text.contains("projectlongname") && !text.contains("applinklongname")
+        }) {
+            Some(short) => spellings.push(short),
+            None => eprintln!(
+                "SKIP 8.3 spelling: no short name generated for {}",
+                link.display()
+            ),
+        }
+        for grant in spellings {
+            let caps = caps_of(vec![dir_cap(&grant)]);
+            for (label, deny) in [("literal", &literal), ("glob", &glob)] {
+                let msg = validate_deny_overlaps(deny, &caps)
+                    .expect_err("a grant through a link in the region must refuse")
+                    .to_string();
+                assert!(
+                    msg.contains("conflict with an allowed path"),
+                    "{label} {grant:?}: {msg}"
+                );
+                assert!(msg.contains("via link"), "{label} {grant:?}: {msg}");
+            }
+        }
+    }
+
+    /// R3 CR-01: the hop walk re-resolves `cap.original` now (a relative
+    /// spelling against the current directory). If that no longer lands on
+    /// the granted object (e.g. the current directory changed), the hops
+    /// would describe a different path, so the check refuses.
+    #[test]
+    fn grant_that_no_longer_resolves_to_its_target_refuses() {
+        let (_t, root) = canon_dir();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).expect("mkdir");
+        std::fs::create_dir_all(&b).expect("mkdir");
+        let mut cap = dir_cap(&a);
+        cap.resolved = b.clone();
+        let deny = deny_of(vec![root.join("unrelated")]);
+        let result = validate_deny_overlaps(&deny, &caps_of(vec![cap]));
+        if REFUSES {
+            let msg = result.expect_err("mismatch must refuse").to_string();
+            assert!(msg.contains("now resolves to"), "{msg}");
+        } else {
+            result.expect("macOS: check is a no-op");
         }
     }
 
