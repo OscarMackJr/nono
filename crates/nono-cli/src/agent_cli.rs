@@ -639,7 +639,9 @@ fn build_launch_payload(profile: &str, cmd: Vec<std::ffi::OsString>) -> Result<S
             Ok(s) => args.push(s),
             Err(_) => {
                 return Err(NonoError::SandboxInit(format!(
-                    "nono agent launch: cmd[{index}] is not valid Unicode; the agent daemon                      protocol carries UTF-8 only (fail-closed: nothing was substituted and                      no request was sent)"
+                    "nono agent launch: cmd[{index}] is not valid Unicode; the agent daemon \
+                     protocol carries UTF-8 only (fail-closed: nothing was substituted and \
+                     no request was sent)"
                 )));
             }
         }
@@ -1084,9 +1086,9 @@ pub(crate) fn is_pipe_not_found(err: &nono::NonoError) -> bool {
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-#[cfg(test)]
 mod tests {
     use super::build_launch_payload;
     use crate::cli::{AgentArgs, AgentCommands, Cli, Commands, DaemonArgs, DaemonCommands};
@@ -1201,6 +1203,11 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("cmd[1]"), "names the position: {msg}");
         assert!(msg.contains("UTF-8"), "states the limit: {msg}");
+        // IN-01: no stray whitespace runs from lost line continuations.
+        assert!(
+            !msg.contains("  "),
+            "error text has a whitespace run: {msg:?}"
+        );
     }
 
     /// SC: agent_list_parses

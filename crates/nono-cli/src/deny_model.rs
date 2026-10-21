@@ -370,7 +370,8 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 };
                 if covers {
                     fatal_conflicts.push(format!(
-                        "deny glob '{}' (root '{}') overlaps allowed '{}'{} (source: {});                          narrow the allow so it does not contain the glob root",
+                        "deny glob '{}' (root '{}') overlaps allowed '{}'{} (source: {}); \
+                         narrow the allow so it cannot expose a path matching the glob",
                         glob.pattern,
                         glob.root.display(),
                         loc.display(),
@@ -395,17 +396,11 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
         .take(PREVIEW_LIMIT)
         .map(|conflict| format!("- {conflict}"))
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
+        .join("\n");
 
     let remainder = count.saturating_sub(PREVIEW_LIMIT);
     let more = if remainder > 0 {
-        format!(
-            "
-- ... and {remainder} more conflict(s)"
-        )
+        format!("\n- ... and {remainder} more conflict(s)")
     } else {
         String::new()
     };
@@ -418,10 +413,9 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
 #[cfg(not(windows))]
 fn overlap_message(count: usize, preview: &str, more: &str) -> String {
     format!(
-        "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.
-         {count} deny rule(s) cannot apply under an allowed parent directory.
-         Conflicts:
-{preview}{more}
+        "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.\n\
+         {count} deny rule(s) cannot apply under an allowed parent directory.\n\
+         Conflicts:\n{preview}{more}\n\
          Remove the broad allow path, remove the deny path, or restructure permissions."
     )
 }
@@ -429,10 +423,9 @@ fn overlap_message(count: usize, preview: &str, more: &str) -> String {
 #[cfg(windows)]
 fn overlap_message(count: usize, preview: &str, more: &str) -> String {
     format!(
-        "Deny-within-allow is not enforceable on Windows. nono refuses to start rather than run with a deny it cannot apply.
-         {count} deny rule(s) conflict with an allowed path.
-         Conflicts:
-{preview}{more}
+        "Deny-within-allow is not enforceable on Windows. nono refuses to start rather than run with a deny it cannot apply.\n\
+         {count} deny rule(s) conflict with an allowed path.\n\
+         Conflicts:\n{preview}{more}\n\
          Narrow the allow so it does not contain the denied path, or lift the deny with bypass_protection."
     )
 }
@@ -665,6 +658,41 @@ mod tests {
             deny
         ));
         assert!(!grant_overlaps_deny(Path::new("/srv/a"), true, deny));
+    }
+
+    /// IN-01: the refusal text has no stray whitespace runs or indented
+    /// lines (lost `\n\` continuations), including the glob conflict line and
+    /// the "... and N more" fold.
+    #[test]
+    fn refusal_text_has_no_whitespace_runs() {
+        let (_t, root) = canon_dir();
+        let r = root.join("r");
+        std::fs::create_dir_all(&r).expect("mkdir");
+        let check = |msg: &str| {
+            assert!(!msg.contains("  "), "whitespace run in refusal: {msg:?}");
+            for line in msg.lines() {
+                assert!(!line.starts_with(' '), "indented line {line:?} in {msg:?}");
+            }
+        };
+        // A glob conflict plus one literal (both shown in the preview).
+        let glob = DenySet::from_parts(
+            vec![root.join("deny0")],
+            vec![root_of(&format!("{}/*.key", r.display()), &r)],
+        );
+        if let Some(msg) = expect_conflict(&glob, &caps_of(vec![dir_cap(&root)])) {
+            assert!(msg.contains("deny glob"), "{msg}");
+            check(&msg);
+        }
+        // More conflicts than the preview limit (the "... and N more" fold).
+        let mut paths = Vec::new();
+        for i in 0..PREVIEW_LIMIT + 1 {
+            paths.push(root.join(format!("deny{i}")));
+        }
+        let many = DenySet::from_parts(paths, Vec::new());
+        if let Some(msg) = expect_conflict(&many, &caps_of(vec![dir_cap(&root)])) {
+            assert!(msg.contains("more conflict(s)"), "{msg}");
+            check(&msg);
+        }
     }
 
     #[cfg(windows)]
