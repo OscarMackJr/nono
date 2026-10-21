@@ -11,7 +11,7 @@ use crate::{
     exec_strategy, instruction_deny, profile, session, trust_scan, DETACHED_SESSION_ID_ENV,
 };
 use colored::Colorize;
-use nono::{AccessMode, CapabilitySet, FsCapability, NonoError, Result};
+use nono::{AccessMode, FsCapability, NonoError, Result};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ pub(crate) fn rollback_base_exclusions() -> Vec<String> {
 pub(crate) struct LaunchPlan {
     pub(crate) program: OsString,
     pub(crate) cmd_args: Vec<OsString>,
-    pub(crate) caps: CapabilitySet,
+    pub(crate) caps: crate::validated_caps::ValidatedCaps,
     pub(crate) loaded_secrets: Vec<nono::LoadedSecret>,
     /// Plan 18.1-03 G-06: the loaded profile (if any) carried forward from
     /// `PreparedSandbox` so the Windows supervisor construction path can
@@ -437,7 +437,10 @@ pub(crate) fn prepare_run_launch_plan(
 
     #[cfg(target_os = "linux")]
     if prepared.capability_elevation {
-        prepared.caps.set_extensions_enabled(true);
+        prepared.caps.revalidate_in_place(|caps| {
+            caps.set_extensions_enabled(true);
+            Ok(())
+        })?;
     }
 
     let mut network = prepare_proxy_launch_options(&args, &prepared, silent)?;
@@ -623,23 +626,28 @@ fn prepare_trust_launch_options(
     }
 
     let verified = result.verified_paths();
-    instruction_deny::write_protect_verified_files(&mut prepared.caps, &verified)?;
+    // D-03: these are grants added after the deny check was minted, so they go
+    // through `revalidate_in_place`, which re-runs the check.
+    prepared.caps.revalidate_in_place(|caps| {
+        instruction_deny::write_protect_verified_files(caps, &verified)?;
 
-    for path in &verified {
-        match FsCapability::new_file(path, AccessMode::Read) {
-            Ok(mut cap) => {
-                cap.source = nono::CapabilitySource::System;
-                prepared.caps.add_fs(cap);
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to create capability for verified subject {}: {}",
-                    path.display(),
-                    e
-                );
+        for path in &verified {
+            match FsCapability::new_file(path, AccessMode::Read) {
+                Ok(mut cap) => {
+                    cap.source = nono::CapabilitySource::System;
+                    caps.add_fs(cap);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to create capability for verified subject {}: {}",
+                        path.display(),
+                        e
+                    );
+                }
             }
         }
-    }
+        Ok(())
+    })?;
 
     Ok(TrustLaunchOptions {
         scan_root,

@@ -42,14 +42,6 @@ impl ValidatedCaps {
         &self.deny
     }
 
-    /// Consume the wrapper, returning the bare capability set.
-    ///
-    /// The result carries no proof; use only at a terminal consumer.
-    #[must_use]
-    pub fn into_inner(self) -> CapabilitySet {
-        self.caps
-    }
-
     /// Apply a mutation and re-run the check against the same deny set.
     ///
     /// # Errors
@@ -89,6 +81,12 @@ impl Deref for ValidatedCaps {
     }
 }
 
+/// Test-only helper: validate `caps` against an empty deny set.
+#[cfg(test)]
+pub fn validated_for_test(caps: CapabilitySet) -> ValidatedCaps {
+    enforce_deny_within_allow(DenySet::default(), caps).expect("empty deny set never conflicts")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,7 +123,6 @@ mod tests {
         let v = enforce_deny_within_allow(deny, caps_with(&root)).expect("disjoint ok");
         assert_eq!(v.fs_capabilities().len(), 1);
         assert_eq!(v.deny().paths().len(), 1);
-        assert_eq!(v.into_inner().fs_capabilities().len(), 1);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::config;
 use crate::credential_runtime::load_env_credentials;
 use crate::profile;
 use crate::profile::WorkdirAccess;
+use crate::validated_caps::{enforce_deny_within_allow, ValidatedCaps};
 use crate::{output, policy, protected_paths, sandbox_state};
 use colored::Colorize;
 use nono::{AccessMode, CapabilitySet, FsCapability, NonoError, Result, Sandbox};
@@ -53,7 +54,9 @@ fn collect_missing_cli_requested_paths(args: &SandboxArgs) -> Vec<String> {
 
 /// Result of sandbox preparation.
 pub(crate) struct PreparedSandbox {
-    pub(crate) caps: CapabilitySet,
+    /// Capabilities that passed the deny-within-allow check (D-03). Minted at
+    /// the last grant-adding site of each preparation branch.
+    pub(crate) caps: ValidatedCaps,
     pub(crate) secrets: Vec<nono::LoadedSecret>,
     pub(crate) rollback_exclude_patterns: Vec<String>,
     pub(crate) rollback_exclude_globs: Vec<String>,
@@ -464,7 +467,20 @@ pub(crate) fn prepare_sandbox_with_context(
             }
         }
 
-        let caps = CapabilitySet::try_from(&manifest)?;
+        let mut caps = CapabilitySet::try_from(&manifest)?;
+        // F-1 / D-19: the manifest `filesystem.deny` entries are NOT carried by
+        // `CapabilitySet::try_from` (deny is CLI-level policy). Route each
+        // through the same `add_deny_entry` the profile path uses so the
+        // DenySet (and, on macOS, the Seatbelt deny rules) see them, then
+        // mint the typestate so the shared overlap check cannot be skipped.
+        let mut manifest_deny = crate::deny_model::DenySet::default();
+        if let Some(ref fs) = manifest.filesystem {
+            for deny in &fs.deny {
+                policy::add_deny_entry(deny.path.as_str(), &mut caps, &mut manifest_deny)?;
+            }
+        }
+        let caps = enforce_deny_within_allow(manifest_deny, caps)?;
+        let manifest_deny_paths = caps.deny().paths().to_vec();
         let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
         protected_paths::validate_caps_against_protected_roots(&caps, protected_roots.as_paths())?;
 
@@ -522,7 +538,7 @@ pub(crate) fn prepare_sandbox_with_context(
                 open_url_origins: Vec::new(),
                 open_url_allow_localhost: false,
                 bypass_protection_paths: Vec::new(),
-                deny_paths: Vec::new(),
+                deny_paths: manifest_deny_paths,
                 ignored_denial_paths: Vec::new(),
                 suppressed_system_service_operations: Vec::new(),
                 // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): manifest path
@@ -769,13 +785,16 @@ pub(crate) fn prepare_sandbox_with_context(
     // validation inside finalize_caps did not see those later grants, so a
     // profile deny that lands under e.g. --allow-cwd would otherwise be a
     // silent no-op on Linux (Landlock cannot deny under an allow).
-    policy::validate_deny_overlaps(&prepared_deny, &caps)?;
-    let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
-    protected_paths::validate_caps_against_protected_roots(&caps, protected_roots.as_paths())?;
-
+    //
+    // Unlink overrides only add platform rules (macOS, where the overlap check
+    // is a no-op), so they run before the typestate is minted.
     if needs_unlink_overrides {
         policy::apply_unlink_overrides(&mut caps);
     }
+    let caps = enforce_deny_within_allow(prepared_deny, caps)?;
+    let prepared_deny_paths = caps.deny().paths().to_vec();
+    let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
+    protected_paths::validate_caps_against_protected_roots(&caps, protected_roots.as_paths())?;
 
     if !caps.has_fs() && caps.is_network_blocked() {
         return Err(NonoError::NoCapabilities);
@@ -862,7 +881,7 @@ pub(crate) fn prepare_sandbox_with_context(
             open_url_origins,
             open_url_allow_localhost,
             bypass_protection_paths,
-            deny_paths: prepared_deny.into_paths(),
+            deny_paths: prepared_deny_paths,
             ignored_denial_paths,
             suppressed_system_service_operations,
             // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): forward the
@@ -926,9 +945,74 @@ mod tests {
         );
     }
 
+    // ----- manifest branch: filesystem.deny must reach the DenySet (F-1, D-19) -----
+
+    /// Prepare a sandbox from a `--config` manifest with one dir grant and
+    /// one deny entry. Returns the preparation result.
+    fn prepare_from_manifest(
+        grant: &std::path::Path,
+        deny: &std::path::Path,
+    ) -> Result<PreparedSandbox> {
+        let cfg_dir = tempdir().expect("cfg tmpdir");
+        let cfg = cfg_dir.path().join("manifest.json");
+        let manifest = serde_json::json!({
+            "version": "0.1.0",
+            "filesystem": {
+                "grants": [{ "path": grant.to_string_lossy(), "access": "read" }],
+                "deny": [{ "path": deny.to_string_lossy() }]
+            },
+            "network": { "mode": "blocked" }
+        });
+        std::fs::write(&cfg, manifest.to_string()).expect("write manifest");
+        let args = SandboxArgs {
+            config: Some(cfg),
+            ..SandboxArgs::default()
+        };
+        prepare_sandbox(&args, true)
+    }
+
+    #[test]
+    fn manifest_grant_with_overlapping_deny_refuses_where_unenforceable() {
+        let dir = tempdir().expect("tmpdir");
+        let root = dir.path().canonicalize().expect("canonicalize");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let result = prepare_from_manifest(&root, &sub);
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
+            let Err(err) = result else {
+                panic!("overlapping manifest deny must refuse");
+            };
+            assert!(
+                err.to_string().contains("sub"),
+                "refusal must name the deny: {err}"
+            );
+        } else {
+            result.expect("macOS enforces the deny natively");
+        }
+    }
+
+    #[test]
+    fn manifest_deny_is_recorded_in_deny_paths() {
+        let grant = tempdir().expect("grant tmpdir");
+        let grant_root = grant.path().canonicalize().expect("canonicalize");
+        let other = tempdir().expect("deny tmpdir");
+        let deny_root = other.path().canonicalize().expect("canonicalize");
+        let denied = deny_root.join("secret");
+        std::fs::create_dir_all(&denied).expect("mkdir");
+        let prepared = prepare_from_manifest(&grant_root, &denied).expect("disjoint deny is ok");
+        assert!(
+            prepared
+                .deny_paths
+                .iter()
+                .any(|p| nono::paths_eq(p, &denied)),
+            "manifest deny dropped: {:?}",
+            prepared.deny_paths
+        );
+    }
+
     fn empty_prepared() -> PreparedSandbox {
         PreparedSandbox {
-            caps: CapabilitySet::default(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::default()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),

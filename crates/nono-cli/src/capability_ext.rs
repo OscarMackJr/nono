@@ -2240,6 +2240,41 @@ mod tests {
         });
     }
 
+    /// D-22: an explicit profile file grant equal to a deny path must survive
+    /// `remove_exact_file_caps_for_paths` (which runs BEFORE the overlap check
+    /// inside `finalize_caps`) and be refused, not silently dropped.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn exact_file_grant_equal_to_deny_refuses_through_finalize_caps() {
+        let dir = tempdir().expect("tmpdir");
+        let workdir = dir.path().join("project");
+        std::fs::create_dir_all(&workdir).expect("mkdir workdir");
+        let token = workdir.join("token.txt");
+        std::fs::write(&token, b"x").expect("write token");
+
+        let profile_path = dir.path().join("exact-equal.json");
+        let profile_json = serde_json::json!({
+            "meta": { "name": "exact-equal" },
+            "filesystem": { "read_file": [token.display().to_string()] },
+            "policy": {
+                "exclude_groups": ["system_write_linux"],
+                "add_deny_access": [token.display().to_string()]
+            }
+        });
+        std::fs::write(&profile_path, profile_json.to_string()).expect("write profile");
+        let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+
+        with_env_lock(|| {
+            let Err(err) = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args()) else {
+                panic!("explicit grant equal to a deny must be refused, not dropped");
+            };
+            assert!(
+                err.to_string().contains("token.txt"),
+                "refusal must name the path: {err}"
+            );
+        });
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_from_profile_policy_add_deny_access_participates_in_overlap_validation() {

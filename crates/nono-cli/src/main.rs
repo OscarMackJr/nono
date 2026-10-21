@@ -868,7 +868,7 @@ mod tests {
             ..sandbox_args()
         };
         let prepared = PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -938,7 +938,7 @@ mod tests {
             ..sandbox_args()
         };
         let prepared = PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),

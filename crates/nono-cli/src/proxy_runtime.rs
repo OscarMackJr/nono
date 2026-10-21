@@ -847,7 +847,7 @@ mod tests {
         };
 
         let prepared = PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -1085,7 +1085,7 @@ mod tests {
         );
 
         let prepared = crate::sandbox_prepare::PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -1221,7 +1221,7 @@ mod tests {
         use nono::CapabilitySet;
 
         let prepared = crate::sandbox_prepare::PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -1298,7 +1298,7 @@ mod tests {
             ..SandboxArgs::default()
         };
         let prepared = crate::sandbox_prepare::PreparedSandbox {
-            caps: nono::CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(nono::CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -1431,7 +1431,7 @@ mod tests {
         );
 
         let prepared = crate::sandbox_prepare::PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),
@@ -1765,7 +1765,7 @@ mod tests {
 
     fn prepared_default() -> crate::sandbox_prepare::PreparedSandbox {
         crate::sandbox_prepare::PreparedSandbox {
-            caps: CapabilitySet::new(),
+            caps: crate::validated_caps::validated_for_test(CapabilitySet::new()),
             secrets: Vec::new(),
             rollback_exclude_patterns: Vec::new(),
             rollback_exclude_globs: Vec::new(),

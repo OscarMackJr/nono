@@ -252,7 +252,16 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         ));
     }
 
-    let active_proxy = start_proxy_runtime(network, &mut caps)?;
+    // D-03: proxy start mutates the caps (network mode, socket isolation), so
+    // it goes through `revalidate_in_place`, which re-runs the deny check.
+    let mut active_proxy_slot = None;
+    caps.revalidate_in_place(|c| {
+        active_proxy_slot = Some(start_proxy_runtime(network, c)?);
+        Ok(())
+    })?;
+    let active_proxy = active_proxy_slot.ok_or_else(|| {
+        NonoError::SandboxInit("proxy runtime start did not produce a result".to_string())
+    })?;
     let proxy_env_vars = active_proxy.env_vars;
     let proxy_handle = active_proxy.handle;
 
