@@ -181,6 +181,27 @@ pub fn has_dot_components(path: &Path) -> bool {
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+/// True when `path` is a Windows UNC or device-namespace form rather than a
+/// local drive path (R4 CR-01): `\\server\share`, `\\?\UNC\...`, `\\.\...`,
+/// or a non-drive verbatim form such as `\\?\GLOBALROOT\...` or
+/// `\\?\Volume{...}\...`.
+///
+/// Such a form can alias a local object (`\\localhost\C$\...`) while sharing
+/// no components with the local spelling every deny root uses, so no
+/// path comparison can relate the two. Only `C:\` and `\\?\C:\` count as
+/// local. Classified on parsed path prefixes, never on text; on non-Windows
+/// targets paths have no prefix and this is always false.
+#[must_use]
+pub fn is_unc_or_device_form(path: &Path) -> bool {
+    use std::path::Prefix;
+    match path.components().next() {
+        Some(Component::Prefix(p)) => {
+            !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    }
+}
+
 /// Number of normal (non prefix, non root) components in `path`.
 fn normal_component_count(path: &Path) -> usize {
     path.components()
@@ -426,9 +447,24 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 cap.resolved.display()
             )));
         }
+        // R4 CR-01: a grant that resolves to a UNC or device form (e.g. the
+        // loopback share `\\localhost\C$\proj`) can be a local object under
+        // another name; no deny root shares its components, so it cannot be
+        // judged. Refuse it under any deny, judged on the resolved form.
+        if is_unc_or_device_form(&cap.resolved) {
+            fatal_conflicts.push(unc_grant_conflict(cap, &cap.resolved, None));
+            continue;
+        }
         let mut locations: Vec<(PathBuf, Option<PathBuf>, PathBuf)> =
             vec![(cap.resolved.clone(), None, cap.resolved.clone())];
         for (hop, spelling) in nono::path::collect_link_hop_spellings(&cap.original)? {
+            // R4 CR-01: the same for every location the grant is reachable
+            // at (a link in the grant's spelling whose target, or a later
+            // hop, is on a UNC or device path).
+            if is_unc_or_device_form(&hop) || is_unc_or_device_form(&spelling) {
+                fatal_conflicts.push(unc_grant_conflict(cap, &spelling, Some(&hop)));
+                continue;
+            }
             // R3 CR-03: hop locations are canonical, but on Unix a `..` that
             // follows a link in the grant's spelling stays in the spelling
             // (it is physical there, so no lexical reading is correct). Such
@@ -551,6 +587,21 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
     Err(NonoError::SandboxInit(overlap_message(
         count, &preview, &more,
     )))
+}
+
+/// The refusal line for a grant reachable at a UNC or device path (R4 CR-01).
+fn unc_grant_conflict(cap: &nono::FsCapability, at: &Path, via: Option<&Path>) -> String {
+    let via_note = via
+        .map(|h| format!(" via link '{}'", h.display()))
+        .unwrap_or_default();
+    format!(
+        "allowed '{}' resolves to UNC or device path '{}'{}; UNC grants cannot be judged \
+         against local denies, grant the local drive path instead (source: {})",
+        cap.original.display(),
+        at.display(),
+        via_note,
+        cap.source,
+    )
 }
 
 /// How to resolve a deny-overlap refusal, shared by the Linux and Windows
@@ -1501,6 +1552,31 @@ mod tests {
                 .expect_err("unjudgeable spelling must refuse")
                 .to_string();
             assert!(msg.contains("cannot be judged"), "{label}: {msg}");
+        }
+    }
+
+    /// R4 CR-01: only local drive forms are local; every UNC and device form
+    /// (including non-drive verbatim forms) is classified as non-local.
+    #[test]
+    fn unc_and_device_forms_are_classified_on_prefixes() {
+        #[cfg(windows)]
+        {
+            for p in [
+                r"\\localhost\C$\proj",
+                r"\\127.0.0.1\C$\proj",
+                r"\\?\UNC\localhost\C$\proj",
+                r"\\.\C:\proj",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume3\proj",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\proj",
+            ] {
+                assert!(is_unc_or_device_form(Path::new(p)), "{p}");
+            }
+            for p in [r"C:\proj", r"\\?\C:\proj", r"c:/proj"] {
+                assert!(!is_unc_or_device_form(Path::new(p)), "{p}");
+            }
+        }
+        for p in ["/proj", "proj"] {
+            assert!(!is_unc_or_device_form(Path::new(p)), "{p}");
         }
     }
 

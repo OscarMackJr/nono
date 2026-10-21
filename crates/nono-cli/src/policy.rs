@@ -1164,6 +1164,17 @@ fn expand_glob_links(
         let Some(target) = glob_link_dir_target(&link, entry_pattern)? else {
             continue;
         };
+        // R4 CR-01: a link to a UNC or device path (e.g. `\\localhost\C$\x`)
+        // would derive a root no local grant can be compared with, while it
+        // may alias a local directory. Refuse rather than record it.
+        if crate::deny_model::is_unc_or_device_form(&target) {
+            return Err(NonoError::ConfigParse(format!(
+                "glob deny entry {entry_pattern:?}: link {} points to UNC or device path {}; \
+                 a rule extended there cannot be judged against local grants, refusing",
+                link.display(),
+                target.display()
+            )));
+        }
         for state in states {
             let rest: Vec<String> = segs[state..].to_vec();
             let rest_text = rest.join("/");
@@ -6248,6 +6259,35 @@ mod tests {
         Some(PathBuf::from(OsString::from_wide(&buf)))
     }
 
+    /// The loopback UNC spellings of a local drive path (R4 CR-01):
+    /// `\\localhost\X$\...`, `\\127.0.0.1\X$\...`, `\\?\UNC\localhost\X$\...`,
+    /// paired with `labels` in that order.
+    #[cfg(windows)]
+    fn cr01_unc_spellings(path: &Path, labels: [&'static str; 3]) -> Vec<(&'static str, PathBuf)> {
+        use std::path::{Component, Prefix};
+        let mut comps = path.components();
+        let letter = match comps.next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::Disk(l) | Prefix::VerbatimDisk(l) => char::from(l),
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let rest: PathBuf = comps
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .collect();
+        let shares = [
+            format!(r"\\localhost\{letter}$"),
+            format!(r"\\127.0.0.1\{letter}$"),
+            format!(r"\\?\UNC\localhost\{letter}$"),
+        ];
+        labels
+            .into_iter()
+            .zip(shares)
+            .map(|(label, share)| (label, PathBuf::from(format!(r"{share}\{}", rest.display()))))
+            .collect()
+    }
+
     /// R3 WR-02: the R2 WR-01 tests only ever spelled a grant as an
     /// absolute, canonical, `..`-free path, so CR-01/02/03 all passed them.
     /// This table varies the SPELLING of one grant that reaches the deny
@@ -6363,6 +6403,45 @@ mod tests {
                 Some(short) => rows.push(("8.3 short name", short, None, refuses)),
                 None => eprintln!("SKIP 8.3 row: the volume made no short name for the region"),
             }
+            // R4 CR-01: loopback UNC aliases of the region and of the hop.
+            // They need the admin shares; a host without them skips loudly.
+            let unc_rows = cr01_unc_spellings(
+                &region,
+                [
+                    "UNC localhost region",
+                    "UNC 127.0.0.1 region",
+                    "verbatim UNC region",
+                ],
+            )
+            .into_iter()
+            .chain(cr01_unc_spellings(
+                &region.join("app"),
+                ["UNC localhost hop", "UNC 127.0.0.1 hop", "verbatim UNC hop"],
+            ));
+            for (label, unc) in unc_rows {
+                if unc.exists() {
+                    rows.push((label, unc, None, refuses));
+                } else {
+                    eprintln!("SKIP {label} row: {unc:?} is unreachable (no admin share)");
+                }
+            }
+            // A local link whose target is a loopback UNC alias of the region.
+            if let Some((_, unc_region)) =
+                cr01_unc_spellings(&region, ["", "", ""]).into_iter().next()
+            {
+                match std::os::windows::fs::symlink_dir(&unc_region, outside.join("unc_link")) {
+                    Ok(()) if outside.join("unc_link").exists() => {
+                        rows.push((
+                            "local link to UNC alias",
+                            outside.join("unc_link"),
+                            None,
+                            refuses,
+                        ));
+                    }
+                    Ok(()) => eprintln!("SKIP local-link-to-UNC row: target unreachable"),
+                    Err(e) => eprintln!("SKIP local-link-to-UNC row: cannot create symlink: {e}"),
+                }
+            }
         }
         let relative_target = Path::new("..").join(REGION).join("app");
         #[cfg(unix)]
@@ -6423,6 +6502,29 @@ mod tests {
         }
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
+    /// R4 CR-01: a link under a glob root whose target is a loopback UNC
+    /// alias would derive a root no local grant can be compared with; the
+    /// expansion refuses instead.
+    #[cfg(windows)]
+    #[test]
+    fn glob_deny_link_to_unc_alias_refuses() {
+        let (_t, _root, proj, app) = cr04_fixture();
+        let Some((_, unc_app)) = cr01_unc_spellings(&app, ["", "", ""]).into_iter().next() else {
+            panic!("fixture is not on a drive path: {app:?}");
+        };
+        if !unc_app.exists() {
+            eprintln!("SKIP: {unc_app:?} is unreachable (no admin share)");
+            return;
+        }
+        if let Err(e) = std::os::windows::fs::symlink_dir(&unc_app, proj.join("unc")) {
+            eprintln!("SKIP: cannot create symlink: {e}");
+            return;
+        }
+        let pattern = format!("{}/*/secrets/*.key", proj.display());
+        let err = glob_deny_default(&pattern).expect_err("a link to a UNC alias must refuse");
+        assert!(err.to_string().contains("UNC or device"), "{err}");
     }
 
     /// `(tmp, canonical root, proj, other/app)` with `proj/app -> other/app`
