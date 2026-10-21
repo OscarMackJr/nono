@@ -6222,6 +6222,190 @@ mod tests {
         assert!(!deny.glob_roots()[0].matches(&secrets.join("late.txt")));
     }
 
+    /// Restores the process working directory on drop (R3 WR-02 table).
+    struct CwdGuard(PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    /// The 8.3 short form of `path`, or `None` if the volume made none.
+    #[cfg(windows)]
+    fn wr02_short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated, `buf` holds 1024 u16s.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let n = usize::try_from(n).ok()?;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        buf.truncate(n);
+        Some(PathBuf::from(OsString::from_wide(&buf)))
+    }
+
+    /// R3 WR-02: the R2 WR-01 tests only ever spelled a grant as an
+    /// absolute, canonical, `..`-free path, so CR-01/02/03 all passed them.
+    /// This table varies the SPELLING of one grant that reaches the deny
+    /// region `ProjectLongName` through the link `ProjectLongName/app ->
+    /// other/app`, and asserts the classification rule is the same for the
+    /// literal deny of the region and for the glob rooted at it:
+    /// literal == glob == REFUSES, for every spelling the OS accepts.
+    /// Negative rows (a grant reaching nothing in the region) must be
+    /// accepted by both. 8.3 and relative-symlink rows are skipped with a
+    /// message when the host cannot create them.
+    #[test]
+    fn spelling_class_mirror_table_literal_equals_glob() {
+        let _lock = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // A long (8.3-eligible), non-ASCII region name.
+        const REGION: &str = "ProjectLongName\u{d6}";
+        let original_cwd = std::env::current_dir().expect("cwd");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let raw_root = tmp.path().to_path_buf();
+        let canon_root = raw_root.canonicalize().expect("canonicalize");
+        let region = raw_root.join(REGION);
+        let other_app = raw_root.join("other").join("app");
+        let unrelated = raw_root.join("other").join("unrelated");
+        let deep = raw_root.join("elsewhere").join("deep");
+        let outside = raw_root.join("outside");
+        for d in [
+            &region,
+            &other_app.join("secrets"),
+            &unrelated,
+            &deep,
+            &outside,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        cr04_dir_link(&region.join("app"), &other_app);
+        cr04_dir_link(&outside.join("x"), &deep);
+        cr04_dir_link(&outside.join("away"), &unrelated);
+
+        let canon_region = canon_root.join(REGION);
+        let literal = DenySet::from_parts(vec![canon_region.clone()], Vec::new());
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![GlobDenyRoot {
+                pattern: format!("{}/*/secrets/*.key", canon_region.display()),
+                root: canon_region.clone(),
+                via_link: None,
+            }],
+        );
+        let refuses = cfg!(any(target_os = "linux", target_os = "windows"));
+
+        // (label, grant spelling, cwd for a relative spelling, expected)
+        let mut rows: Vec<(&str, PathBuf, Option<PathBuf>, bool)> = vec![
+            ("canonical", canon_region.join("app"), None, refuses),
+            ("non-canonical", region.join("app"), None, refuses),
+            (
+                "relative",
+                PathBuf::from("app"),
+                Some(region.clone()),
+                refuses,
+            ),
+            (
+                "dot-relative",
+                Path::new(".").join("app"),
+                Some(region.clone()),
+                refuses,
+            ),
+            (
+                "parent-relative",
+                Path::new("..").join(REGION).join("app"),
+                Some(outside.clone()),
+                refuses,
+            ),
+            (
+                "dot-dot through a link",
+                outside
+                    .join("x")
+                    .join("..")
+                    .join("..")
+                    .join(REGION)
+                    .join("app"),
+                None,
+                refuses,
+            ),
+            (
+                "dot-dot after the hop",
+                region.join("app").join("..").join("app"),
+                None,
+                refuses,
+            ),
+            ("negative: link outside", outside.join("away"), None, false),
+            ("negative: unrelated", unrelated.clone(), None, false),
+        ];
+        #[cfg(windows)]
+        {
+            rows.push((
+                "case variant",
+                PathBuf::from(region.join("app").to_string_lossy().to_uppercase()),
+                None,
+                refuses,
+            ));
+            // `Ö` -> `ö`: a case difference `eq_ignore_ascii_case` does not fold.
+            rows.push((
+                "non-ASCII case variant",
+                raw_root.join("projectlongname\u{f6}").join("APP"),
+                None,
+                refuses,
+            ));
+            match wr02_short_path(&region.join("app"))
+                .filter(|s| !s.to_string_lossy().contains("ProjectLongName"))
+            {
+                Some(short) => rows.push(("8.3 short name", short, None, refuses)),
+                None => eprintln!("SKIP 8.3 row: the volume made no short name for the region"),
+            }
+        }
+        let relative_target = Path::new("..").join(REGION).join("app");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&relative_target, outside.join("l1"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&relative_target, outside.join("l1"));
+        match made {
+            Ok(()) => rows.push(("relative link target", outside.join("l1"), None, refuses)),
+            Err(e) => eprintln!("SKIP relative-link-target row: cannot create symlink: {e}"),
+        }
+
+        // Every row is evaluated before asserting, so one run reports every
+        // spelling class that diverges.
+        let mut failures = Vec::new();
+        for (label, grant, cwd, expected) in rows {
+            let _restore = CwdGuard(original_cwd.clone());
+            if let Some(dir) = &cwd {
+                std::env::set_current_dir(dir).expect("chdir");
+            }
+            let mut caps = CapabilitySet::new();
+            caps.add_fs(
+                nono::FsCapability::new_dir(&grant, AccessMode::Read)
+                    .unwrap_or_else(|e| panic!("{label}: grant {grant:?}: {e}")),
+            );
+            let lit = validate_deny_overlaps(&literal, &caps).is_err();
+            let glb = validate_deny_overlaps(&glob, &caps).is_err();
+            if lit != expected || glb != expected {
+                failures.push(format!(
+                    "{label} ({grant:?}): literal={lit} glob={glb} expected={expected}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "spelling classes diverged:
+{}",
+            failures.join(
+                "
+"
+            )
+        );
+    }
+
     /// Directory link for the CR-04 tests: junction on Windows, symlink
     /// elsewhere.
     fn cr04_dir_link(link: &Path, target: &Path) {
