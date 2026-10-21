@@ -58,9 +58,41 @@ fn read_command(path: &str) -> Vec<String> {
     }
 }
 
+/// Run nono and collect its output, bounded to 60s: if a refusal regressed,
+/// the sandboxed child is launched and (on Windows, without a real console)
+/// may never exit, so a hung run is killed and reported instead of stalling
+/// the suite (R3).
 fn run_nono(args: &[String], home: &Path, cwd: &Path) -> Output {
-    nono_bin()
-        .args(args)
+    let mut child = nono_cmd(args, home, cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nono");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let finished = loop {
+        if child.try_wait().expect("try_wait").is_some() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().expect("collect output");
+    assert!(
+        finished,
+        "nono did not exit within 60s (sandboxed child launched?)\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn nono_cmd(args: &[String], home: &Path, cwd: &Path) -> Command {
+    let mut cmd = nono_bin();
+    cmd.args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -74,9 +106,8 @@ fn run_nono(args: &[String], home: &Path, cwd: &Path) -> Output {
         // `<HOME>/.nono` protected root -> sandbox-init rejection masks the
         // deny-overlap behavior this test asserts.
         .env("PWD", cwd)
-        .current_dir(cwd)
-        .output()
-        .expect("failed to run nono")
+        .current_dir(cwd);
+    cmd
 }
 
 /// Run `nono run --allow-cwd --profile <profile> -- <read secret>` and assert
@@ -162,6 +193,34 @@ fn run_allow_cwd_with_profile_deny_under_workdir_fails_closed() {
         "policy": { "add_deny_access": [ssh_dir.to_string_lossy()] }
     });
     assert_refused(&profile_json, &home, &workspace, &secret_path);
+}
+
+/// R3 CR-05: the canonical profile key `filesystem.deny` reaches the DenySet
+/// that `nono run` enforces, exactly like `policy.add_deny_access`. Before
+/// the fix a profile `filesystem.deny` was validated at load and then
+/// ignored, so the run below was accepted (fail open). Both a `$WORKDIR`
+/// entry and an absolute entry are exercised.
+#[test]
+fn run_allow_cwd_with_profile_filesystem_deny_under_workdir_fails_closed() {
+    for spelling in ["$WORKDIR/.ssh", "<abs>"] {
+        let (_tmp, home, workspace) = setup_isolated_home();
+        let ssh_dir = workspace.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("create .ssh");
+        let secret_path = ssh_dir.join("id_rsa");
+        fs::write(&secret_path, "fake-test-secret\n").expect("write fake secret");
+
+        let entry = if spelling == "<abs>" {
+            ssh_dir.to_string_lossy().into_owned()
+        } else {
+            spelling.to_string()
+        };
+        let profile_json = serde_json::json!({
+            "meta": { "name": "fs-deny-repro" },
+            "workdir": { "access": "read" },
+            "filesystem": { "deny": [entry] }
+        });
+        assert_refused(&profile_json, &home, &workspace, &secret_path);
+    }
 }
 
 /// A glob deny whose literal prefix sits under the `--allow-cwd` grant is

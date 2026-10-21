@@ -1140,7 +1140,18 @@ impl CapabilitySetExt for CapabilitySet {
         // R2 WR-03: each raw entry is expanded on its own so the deny gate
         // judges glob syntax on what the user wrote (`raw`), never on the
         // expansion (a `$WORKDIR` such as `proj [v2]` is literal text).
-        for raw in &profile.policy.add_deny_access {
+        //
+        // R3 CR-05: BOTH profile deny lists reach the DenySet. The canonical
+        // schema key `filesystem.deny` was validated at load and applied by
+        // the daemon resolver, but `nono run` used to read only
+        // `policy.add_deny_access`, so a profile `filesystem.deny` had no
+        // effect (no Seatbelt deny, no overlap refusal). Every profile deny
+        // source is listed in `profile_deny_sources` so a test can prove none
+        // is dropped.
+        for raw in profile_deny_sources(profile)
+            .into_iter()
+            .flat_map(|(_, entries)| entries.iter())
+        {
             let add_deny_access_expanded = expand_dynamic_tokens(
                 std::slice::from_ref(raw),
                 Some(workdir),
@@ -1151,7 +1162,7 @@ impl CapabilitySetExt for CapabilitySet {
                 let path = expand_profile_path(path_template, workdir)?;
                 let path_str = path.to_str().ok_or_else(|| {
                     NonoError::ConfigParse(format!(
-                        "Profile policy deny path contains non-UTF-8 bytes: {}",
+                        "Profile deny path contains non-UTF-8 bytes: {}",
                         path.display()
                     ))
                 })?;
@@ -1277,6 +1288,21 @@ impl CapabilitySetExt for CapabilitySet {
             blocked_grants,
         })
     }
+}
+
+/// Every profile-level list of deny path entries, labelled by its schema key
+/// (R3 CR-05). `from_profile` routes each through the same deny gate, so a
+/// deny list missing here is a deny silently dropped by `nono run`. Policy
+/// groups (`security.groups`) are resolved separately by
+/// `policy::resolve_groups`.
+fn profile_deny_sources(profile: &Profile) -> [(&'static str, &[String]); 2] {
+    [
+        ("filesystem.deny", profile.filesystem.deny.as_slice()),
+        (
+            "policy.add_deny_access",
+            profile.policy.add_deny_access.as_slice(),
+        ),
+    ]
 }
 
 /// Shared finalization: deny overrides, overlap validation, keychain exception, dedup.
@@ -2208,6 +2234,125 @@ mod tests {
             assert_eq!(prepared.glob_roots.len(), 1);
             assert!(prepared.deny_paths.iter().any(|p| p.ends_with(".env")));
         });
+    }
+
+    /// R3 CR-05: every profile deny source reaches the DenySet that `nono
+    /// run` enforces. For each source listed by `profile_deny_sources`, a
+    /// profile carrying one entry under that schema key (and nothing else)
+    /// must produce that path as a literal deny AND a glob root for a glob
+    /// entry. A source dropped from `from_profile` fails here.
+    #[test]
+    fn every_profile_deny_source_reaches_the_deny_set() {
+        let sources: Vec<&'static str> = profile_deny_sources(&Profile::default())
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        assert!(sources.contains(&"filesystem.deny"), "{sources:?}");
+        assert!(sources.contains(&"policy.add_deny_access"), "{sources:?}");
+
+        for key in sources {
+            let dir = tempdir().expect("tmpdir");
+            let workdir = dir.path().join("proj");
+            let secret = workdir.join("secret");
+            let keys = workdir.join("keys");
+            std::fs::create_dir_all(&secret).expect("mkdir secret");
+            std::fs::create_dir_all(&keys).expect("mkdir keys");
+            std::fs::write(keys.join("a.key"), b"x").expect("write a.key");
+            let canonical_secret = secret.canonicalize().expect("canonicalize");
+            let canonical_key = keys.join("a.key").canonicalize().expect("canonicalize");
+
+            let (section, field) = key.split_once('.').expect("section.field");
+            let mut profile_json = serde_json::json!({
+                "meta": { "name": "deny-source" },
+                "policy": { "exclude_groups": ["system_write_linux"] }
+            });
+            let entries = serde_json::json!(["$WORKDIR/secret", "$WORKDIR/keys/*.key"]);
+            let object = profile_json
+                .as_object_mut()
+                .expect("object")
+                .entry(section.to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            object
+                .as_object_mut()
+                .expect("section object")
+                .insert(field.to_string(), entries);
+
+            let profile_path = dir.path().join("deny-source.json");
+            std::fs::write(&profile_path, profile_json.to_string()).expect("write profile");
+            let profile =
+                crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+
+            with_env_lock(|| {
+                let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args())
+                    .unwrap_or_else(|e| panic!("{key}: {e}"));
+                assert!(
+                    prepared
+                        .deny_paths
+                        .iter()
+                        .any(|p| nono::paths_eq(p, &canonical_secret)),
+                    "{key}: literal deny dropped: {:?}",
+                    prepared.deny_paths
+                );
+                assert!(
+                    prepared
+                        .deny_paths
+                        .iter()
+                        .any(|p| nono::paths_eq(p, &canonical_key)),
+                    "{key}: glob match dropped: {:?}",
+                    prepared.deny_paths
+                );
+                assert_eq!(prepared.glob_roots.len(), 1, "{key}: glob root dropped");
+            });
+        }
+    }
+
+    /// R3 CR-05 class guard: every array-valued profile schema key whose name
+    /// says "deny" is either a path-deny source wired through
+    /// `profile_deny_sources`, or explicitly classified here as not a path
+    /// deny. A new deny key added to the schema fails until it is wired.
+    #[test]
+    fn profile_schema_deny_keys_are_all_classified() {
+        fn walk(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+            if let Some(map) = value.as_object() {
+                for (k, v) in map {
+                    let key = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    if v.is_array() && k.contains("deny") {
+                        out.push(key.clone());
+                    }
+                    walk(v, &key, out);
+                }
+            }
+        }
+        let value = serde_json::to_value(Profile::default()).expect("serialize profile");
+        let mut found = Vec::new();
+        walk(&value, "", &mut found);
+        let wired: Vec<&str> = profile_deny_sources(&Profile::default())
+            .iter()
+            .map(|(key, _)| *key)
+            .collect();
+        // Command and network-domain denies, not filesystem path denies.
+        let not_path_denies = [
+            "policy.add_deny_commands",
+            "commands.deny",
+            "network.deny_domain",
+        ];
+        for key in &found {
+            assert!(
+                wired.contains(&key.as_str()) || not_path_denies.contains(&key.as_str()),
+                "profile schema key {key:?} looks like a deny list but is not wired \
+                 through profile_deny_sources (R3 CR-05)"
+            );
+        }
+        for key in &wired {
+            assert!(
+                found.iter().any(|k| k == key),
+                "{key} not in schema: {found:?}"
+            );
+        }
     }
 
     /// A profile that denies `$WORKDIR/.ssh` must not be silently neutralised

@@ -3266,6 +3266,36 @@ mod tests {
                 "deny sets differ for built-in profile '{name}'"
             );
             assert!(!daemon.is_empty(), "profile '{name}' resolved no denies");
+
+            // R3 CR-05: the hand-chained `cli` set above lists the deny
+            // sources; it does not prove `nono run` applies them. Build the
+            // real CLI deny set through `CapabilitySet::from_profile` and
+            // require every daemon deny to be in it, except a deny lifted by
+            // the profile's own `bypass_protection` (the daemon deliberately
+            // ignores bypasses, the fail-secure direction).
+            let bypass: Vec<PathBuf> = profile
+                .policy
+                .bypass_protection
+                .iter()
+                .filter_map(|raw| crate::profile::expand_vars(raw, home.path()).ok())
+                .map(|p| nono::try_canonicalize(&p))
+                .collect();
+            let real = <CapabilitySet as crate::capability_ext::CapabilitySetExt>::from_profile(
+                &profile,
+                home.path(),
+                &crate::cli::SandboxArgs::default(),
+            )
+            .unwrap_or_else(|e| panic!("from_profile for '{name}': {e}"))
+            .deny_paths;
+            for d in &daemon {
+                let lifted = bypass.iter().any(|b| nono::paths_start_with(d, b));
+                assert!(
+                    lifted || real.iter().any(|r| nono::paths_eq(r, d)),
+                    "built-in profile '{name}': deny {} is applied by the daemon but \
+                     dropped by `nono run` (from_profile)",
+                    d.display()
+                );
+            }
         }
     }
 
