@@ -1,4 +1,5 @@
 use super::*;
+use std::os::windows::ffi::OsStringExt;
 
 // Phase 17: Anonymous-pipe stdio for the Windows detached path.
 // These imports are NOT in the parent module (mod.rs) by default — they live
@@ -624,9 +625,9 @@ pub(super) fn apply_resource_limits(
 
 pub(super) fn prepare_runtime_hardened_args(
     resolved_program: &Path,
-    args: &[String],
+    args: &[OsString],
     interactive: bool,
-) -> Vec<String> {
+) -> Vec<OsString> {
     let program_name = resolved_program
         .file_name()
         .and_then(|name| name.to_str())
@@ -643,7 +644,7 @@ pub(super) fn prepare_runtime_hardened_args(
                 args.to_vec()
             } else {
                 let mut hardened = Vec::with_capacity(args.len() + 1);
-                hardened.push("/d".to_string());
+                hardened.push(OsString::from("/d"));
                 hardened.extend_from_slice(args);
                 hardened
             }
@@ -667,10 +668,10 @@ pub(super) fn prepare_runtime_hardened_args(
                 }
 
                 if !has_no_profile {
-                    hardened.push("-NoProfile".to_string());
+                    hardened.push(OsString::from("-NoProfile"));
                 }
                 if !has_non_interactive {
-                    hardened.push("-NonInteractive".to_string());
+                    hardened.push(OsString::from("-NonInteractive"));
                 }
             } else {
                 for arg in args {
@@ -681,7 +682,7 @@ pub(super) fn prepare_runtime_hardened_args(
             }
 
             if !has_no_logo {
-                hardened.push("-NoLogo".to_string());
+                hardened.push(OsString::from("-NoLogo"));
             }
             hardened.extend_from_slice(args);
             hardened
@@ -703,10 +704,10 @@ pub(super) fn prepare_runtime_hardened_args(
             }
 
             if !has_no_logo {
-                hardened.push("//NoLogo".to_string());
+                hardened.push(OsString::from("//NoLogo"));
             }
             if !has_batch {
-                hardened.push("//B".to_string());
+                hardened.push(OsString::from("//B"));
             }
             hardened.extend_from_slice(args);
             hardened
@@ -719,7 +720,7 @@ pub(super) fn prepare_runtime_hardened_args(
                 args.to_vec()
             } else {
                 let mut hardened = Vec::with_capacity(args.len() + 1);
-                hardened.push("//NoLogo".to_string());
+                hardened.push(OsString::from("//NoLogo"));
                 hardened.extend_from_slice(args);
                 hardened
             }
@@ -1309,6 +1310,10 @@ pub(super) fn build_windows_environment_block(env_pairs: &[(String, String)]) ->
     block
 }
 
+/// Legacy `&str` quoting algorithm. Retained ONLY as the differential-test
+/// oracle for [`quote_windows_arg_wide`] (D-14); production code never converts
+/// argv to `&str`.
+#[cfg(test)]
 pub(super) fn quote_windows_arg(arg: &str) -> String {
     if !arg.contains([' ', '\t', '"']) && !arg.is_empty() {
         return arg.to_string();
@@ -1336,6 +1341,52 @@ pub(super) fn quote_windows_arg(arg: &str) -> String {
     quoted
 }
 
+/// Append the `CommandLineToArgvW`-compatible quoting of `arg` to `out`,
+/// operating on raw UTF-16 code units so unpaired surrogates survive unchanged.
+///
+/// The backslash/quote algorithm is identical to the legacy `&str` version; only
+/// ASCII code units (space, tab, quote, backslash) are inspected, so for any
+/// valid-Unicode input the output is byte-identical (differential test).
+fn push_quoted_wide(out: &mut Vec<u16>, arg: &OsStr) {
+    const SPACE: u16 = 0x20;
+    const TAB: u16 = 0x09;
+    const QUOTE: u16 = 0x22;
+    const BACKSLASH: u16 = 0x5C;
+
+    let units: Vec<u16> = arg.encode_wide().collect();
+    if !units.is_empty() && !units.iter().any(|u| matches!(*u, SPACE | TAB | QUOTE)) {
+        out.extend_from_slice(&units);
+        return;
+    }
+
+    out.push(QUOTE);
+    let mut backslashes = 0usize;
+    for unit in units {
+        match unit {
+            BACKSLASH => backslashes += 1,
+            QUOTE => {
+                out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2 + 1));
+                out.push(QUOTE);
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n(BACKSLASH, backslashes));
+                backslashes = 0;
+                out.push(unit);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
+    out.push(QUOTE);
+}
+
+/// Lossless UTF-16 quoting of one command-line argument (D-14).
+pub(super) fn quote_windows_arg_wide(arg: &OsStr) -> Vec<u16> {
+    let mut out = Vec::new();
+    push_quoted_wide(&mut out, arg);
+    out
+}
+
 /// Strip the Windows NT verbatim prefix (`\\?\` / `\\?\UNC\`) that
 /// `Path::canonicalize` produces, yielding a plain path that legacy consumers
 /// (notably `cmd.exe`, which rejects a `\\?\` current directory with "UNC paths
@@ -1347,29 +1398,33 @@ pub(super) fn quote_windows_arg(arg: &str) -> String {
 /// form (`\?`) never matched a real canonicalized path, leaving the `\\?\` cwd to
 /// reach the Low-IL shell's `cmd.exe` grandchildren.
 fn normalize_windows_launch_path(path: &Path) -> std::path::PathBuf {
-    let raw = path.as_os_str().to_string_lossy();
+    // D-14: compare and strip on raw UTF-16 units so a path containing an
+    // unpaired surrogate is never rewritten through a lossy UTF-8 view.
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let unc_prefix: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    let verbatim_prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
 
-    if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-        return std::path::PathBuf::from(format!(r"\\{stripped}"));
+    if let Some(rest) = units.strip_prefix(unc_prefix.as_slice()) {
+        let mut plain: Vec<u16> = vec![u16::from(b'\\'), u16::from(b'\\')];
+        plain.extend_from_slice(rest);
+        return std::path::PathBuf::from(std::ffi::OsString::from_wide(&plain));
     }
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        return std::path::PathBuf::from(stripped);
+    if let Some(rest) = units.strip_prefix(verbatim_prefix.as_slice()) {
+        return std::path::PathBuf::from(std::ffi::OsString::from_wide(rest));
     }
 
     path.to_path_buf()
 }
 
-pub(super) fn build_command_line(resolved_program: &Path, args: &[String]) -> Vec<u16> {
+pub(super) fn build_command_line(resolved_program: &Path, args: &[std::ffi::OsString]) -> Vec<u16> {
     let resolved_program = normalize_windows_launch_path(resolved_program);
-    let mut command_line = quote_windows_arg(&resolved_program.to_string_lossy());
+    let mut command_line = quote_windows_arg_wide(resolved_program.as_os_str());
     for arg in args {
-        command_line.push(' ');
-        command_line.push_str(&quote_windows_arg(arg));
+        command_line.push(u16::from(b' '));
+        push_quoted_wide(&mut command_line, arg);
     }
-    OsStr::new(&command_line)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    command_line.push(0);
+    command_line
 }
 
 /// Append `--receipt-sink-base <validated %ProgramData%>` to a broker argv, so
@@ -1428,12 +1483,18 @@ pub(super) fn build_broker_command_line(
     args: &[std::ffi::OsString],
 ) -> Vec<u16> {
     let broker_exe = normalize_windows_launch_path(broker_exe);
-    let mut command_line = quote_windows_arg(&broker_exe.to_string_lossy());
+    let mut command_line = quote_windows_arg_wide(broker_exe.as_os_str());
     for a in args {
-        command_line.push(' ');
-        command_line.push_str(&quote_windows_arg(&a.to_string_lossy()));
+        command_line.push(u16::from(b' '));
+        push_quoted_wide(&mut command_line, a);
     }
-    OsStr::new(&command_line)
+    command_line.push(0);
+    command_line
+}
+
+/// NUL-terminated UTF-16 buffer for a path, with no UTF-8 round trip.
+pub(super) fn path_to_u16_null_terminated(path: &Path) -> Vec<u16> {
+    path.as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
@@ -2350,7 +2411,7 @@ pub(super) fn spawn_windows_child(
     config: &ExecConfig<'_>,
     launch_program: &Path,
     containment: &ProcessContainment,
-    cmd_args: &[String],
+    cmd_args: &[std::ffi::OsString],
     pty: Option<&pty_proxy::PtyPair>,
     limits: &crate::launch_runtime::ResourceLimits,
     session_id: Option<&str>,
@@ -2547,9 +2608,9 @@ pub(super) fn spawn_windows_child(
 
     let launch_program = normalize_windows_launch_path(launch_program);
     let current_dir = normalize_windows_launch_path(config.current_dir);
-    let application_name = to_u16_null_terminated(&launch_program.to_string_lossy());
+    let application_name = path_to_u16_null_terminated(&launch_program);
     let mut command_line = build_command_line(&launch_program, cmd_args);
-    let current_dir_u16 = to_u16_null_terminated(&current_dir.to_string_lossy());
+    let current_dir_u16 = path_to_u16_null_terminated(&current_dir);
 
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
@@ -2729,7 +2790,7 @@ pub(super) fn spawn_windows_child(
             broker_args.push(launch_program.as_os_str().to_owned());
             for a in cmd_args {
                 broker_args.push(std::ffi::OsString::from("--shell-arg"));
-                broker_args.push(std::ffi::OsString::from(a));
+                broker_args.push(a.clone());
             }
             for h in &inherit_handles {
                 broker_args.push(std::ffi::OsString::from("--inherit-handle"));
@@ -2740,7 +2801,7 @@ pub(super) fn spawn_windows_child(
             push_broker_receipt_sink_base_arg(&mut broker_args);
 
             let mut broker_command_line = build_broker_command_line(&broker_path, &broker_args);
-            let broker_application_name = to_u16_null_terminated(&broker_path.to_string_lossy());
+            let broker_application_name = path_to_u16_null_terminated(&broker_path);
 
             let mut startup_info_ex: STARTUPINFOEXW = unsafe {
                 // SAFETY: STARTUPINFOEXW is a plain Win32 FFI struct;
@@ -3057,7 +3118,7 @@ pub(super) fn spawn_windows_child(
         broker_args.push(launch_program.as_os_str().to_owned());
         for a in cmd_args {
             broker_args.push(std::ffi::OsString::from("--shell-arg"));
-            broker_args.push(std::ffi::OsString::from(a));
+            broker_args.push(a.clone());
         }
         broker_args.push(std::ffi::OsString::from("--no-pty"));
         for h in &child_stdio {
@@ -3091,7 +3152,7 @@ pub(super) fn spawn_windows_child(
         push_broker_receipt_sink_base_arg(&mut broker_args);
 
         let mut broker_command_line = build_broker_command_line(&broker_path, &broker_args);
-        let broker_application_name = to_u16_null_terminated(&broker_path.to_string_lossy());
+        let broker_application_name = path_to_u16_null_terminated(&broker_path);
 
         let mut startup_info_ex: STARTUPINFOEXW = unsafe {
             // SAFETY: STARTUPINFOEXW is a plain Win32 FFI struct; zero-init is
@@ -6647,6 +6708,131 @@ mod broker_dispatch_tests {
             "command line buffer must be null-terminated UTF-16"
         );
     }
+
+    // ------------------------------------------------------------------
+    // Phase 126 Plan 06 (D-14, #1521): the Windows command line is built
+    // from `OsString` / UTF-16 with no UTF-8 round trip. These tests compare
+    // the RAW u16 vector (never `decode_wide`, which is lossy) against an
+    // argument holding an unpaired surrogate (0xD800).
+    // ------------------------------------------------------------------
+
+    use std::os::windows::ffi::OsStringExt;
+
+    const LONE_SURROGATE_ARG: [u16; 3] = [0x61, 0xD800, 0x62];
+
+    fn raw_units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn command_line_direct_preserves_unpaired_surrogate() {
+        let arg = std::ffi::OsString::from_wide(&LONE_SURROGATE_ARG);
+        let wide = super::build_command_line(std::path::Path::new(r"C:\x\p.exe"), &[arg]);
+        let mut expected = raw_units(r"C:\x\p.exe ");
+        expected.extend_from_slice(&LONE_SURROGATE_ARG);
+        expected.push(0);
+        assert_eq!(
+            wide, expected,
+            "direct command line must carry the unpaired surrogate unchanged"
+        );
+    }
+
+    #[test]
+    fn command_line_direct_quotes_surrogate_arg_containing_space() {
+        let units = [0x61, 0x20, 0xD800, 0x62];
+        let arg = std::ffi::OsString::from_wide(&units);
+        let wide = super::build_command_line(std::path::Path::new(r"C:\x\p.exe"), &[arg]);
+        let mut expected = raw_units(r"C:\x\p.exe ");
+        expected.push(0x22);
+        expected.extend_from_slice(&units);
+        expected.push(0x22);
+        expected.push(0);
+        assert_eq!(wide, expected);
+    }
+
+    #[test]
+    fn command_line_broker_preserves_unpaired_surrogate() {
+        let arg = std::ffi::OsString::from_wide(&LONE_SURROGATE_ARG);
+        let argv = vec![std::ffi::OsString::from("--shell-arg"), arg];
+        let wide = super::build_broker_command_line(
+            std::path::Path::new(r"C:\nono\nono-shell-broker.exe"),
+            &argv,
+        );
+        let mut expected = raw_units(r"C:\nono\nono-shell-broker.exe --shell-arg ");
+        expected.extend_from_slice(&LONE_SURROGATE_ARG);
+        expected.push(0);
+        assert_eq!(
+            wide, expected,
+            "broker command line must carry the unpaired surrogate unchanged"
+        );
+    }
+
+    #[test]
+    fn command_line_program_name_preserves_surrogate() {
+        let program = std::path::PathBuf::from(std::ffi::OsString::from_wide(&[
+            0x43, 0x3A, 0x5C, 0xD800, 0x2E, 0x65, 0x78, 0x65,
+        ]));
+        let wide = super::build_command_line(&program, &[]);
+        let expected: Vec<u16> = vec![0x43, 0x3A, 0x5C, 0xD800, 0x2E, 0x65, 0x78, 0x65, 0];
+        assert_eq!(wide, expected);
+    }
+
+    #[test]
+    fn command_line_path_buffers_preserve_surrogate() {
+        let units = [0x43, 0x3A, 0x5C, 0xD800, 0x64];
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&units));
+        let buf = super::path_to_u16_null_terminated(&path);
+        let mut expected = units.to_vec();
+        expected.push(0);
+        assert_eq!(
+            buf, expected,
+            "application name / cwd buffer must not be corrupted"
+        );
+    }
+
+    #[test]
+    fn command_line_verbatim_prefix_strip_is_lossless() {
+        let mut units = raw_units(r"\\?\C:\");
+        units.push(0xD800);
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&units));
+        let out = super::normalize_windows_launch_path(&path);
+        let mut expected = raw_units(r"C:\");
+        expected.push(0xD800);
+        assert_eq!(
+            out.as_os_str().encode_wide().collect::<Vec<u16>>(),
+            expected
+        );
+    }
+
+    /// The wide port must be byte-identical to the legacy `&str` algorithm for
+    /// every valid-Unicode input.
+    #[test]
+    fn command_line_wide_quote_matches_legacy_for_valid_unicode() {
+        let table = [
+            "",
+            "plain",
+            "a b",
+            "a\"b",
+            "a\\",
+            "a\\\\",
+            "a\\\\\\\\b",
+            "a\\\"b",
+            "a\\\\\"b",
+            "a\\\\\\\"b",
+            r"C:\Program Files\x\",
+            "tab\there",
+            "caf\u{e9} \u{1F600}",
+            "\"",
+            "\\",
+            " ",
+            "trailing space \\",
+        ];
+        for input in table {
+            let legacy: Vec<u16> = super::quote_windows_arg(input).encode_utf16().collect();
+            let wide = super::quote_windows_arg_wide(std::ffi::OsStr::new(input));
+            assert_eq!(wide, legacy, "quoting diverged for {input:?}");
+        }
+    }
 }
 
 /// Plan 35-01 (REQ-PORT-CLOSURE-01 / P34-DEFER-08a-1): Windows-gated regression
@@ -6672,7 +6858,7 @@ mod env_filter_tests {
     /// set to safe sentinel values (empty command, stub resolved_program,
     /// empty CapabilitySet, no cap_file, no session state).
     fn make_minimal_exec_config<'a>(
-        command: &'a [String],
+        command: &'a [std::ffi::OsString],
         resolved_program: &'a Path,
         caps: &'a CapabilitySet,
         current_dir: &'a Path,
@@ -6714,7 +6900,7 @@ mod env_filter_tests {
         let _guard =
             EnvVarGuard::set_all(&[("NONO_TEST_EMPTY_ALLOW_FIXTURE", "should_be_stripped")]);
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -6762,7 +6948,7 @@ mod env_filter_tests {
             nono::FsCapability::new_dir(rw_dir.path(), nono::AccessMode::ReadWrite).unwrap(),
         );
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let current_dir = Path::new(r"C:\workspace");
         let config = make_minimal_exec_config(
@@ -6821,7 +7007,7 @@ mod env_filter_tests {
         let _lock = lock_env();
         let _guard = EnvVarGuard::set_all(&[("NONO_TEST_DENY_FIXTURE_A", "should_be_stripped")]);
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -6853,7 +7039,7 @@ mod env_filter_tests {
         let _lock = lock_env();
         let _guard = EnvVarGuard::set_all(&[("NONO_TEST_CASE_DENY_FIXTURE_A", "stripped")]);
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -6884,7 +7070,7 @@ mod env_filter_tests {
         let _lock = lock_env();
         let _guard = EnvVarGuard::set_all(&[("NONO_TEST_CASE_ALLOW_FIXTURE_A", "kept")]);
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -6918,7 +7104,7 @@ mod env_filter_tests {
             ("NONO_TEST_ALLOW_FIXTURE_DROP", "stripped"),
         ]);
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -6958,7 +7144,7 @@ mod env_filter_tests {
     /// always forwarded to the sandboxed child.
     #[test]
     fn test_windows_nono_injected_credentials_bypass_both() {
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -7014,7 +7200,7 @@ mod env_filter_tests {
     /// fallback to the redirected value.
     #[test]
     fn broker_receipt_sink_base_travels_on_argv_not_through_the_redirected_child_env() {
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");
@@ -7122,7 +7308,7 @@ mod env_filter_tests {
         let mut caps = CapabilitySet::new();
         caps.add_fs(nono::FsCapability::new_dir(&exec_dir_path, nono::AccessMode::Read).unwrap());
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = exec_dir_path.join("agent.exe");
         let config = make_minimal_exec_config(
             &command,
@@ -7265,7 +7451,7 @@ mod env_filter_tests {
     fn system_drive_is_the_volume_root_not_a_directory_under_it() {
         let _lock = lock_env();
 
-        let command: Vec<String> = vec![];
+        let command: Vec<std::ffi::OsString> = vec![];
         let resolved_program = Path::new(r"C:\tools\agent.exe");
         let caps = CapabilitySet::new();
         let current_dir = Path::new(r"C:\workspace");

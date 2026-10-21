@@ -30,7 +30,7 @@ use nono::supervisor::AuditEntry;
 use nono::{ApprovalBackend, CapabilitySet, NonoError, Result, Sandbox};
 use rand::RngExt;
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,7 @@ pub enum ExecStrategy {
 }
 
 pub struct ExecConfig<'a> {
-    pub command: &'a [String],
+    pub command: &'a [OsString],
     pub resolved_program: &'a Path,
     pub caps: &'a CapabilitySet,
     pub env_vars: Vec<(&'a str, &'a str)>,
@@ -526,10 +526,18 @@ fn prepare_live_windows_launch(
         config.current_dir,
         &config.interpreters,
     )?;
+    // D-14: the textual path-argument validator is a pre-launch policy check
+    // only; its text view is NEVER passed to the child (the child receives the
+    // lossless `OsString` argv). A lone surrogate becomes U+FFFD in this view,
+    // which cannot make an otherwise-denied absolute path prefix look allowed.
+    let validation_view: Vec<String> = config.command[1..]
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     Sandbox::validate_windows_command_args(
         &fs_policy,
         config.resolved_program,
-        &config.command[1..],
+        &validation_view,
         config.current_dir,
     )?;
 

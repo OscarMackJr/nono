@@ -140,6 +140,11 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         });
     }
 
+    // D-14: lossless argv for the Windows launch (CreateProcessW / broker).
+    #[cfg(target_os = "windows")]
+    let command_os: Vec<std::ffi::OsString> = std::iter::once(program.clone())
+        .chain(cmd_args.iter().cloned())
+        .collect();
     let command: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
         .chain(
             cmd_args
@@ -624,7 +629,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     };
     #[cfg(target_os = "windows")]
     let config = exec_strategy::ExecConfig {
-        command: &command,
+        command: &command_os,
         resolved_program: &resolved_program,
         caps: &caps,
         env_vars,

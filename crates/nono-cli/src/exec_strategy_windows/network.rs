@@ -2305,7 +2305,7 @@ mod tests {
     fn install_wfp_network_backend_returns_guard_on_enforced_pending_cleanup() {
         let policy = make_blocked_policy();
         let caps = nono::CapabilitySet::new();
-        let command = vec!["agent.exe".to_string()];
+        let command = vec![std::ffi::OsString::from("agent.exe")];
         let resolved_program = std::path::PathBuf::from(r"C:\tools\agent.exe");
         let current_dir = std::path::PathBuf::from(r"C:\workspace");
         let config = ExecConfig {
@@ -2373,7 +2373,7 @@ mod tests {
     fn install_wfp_network_backend_returns_error_on_prerequisites_missing() {
         let policy = make_blocked_policy();
         let caps = nono::CapabilitySet::new();
-        let command = vec!["agent.exe".to_string()];
+        let command = vec![std::ffi::OsString::from("agent.exe")];
         let resolved_program = std::path::PathBuf::from(r"C:\tools\agent.exe");
         let current_dir = std::path::PathBuf::from(r"C:\workspace");
         let config = ExecConfig {
@@ -2499,7 +2499,7 @@ mod tests {
     // D-03 unit tests: verify auto-start hook branches without elevation.
 
     fn make_exec_config<'a>(
-        command: &'a Vec<String>,
+        command: &'a Vec<std::ffi::OsString>,
         resolved_program: &'a std::path::PathBuf,
         current_dir: &'a std::path::PathBuf,
         caps: &'a nono::CapabilitySet,
@@ -2532,7 +2532,7 @@ mod tests {
     fn test_wfp_autostart_on_stopped() {
         let policy = make_blocked_policy();
         let caps = nono::CapabilitySet::new();
-        let command = vec!["agent.exe".to_string()];
+        let command = vec![std::ffi::OsString::from("agent.exe")];
         let resolved_program = std::path::PathBuf::from(r"C:\tools\agent.exe");
         let current_dir = std::path::PathBuf::from(r"C:\workspace");
         let config = make_exec_config(&command, &resolved_program, &current_dir, &caps);
@@ -2600,7 +2600,7 @@ mod tests {
     fn test_wfp_autostart_fail_remediation_message() {
         let policy = make_blocked_policy();
         let caps = nono::CapabilitySet::new();
-        let command = vec!["agent.exe".to_string()];
+        let command = vec![std::ffi::OsString::from("agent.exe")];
         let resolved_program = std::path::PathBuf::from(r"C:\tools\agent.exe");
         let current_dir = std::path::PathBuf::from(r"C:\workspace");
         let config = make_exec_config(&command, &resolved_program, &current_dir, &caps);
@@ -2656,7 +2656,7 @@ mod tests {
     fn test_wfp_non_stopped_status_unchanged() {
         let policy = make_blocked_policy();
         let caps = nono::CapabilitySet::new();
-        let command = vec!["agent.exe".to_string()];
+        let command = vec![std::ffi::OsString::from("agent.exe")];
         let resolved_program = std::path::PathBuf::from(r"C:\tools\agent.exe");
         let current_dir = std::path::PathBuf::from(r"C:\workspace");
         let config = make_exec_config(&command, &resolved_program, &current_dir, &caps);
