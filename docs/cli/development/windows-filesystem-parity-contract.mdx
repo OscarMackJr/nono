@@ -42,12 +42,16 @@ This is **not** yet a full Windows-native read-deny boundary for arbitrary proce
 
 ## Deny-Override Parity
 
-Windows currently distinguishes between two different concepts:
+Windows has no backend-native deny-within-allow rule, so nono does not try to apply one. It checks the overlap at launch and **refuses to start** instead, the same way Linux does:
 
-- **Policy preprocessing override**: `bypass_protection` (canonical since v0.47.0; legacy alias `override_deny` accepted per D-36-B3) is supported as a CLI/profile policy feature that removes matching deny-group entries before the Windows backend compiles the effective capability set
-- **Backend-native deny-within-allow enforcement**: still unavailable on Windows
+- A deny path under (or equal to) an allowed directory refuses the launch. The error lists each conflict.
+- An explicit file grant inside or equal to a denied path refuses unless the deny is overridden. Group-sourced exact file grants equal to a deny are dropped; user-intent grants are never dropped silently.
+- Glob deny entries are launch-time safety assertions; see the profile authoring guide.
+- The user resolves a refusal by narrowing the allow, or by lifting the deny with the existing **policy preprocessing override** `bypass_protection` (canonical since v0.47.0; legacy alias `override_deny` accepted per D-36-B3).
+- The same check runs on every launch path: direct, supervised, `--config` manifests, and `nono agent launch`.
+- macOS enforces deny rules natively through Seatbelt, so the overlap is reported rather than refused.
 
-That means Windows can honor targeted deny overrides at policy-construction time, but it cannot yet express a general native "deny this child path inside an allowed parent" filesystem boundary comparable to macOS Seatbelt deny rules.
+No deny ACE is applied to user data, and no per-path read claim is made. This is **not** a Windows-native read-deny boundary.
 
 ## Path Handling Guarantees
 

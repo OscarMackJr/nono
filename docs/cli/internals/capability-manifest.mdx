@@ -55,7 +55,7 @@ Controls which paths the sandboxed process can access and at what level.
 ```
 
 - **`grants`**: Each grant specifies a `path`, an `access` mode (`read`, `write`, or `readwrite`), and an optional `type` (`file` or `directory`, defaults to `directory`).
-- **`deny`**: Paths to explicitly deny. On macOS/Seatbelt, deny rules take precedence over grants. On Linux/Landlock, deny is expressed by omitting grants.
+- **`deny`**: Paths to explicitly deny. On macOS/Seatbelt, deny rules take precedence over grants. On Linux/Landlock, deny is expressed by omitting grants. On Windows and Linux, a grant that contains or equals a denied path makes nono refuse to start. In a `--config` manifest, `filesystem.deny` goes through the same check as profile denies, on every platform.
 - Paths are **unresolved strings** (may use `~`). Canonicalization happens at enforcement time, keeping manifests portable across machines.
 
 #### Network
