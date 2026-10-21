@@ -730,8 +730,45 @@ pub(super) fn prepare_runtime_hardened_args(
 }
 
 pub(super) fn build_child_env(config: &ExecConfig<'_>) -> Vec<(String, String)> {
+    build_child_env_from(std::env::vars_os(), config)
+}
+
+/// Convert one inherited `(OsString, OsString)` pair to `(String, String)`.
+///
+/// Fail closed (F-3): a pair whose key OR value is not valid Unicode is
+/// dropped rather than panicking (`std::env::vars()` panics) or being lossily
+/// rewritten.
+fn unicode_env_pair(
+    key: std::ffi::OsString,
+    value: std::ffi::OsString,
+) -> Option<(String, String)> {
+    match (key.into_string(), value.into_string()) {
+        (Ok(key), Ok(value)) => Some((key, value)),
+        (Err(key), _) => {
+            tracing::debug!("dropping inherited env var with non-Unicode name {:?}", key);
+            None
+        }
+        (Ok(key), Err(_)) => {
+            tracing::debug!("dropping inherited env var {key:?} with non-Unicode value");
+            None
+        }
+    }
+}
+
+/// Builder core with an injectable inherited-environment source so the
+/// `=X:` and non-Unicode cases are testable without mutating process env.
+pub(super) fn build_child_env_from<I>(
+    inherited: I,
+    config: &ExecConfig<'_>,
+) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
     let mut env_pairs = Vec::new();
-    for (key, value) in std::env::vars() {
+    for (key, value) in inherited
+        .into_iter()
+        .filter_map(|(key, value)| unicode_env_pair(key, value))
+    {
         if !should_skip_env_var(
             &key,
             &config.env_vars,
@@ -855,6 +892,10 @@ pub(super) fn build_child_env(config: &ExecConfig<'_>) -> Vec<(String, String)> 
     }
 
     append_windows_runtime_env(&mut env_pairs, config);
+
+    // D-15 (#1564): PWD and the hidden `=X:` per-drive cwd variables must
+    // describe the granted workdir, not the (possibly MSYS) parent's.
+    crate::child_env::finalize_child_cwd_env(&mut env_pairs, config.current_dir);
 
     env_pairs
 }
@@ -7499,6 +7540,82 @@ mod env_filter_tests {
                 .starts_with(&system_drive.to_ascii_lowercase()),
             "SystemDrive ({system_drive}) must be the drive SystemRoot ({system_root}) lives on"
         );
+    }
+
+    fn cwd_config<'a>(
+        command: &'a [std::ffi::OsString],
+        program: &'a Path,
+        caps: &'a CapabilitySet,
+        dir: &'a Path,
+    ) -> ExecConfig<'a> {
+        make_minimal_exec_config(command, program, caps, dir, None, None, vec![])
+    }
+
+    fn os(s: &str) -> std::ffi::OsString {
+        std::ffi::OsString::from(s)
+    }
+
+    /// D-15: inherited MSYS `PWD` and hidden `=X:` vars are rewritten/stripped.
+    #[test]
+    fn build_child_env_finalizes_pwd_and_drive_vars() {
+        let command: Vec<std::ffi::OsString> = vec![];
+        let program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let dir = Path::new(r"C:\workspace");
+        let config = cwd_config(&command, program, &caps, dir);
+        let inherited = vec![
+            (os("PWD"), os("/c/other")),
+            (os("=C:"), os(r"C:\parent")),
+            (os("=D:"), os(r"D:\x")),
+            (os("NONO_TEST_KEEP"), os("kept")),
+        ];
+        let env_pairs = super::build_child_env_from(inherited, &config);
+        let get = |k: &str| {
+            env_pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("PWD"), Some(r"C:\workspace"));
+        assert_eq!(get("=C:"), Some(r"C:\workspace"));
+        assert_eq!(get("=D:"), None);
+        assert_eq!(get("NONO_TEST_KEEP"), Some("kept"));
+    }
+
+    /// D-15: PWD is never added when the parent did not have one.
+    #[test]
+    fn build_child_env_does_not_add_pwd() {
+        let command: Vec<std::ffi::OsString> = vec![];
+        let program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let dir = Path::new(r"C:\workspace");
+        let config = cwd_config(&command, program, &caps, dir);
+        let env_pairs = super::build_child_env_from(vec![(os("A"), os("b"))], &config);
+        assert!(env_pairs
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("PWD")));
+    }
+
+    /// F-3: non-Unicode key or value is dropped fail-closed, never a panic.
+    #[test]
+    fn build_child_env_drops_non_unicode_pairs_without_panic() {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0x0062, 0xD800, 0x0063]);
+        let command: Vec<std::ffi::OsString> = vec![];
+        let program = Path::new(r"C:\tools\agent.exe");
+        let caps = CapabilitySet::new();
+        let dir = Path::new(r"C:\workspace");
+        let config = cwd_config(&command, program, &caps, dir);
+        let inherited = vec![
+            (os("NONO_TEST_BADVAL"), bad.clone()),
+            (bad, os("v")),
+            (os("NONO_TEST_GOOD"), os("ok")),
+        ];
+        let env_pairs = super::build_child_env_from(inherited, &config);
+        assert!(env_pairs.iter().all(|(k, _)| k != "NONO_TEST_BADVAL"));
+        assert!(env_pairs
+            .iter()
+            .any(|(k, v)| k == "NONO_TEST_GOOD" && v == "ok"));
     }
 }
 
