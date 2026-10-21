@@ -6868,9 +6868,23 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), secrets.join("link")).expect("symlink");
         let pattern = format!("{}/**/*.key", secrets.display());
         let deny = glob_deny_default(&pattern).expect("expand");
+        // The walk itself never follows the link (no match is reported under
+        // the link spelling); R3 CR-04 instead extends the rule to the link's
+        // canonical target, so `secrets/link/z.key` (a match) is denied at
+        // its real location and the target is a derived glob root.
+        let z = outside
+            .path()
+            .join("z.key")
+            .canonicalize()
+            .expect("canonicalize");
         assert!(!deny
             .paths()
             .iter()
-            .any(|p| p.file_name().is_some_and(|n| n == "z.key")));
+            .any(|p| p.starts_with(&secrets.join("link"))));
+        assert!(glob_deny_has(&deny, &z), "{:?}", deny.paths());
+        assert!(deny
+            .glob_roots()
+            .iter()
+            .any(|g| g.via_link.as_deref() == Some(secrets.join("link").as_path())));
     }
 }
