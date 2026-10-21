@@ -745,6 +745,55 @@ pub(crate) fn add_deny_entry(
     )
 }
 
+/// Strip a `\\?\` (or `//?/`) verbatim prefix, which is not a wildcard.
+fn strip_verbatim_text(raw: &str) -> &str {
+    raw.strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw)
+}
+
+/// True when a raw deny entry uses glob syntax other than `*` / `**`.
+fn deny_body_has_rejected_meta(raw: &str) -> bool {
+    strip_verbatim_text(raw).contains(['?', '[', ']', '{', '}'])
+}
+
+/// D-09 / D-11 / D-18 syntax gate for one raw (pre-expansion) path entry
+/// from a source that does not go through profile-load validation, i.e. the
+/// `--config` manifest (WR-01). Mirrors the profile rules: a deny entry is
+/// checked against the Windows path-syntax rules (on Windows) and may only
+/// use `*` / `**`; a grant may not contain any glob character.
+///
+/// # Errors
+/// Returns `NonoError::ConfigParse` naming the field, the entry and the rule.
+pub(crate) fn validate_raw_path_entry(
+    field: &str,
+    raw: &str,
+    is_deny: bool,
+    windows: bool,
+) -> Result<()> {
+    if is_deny {
+        if windows {
+            if let Some(rule) = nono::windows_path_syntax_violation(raw) {
+                return Err(NonoError::ConfigParse(format!(
+                    "{field} entry {raw:?}: {rule}"
+                )));
+            }
+        }
+        if deny_body_has_rejected_meta(raw) {
+            return Err(NonoError::ConfigParse(format!(
+                "{field} entry {raw:?}: only '*' and '**' are supported glob wildcards; \
+                 '?', '[', ']', '{{' and '}}' are rejected (D-11)"
+            )));
+        }
+    } else if strip_verbatim_text(raw).contains(['*', '?', '[', ']', '{', '}']) {
+        return Err(NonoError::ConfigParse(format!(
+            "{field} entry {raw:?}: glob is deny-only (D-18); wildcard characters \
+             are not permitted in grants"
+        )));
+    }
+    Ok(())
+}
+
 /// Directory-listing function used by the glob walk (a seam so tests can
 /// inject I/O errors deterministically).
 type ReadDirFn<'a> = &'a dyn Fn(&Path) -> std::io::Result<std::fs::ReadDir>;
@@ -758,6 +807,17 @@ fn add_deny_entry_inner(
     windows: bool,
     read_dir: ReadDirFn<'_>,
 ) -> Result<()> {
+    // WR-01: one gate for every deny source (groups, profile, `--config`
+    // manifest). '?', '[', ']', '{' and '}' are rejected whether or not the
+    // entry contains '*': otherwise such an entry is pushed as a literal path
+    // that silently matches nothing.
+    if deny_body_has_rejected_meta(path_str) {
+        return Err(NonoError::ConfigParse(format!(
+            "deny entry {path_str:?}: only '*' and '**' are supported glob wildcards; \
+             '?', '[', ']', '{{' and '}}' are rejected (D-11)"
+        )));
+    }
+
     let expanded = expand_path(path_str)?;
     let pattern = expanded.to_string_lossy().into_owned();
 
@@ -5866,6 +5926,46 @@ mod tests {
         )
         .expect_err("an unreadable directory must refuse, not skip");
         assert!(err.to_string().contains("cannot read directory"), "{err}");
+    }
+
+    /// WR-01: a deny entry with '?' / '[' / '{' and no '*' is refused by the
+    /// shared deny gate instead of becoming a literal that matches nothing.
+    #[test]
+    fn deny_entry_rejects_unsupported_meta_without_star() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for bad in ["id_?sa", "id_[r]sa", "id_{a,b}"] {
+            let entry = format!("{}/{bad}", tmp.path().display());
+            let mut caps = CapabilitySet::new();
+            let mut deny = DenySet::default();
+            let err = add_deny_entry(&entry, &mut caps, &mut deny)
+                .expect_err("unsupported glob syntax must refuse");
+            assert!(err.to_string().contains("only '*' and '**'"), "{err}");
+            assert!(deny.paths().is_empty(), "nothing may be pushed: {bad}");
+        }
+    }
+
+    /// WR-01: the manifest syntax gate mirrors the profile-load rules.
+    #[test]
+    fn raw_path_entry_gate_mirrors_profile_rules() {
+        for bad in ["/tmp/id_?sa", "/tmp/a[b]", "/tmp/{a}"] {
+            assert!(validate_raw_path_entry("filesystem.deny", bad, true, false).is_err());
+        }
+        validate_raw_path_entry("filesystem.deny", "/tmp/*.key", true, false)
+            .expect("star accepted in deny");
+        validate_raw_path_entry("filesystem.deny", r"\\?\C:\Users\x\.ssh", true, true)
+            .expect("verbatim prefix is not a wildcard");
+        for bad in [r"C:\a\b.txt:ads", "C:foo", r"\\.\pipe\x", r"C:\PROGRA~1\x"] {
+            let e = validate_raw_path_entry("filesystem.deny", bad, true, true)
+                .expect_err("windows syntax rejected");
+            assert!(e.to_string().contains("filesystem.deny"), "{e}");
+        }
+        for bad in ["/tmp/x*", "/tmp/x?", "/tmp/[x]"] {
+            let e = validate_raw_path_entry("filesystem.grants", bad, false, false)
+                .expect_err("grant glob rejected");
+            assert!(e.to_string().contains("glob is deny-only"), "{e}");
+        }
+        validate_raw_path_entry("filesystem.grants", "/tmp/plain", false, false)
+            .expect("plain grant accepted");
     }
 
     #[test]

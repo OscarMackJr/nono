@@ -459,6 +459,26 @@ pub(crate) fn prepare_sandbox_with_context(
         manifest.validate()?;
 
         if let Some(ref mut fs) = manifest.filesystem {
+            // WR-01: manifest entries skip profile-load validation, so apply
+            // the same D-09 / D-11 / D-18 syntax gate to the raw entries here
+            // (before expansion, so an expanded home is not re-judged).
+            let windows = cfg!(target_os = "windows");
+            for grant in &fs.grants {
+                policy::validate_raw_path_entry(
+                    "filesystem.grants",
+                    grant.path.as_str(),
+                    false,
+                    windows,
+                )?;
+            }
+            for deny in &fs.deny {
+                policy::validate_raw_path_entry(
+                    "filesystem.deny",
+                    deny.path.as_str(),
+                    true,
+                    windows,
+                )?;
+            }
             for grant in &mut fs.grants {
                 let expanded = profile::expand_vars(grant.path.as_str(), &workdir)?;
                 grant.path = expanded
