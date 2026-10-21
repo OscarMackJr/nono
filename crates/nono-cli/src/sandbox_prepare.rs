@@ -415,7 +415,15 @@ fn resolved_workdir(args: &SandboxArgs) -> PathBuf {
             // $PWD preserves the symlink path; current_dir() resolves it. Prefer
             // $PWD so the CWD capability covers the symlink form (e.g. /tmp rather
             // than /private/tmp) when `nono run` is invoked without --workdir.
-            std::env::var("PWD").ok().map(PathBuf::from)
+            //
+            // Windows (F-4): PWD is shell/attacker-influenced text (MSYS gives
+            // POSIX-form paths) and must NOT select the directory that
+            // receives the CWD capability; the real current directory is used.
+            if cfg!(target_os = "windows") {
+                None
+            } else {
+                std::env::var("PWD").ok().map(PathBuf::from)
+            }
         })
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
@@ -912,6 +920,32 @@ pub(crate) fn prepare_sandbox_with_context(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// F-4: on Windows an inherited PWD (existing dir, or POSIX-form text)
+    /// must not steer the CWD grant; the real current directory is used.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resolved_workdir_ignores_lying_pwd_on_windows() {
+        let real = std::env::current_dir().expect("cwd");
+        let lie = tempdir().expect("tmpdir");
+        for pwd in [lie.path().display().to_string(), "/c/x".to_string()] {
+            let _lock = crate::test_env::lock_env();
+            let _guard = crate::test_env::EnvVarGuard::set_all(&[("PWD", pwd.as_str())]);
+            let got = resolved_workdir(&SandboxArgs::default());
+            assert_eq!(got, real, "PWD={pwd} must not steer the workdir");
+        }
+    }
+
+    /// Unix behaviour is unchanged: PWD is still preferred.
+    #[cfg(unix)]
+    #[test]
+    fn resolved_workdir_honours_pwd_on_unix() {
+        let dir = tempdir().expect("tmpdir");
+        let pwd = dir.path().display().to_string();
+        let _lock = crate::test_env::lock_env();
+        let _guard = crate::test_env::EnvVarGuard::set_all(&[("PWD", pwd.as_str())]);
+        assert_eq!(resolved_workdir(&SandboxArgs::default()), dir.path());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
