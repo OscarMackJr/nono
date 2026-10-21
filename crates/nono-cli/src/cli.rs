@@ -3932,7 +3932,7 @@ pub struct AgentLaunchArgs {
 
     /// Command and arguments to run as the confined agent (after `--`)
     #[arg(last = true)]
-    pub cmd: Vec<String>,
+    pub cmd: Vec<std::ffi::OsString>,
 }
 
 #[derive(Parser, Debug)]

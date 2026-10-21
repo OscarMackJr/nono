@@ -600,19 +600,12 @@ pub(crate) fn run_agent(args: AgentArgs) -> Result<()> {
 ///
 /// On non-Windows: returns `Err` with a diagnostic.
 fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
+    // D-21: refuse arguments the UTF-8 daemon protocol cannot carry BEFORE any
+    // platform handling or I/O. Nothing is substituted; no request is sent.
+    let payload_str = build_launch_payload(&launch_args.profile, launch_args.cmd)?;
+
     #[cfg(target_os = "windows")]
     {
-        let payload = serde_json::json!({
-            "action": "launch",
-            "profile": launch_args.profile,
-            "cmd": launch_args.cmd,
-        });
-        let payload_str = serde_json::to_string(&payload).map_err(|e| {
-            NonoError::SandboxInit(format!(
-                "nono agent launch: failed to serialize request payload: {e}"
-            ))
-        })?;
-
         match windows_control_pipe_request(&payload_str) {
             Ok(response) => {
                 println!("{}", response.trim());
@@ -629,11 +622,38 @@ fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = launch_args;
+        let _ = payload_str;
         Err(NonoError::SandboxInit(
             "nono agent launch is Windows-only (requires nono-agentd)".into(),
         ))
     }
+}
+
+/// Build the JSON `launch` request, failing closed (D-21) when any argument is
+/// not valid Unicode. The daemon wire protocol carries UTF-8 only; a lossy
+/// conversion would launch a different command than the operator typed.
+fn build_launch_payload(profile: &str, cmd: Vec<std::ffi::OsString>) -> Result<String> {
+    let mut args = Vec::with_capacity(cmd.len());
+    for (index, arg) in cmd.into_iter().enumerate() {
+        match arg.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                return Err(NonoError::SandboxInit(format!(
+                    "nono agent launch: cmd[{index}] is not valid Unicode; the agent daemon                      protocol carries UTF-8 only (fail-closed: nothing was substituted and                      no request was sent)"
+                )));
+            }
+        }
+    }
+    let payload = serde_json::json!({
+        "action": "launch",
+        "profile": profile,
+        "cmd": args,
+    });
+    serde_json::to_string(&payload).map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "nono agent launch: failed to serialize request payload: {e}"
+        ))
+    })
 }
 
 /// `nono agent list` — print running agents from the daemon.
@@ -1064,10 +1084,11 @@ pub(crate) fn is_pipe_not_found(err: &nono::NonoError) -> bool {
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+#[cfg(test)]
 mod tests {
+    use super::build_launch_payload;
     use crate::cli::{AgentArgs, AgentCommands, Cli, Commands, DaemonArgs, DaemonCommands};
     use clap::Parser;
 
@@ -1139,7 +1160,47 @@ mod tests {
         // Satisfy the type alias import for AgentLaunchArgs in the test body.
         let _: &AgentLaunchArgs = la;
         assert_eq!(la.profile, "aider");
-        assert_eq!(la.cmd, vec!["aider", "--model", "gpt4"]);
+        assert_eq!(
+            la.cmd,
+            vec![
+                std::ffi::OsString::from("aider"),
+                std::ffi::OsString::from("--model"),
+                std::ffi::OsString::from("gpt4")
+            ]
+        );
+    }
+
+    /// D-21: a representable argv round-trips into the JSON request.
+    #[test]
+    fn launch_payload_carries_utf8_argv() {
+        let cmd = vec![
+            std::ffi::OsString::from("aider"),
+            std::ffi::OsString::from("--model"),
+        ];
+        let payload = build_launch_payload("aider", cmd).expect("representable argv");
+        let v: serde_json::Value = serde_json::from_str(&payload).expect("json");
+        assert_eq!(v["profile"], "aider");
+        assert_eq!(v["cmd"], serde_json::json!(["aider", "--model"]));
+    }
+
+    /// D-21: a non-Unicode argument is refused, naming its position; no payload.
+    #[test]
+    fn launch_payload_refuses_non_unicode_argv() {
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62])
+        };
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0x61, 0xFF, 0x62])
+        };
+        let cmd = vec![std::ffi::OsString::from("aider"), bad];
+        let err = build_launch_payload("aider", cmd).expect_err("must refuse");
+        let msg = err.to_string();
+        assert!(msg.contains("cmd[1]"), "names the position: {msg}");
+        assert!(msg.contains("UTF-8"), "states the limit: {msg}");
     }
 
     /// SC: agent_list_parses

@@ -2283,7 +2283,7 @@ mod tests {
     /// caps; this test pins the human-visible side: who may construct a plan,
     /// who may call the preparation entry points, who may apply a sandbox, and
     /// that the two named exemptions (`nono why`, the hook wrapper) stay
-    /// exemptions. Plan 09 extends `EXEMPT_DAEMON` with the daemon route.
+    /// exemptions. The daemon route (`launch_agent(`) is pinned in `EXEMPT_DAEMON` plus the mint-binding rows.
     #[test]
     fn launch_paths_route_through_deny_check() {
         use crate::cfg_test_regions::scan_production;
@@ -2465,6 +2465,42 @@ mod tests {
                 .iter()
                 .any(|l| l.trim() == validated_param),
             "launch_agent must take ValidatedCaps"
+        );
+        // Plan 09 (D-03): the daemon control loop passes the result of
+        // `build_daemon_capability_set` (the mint) to `launch_agent(`, and no
+        // other production file calls `launch_agent(` (counted above). Find
+        // the call's argument block and bind `caps` back to the mint.
+        let mint_call = ["build_daemon_", "capability_set("].concat();
+        let ctl = &production["agent_daemon/control_loop.rs"];
+        let mint_idx: Vec<usize> = ctl
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains(mint_call.as_str()) && l.contains("let caps"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            mint_idx.len(),
+            1,
+            "control_loop must bind `caps` from build_daemon_capability_set exactly once"
+        );
+        let call_idx = ctl
+            .iter()
+            .position(|l| l.contains(launch_agent.as_str()))
+            .expect("launch_agent call in control_loop");
+        assert!(
+            mint_idx[0] < call_idx,
+            "the mint must precede the launch_agent call"
+        );
+        let args_block = &ctl[call_idx + 1..(call_idx + 8).min(ctl.len())];
+        assert!(
+            args_block.iter().any(|l| l.trim() == "caps,"),
+            "launch_agent must receive the minted `caps` binding"
+        );
+        assert!(
+            !ctl.iter()
+                .any(|l| l.contains("CapabilitySet::new()")
+                    || l.contains("CapabilitySet::default()")),
+            "control_loop must not construct a bare CapabilitySet"
         );
     }
 
