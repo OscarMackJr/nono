@@ -5,7 +5,7 @@
 
 use crate::config;
 use colored::Colorize;
-use nono::{try_canonicalize, AccessMode, CapabilitySet, Result};
+use nono::{try_canonicalize, AccessMode, CapabilitySet, FsCapability, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -125,9 +125,7 @@ pub fn query_path_avoiding(
     let canonical = try_canonicalize(path);
 
     // Check if this path is covered by an bypass_protection exemption
-    let is_overridden = overridden_paths
-        .iter()
-        .any(|op| canonical == *op || canonical.starts_with(op));
+    let is_overridden = path_is_overridden(&canonical, overridden_paths);
 
     // Check if this is a sensitive path (CLI security policy), but skip
     // the check for paths that have been explicitly overridden.
@@ -159,13 +157,7 @@ pub fn query_path_avoiding(
 
     // Check capabilities. Prefer the most specific matching grant so broad system
     // reads (e.g. /private on macOS) do not shadow explicit user grants.
-    let covering = caps.scan_covering(requested, |cap| {
-        if cap.is_file {
-            cap.resolved == canonical
-        } else {
-            canonical.starts_with(&cap.resolved)
-        }
-    });
+    let covering = caps.scan_covering(requested, |cap| cap_covers_path(cap, &canonical));
     let best_covering = covering.best_covering;
     let best_sufficient = covering.best_sufficient;
 
@@ -210,10 +202,9 @@ pub fn query_path_avoiding(
     // both directions, not just the queried path.
     let overlapping_deny = decision.flag_string().and_then(|_| {
         let target = decision.target();
-        unenforced_denies.iter().find(|deny| {
-            let deny = strip_verbatim_prefix(&try_canonicalize(deny));
-            target.starts_with(&deny) || deny.starts_with(target)
-        })
+        unenforced_denies
+            .iter()
+            .find(|deny| grant_target_overlaps_deny(target, deny))
     });
     let suggested_flag = match overlapping_deny {
         Some(_) => None,
@@ -277,6 +268,33 @@ pub fn query_path_avoiding(
         suggested_flag,
         endpoint_rules: None,
     })
+}
+
+/// Whether `canonical` is equal to or under a `bypass_protection` path.
+///
+/// Compared with [`nono::paths_start_with`] so Windows case and verbatim
+/// spellings agree with every other deny-matching site (Phase 126 D-08).
+pub(crate) fn path_is_overridden(canonical: &Path, overridden_paths: &[PathBuf]) -> bool {
+    overridden_paths
+        .iter()
+        .any(|op| nono::paths_start_with(canonical, op))
+}
+
+/// Whether a capability covers `canonical` (file caps match exactly, directory
+/// caps cover descendants), via the shared Windows-aware compare helpers.
+pub(crate) fn cap_covers_path(cap: &FsCapability, canonical: &Path) -> bool {
+    if cap.is_file {
+        nono::paths_eq(&cap.resolved, canonical)
+    } else {
+        nono::paths_start_with(canonical, &cap.resolved)
+    }
+}
+
+/// Whether a suggested grant `target` overlaps an unenforced `deny` rule in
+/// either direction.
+pub(crate) fn grant_target_overlaps_deny(target: &Path, deny: &Path) -> bool {
+    let deny = strip_verbatim_prefix(&try_canonicalize(deny));
+    nono::paths_start_with(target, &deny) || nono::paths_start_with(&deny, target)
 }
 
 /// Append the choke point's refusal note (if any) to a `details` sentence.
@@ -1407,9 +1425,51 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nono::{CapabilitySource, FsCapability};
-    use std::path::PathBuf;
+    use nono::CapabilitySource;
     use tempfile::tempdir;
+
+    /// Phase 126 D-08: the three query_ext comparisons use the shared helper.
+    #[cfg(windows)]
+    #[test]
+    fn deny_sites_windows_spelling_case_and_verbatim() {
+        let base = PathBuf::from(r"C:\Work\Proj\Secret");
+        let upper = PathBuf::from(r"C:/WORK/proj/SECRET/child.txt");
+        let verbatim = PathBuf::from(r"\\?\c:\work\PROJ\secret\child.txt");
+        assert!(path_is_overridden(&upper, std::slice::from_ref(&base)));
+        assert!(path_is_overridden(&verbatim, std::slice::from_ref(&base)));
+        assert!(!path_is_overridden(
+            &PathBuf::from(r"C:\Work\Proj\Secret-backup"),
+            std::slice::from_ref(&base)
+        ));
+
+        assert!(grant_target_overlaps_deny(&upper, &base));
+        assert!(grant_target_overlaps_deny(
+            &PathBuf::from(r"C:\WORK"),
+            &base
+        ));
+        assert!(!grant_target_overlaps_deny(
+            &PathBuf::from(r"C:\Work\Other"),
+            &base
+        ));
+
+        let dir_cap = FsCapability {
+            original: base.clone(),
+            resolved: base.clone(),
+            access: AccessMode::Read,
+            is_file: false,
+            source: CapabilitySource::User,
+        };
+        let file_cap = FsCapability {
+            is_file: true,
+            ..dir_cap.clone()
+        };
+        assert!(cap_covers_path(&dir_cap, &upper));
+        assert!(cap_covers_path(
+            &file_cap,
+            &PathBuf::from(r"c:/work/PROJ/secret")
+        ));
+        assert!(!cap_covers_path(&file_cap, &upper));
+    }
 
     #[test]
     fn test_query_path_granted() {

@@ -211,7 +211,8 @@ pub fn check_blocked_command(
 /// Check if a path is in the sensitive paths list (for `nono why` command).
 /// Returns the matched policy rule if blocked, None if not in list.
 ///
-/// Uses `Path::starts_with()` for component-wise comparison, preventing
+/// Uses `nono::paths_start_with` for component-wise comparison (Windows case
+/// and verbatim-prefix aware, Phase 126 D-08), preventing
 /// bypass attacks like `~/.sshevil` matching `~/.ssh`.
 pub fn check_sensitive_path(path_str: &str) -> Result<Option<policy::SensitivePathRule>> {
     let home = validated_home()?;
@@ -230,7 +231,7 @@ pub fn check_sensitive_path(path_str: &str) -> Result<Option<policy::SensitivePa
     for rule in sensitive {
         let sensitive_path = Path::new(&rule.expanded_path);
 
-        if expanded_path == sensitive_path || expanded_path.starts_with(sensitive_path) {
+        if nono::paths_start_with(expanded_path, sensitive_path) {
             return Ok(Some(rule));
         }
     }
@@ -362,6 +363,34 @@ mod tests {
         assert!(check_sensitive_path("~/.ssh/id_rsa")
             .expect("should not fail")
             .is_some());
+    }
+
+    /// Phase 126 D-08: sensitive-path matching agrees across Windows spellings.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_check_sensitive_path_windows_spelling() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let home = validated_home().expect("HOME must be set");
+        let base = format!("{}/.ssh/id_rsa", home);
+
+        // Upper-case, mixed separators.
+        let upper = base.to_uppercase().replace('/', "\\");
+        assert!(check_sensitive_path(&upper)
+            .expect("should not fail")
+            .is_some());
+        // Verbatim prefix.
+        let verbatim = format!(r"\\?\{}", base.replace('/', "\\"));
+        assert!(check_sensitive_path(&verbatim)
+            .expect("should not fail")
+            .is_some());
+        // Sibling must not match.
+        let evil = format!("{}/.SSHEVIL", home);
+        assert!(check_sensitive_path(&evil)
+            .expect("should not fail")
+            .is_none());
     }
 
     #[cfg(target_os = "windows")]

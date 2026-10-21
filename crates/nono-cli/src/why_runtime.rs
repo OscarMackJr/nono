@@ -282,16 +282,15 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
 /// Return the most specific deny path that covers a query path.
 ///
 /// Deny paths are kept apart from allow capabilities because an explicit deny
-/// overrides a broader allow. Matching is by path component
-/// (`Path::starts_with`), never by string prefix, after resolving through
+/// overrides a broader allow. Matching is by path component through
+/// `nono::paths_start_with` (never a string prefix), after resolving through
 /// existing ancestors so a missing leaf compares like the launch-time rule.
 ///
-/// Windows keeps the current fork semantics here (as resolved by
-/// `try_canonicalize`: case-sensitive component compare, verbatim-prefix
-/// sensitive). Refining Windows deny matching (case folding, `\\?\`
-/// normalisation) is Phase 126 WPATH-03; until then a missed match can only
-/// over-report ALLOWED for exotic spellings of a denied path. That is the
-/// truthful direction here because deny paths are not enforced off macOS.
+/// On Windows the shared helper folds ASCII case and ignores `\\?\` verbatim
+/// prefixes (Phase 126 D-08), so every spelling of a denied path matches the
+/// way the launch-time overlap check sees it. Deny paths are still not
+/// enforced inside an allow off macOS; where a deny overlaps a grant the run
+/// is refused at preparation instead (Linux and Windows).
 fn matching_deny_path<'a>(
     path: &std::path::Path,
     deny_paths: &'a [std::path::PathBuf],
@@ -299,14 +298,16 @@ fn matching_deny_path<'a>(
     let resolved = nono::try_canonicalize(path);
     deny_paths
         .iter()
-        .filter(|deny| resolved.starts_with(nono::try_canonicalize(deny)))
+        .filter(|deny| nono::paths_start_with(&resolved, &nono::try_canonicalize(deny)))
         .max_by_key(|deny| deny.as_os_str().len())
 }
 
 /// Whether the platform sandbox engine enforces `filesystem.deny` inside a
 /// broader allow grant. Only Seatbelt can express deny-within-allow; Landlock
-/// is allow-list only and the Windows backend does not yet carry deny paths
-/// into `Sandbox::apply` (see `policy::validate_deny_overlaps`).
+/// is allow-list only, and the Windows backend does not carry deny paths into
+/// `Sandbox::apply`. A deny that overlaps a grant is refused at preparation on
+/// Linux and Windows (`deny_model::validate_deny_overlaps`); a deny outside
+/// every allow is simply not part of the allow-list, so it stays unreachable.
 const FILESYSTEM_DENY_ENFORCED: bool = cfg!(target_os = "macos");
 
 /// Answer a path query. A `filesystem.deny` match short-circuits to DENIED only
@@ -470,6 +471,22 @@ mod tests {
         let denied = dir.path().join("blocked");
         let sibling = dir.path().join("blocked-backup");
         assert!(matching_deny_path(&sibling, &[denied]).is_none());
+    }
+
+    /// A missing leaf keeps the spelling it was given, so only the shared
+    /// compare helper can match a case variant (Phase 126 D-08).
+    #[cfg(windows)]
+    #[test]
+    fn matching_deny_path_windows_spelling_case_variant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied = dir.path().join("Secret");
+        let query = dir.path().join("SECRET").join("child.txt");
+        let sibling = dir.path().join("SECRET-backup");
+        assert_eq!(
+            matching_deny_path(&query, std::slice::from_ref(&denied)),
+            Some(&denied)
+        );
+        assert!(matching_deny_path(&sibling, std::slice::from_ref(&denied)).is_none());
     }
 
     fn caps_allowing(dir: &std::path::Path) -> CapabilitySet {

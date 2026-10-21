@@ -1436,15 +1436,24 @@ impl CapabilitySet {
     /// Remove exact file capabilities whose original or resolved path matches
     /// any of the provided denied paths.
     ///
+    /// Only capabilities that do NOT represent explicit user intent (policy
+    /// group and system sources) are dropped. A user or profile file grant that
+    /// equals a denied path is retained so the deny-within-allow check can
+    /// refuse it rather than the grant vanishing silently (Phase 126 D-22).
+    ///
+    /// Paths are compared with [`crate::paths_eq`], so Windows case and
+    /// verbatim-prefix spellings of one path match.
+    ///
     /// Directory capabilities are preserved so platform-specific deny rules can
     /// still narrow access within an allowed tree.
     pub fn remove_exact_file_caps_for_paths(&mut self, denied_paths: &[PathBuf]) -> usize {
         let before = self.fs.len();
         self.fs.retain(|cap| {
             !cap.is_file
-                || !denied_paths
-                    .iter()
-                    .any(|denied| cap.original == *denied || cap.resolved == *denied)
+                || cap.source.is_user_intent()
+                || !denied_paths.iter().any(|denied| {
+                    crate::paths_eq(&cap.original, denied) || crate::paths_eq(&cap.resolved, denied)
+                })
         });
         before.saturating_sub(self.fs.len())
     }
@@ -3347,7 +3356,10 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let mut caps = CapabilitySet::new();
-        caps.add_fs(FsCapability::new_file(&link, AccessMode::Read).unwrap());
+        let mut link_cap = FsCapability::new_file(&link, AccessMode::Read).unwrap();
+        // Group-sourced: user-intent caps are retained (D-22).
+        link_cap.source = CapabilitySource::Group("g".to_string());
+        caps.add_fs(link_cap);
         caps.add_fs(FsCapability::new_dir(dir.path(), AccessMode::Read).unwrap());
 
         let removed = caps.remove_exact_file_caps_for_paths(&[link.clone(), target.clone()]);
@@ -3355,6 +3367,60 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(caps.fs_capabilities().len(), 1);
         assert!(!caps.fs_capabilities()[0].is_file);
+    }
+
+    #[test]
+    fn test_remove_exact_file_caps_retains_user_intent() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("secret.txt");
+        fs::write(&file, "secret").unwrap();
+
+        let mut group_cap = FsCapability::new_file(&file, AccessMode::Read).unwrap();
+        group_cap.source = CapabilitySource::Group("g".to_string());
+        let mut system_cap = FsCapability::new_file(&file, AccessMode::Read).unwrap();
+        system_cap.source = CapabilitySource::System;
+        let mut user_cap = FsCapability::new_file(&file, AccessMode::Read).unwrap();
+        user_cap.source = CapabilitySource::User;
+        let mut profile_cap = FsCapability::new_file(&file, AccessMode::Read).unwrap();
+        profile_cap.source = CapabilitySource::Profile;
+
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(group_cap);
+        caps.add_fs(system_cap);
+        caps.add_fs(user_cap);
+        caps.add_fs(profile_cap);
+
+        let removed = caps.remove_exact_file_caps_for_paths(std::slice::from_ref(&file));
+        let remaining: Vec<_> = caps
+            .fs_capabilities()
+            .iter()
+            .map(|c| c.source.clone())
+            .collect();
+        assert!(
+            remaining
+                .iter()
+                .all(|s| matches!(s, CapabilitySource::User | CapabilitySource::Profile)),
+            "only user-intent caps may survive, got {remaining:?}"
+        );
+        assert_eq!(removed + remaining.len(), 4);
+        assert!(!remaining.is_empty(), "user-intent caps must be retained");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_remove_exact_file_caps_windows_spelling() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("secret.txt");
+        fs::write(&file, "secret").unwrap();
+
+        let mut cap = FsCapability::new_file(&file, AccessMode::Read).unwrap();
+        cap.source = CapabilitySource::Group("g".to_string());
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(cap);
+
+        let upper = PathBuf::from(file.to_string_lossy().to_uppercase().replace('\\', "/"));
+        let removed = caps.remove_exact_file_caps_for_paths(&[upper]);
+        assert_eq!(removed, 1, "case/separator variant must match on Windows");
     }
 
     // GPU capability (D-12 upstream parity port).
