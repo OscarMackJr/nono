@@ -276,6 +276,12 @@ fn collect_link_hops_with(
                 Component::CurDir => continue,
                 other => prefix.push(other.as_os_str()),
             }
+            // A bare prefix (verbatim drive such as C: under the verbatim marker) or root cannot be a link, and
+            // inspecting a bare verbatim drive prefix fails on Windows
+            // ("Incorrect function"); the walk starts at the first real name.
+            if matches!(component, Component::Prefix(_) | Component::RootDir) {
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&prefix) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(hops),
@@ -601,6 +607,16 @@ mod tests {
         let hops = collect_link_hops(&dir.path().join("nothing").join("here")).expect("ok");
         assert!(hops.is_empty());
         let hops = collect_link_hops(dir.path()).expect("ok");
+        assert!(hops.is_empty());
+    }
+
+    #[test]
+    fn link_hops_canonical_path_prefix_is_not_inspected() {
+        // On Windows a canonical path starts with a verbatim drive prefix whose
+        // bare form cannot be stat'ed; the walk must still succeed.
+        let dir = tempfile::tempdir().expect("test setup");
+        let canonical = dir.path().canonicalize().expect("canonicalize");
+        let hops = collect_link_hops(&canonical).expect("canonical path walks");
         assert!(hops.is_empty());
     }
 
