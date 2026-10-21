@@ -3073,6 +3073,437 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Phase 126 plan 04 (D-02, D-08): Windows built-in sweep and the
+    // deny-matching class agreement test.
+    // ------------------------------------------------------------------
+
+    /// Every (deny, grant) pair where the shared predicate says the grant
+    /// overlaps the deny. `allows` carries `(label, path, is_file)`.
+    #[cfg(windows)]
+    fn deny_allow_conflicts(
+        denies: &[(String, PathBuf)],
+        allows: &[(String, PathBuf, bool)],
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (deny_label, deny) in denies {
+            for (allow_label, allow, is_file) in allows {
+                if crate::deny_model::grant_overlaps_deny(allow, *is_file, deny) {
+                    out.push(format!(
+                        "deny '{}' ({deny_label}) vs grant '{}' ({allow_label})",
+                        deny.display(),
+                        allow.display()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Non-vacuity proof for the sweep: a case-variant allow of a denied
+    /// path IS a conflict, an unrelated sibling is not.
+    #[cfg(windows)]
+    #[test]
+    fn deny_allow_conflicts_detects_case_variant_on_windows() {
+        let deny = vec![("g".to_string(), PathBuf::from(r"C:\Users\tester\.ssh"))];
+        let case_variant = vec![(
+            "p".to_string(),
+            PathBuf::from(r"c:/USERS/Tester/.SSH"),
+            false,
+        )];
+        assert_eq!(deny_allow_conflicts(&deny, &case_variant).len(), 1);
+        let parent = vec![("p".to_string(), PathBuf::from(r"C:\USERS\tester"), false)];
+        assert_eq!(deny_allow_conflicts(&deny, &parent).len(), 1);
+        let sibling = vec![(
+            "p".to_string(),
+            PathBuf::from(r"C:\Users\tester\.ssh-backup"),
+            false,
+        )];
+        assert!(deny_allow_conflicts(&deny, &sibling).is_empty());
+        let file_under = vec![(
+            "p".to_string(),
+            PathBuf::from(r"C:\Users\Tester\.SSH\id_rsa"),
+            true,
+        )];
+        assert_eq!(deny_allow_conflicts(&deny, &file_under).len(), 1);
+    }
+
+    /// Windows sibling of `test_all_groups_no_deny_within_allow_overlap`
+    /// (kept byte-stable above). For EVERY built-in profile, as resolved by
+    /// the real profile finalizer (default + own groups + excludes), the
+    /// windows-applicable groups' denies must not overlap any group allow,
+    /// profile filesystem allow, or `policy.add_allow_*` grant. Equality
+    /// counts. A conflict here would make the profile refuse to start on
+    /// Windows (126-03), so it is fixed in policy.json, never exempted.
+    #[cfg(windows)]
+    #[test]
+    fn test_all_groups_no_deny_within_allow_overlap_windows() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let policy = load_embedded_policy().expect("embedded policy must load");
+        let workdir = PathBuf::from(r"C:\nono-sweep-workdir");
+
+        // Reduce a deny.access entry to the path it denies: a glob entry is
+        // represented by its literal root (a directory grant containing the
+        // root is the refusing case, as in validate_deny_overlaps).
+        let deny_root = |raw: &str| -> PathBuf {
+            let expanded = expand_path(raw).unwrap_or_else(|e| panic!("expand_path({raw}): {e}"));
+            let mut root = PathBuf::new();
+            for component in expanded.components() {
+                if component
+                    .as_os_str()
+                    .to_string_lossy()
+                    .contains(['*', '?', '['])
+                {
+                    break;
+                }
+                root.push(component);
+            }
+            root
+        };
+
+        let names = crate::profile::builtin::list_builtin();
+        assert!(
+            names.len() >= 19,
+            "expected the 19 built-in profiles, found {}: {names:?}",
+            names.len()
+        );
+
+        let mut swept = 0usize;
+        let mut all_conflicts: Vec<String> = Vec::new();
+        for name in &names {
+            let profile = crate::profile::builtin::get_builtin(name)
+                .unwrap_or_else(|| panic!("built-in profile '{name}' must resolve"));
+
+            let mut denies: Vec<(String, PathBuf)> = Vec::new();
+            let mut allows: Vec<(String, PathBuf, bool)> = Vec::new();
+
+            for group_name in &profile.security.groups {
+                let group = policy.groups.get(group_name).unwrap_or_else(|| {
+                    panic!("profile '{name}' names unknown group '{group_name}'")
+                });
+                if !group_matches_platform(group) {
+                    continue;
+                }
+                if let Some(deny) = &group.deny {
+                    for raw in &deny.access {
+                        denies.push((format!("{name}:{group_name}"), deny_root(raw)));
+                    }
+                }
+                if let Some(allow) = &group.allow {
+                    for raw in allow
+                        .read
+                        .iter()
+                        .chain(&allow.write)
+                        .chain(&allow.readwrite)
+                    {
+                        let path = expand_path(raw).unwrap_or_else(|e| {
+                            panic!("expand_path({raw}) in '{group_name}': {e}")
+                        });
+                        allows.push((format!("{name}:{group_name}"), path, false));
+                    }
+                }
+            }
+            for raw in &profile.policy.add_deny_access {
+                let p = crate::profile::expand_vars(raw, &workdir)
+                    .unwrap_or_else(|e| panic!("expand_vars({raw}) in '{name}': {e}"));
+                denies.push((format!("{name}:add_deny_access"), p));
+            }
+
+            // bypass_protection lifts every deny at or under the bypassed path.
+            let bypass: Vec<PathBuf> = profile
+                .policy
+                .bypass_protection
+                .iter()
+                .map(|raw| {
+                    crate::profile::expand_vars(raw, &workdir)
+                        .unwrap_or_else(|e| panic!("expand_vars({raw}) in '{name}': {e}"))
+                })
+                .collect();
+            denies.retain(|(_, d)| !bypass.iter().any(|b| nono::paths_start_with(d, b)));
+
+            let fs = &profile.filesystem;
+            let dir_entries = fs
+                .allow
+                .iter()
+                .chain(&fs.read)
+                .chain(&fs.write)
+                .chain(&profile.policy.add_allow_read)
+                .chain(&profile.policy.add_allow_write)
+                .chain(&profile.policy.add_allow_readwrite)
+                .map(|raw| (raw, false));
+            let file_entries = fs
+                .allow_file
+                .iter()
+                .chain(&fs.read_file)
+                .chain(&fs.write_file)
+                .map(|raw| (raw, true));
+            for (raw, is_file) in dir_entries.chain(file_entries) {
+                let p = crate::profile::expand_vars(raw, &workdir)
+                    .unwrap_or_else(|e| panic!("expand_vars({raw}) in '{name}': {e}"));
+                allows.push((format!("{name}:filesystem"), p, is_file));
+            }
+
+            all_conflicts.extend(deny_allow_conflicts(&denies, &allows));
+            swept += 1;
+        }
+
+        assert_eq!(swept, names.len(), "every built-in profile must be swept");
+        assert!(
+            all_conflicts.is_empty(),
+            "Windows deny-within-allow in built-in profile data (these would refuse \
+             to start): {all_conflicts:#?}"
+        );
+    }
+
+    /// One fixture path in every Windows spelling.
+    #[cfg(windows)]
+    fn windows_spellings(path: &Path) -> Vec<(&'static str, PathBuf)> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let plain = path.to_string_lossy().to_string();
+        let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
+        let mut out = vec![
+            ("exact", path.to_path_buf()),
+            ("upper", PathBuf::from(plain.to_uppercase())),
+            ("lower", PathBuf::from(plain.to_lowercase())),
+            ("mixed-separators", PathBuf::from(plain.replace('\\', "/"))),
+            ("verbatim", PathBuf::from(format!(r"\\?\{plain}"))),
+            ("no-prefix", PathBuf::from(plain.clone())),
+        ];
+
+        // 8.3 form, only when the volume can produce one for this path.
+        let wide: Vec<u16> = std::ffi::OsStr::new(&plain)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 2048];
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer and `buf` is a
+        // writable buffer whose length is passed alongside it.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n > 0 && (n as usize) < buf.len() {
+            let short = std::ffi::OsString::from_wide(&buf[..n as usize]);
+            if short.to_string_lossy().to_lowercase() != plain.to_lowercase() {
+                out.push(("8.3", PathBuf::from(short)));
+            }
+        }
+        out
+    }
+
+    /// Every deny-matching site must give the same verdict for the same
+    /// fixture in every Windows spelling (Phase 126 D-08, class rule). The
+    /// site table is explicit: a newly added site is a deliberate edit here.
+    #[cfg(windows)]
+    #[test]
+    fn deny_matching_sites_agree_on_windows_spellings() {
+        use crate::query_ext::{cap_covers_path, grant_target_overlaps_deny, path_is_overridden};
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let (_t, root) = canon_tempdir();
+        // Long names so the volume can generate 8.3 aliases.
+        let deny_dir = root.join("SecretFixtureDirectory");
+        let child = deny_dir.join("ChildFixtureFile.txt");
+        let deny_file = root.join("SecretFixtureFile.txt");
+        let sibling_dir = root.join("SecretFixtureDirectory-backup");
+        let sibling_child = sibling_dir.join("ChildFixtureFile.txt");
+        let sibling_file = root.join("SecretFixtureFile.txt.bak");
+        std::fs::create_dir_all(&deny_dir).expect("mkdir");
+        std::fs::create_dir_all(&sibling_dir).expect("mkdir sibling");
+        for f in [&child, &deny_file, &sibling_child, &sibling_file] {
+            std::fs::write(f, b"x").expect("write fixture file");
+        }
+
+        /// Whether a site matches by equality (file/exact) or prefix (dir).
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Equal,
+            Under,
+        }
+        type Matcher = Box<dyn Fn(&Path, &Path) -> bool>;
+
+        let root_for_caps = root.clone();
+        let sites: Vec<(&str, Kind, Matcher)> = vec![
+            (
+                "find_deny_group_for_path",
+                Kind::Equal,
+                Box::new(|deny, query| {
+                    let json = serde_json::json!({
+                        "meta": {"version": 2, "schema_version": "2.0"},
+                        "groups": {"deny_fixture": {
+                            "description": "fixture",
+                            "deny": {"access": [deny.to_string_lossy()]}
+                        }}
+                    });
+                    let policy = load_policy(&json.to_string()).expect("policy");
+                    find_deny_group_for_path(&policy, query).is_some()
+                }),
+            ),
+            (
+                "apply_deny_overrides",
+                Kind::Equal,
+                Box::new(move |deny, query| {
+                    let mut set = DenySet::from_parts(vec![deny.to_path_buf()], Vec::new());
+                    let mut caps = CapabilitySet::new();
+                    caps.add_fs(
+                        FsCapability::new_dir(&root_for_caps, AccessMode::Read).expect("root cap"),
+                    );
+                    apply_deny_overrides(&[query.to_path_buf()], &mut set, &mut caps).is_ok()
+                        && set.paths().is_empty()
+                }),
+            ),
+            (
+                "remove_exact_file_caps_for_paths",
+                Kind::Equal,
+                Box::new(|deny, query| {
+                    let mut cap = FsCapability::new_file(deny, AccessMode::Read).expect("cap");
+                    cap.source = CapabilitySource::Group("g".to_string());
+                    let mut caps = CapabilitySet::new();
+                    caps.add_fs(cap);
+                    caps.remove_exact_file_caps_for_paths(&[query.to_path_buf()]) == 1
+                }),
+            ),
+            (
+                "matching_deny_path",
+                Kind::Under,
+                Box::new(|deny, query| {
+                    crate::why_runtime::matching_deny_path(query, &[deny.to_path_buf()]).is_some()
+                }),
+            ),
+            (
+                "path_is_overridden",
+                Kind::Under,
+                Box::new(|deny, query| path_is_overridden(query, &[deny.to_path_buf()])),
+            ),
+            (
+                "cap_covers_path",
+                Kind::Under,
+                Box::new(|deny, query| {
+                    let cap = FsCapability {
+                        original: deny.to_path_buf(),
+                        resolved: deny.to_path_buf(),
+                        access: AccessMode::Read,
+                        is_file: false,
+                        source: CapabilitySource::User,
+                    };
+                    cap_covers_path(&cap, query)
+                }),
+            ),
+            (
+                "grant_target_overlaps_deny",
+                Kind::Under,
+                Box::new(|deny, query| grant_target_overlaps_deny(query, deny)),
+            ),
+            (
+                "grant_overlaps_deny",
+                Kind::Under,
+                Box::new(|deny, query| crate::deny_model::grant_overlaps_deny(query, true, deny)),
+            ),
+        ];
+
+        let mut disagreements: Vec<String> = Vec::new();
+        let mut checked = 0usize;
+        for (site, kind, matcher) in &sites {
+            let (deny_canon, query_canon, sibling) = match kind {
+                Kind::Equal => (&deny_file, &deny_file, &sibling_file),
+                Kind::Under => (&deny_dir, &child, &sibling_child),
+            };
+            let deny_spellings = windows_spellings(deny_canon);
+            let query_spellings = windows_spellings(query_canon);
+            assert!(
+                deny_spellings.len() >= 6,
+                "spelling fixture must not be vacuous"
+            );
+
+            // Production canonicalizes at the enforcement boundary, so an 8.3
+            // alias reaches a lexical site as its long form; only a site that
+            // canonicalizes itself is handed the raw alias.
+            let boundary = |label: &str, p: &PathBuf| -> PathBuf {
+                if label == "8.3" && *site != "matching_deny_path" {
+                    nono::try_canonicalize(p)
+                } else {
+                    p.clone()
+                }
+            };
+            // Spelled deny against the canonical query (what production passes).
+            for (label, deny) in &deny_spellings {
+                let deny = &boundary(label, deny);
+                checked += 1;
+                if !matcher(deny, query_canon) {
+                    disagreements.push(format!("{site}: deny spelled '{label}' did not match"));
+                }
+                if matcher(deny, sibling) {
+                    disagreements.push(format!("{site}: sibling matched deny spelled '{label}'"));
+                }
+            }
+            // Canonical deny against the spelled query.
+            for (label, query) in &query_spellings {
+                let query = &boundary(label, query);
+                checked += 1;
+                if !matcher(deny_canon, query) {
+                    disagreements.push(format!("{site}: query spelled '{label}' did not match"));
+                }
+            }
+        }
+        assert!(checked >= sites.len() * 12, "table must actually run");
+        assert!(
+            disagreements.is_empty(),
+            "deny-matching sites disagree across Windows spellings: {disagreements:#?}"
+        );
+
+        // check_sensitive_path: same spellings of a real sensitive path.
+        let home = crate::config::validated_home().expect("home");
+        let sensitive = PathBuf::from(format!("{home}\\.ssh\\id_rsa"));
+        for (label, spelled) in windows_spellings(&sensitive) {
+            if label == "8.3" {
+                continue;
+            }
+            let verdict = crate::config::check_sensitive_path(&spelled.to_string_lossy())
+                .expect("check_sensitive_path");
+            assert!(
+                verdict.is_some(),
+                "check_sensitive_path missed sensitive path spelled '{label}': {}",
+                spelled.display()
+            );
+        }
+    }
+
+    /// Source scan (D-08): every deny-matching site file compares through the
+    /// shared helper somewhere in its PRODUCTION code. Files are located by an
+    /// explicit table; a site added elsewhere is a deliberate edit here.
+    #[test]
+    fn deny_matching_site_files_use_shared_path_helpers() {
+        let files: [(&str, &str); 6] = [
+            (
+                "capability.rs",
+                include_str!("../../nono/src/capability.rs"),
+            ),
+            ("why_runtime.rs", include_str!("why_runtime.rs")),
+            ("query_ext.rs", include_str!("query_ext.rs")),
+            ("config/mod.rs", include_str!("config/mod.rs")),
+            ("deny_model.rs", include_str!("deny_model.rs")),
+            ("policy.rs", include_str!("policy.rs")),
+        ];
+        for (label, src) in files {
+            let src = src.replace("\r\n", "\n");
+            let scan = crate::cfg_test_regions::scan_production(&src);
+            scan.assert_split_is_correct(label);
+            let uses_helper = scan
+                .lines
+                .iter()
+                .any(|(_, l)| l.contains("paths_start_with") || l.contains("paths_eq"));
+            assert!(
+                uses_helper,
+                "{label}: production code must use nono::paths_start_with / paths_eq for deny matching"
+            );
+        }
+    }
+
     #[test]
     fn test_resolve_deny_group_collects_deny_paths() {
         let policy = load_policy(sample_policy_json()).expect("parse failed");

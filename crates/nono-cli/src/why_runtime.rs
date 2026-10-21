@@ -291,7 +291,7 @@ pub(crate) fn run_why(args: WhyArgs) -> Result<()> {
 /// way the launch-time overlap check sees it. Deny paths are still not
 /// enforced inside an allow off macOS; where a deny overlaps a grant the run
 /// is refused at preparation instead (Linux and Windows).
-fn matching_deny_path<'a>(
+pub(crate) fn matching_deny_path<'a>(
     path: &std::path::Path,
     deny_paths: &'a [std::path::PathBuf],
 ) -> Option<&'a std::path::PathBuf> {
