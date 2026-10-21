@@ -20,8 +20,11 @@
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn nono_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_nono"))
@@ -63,24 +66,7 @@ fn read_command(path: &str) -> Vec<String> {
 /// may never exit, so a hung run is killed and reported instead of stalling
 /// the suite (R3).
 fn run_nono(args: &[String], home: &Path, cwd: &Path) -> Output {
-    let mut child = nono_cmd(args, home, cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn nono");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let finished = loop {
-        if child.try_wait().expect("try_wait").is_some() {
-            break true;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let output = child.wait_with_output().expect("collect output");
+    let (output, finished) = run_bounded(nono_cmd(args, home, cwd), Duration::from_secs(60));
     assert!(
         finished,
         "nono did not exit within 60s (sandboxed child launched?)\nstdout: {}\nstderr: {}",
@@ -88,6 +74,118 @@ fn run_nono(args: &[String], home: &Path, cwd: &Path) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+/// Run `cmd` with its output drained on threads while it runs, so a large
+/// output cannot block it on a full pipe (R4 WR-06). After `timeout` its
+/// whole process tree is killed, so a grandchild that inherited the pipes
+/// cannot hold them open; output is then collected for a short grace period
+/// only, so this never blocks. Returns the output and whether `cmd` exited
+/// by itself before the timeout.
+fn run_bounded(mut cmd: Command, timeout: Duration) -> (Output, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group, so the whole tree can be killed together.
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let stdout_rx = drain(child.stdout.take());
+    let stderr_rx = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let mut finished = true;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            finished = false;
+            kill_tree(&mut child);
+            break child.wait().expect("wait after kill");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let grace = Duration::from_secs(10);
+    let output = Output {
+        status,
+        stdout: stdout_rx.recv_timeout(grace).unwrap_or_default(),
+        stderr: stderr_rx.recv_timeout(grace).unwrap_or_default(),
+    };
+    (output, finished)
+}
+
+/// R4 WR-06: the bound is real. A command whose grandchild inherited the
+/// pipes and outlives the timeout returns promptly (the tree is killed), and
+/// a command writing far more than a pipe buffer is not blocked by it.
+#[test]
+fn run_bounded_kills_the_tree_and_drains_large_output() {
+    let shell = |script: &str| {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", script]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        cmd.env_remove("NONO_DETACHED_LAUNCH");
+        cmd
+    };
+    let hang = if cfg!(windows) {
+        "ping -n 120 127.0.0.1 >nul"
+    } else {
+        "sleep 120; :"
+    };
+    let started = Instant::now();
+    let (_, finished) = run_bounded(shell(hang), Duration::from_secs(2));
+    assert!(!finished, "the hanging command must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "run_bounded blocked {:?} after the timeout (grandchild held the pipes)",
+        started.elapsed()
+    );
+
+    let big = if cfg!(windows) {
+        "for /L %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789"
+    } else {
+        "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"
+    };
+    let (output, finished) = run_bounded(shell(big), Duration::from_secs(60));
+    assert!(finished, "a large output must not block the command");
+    assert!(output.stdout.len() > 128 * 1024, "{}", output.stdout.len());
+}
+
+/// Read `pipe` to its end on a thread; the bytes arrive on the receiver.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    rx
+}
+
+/// Kill `child` and every process it started.
+fn kill_tree(child: &mut Child) {
+    let pid = child.id().to_string();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid])
+        .output();
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .output();
+    let _ = child.kill();
 }
 
 fn nono_cmd(args: &[String], home: &Path, cwd: &Path) -> Command {
