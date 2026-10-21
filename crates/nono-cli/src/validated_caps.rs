@@ -24,13 +24,19 @@ pub struct ValidatedCaps {
 
 /// Run the shared deny-within-allow check and mint a [`ValidatedCaps`].
 ///
+/// First drops every non-user-intent (Group/System) file grant that exactly
+/// equals a literal deny path (D-22), so the drop is part of minting and
+/// applies on every revalidate path too (CR-03). Explicit user grants are
+/// kept and then refused by the check.
+///
 /// Refuses on Linux and Windows when a grant conflicts with a deny; a no-op
 /// check on macOS (Seatbelt enforces natively).
 ///
 /// # Errors
 /// Returns the error from [`validate_deny_overlaps`].
 #[must_use = "the Result carries the refusal"]
-pub fn enforce_deny_within_allow(deny: DenySet, caps: CapabilitySet) -> Result<ValidatedCaps> {
+pub fn enforce_deny_within_allow(deny: DenySet, mut caps: CapabilitySet) -> Result<ValidatedCaps> {
+    caps.remove_exact_file_caps_for_paths(deny.paths());
     validate_deny_overlaps(&deny, &caps)?;
     Ok(ValidatedCaps { caps, deny })
 }
@@ -141,6 +147,36 @@ mod tests {
             Ok(())
         });
         assert_eq!(result.is_err(), REFUSES);
+    }
+
+    /// CR-03: a post-mint `System` file grant (e.g. a trust-verified
+    /// instruction file) exactly equal to a deny path is never granted: it is
+    /// either dropped by the mint or refused, on every platform.
+    #[test]
+    fn revalidate_never_grants_system_file_equal_to_deny() {
+        let (_t, root) = canon_dir();
+        let (_t2, other) = canon_dir();
+        let token = other.join("token");
+        std::fs::write(&token, b"x").expect("write");
+        let deny = DenySet::from_parts(vec![token.clone()], Vec::new());
+        let mut v = enforce_deny_within_allow(deny, caps_with(&root)).expect("ok");
+
+        let token_clone = token.clone();
+        let res = v.revalidate_in_place(move |caps| {
+            let mut cap = FsCapability::new_file(&token_clone, AccessMode::Read)?;
+            cap.source = nono::CapabilitySource::System;
+            caps.add_fs(cap);
+            Ok(())
+        });
+        let granted = v
+            .fs_capabilities()
+            .iter()
+            .any(|c| nono::paths_eq(&c.resolved, &token));
+        assert!(
+            res.is_err() || !granted,
+            "System file grant equal to a deny must be refused or dropped"
+        );
+        assert!(!granted, "the deny-equal System grant must not survive");
     }
 
     #[test]

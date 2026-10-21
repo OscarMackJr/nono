@@ -314,15 +314,11 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 if !grant_overlaps_deny(loc, point_like, deny_path) {
                     continue;
                 }
-                // A group-originated exact file match is dropped earlier by
-                // remove_exact_file_caps_for_paths; it is not user intent.
-                if point_like
-                    && via.is_none()
-                    && !cap.source.is_user_intent()
-                    && nono::paths_eq(loc, deny_path)
-                {
-                    continue;
-                }
+                // No source-based exemption here (CR-03): a non-user file
+                // grant exactly equal to a deny must already have been dropped
+                // by `remove_exact_file_caps_for_paths` (finalize_caps, and the
+                // `enforce_deny_within_allow` mint on every revalidate path).
+                // If one is still present, it refuses.
                 if point_like {
                     fatal_conflicts.push(format!(
                         "deny '{}' covers granted path '{}'{} (source: {})",
@@ -697,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn file_grant_exact_equal_deny_refuses_for_user_not_for_group() {
+    fn file_grant_exact_equal_deny_refuses_for_every_source() {
         let (_t, root) = canon_dir();
         let token = root.join("token");
         std::fs::write(&token, b"x").expect("write");
@@ -706,11 +702,18 @@ mod tests {
         let user = caps_of(vec![file_cap(&token)]);
         expect_conflict(&deny, &user);
 
-        let mut grp = file_cap(&token);
-        grp.source = CapabilitySource::Group("g".to_string());
-        // Group-originated exact matches are dropped by
-        // remove_exact_file_caps_for_paths, not reported here.
-        validate_deny_overlaps(&deny, &caps_of(vec![grp])).expect("group exact match not reported");
+        // CR-03: the check itself has no source exemption. Group/System
+        // exact matches are dropped by remove_exact_file_caps_for_paths
+        // before the check (finalize_caps and the mint); if one reaches the
+        // check it refuses.
+        for source in [
+            CapabilitySource::Group("g".to_string()),
+            CapabilitySource::System,
+        ] {
+            let mut cap = file_cap(&token);
+            cap.source = source;
+            expect_conflict(&deny, &caps_of(vec![cap]));
+        }
     }
 
     #[test]
