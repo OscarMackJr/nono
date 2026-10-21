@@ -3734,7 +3734,13 @@ mod tests {
                             update or retire this gate rather than deleting it"
                     )
                 });
-            let fn_pos: usize = src.lines().take(decl_line).map(|l| l.len() + 1).sum();
+            // `split_inclusive('\n')` keeps the real terminator (LF or CRLF), so the
+            // byte offset is exact on CRLF checkouts too.
+            let fn_pos: usize = src
+                .split_inclusive('\n')
+                .take(decl_line)
+                .map(str::len)
+                .sum();
             // Scope to the helper's OWN brace-matched body. A fixed line window
             // is not safe: `include_str!` pulls in THIS test too, and an 80-line
             // window swept past the helper into this function's own scanning
