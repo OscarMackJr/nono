@@ -1385,7 +1385,7 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
 /// `--override-deny` only removes the deny; it does not implicitly grant access.
 pub fn apply_deny_overrides(
     overrides: &[std::path::PathBuf],
-    deny_paths: &mut Vec<PathBuf>,
+    deny: &mut DenySet,
     caps: &mut CapabilitySet,
 ) -> Result<()> {
     if overrides.is_empty() {
@@ -1432,9 +1432,9 @@ pub fn apply_deny_overrides(
                 continue;
             }
             let covers = if cap.is_file {
-                cap.resolved == canonical
+                nono::paths_eq(&cap.resolved, &canonical)
             } else {
-                canonical.starts_with(&cap.resolved)
+                nono::paths_start_with(&canonical, &cap.resolved)
             };
             if covers {
                 match cap.access {
@@ -1459,7 +1459,8 @@ pub fn apply_deny_overrides(
             // Detect the noop case: the canonical path is NOT present in
             // `deny_paths` (which already excludes platform-mismatched
             // groups). When that's true, just warn and continue.
-            let path_is_actually_denied = deny_paths.iter().any(|d| d == &canonical);
+            let path_is_actually_denied =
+                deny.paths().iter().any(|d| nono::paths_eq(d, &canonical));
             if !path_is_actually_denied {
                 crate::output::print_warning(&format!(
                     "bypass_protection for '{}' has no matching grant AND no matching deny on this platform — skipping",
@@ -1519,7 +1520,14 @@ pub fn apply_deny_overrides(
         // recorded for either the symlink or its target are removed.
         // Do NOT remove broader deny entries when the override is a child — e.g.,
         // overriding ~/.aws must not remove a deny on the entire home directory.
-        deny_paths.retain(|dp| !dp.starts_with(&canonical) && !dp.starts_with(&expanded));
+        deny.retain_paths(|dp| {
+            !nono::paths_start_with(dp, &canonical) && !nono::paths_start_with(dp, &expanded)
+        });
+        // A bypass also lifts any glob root that lies at or under the bypassed path.
+        deny.retain_glob_roots(|g| {
+            !nono::paths_start_with(&g.root, &canonical)
+                && !nono::paths_start_with(&g.root, &expanded)
+        });
     }
 
     Ok(())
@@ -1612,76 +1620,7 @@ pub fn resolve_deny_paths_for_groups(
     Ok(resolved.deny.into_paths())
 }
 
-/// Check for deny paths that overlap with allowed paths on Linux.
-///
-/// Landlock is strictly allow-list and cannot deny a child of an allowed parent.
-/// On Linux, overlap between `deny.access` and allowed parent paths is a hard error
-/// because the deny rule would silently have no effect.
-///
-/// On macOS this is a no-op (Seatbelt handles deny-within-allow natively).
-///
-/// On Windows this is also a no-op today. Windows MIC can express deny-within-allow
-/// if the backend applies a stronger mandatory label to the denied child after
-/// applying the parent allow label, but `CapabilitySet` does not yet carry deny
-/// paths into `Sandbox::apply`. Until that backend wiring exists, do not rely on
-/// `add_deny_access` to carve a sensitive child path out of a broader Windows
-/// allow grant.
-///
-/// **Must be called after all paths are finalized** (groups + profile + CLI overrides + CWD).
-pub fn validate_deny_overlaps(deny_paths: &[PathBuf], caps: &CapabilitySet) -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        return Ok(());
-    }
-
-    let mut fatal_conflicts = Vec::new();
-
-    for deny_path in deny_paths {
-        for cap in caps.fs_capabilities() {
-            if cap.is_file {
-                continue; // File caps can't cover a directory subtree
-            }
-            // Check if deny path is a child of an allowed directory
-            if deny_path.starts_with(&cap.resolved) && *deny_path != cap.resolved {
-                fatal_conflicts.push(format!(
-                    "deny '{}' overlaps allowed parent '{}' (source: {})",
-                    deny_path.display(),
-                    cap.resolved.display(),
-                    cap.source,
-                ));
-            }
-        }
-    }
-
-    if fatal_conflicts.is_empty() {
-        return Ok(());
-    }
-
-    fatal_conflicts.sort();
-    fatal_conflicts.dedup();
-
-    let count = fatal_conflicts.len();
-    const PREVIEW_LIMIT: usize = 5;
-    let preview = fatal_conflicts
-        .iter()
-        .take(PREVIEW_LIMIT)
-        .map(|conflict| format!("- {conflict}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let remainder = count.saturating_sub(PREVIEW_LIMIT);
-    let more = if remainder > 0 {
-        format!("\n- ... and {remainder} more conflict(s)")
-    } else {
-        String::new()
-    };
-
-    Err(NonoError::SandboxInit(format!(
-        "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.\n\
-         {count} deny rule(s) cannot apply under an allowed parent directory.\n\
-         Conflicts:\n{preview}{more}\n\
-         Remove the broad allow path, remove the deny path, or restructure permissions.",
-    )))
-}
+pub use crate::deny_model::{grant_overlaps_deny, validate_deny_overlaps};
 
 /// Find user-granted paths that are blocked by deny rules.
 ///
@@ -1708,11 +1647,7 @@ pub fn find_denied_user_grants(
             if !cap.source.is_user_intent() {
                 return false;
             }
-            if cap.is_file {
-                cap.resolved.starts_with(deny_path)
-            } else {
-                deny_path.starts_with(&cap.resolved)
-            }
+            grant_overlaps_deny(&cap.resolved, cap.is_file, deny_path)
         });
 
         if !has_user_grant {
@@ -1732,11 +1667,11 @@ fn find_deny_group_for_path(policy: &Policy, deny_path: &Path) -> Option<String>
         if let Some(deny) = &group.deny {
             for path_str in &deny.access {
                 if let Ok(expanded) = expand_path(path_str) {
-                    if expanded == deny_path {
+                    if nono::paths_eq(&expanded, deny_path) {
                         return Some(name.clone());
                     }
                     if let Ok(canonical) = expanded.canonicalize() {
-                        if canonical == *deny_path {
+                        if nono::paths_eq(&canonical, deny_path) {
                             return Some(name.clone());
                         }
                     }
@@ -2928,34 +2863,29 @@ mod tests {
         // Deny <allowed>/secret (child of allowed parent)
         let deny_paths = vec![allowed.join("secret")];
 
-        // On macOS: no-op (Seatbelt handles deny-within-allow natively)
-        // On Linux: would warn, but we can't assert on warn!() easily
-        // Instead, verify the detection logic directly
-        if cfg!(target_os = "linux") {
-            // Manually check the overlap detection logic
-            let has_overlap = deny_paths.iter().any(|deny| {
-                caps.fs_capabilities().iter().any(|cap| {
-                    !cap.is_file && deny.starts_with(&cap.resolved) && *deny != cap.resolved
-                })
-            });
-            assert!(
-                has_overlap,
-                "Should detect <allowed>/secret overlapping with the allowed dir {}",
-                allowed.display()
-            );
-        }
+        // The shared predicate flags the overlap on every OS.
+        assert!(
+            deny_paths
+                .iter()
+                .any(|d| grant_overlaps_deny(&allowed, false, d)),
+            "Should detect <allowed>/secret overlapping with the allowed dir {}",
+            allowed.display()
+        );
 
-        // Linux: hard error (Landlock can't enforce deny-within-allow).
-        // macOS/Windows: no-op (Seatbelt + mandatory-label backends handle it natively).
-        if cfg!(target_os = "linux") {
-            let err = validate_deny_overlaps(&deny_paths, &caps)
-                .expect_err("Expected overlap to fail on Linux");
-            assert!(
-                err.to_string().contains("Landlock deny-overlap"),
-                "Expected deny-overlap error message, got: {err}"
-            );
+        let set = DenySet::from_parts(deny_paths, Vec::new());
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
+            let err = validate_deny_overlaps(&set, &caps)
+                .expect_err("Expected overlap to fail on Linux and Windows");
+            let text = err.to_string();
+            if cfg!(windows) {
+                assert!(text.contains("Windows"), "got: {text}");
+                assert!(!text.contains("Landlock"), "got: {text}");
+                assert!(text.contains("bypass_protection"), "got: {text}");
+            } else {
+                assert!(text.contains("Landlock deny-overlap"), "got: {text}");
+            }
         } else {
-            validate_deny_overlaps(&deny_paths, &caps).expect("no-op on macOS/Windows");
+            validate_deny_overlaps(&set, &caps).expect("no-op on macOS (Seatbelt enforces)");
         }
     }
 
@@ -2984,18 +2914,13 @@ mod tests {
             allowed.display()
         );
 
-        // Should not detect overlap
-        let has_overlap = deny_paths.iter().any(|deny| {
-            caps.fs_capabilities()
-                .iter()
-                .any(|cap| !cap.is_file && deny.starts_with(&cap.resolved) && *deny != cap.resolved)
-        });
         assert!(
-            !has_overlap,
+            !grant_overlaps_deny(&allowed, false, &deny_paths[0]),
             "Should not detect overlap for unrelated paths"
         );
 
-        validate_deny_overlaps(&deny_paths, &caps).expect("No overlap should succeed");
+        validate_deny_overlaps(&DenySet::from_parts(deny_paths, Vec::new()), &caps)
+            .expect("No overlap should succeed");
     }
 
     #[cfg(target_os = "linux")]
@@ -3052,7 +2977,7 @@ mod tests {
         // enforce deny-within-allow, so silently ignoring the conflict
         // gives the user a false sense of security.
         // On macOS this is a no-op (Seatbelt handles deny-within-allow natively).
-        let result = validate_deny_overlaps(&deny_paths, &caps);
+        let result = validate_deny_overlaps(&DenySet::from_parts(deny_paths, Vec::new()), &caps);
         assert!(
             result.is_err(),
             "group-sourced deny overlap must be a hard error on Linux"
@@ -3461,32 +3386,39 @@ mod tests {
         let denied_canonical = denied.canonicalize().expect("canonicalize denied");
         let other_canonical = other.canonicalize().expect("canonicalize other");
 
-        let mut deny_paths = vec![denied_canonical.clone(), other_canonical.clone()];
+        let mut deny_paths = DenySet::from_parts(
+            vec![denied_canonical.clone(), other_canonical.clone()],
+            Vec::new(),
+        );
         let mut caps = CapabilitySet::new();
         caps.add_fs(FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("grant dir"));
         let overrides = vec![denied.clone()];
 
         apply_deny_overrides(&overrides, &mut deny_paths, &mut caps).expect("should succeed");
 
-        assert_eq!(deny_paths.len(), 1);
-        assert_eq!(deny_paths[0], other_canonical);
+        assert_eq!(deny_paths.paths().len(), 1);
+        assert_eq!(deny_paths.paths()[0], other_canonical);
     }
 
     #[test]
     fn test_apply_deny_overrides_empty_is_noop() {
-        let mut deny_paths = vec![PathBuf::from("/tmp/denied")];
+        let mut deny_paths = DenySet::from_parts(vec![PathBuf::from("/tmp/denied")], Vec::new());
         let mut caps = CapabilitySet::new();
 
         apply_deny_overrides(&[], &mut deny_paths, &mut caps)
             .expect("empty overrides should succeed");
 
-        assert_eq!(deny_paths.len(), 1, "deny_paths should be unchanged");
+        assert_eq!(
+            deny_paths.paths().len(),
+            1,
+            "deny_paths should be unchanged"
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn test_apply_deny_overrides_emits_seatbelt_rules() {
-        let mut deny_paths = vec![PathBuf::from("/tmp")];
+        let mut deny_paths = DenySet::from_parts(vec![PathBuf::from("/tmp")], Vec::new());
         let mut caps = CapabilitySet::new();
         // Add a grant covering the override path (required by validation)
         caps.add_fs(
@@ -3635,7 +3567,7 @@ mod tests {
         std::fs::create_dir_all(&denied).expect("mkdir");
 
         let denied_canonical = denied.canonicalize().expect("canonicalize");
-        let mut deny_paths = vec![denied_canonical];
+        let mut deny_paths = DenySet::from_parts(vec![denied_canonical], Vec::new());
         let mut caps = CapabilitySet::new();
         // Grant read-only access
         caps.add_fs(FsCapability::new_dir(&denied, AccessMode::Read).expect("grant"));
@@ -3664,7 +3596,7 @@ mod tests {
         std::fs::create_dir_all(&denied).expect("mkdir");
 
         let denied_canonical = denied.canonicalize().expect("canonicalize");
-        let mut deny_paths = vec![denied_canonical];
+        let mut deny_paths = DenySet::from_parts(vec![denied_canonical], Vec::new());
         let mut caps = CapabilitySet::new();
         // Grant write-only access
         caps.add_fs(FsCapability::new_dir(&denied, AccessMode::Write).expect("grant"));
@@ -3693,7 +3625,7 @@ mod tests {
         std::fs::create_dir_all(&denied).expect("mkdir");
 
         let denied_canonical = denied.canonicalize().expect("canonicalize");
-        let mut deny_paths = vec![denied_canonical];
+        let mut deny_paths = DenySet::from_parts(vec![denied_canonical], Vec::new());
         let mut caps = CapabilitySet::new();
         // Two separate grants: Read and Write (not yet deduplicated)
         caps.add_fs(FsCapability::new_dir(&denied, AccessMode::Read).expect("read grant"));
@@ -3725,7 +3657,10 @@ mod tests {
         let dir_canonical = dir.path().canonicalize().expect("canonicalize dir");
         let sub_canonical = sub.canonicalize().expect("canonicalize sub");
 
-        let mut deny_paths = vec![dir_canonical.clone(), sub_canonical.clone()];
+        let mut deny_paths = DenySet::from_parts(
+            vec![dir_canonical.clone(), sub_canonical.clone()],
+            Vec::new(),
+        );
         let mut caps = CapabilitySet::new();
         caps.add_fs(FsCapability::new_dir(&sub, AccessMode::ReadWrite).expect("grant sub"));
         let overrides = vec![sub.clone()];
@@ -3733,8 +3668,8 @@ mod tests {
         apply_deny_overrides(&overrides, &mut deny_paths, &mut caps).expect("should succeed");
 
         // sub should be removed, but parent dir must remain
-        assert_eq!(deny_paths.len(), 1);
-        assert_eq!(deny_paths[0], dir_canonical);
+        assert_eq!(deny_paths.paths().len(), 1);
+        assert_eq!(deny_paths.paths()[0], dir_canonical);
     }
 
     #[test]
@@ -3744,7 +3679,7 @@ mod tests {
         std::fs::create_dir_all(&denied).expect("mkdir denied");
 
         let denied_canonical = denied.canonicalize().expect("canonicalize");
-        let mut deny_paths = vec![denied_canonical];
+        let mut deny_paths = DenySet::from_parts(vec![denied_canonical], Vec::new());
         let mut caps = CapabilitySet::new();
         // No grant added — override should fail
         let overrides = vec![denied];
@@ -3766,7 +3701,7 @@ mod tests {
         std::fs::create_dir_all(&denied).expect("mkdir");
 
         let denied_canonical = denied.canonicalize().expect("canonicalize");
-        let mut deny_paths = vec![denied_canonical];
+        let mut deny_paths = DenySet::from_parts(vec![denied_canonical], Vec::new());
         let mut caps = CapabilitySet::new();
         // Add a group-sourced grant (not user intent)
         let mut cap = FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("grant");
@@ -3797,7 +3732,10 @@ mod tests {
         let link_expanded = link.clone();
 
         // add_deny_access_rules records both the symlink path and the resolved target
-        let mut deny_paths = vec![link_expanded.clone(), target_canonical.clone()];
+        let mut deny_paths = DenySet::from_parts(
+            vec![link_expanded.clone(), target_canonical.clone()],
+            Vec::new(),
+        );
         let mut caps = CapabilitySet::new();
         // Grant via the target (which is what profile filesystem grants canonicalize to)
         caps.add_fs(FsCapability::new_dir(&target, AccessMode::ReadWrite).expect("grant"));
@@ -3807,7 +3745,7 @@ mod tests {
         apply_deny_overrides(&overrides, &mut deny_paths, &mut caps).expect("should succeed");
 
         assert!(
-            deny_paths.is_empty(),
+            deny_paths.paths().is_empty(),
             "both symlink and target deny paths should be removed, remaining: {:?}",
             deny_paths
         );
@@ -3866,6 +3804,186 @@ mod tests {
             read_paths.contains(&"/nix/store".to_string()),
             "nix_runtime group must include /nix/store for NixOS compatibility"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 126-03: deny-within-allow refusal on Linux and Windows.
+    // ------------------------------------------------------------------
+
+    fn canon_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canon = dir.path().canonicalize().expect("canonicalize");
+        (dir, canon)
+    }
+
+    /// `true` when the deny-within-allow refusal runs on this OS.
+    const OVERLAP_REFUSES: bool = cfg!(any(target_os = "linux", target_os = "windows"));
+
+    /// #2019 spike (D-06): an explicit FILE grant inside a denied directory
+    /// used to be skipped by `validate_deny_overlaps` (`if cap.is_file {
+    /// continue; }`), so the deny silently did nothing for it. Answer: yes on
+    /// Linux (Landlock cannot deny under a grant), yes on Windows once the
+    /// gate lifts, no on macOS (Seatbelt emits platform deny rules after the
+    /// allow rules, so the deny wins and `find_denied_user_grants` reports it).
+    #[test]
+    fn file_grant_inside_denied_dir_is_refused() {
+        let (_t, root) = canon_tempdir();
+        let secrets = root.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir");
+        let token = secrets.join("token");
+        std::fs::write(&token, b"x").expect("write");
+
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_file(&token, AccessMode::Read).expect("file cap"));
+        let deny = DenySet::from_parts(vec![secrets.clone()], Vec::new());
+
+        if OVERLAP_REFUSES {
+            let err = validate_deny_overlaps(&deny, &caps)
+                .expect_err("file grant under a denied dir must refuse");
+            assert!(err.to_string().contains("token"), "{err}");
+        } else {
+            validate_deny_overlaps(&deny, &caps).expect("macOS: Seatbelt enforces");
+        }
+        // The report path (macOS) flags the same grant through the same predicate.
+        let policy = load_policy(r#"{"meta":{"version":2,"schema_version":"2.0"},"groups":{}}"#)
+            .expect("parse policy");
+        assert_eq!(
+            find_denied_user_grants(std::slice::from_ref(&secrets), &caps, &policy).len(),
+            1
+        );
+
+        // Lift half: denying the exact file and bypassing it clears the check.
+        let mut exact = DenySet::from_parts(vec![token.clone()], Vec::new());
+        apply_deny_overrides(std::slice::from_ref(&token), &mut exact, &mut caps)
+            .expect("bypass of an explicitly granted file");
+        validate_deny_overlaps(&exact, &caps).expect("lifted deny passes");
+    }
+
+    #[test]
+    fn glob_root_dir_grant_refused_and_bypass_lifts_it() {
+        let (_t, root) = canon_tempdir();
+        let r = root.join("r");
+        std::fs::create_dir_all(&r).expect("mkdir");
+        let glob = GlobDenyRoot {
+            pattern: format!("{}/*.key", r.display()),
+            root: r.clone(),
+        };
+        let mut deny = DenySet::from_parts(Vec::new(), vec![glob]);
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(&r, AccessMode::Read).expect("dir cap"));
+
+        if OVERLAP_REFUSES {
+            validate_deny_overlaps(&deny, &caps).expect_err("allowed dir equals glob root");
+        }
+        apply_deny_overrides(std::slice::from_ref(&r), &mut deny, &mut caps)
+            .expect("bypass covering the root");
+        assert!(deny.glob_roots().is_empty(), "bypass lifts the glob root");
+        validate_deny_overlaps(&deny, &caps).expect("lifted glob passes");
+    }
+
+    #[test]
+    fn apply_deny_overrides_does_not_lift_sibling_glob_root() {
+        let (_t, root) = canon_tempdir();
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).expect("mkdir");
+        std::fs::create_dir_all(&b).expect("mkdir");
+        let glob = GlobDenyRoot {
+            pattern: format!("{}/*.key", b.display()),
+            root: b.clone(),
+        };
+        let mut deny = DenySet::from_parts(vec![b.join("x.key")], vec![glob]);
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(&a, AccessMode::Read).expect("dir cap"));
+        apply_deny_overrides(std::slice::from_ref(&a), &mut deny, &mut caps).expect("bypass a");
+        assert_eq!(deny.glob_roots().len(), 1);
+        assert_eq!(deny.paths().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_deny_overrides_case_variant_lifts_deny_on_windows() {
+        let (_t, root) = canon_tempdir();
+        // Neither path exists, so no canonicalization normalizes the case.
+        let sub = root.join("sub");
+        let mut deny = DenySet::from_parts(vec![sub.clone()], Vec::new());
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(&root, AccessMode::Read).expect("dir cap"));
+        let upper = PathBuf::from(sub.to_string_lossy().to_uppercase());
+        apply_deny_overrides(std::slice::from_ref(&upper), &mut deny, &mut caps)
+            .expect("case-variant bypass");
+        assert!(deny.paths().is_empty(), "case variant must lift the deny");
+
+        let sibling = root.join("sub-other");
+        let mut deny = DenySet::from_parts(vec![sibling.clone()], Vec::new());
+        apply_deny_overrides(std::slice::from_ref(&upper), &mut deny, &mut caps)
+            .expect("bypass of a different path");
+        assert_eq!(deny.paths().len(), 1, "sibling deny must survive");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_deny_group_for_path_matches_case_variant_on_windows() {
+        let policy = load_policy(
+            r#"{"meta":{"version":2,"schema_version":"2.0"},"groups":{
+                "deny_creds":{"description":"creds","deny":{"access":["C:\\nono-test-nonexistent\\Secret"]}}
+            }}"#,
+        )
+        .expect("parse policy");
+        assert_eq!(
+            find_deny_group_for_path(&policy, Path::new(r"c:\NONO-TEST-NONEXISTENT\secret"))
+                .as_deref(),
+            Some("deny_creds")
+        );
+    }
+
+    /// Refuse (Linux/Windows) and report (macOS) must flag the same grants:
+    /// both go through `grant_overlaps_deny`.
+    #[test]
+    fn shared_predicate_agreement_between_refuse_and_report() {
+        let (_t, root) = canon_tempdir();
+        let a = root.join("a");
+        let secrets = a.join("secrets");
+        let other = root.join("other");
+        for d in [&secrets, &other] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let token = secrets.join("token");
+        std::fs::write(&token, b"x").expect("write");
+        let policy = load_policy(r#"{"meta":{"version":2,"schema_version":"2.0"},"groups":{}}"#)
+            .expect("parse policy");
+
+        // (grant, is_file, deny, expected overlap)
+        let fixtures: Vec<(PathBuf, bool, PathBuf, bool)> = vec![
+            (a.clone(), false, secrets.clone(), true),
+            (secrets.clone(), false, secrets.clone(), true),
+            (token.clone(), true, secrets.clone(), true),
+            (token.clone(), true, token.clone(), true),
+            (other.clone(), false, secrets.clone(), false),
+            (token.clone(), true, other.clone(), false),
+            (secrets.clone(), false, a.clone(), false),
+        ];
+        for (grant, is_file, deny, expected) in fixtures {
+            let cap = if is_file {
+                FsCapability::new_file(&grant, AccessMode::Read).expect("file cap")
+            } else {
+                FsCapability::new_dir(&grant, AccessMode::Read).expect("dir cap")
+            };
+            let mut caps = CapabilitySet::new();
+            caps.add_fs(cap);
+
+            let reported =
+                !find_denied_user_grants(std::slice::from_ref(&deny), &caps, &policy).is_empty();
+            assert_eq!(reported, expected, "report {grant:?} vs {deny:?}");
+            if OVERLAP_REFUSES {
+                let refused = validate_deny_overlaps(
+                    &DenySet::from_parts(vec![deny.clone()], Vec::new()),
+                    &caps,
+                )
+                .is_err();
+                assert_eq!(refused, reported, "refuse vs report {grant:?} vs {deny:?}");
+            }
+        }
     }
 
     #[test]
@@ -4898,7 +5016,10 @@ mod tests {
         let _listener =
             std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
         let canonical = socket_path.canonicalize().expect("canonicalize socket");
-        let mut deny_paths = vec![dir.path().canonicalize().expect("canonicalize deny")];
+        let mut deny_paths = DenySet::from_parts(
+            vec![dir.path().canonicalize().expect("canonicalize deny")],
+            Vec::new(),
+        );
         let mut caps = CapabilitySet::new();
         caps.add_fs(
             FsCapability::new_file(&socket_path, AccessMode::Read).expect("grant socket path"),

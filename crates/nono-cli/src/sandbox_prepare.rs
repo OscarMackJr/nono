@@ -645,15 +645,10 @@ pub(crate) fn prepare_sandbox_with_context(
     // re-run validate_deny_overlaps after CWD/pack grants are added below,
     // because Landlock cannot enforce a deny that lives under a later allow.
     let prepared_deny_paths = prepared.deny_paths;
-    // Glob-root deny rules are carried through preparation; the overlap
-    // assertion that consumes them lands in a later plan.
-    let prepared_glob_roots = prepared.glob_roots;
-    if !prepared_glob_roots.is_empty() {
-        tracing::debug!(
-            "{} glob deny root(s) carried through preparation",
-            prepared_glob_roots.len()
-        );
-    }
+    // Glob-root deny rules ride alongside the literal paths so the re-run of
+    // the overlap assertion below also checks glob roots (D-10).
+    let prepared_deny =
+        crate::deny_model::DenySet::from_parts(prepared_deny_paths, prepared.glob_roots);
     // User grants silently blocked by deny groups (macOS); folded into the
     // capability summary instead of emitting one warning per path.
     let blocked_grants = prepared.blocked_grants;
@@ -774,7 +769,7 @@ pub(crate) fn prepare_sandbox_with_context(
     // validation inside finalize_caps did not see those later grants, so a
     // profile deny that lands under e.g. --allow-cwd would otherwise be a
     // silent no-op on Linux (Landlock cannot deny under an allow).
-    policy::validate_deny_overlaps(&prepared_deny_paths, &caps)?;
+    policy::validate_deny_overlaps(&prepared_deny, &caps)?;
     let protected_roots = protected_paths::ProtectedRoots::from_defaults()?;
     protected_paths::validate_caps_against_protected_roots(&caps, protected_roots.as_paths())?;
 
@@ -867,7 +862,7 @@ pub(crate) fn prepare_sandbox_with_context(
             open_url_origins,
             open_url_allow_localhost,
             bypass_protection_paths,
-            deny_paths: prepared_deny_paths,
+            deny_paths: prepared_deny.into_paths(),
             ignored_denial_paths,
             suppressed_system_service_operations,
             // Plan 34-08a Task 3 (D-20 replay of `1b412a7`): forward the

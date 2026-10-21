@@ -1288,8 +1288,8 @@ fn finalize_caps(
     // Apply profile-level deny overrides first, then CLI overrides.
     // Profile overrides come from `policy.bypass_protection` in the profile JSON.
     // CLI `--bypass-protection` flags are applied on top.
-    policy::apply_deny_overrides(profile_bypass_protection, resolved.deny.paths_mut(), caps)?;
-    policy::apply_deny_overrides(&args.bypass_protection, resolved.deny.paths_mut(), caps)?;
+    policy::apply_deny_overrides(profile_bypass_protection, &mut resolved.deny, caps)?;
+    policy::apply_deny_overrides(&args.bypass_protection, &mut resolved.deny, caps)?;
 
     if !resolved.deny.glob_roots().is_empty() {
         tracing::debug!(
@@ -1304,7 +1304,7 @@ fn finalize_caps(
     caps.remove_exact_file_caps_for_paths(resolved.deny.paths());
 
     // Validate deny/allow overlaps (hard-fail on Linux where Landlock cannot enforce denies)
-    policy::validate_deny_overlaps(resolved.deny.paths(), caps)?;
+    policy::validate_deny_overlaps(&resolved.deny, caps)?;
 
     // On macOS, collect user-granted paths that are silently blocked by deny
     // rules so the caller can surface them as one folded line in the capability
@@ -1573,8 +1573,11 @@ mod tests {
             let deny_paths = crate::policy::resolve_deny_paths_for_groups(&policy, &default_groups)
                 .expect("resolve deny paths");
 
-            crate::policy::validate_deny_overlaps(&deny_paths, &caps)
-                .expect("from_args caps should match default profile deny policy");
+            crate::policy::validate_deny_overlaps(
+                &crate::deny_model::DenySet::from_parts(deny_paths, Vec::new()),
+                &caps,
+            )
+            .expect("from_args caps should match default profile deny policy");
         });
     }
 
@@ -2220,8 +2223,14 @@ mod tests {
 
             // Re-validating against the same deny set must now reject the
             // configuration: Landlock cannot enforce a deny under an allow.
-            let err = crate::policy::validate_deny_overlaps(&prepared.deny_paths, &caps)
-                .expect_err("post-CWD validation must fail on linux");
+            let err = crate::policy::validate_deny_overlaps(
+                &crate::deny_model::DenySet::from_parts(
+                    prepared.deny_paths.clone(),
+                    prepared.glob_roots.clone(),
+                ),
+                &caps,
+            )
+            .expect_err("post-CWD validation must fail on linux");
             assert!(
                 err.to_string().contains("Landlock deny-overlap"),
                 "unexpected error: {err}"

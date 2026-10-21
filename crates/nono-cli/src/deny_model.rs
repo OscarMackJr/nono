@@ -11,7 +11,7 @@
 //! directory look denied).
 
 use globset::{GlobBuilder, GlobMatcher};
-use nono::{NonoError, Result};
+use nono::{CapabilitySet, NonoError, Result};
 use std::path::{Component, Path, PathBuf};
 
 /// A glob deny rule: the original (expanded, absolute) pattern and the
@@ -32,6 +32,12 @@ pub struct DenySet {
 }
 
 impl DenySet {
+    /// Build a set from its literal paths and glob roots.
+    #[must_use]
+    pub fn from_parts(paths: Vec<PathBuf>, glob_roots: Vec<GlobDenyRoot>) -> Self {
+        Self { paths, glob_roots }
+    }
+
     /// Literal deny paths (the view serialized to sandbox state and `why`).
     #[must_use]
     pub fn paths(&self) -> &[PathBuf] {
@@ -56,7 +62,6 @@ impl DenySet {
         }
     }
 
-    #[allow(dead_code)] // consumed by plan 126-03 (overlap assertion / apply_deny_overrides)
     /// True when there are neither literal paths nor glob roots.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -69,13 +74,11 @@ impl DenySet {
         self.paths
     }
 
-    #[allow(dead_code)] // consumed by plan 126-03 (overlap assertion / apply_deny_overrides)
     /// Keep only the literal paths for which `keep` returns true.
     pub fn retain_paths<F: FnMut(&PathBuf) -> bool>(&mut self, keep: F) {
         self.paths.retain(keep);
     }
 
-    #[allow(dead_code)] // consumed by plan 126-03 (overlap assertion / apply_deny_overrides)
     /// Keep only the glob roots for which `keep` returns true.
     pub fn retain_glob_roots<F: FnMut(&GlobDenyRoot) -> bool>(&mut self, keep: F) {
         self.glob_roots.retain(keep);
@@ -157,7 +160,6 @@ pub fn relative_after(candidate: &Path, skip: usize) -> Option<String> {
 }
 
 impl GlobDenyRoot {
-    #[allow(dead_code)] // consumed by plan 126-03 (overlap assertion / apply_deny_overrides)
     /// Whether `candidate` is covered by this glob rule.
     ///
     /// Uses the same matcher and separator/case normalization as the launch
@@ -193,6 +195,180 @@ impl GlobDenyRoot {
         }
         false
     }
+}
+
+/// The ONE grant-overlaps-deny predicate (D-08), shared by the refuse path
+/// (`validate_deny_overlaps`, Linux/Windows) and the report path
+/// (`find_denied_user_grants`, macOS).
+///
+/// A directory grant overlaps when the deny lies at or under it (equality
+/// included, F-6). A file grant overlaps when it lies at or under the deny
+/// (equality included, D-05/D-22). Comparison is component-wise and
+/// Windows-aware via [`nono::paths_start_with`].
+#[must_use]
+pub fn grant_overlaps_deny(grant: &Path, grant_is_file: bool, deny: &Path) -> bool {
+    if grant_is_file {
+        nono::paths_start_with(grant, deny)
+    } else {
+        nono::paths_start_with(deny, grant)
+    }
+}
+
+/// Max conflicts printed before folding the rest into "... and N more".
+const PREVIEW_LIMIT: usize = 5;
+
+/// Assert that no grant sits under a deny (or covers one) on platforms that
+/// cannot express deny-within-allow: Linux (Landlock is allow-list only) and
+/// Windows (no deny ACEs; the backend cannot carve a child out of an allow).
+///
+/// Refusing to start is the enforcement: nono does not start with a deny it
+/// cannot apply. On macOS this returns `Ok` (Seatbelt enforces natively).
+///
+/// Covers literal deny paths, file grants, grants equal to a deny, every
+/// link hop of each grant (D-13, a hop-collection error refuses), and glob
+/// deny roots (D-10, a launch-time assertion per D-11): an allowed directory
+/// containing a glob's root refuses, a file grant matching the glob refuses,
+/// and for `**` patterns any allowed directory inside the root refuses
+/// because files created mid-session could match.
+///
+/// **Must be called after all paths are finalized** (groups + profile + CLI overrides + CWD).
+///
+/// # Errors
+/// Returns `NonoError::SandboxInit` listing the conflicts, or the error from
+/// link-hop collection.
+pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()> {
+    if !cfg!(any(target_os = "linux", target_os = "windows")) || deny.is_empty() {
+        return Ok(());
+    }
+
+    let mut fatal_conflicts = Vec::new();
+
+    for cap in caps.fs_capabilities() {
+        // Every location through which this grant is reachable: the resolved
+        // path plus each link hop of the original spelling (D-13).
+        let mut locations: Vec<(PathBuf, Option<PathBuf>)> = vec![(cap.resolved.clone(), None)];
+        for hop in nono::path::collect_link_hops(&cap.original)? {
+            locations.push((hop.clone(), Some(hop)));
+        }
+
+        for (loc, via) in &locations {
+            // A file grant, or a link hop of any grant, is a single location:
+            // it conflicts when it lies at or under a deny. (A hop that is an
+            // ancestor of a deny is already caught by the resolved target.)
+            let point_like = cap.is_file || via.is_some();
+            let via_note = via
+                .as_ref()
+                .map(|h| format!(" via link '{}'", h.display()))
+                .unwrap_or_default();
+
+            for deny_path in deny.paths() {
+                if !grant_overlaps_deny(loc, point_like, deny_path) {
+                    continue;
+                }
+                // A group-originated exact file match is dropped earlier by
+                // remove_exact_file_caps_for_paths; it is not user intent.
+                if point_like
+                    && via.is_none()
+                    && !cap.source.is_user_intent()
+                    && nono::paths_eq(loc, deny_path)
+                {
+                    continue;
+                }
+                if point_like {
+                    fatal_conflicts.push(format!(
+                        "deny '{}' covers granted path '{}'{} (source: {})",
+                        deny_path.display(),
+                        loc.display(),
+                        via_note,
+                        cap.source,
+                    ));
+                } else {
+                    fatal_conflicts.push(format!(
+                        "deny '{}' overlaps allowed parent '{}'{} (source: {})",
+                        deny_path.display(),
+                        loc.display(),
+                        via_note,
+                        cap.source,
+                    ));
+                }
+            }
+
+            for glob in deny.glob_roots() {
+                let covers = if point_like {
+                    glob.matches(loc)
+                } else {
+                    // Allowed dir contains the root, or (for `**`) lies
+                    // anywhere inside it.
+                    nono::paths_start_with(&glob.root, loc)
+                        || (glob.pattern.contains("**") && nono::paths_start_with(loc, &glob.root))
+                };
+                if covers {
+                    fatal_conflicts.push(format!(
+                        "deny glob '{}' (root '{}') overlaps allowed '{}'{} (source: {});                          narrow the allow so it does not contain the glob root",
+                        glob.pattern,
+                        glob.root.display(),
+                        loc.display(),
+                        via_note,
+                        cap.source,
+                    ));
+                }
+            }
+        }
+    }
+
+    if fatal_conflicts.is_empty() {
+        return Ok(());
+    }
+
+    fatal_conflicts.sort();
+    fatal_conflicts.dedup();
+
+    let count = fatal_conflicts.len();
+    let preview = fatal_conflicts
+        .iter()
+        .take(PREVIEW_LIMIT)
+        .map(|conflict| format!("- {conflict}"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+
+    let remainder = count.saturating_sub(PREVIEW_LIMIT);
+    let more = if remainder > 0 {
+        format!(
+            "
+- ... and {remainder} more conflict(s)"
+        )
+    } else {
+        String::new()
+    };
+
+    Err(NonoError::SandboxInit(overlap_message(
+        count, &preview, &more,
+    )))
+}
+
+#[cfg(not(windows))]
+fn overlap_message(count: usize, preview: &str, more: &str) -> String {
+    format!(
+        "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.
+         {count} deny rule(s) cannot apply under an allowed parent directory.
+         Conflicts:
+{preview}{more}
+         Remove the broad allow path, remove the deny path, or restructure permissions."
+    )
+}
+
+#[cfg(windows)]
+fn overlap_message(count: usize, preview: &str, more: &str) -> String {
+    format!(
+        "Deny-within-allow is not enforceable on Windows. nono refuses to start rather than run with a deny it cannot apply.
+         {count} deny rule(s) conflict with an allowed path.
+         Conflicts:
+{preview}{more}
+         Narrow the allow so it does not contain the denied path, or lift the deny with bypass_protection."
+    )
 }
 
 #[cfg(test)]
@@ -281,5 +457,279 @@ mod tests {
         set.retain_paths(|p| p != Path::new("/a/x.k"));
         set.retain_glob_roots(|_| false);
         assert!(set.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Overlap assertion (plan 126-03). Lean-file tests: std, nono, tempfile.
+    // ------------------------------------------------------------------
+
+    use nono::{AccessMode, CapabilitySet, CapabilitySource, FsCapability};
+
+    /// The refusal only runs where deny-within-allow is unenforceable.
+    const REFUSES: bool = cfg!(any(target_os = "linux", target_os = "windows"));
+
+    fn canon_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canon = dir.path().canonicalize().expect("canonicalize");
+        (dir, canon)
+    }
+
+    fn dir_cap(path: &Path) -> FsCapability {
+        FsCapability::new_dir(path, AccessMode::Read).expect("dir cap")
+    }
+
+    fn file_cap(path: &Path) -> FsCapability {
+        FsCapability::new_file(path, AccessMode::Read).expect("file cap")
+    }
+
+    fn caps_of(caps: Vec<FsCapability>) -> CapabilitySet {
+        let mut set = CapabilitySet::new();
+        for c in caps {
+            set.add_fs(c);
+        }
+        set
+    }
+
+    fn deny_of(paths: Vec<PathBuf>) -> DenySet {
+        DenySet::from_parts(paths, Vec::new())
+    }
+
+    fn root_of(pattern: &str, r: &Path) -> GlobDenyRoot {
+        GlobDenyRoot {
+            pattern: pattern.to_string(),
+            root: r.to_path_buf(),
+        }
+    }
+
+    /// Assert the check refuses where it is enforced and is a no-op elsewhere.
+    fn expect_conflict(deny: &DenySet, caps: &CapabilitySet) -> Option<String> {
+        let result = validate_deny_overlaps(deny, caps);
+        if REFUSES {
+            Some(result.expect_err("overlap must refuse").to_string())
+        } else {
+            result.expect("macOS: Seatbelt enforces, check is a no-op");
+            None
+        }
+    }
+
+    #[test]
+    fn predicate_dir_grant_covers_deny_at_or_under_it() {
+        let a = Path::new("/srv/a");
+        assert!(grant_overlaps_deny(a, false, Path::new("/srv/a/sub")));
+        assert!(grant_overlaps_deny(a, false, Path::new("/srv/a")));
+        assert!(!grant_overlaps_deny(a, false, Path::new("/srv/a-other")));
+        assert!(!grant_overlaps_deny(a, false, Path::new("/srv")));
+    }
+
+    #[test]
+    fn predicate_file_grant_under_or_equal_deny() {
+        let deny = Path::new("/srv/a/secrets");
+        assert!(grant_overlaps_deny(
+            Path::new("/srv/a/secrets/token"),
+            true,
+            deny
+        ));
+        assert!(grant_overlaps_deny(deny, true, deny));
+        assert!(!grant_overlaps_deny(
+            Path::new("/srv/a/secrets-x/token"),
+            true,
+            deny
+        ));
+        assert!(!grant_overlaps_deny(Path::new("/srv/a"), true, deny));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn predicate_windows_case_and_verbatim_spellings_overlap() {
+        assert!(grant_overlaps_deny(
+            Path::new(r"C:\Users\X"),
+            false,
+            Path::new(r"c:\USERS\x\.ssh")
+        ));
+        assert!(grant_overlaps_deny(
+            Path::new(r"\\?\C:\Users\X"),
+            false,
+            Path::new(r"C:\users\x\.ssh")
+        ));
+        assert!(grant_overlaps_deny(
+            Path::new(r"\\?\UNC\Srv\Share\d"),
+            false,
+            Path::new(r"\\srv\share\D\sub")
+        ));
+    }
+
+    #[test]
+    fn dir_grant_with_deny_child_conflicts() {
+        let (_t, root) = canon_dir();
+        let deny = deny_of(vec![root.join("sub")]);
+        let caps = caps_of(vec![dir_cap(&root)]);
+        if let Some(msg) = expect_conflict(&deny, &caps) {
+            if cfg!(windows) {
+                assert!(msg.contains("Windows"), "{msg}");
+                assert!(!msg.contains("Landlock"), "{msg}");
+                assert!(msg.contains("bypass_protection"), "{msg}");
+                assert!(msg.contains("Narrow the allow"), "{msg}");
+            } else {
+                assert!(msg.contains("Landlock deny-overlap"), "{msg}");
+            }
+            assert!(msg.contains("overlaps allowed parent"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn dir_grant_equal_to_deny_conflicts() {
+        let (_t, root) = canon_dir();
+        let deny = deny_of(vec![root.clone()]);
+        expect_conflict(&deny, &caps_of(vec![dir_cap(&root)]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_variant_deny_conflicts() {
+        let (_t, root) = canon_dir();
+        let upper = PathBuf::from(root.join("sub").to_string_lossy().to_uppercase());
+        let deny = deny_of(vec![upper]);
+        expect_conflict(&deny, &caps_of(vec![dir_cap(&root)]));
+    }
+
+    #[test]
+    fn file_grant_under_denied_dir_conflicts() {
+        let (_t, root) = canon_dir();
+        let secrets = root.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir");
+        let token = secrets.join("token");
+        std::fs::write(&token, b"x").expect("write");
+        let caps = caps_of(vec![file_cap(&token)]);
+        if let Some(msg) = expect_conflict(&deny_of(vec![secrets.clone()]), &caps) {
+            assert!(msg.contains("covers granted path"), "{msg}");
+            assert!(msg.contains("token"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn file_grant_exact_equal_deny_refuses_for_user_not_for_group() {
+        let (_t, root) = canon_dir();
+        let token = root.join("token");
+        std::fs::write(&token, b"x").expect("write");
+        let deny = deny_of(vec![token.clone()]);
+
+        let user = caps_of(vec![file_cap(&token)]);
+        expect_conflict(&deny, &user);
+
+        let mut grp = file_cap(&token);
+        grp.source = CapabilitySource::Group("g".to_string());
+        // Group-originated exact matches are dropped by
+        // remove_exact_file_caps_for_paths, not reported here.
+        validate_deny_overlaps(&deny, &caps_of(vec![grp])).expect("group exact match not reported");
+    }
+
+    #[test]
+    fn unrelated_and_sibling_grants_do_not_conflict() {
+        let (_t, root) = canon_dir();
+        let a = root.join("a");
+        let a_other = root.join("a-other");
+        let b = root.join("b");
+        for d in [&a, &a_other, &b] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let deny = deny_of(vec![a.join("secret")]);
+        validate_deny_overlaps(&deny, &caps_of(vec![dir_cap(&a_other), dir_cap(&b)]))
+            .expect("siblings must not conflict");
+    }
+
+    #[test]
+    fn glob_root_covered_by_allowed_dir_conflicts_and_names_glob() {
+        let (_t, root) = canon_dir();
+        let r = root.join("r");
+        std::fs::create_dir_all(&r).expect("mkdir");
+        let pattern = format!("{}/*.key", r.display());
+        let deny = DenySet::from_parts(Vec::new(), vec![root_of(&pattern, &r)]);
+        if let Some(msg) = expect_conflict(&deny, &caps_of(vec![dir_cap(&root)])) {
+            assert!(msg.contains("*.key"), "{msg}");
+            assert!(msg.contains("narrow the allow"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn glob_root_file_grant_matching_glob_conflicts_nonmatching_does_not() {
+        let (_t, root) = canon_dir();
+        let r = root.join("r");
+        std::fs::create_dir_all(&r).expect("mkdir");
+        let key = r.join("x.key");
+        let txt = r.join("x.txt");
+        std::fs::write(&key, b"x").expect("write");
+        std::fs::write(&txt, b"x").expect("write");
+        let pattern = format!("{}/*.key", r.display());
+        let deny = DenySet::from_parts(Vec::new(), vec![root_of(&pattern, &r)]);
+        expect_conflict(&deny, &caps_of(vec![file_cap(&key)]));
+        validate_deny_overlaps(&deny, &caps_of(vec![file_cap(&txt)]))
+            .expect("non-matching file must not conflict");
+    }
+
+    #[test]
+    fn glob_root_globstar_refuses_inside_root_single_star_does_not() {
+        let (_t, root) = canon_dir();
+        let r = root.join("r");
+        let sub = r.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+
+        let deep = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(&format!("{}/**/*.key", r.display()), &r)],
+        );
+        expect_conflict(&deep, &caps_of(vec![dir_cap(&sub)]));
+
+        let shallow = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(&format!("{}/*.key", r.display()), &r)],
+        );
+        validate_deny_overlaps(&shallow, &caps_of(vec![dir_cap(&sub)]))
+            .expect("single-star glob does not reach into a sub directory grant");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_hop_location_under_deny_conflicts() {
+        let (_t, root) = canon_dir();
+        let denied = root.join("denied");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&denied).expect("mkdir");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        let link = denied.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("symlink");
+        // The grant resolves outside the deny, but is reached through a hop
+        // that lives under it (D-13).
+        let cap = dir_cap(&link);
+        assert!(!nono::paths_start_with(&cap.resolved, &denied));
+        expect_conflict(&deny_of(vec![denied.clone()]), &caps_of(vec![cap]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_hop_location_under_deny_conflicts() {
+        let (_t, root) = canon_dir();
+        let denied = root.join("denied");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&denied).expect("mkdir");
+        std::fs::create_dir_all(&elsewhere).expect("mkdir");
+        let link = denied.join("link");
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&elsewhere)
+            .output()
+            .expect("run mklink");
+        assert!(status.status.success(), "mklink /J failed");
+        let cap = dir_cap(&link);
+        assert!(!nono::paths_start_with(&cap.resolved, &denied));
+        expect_conflict(&deny_of(vec![denied.clone()]), &caps_of(vec![cap]));
+    }
+
+    #[test]
+    fn empty_deny_set_never_conflicts() {
+        let (_t, root) = canon_dir();
+        validate_deny_overlaps(&DenySet::default(), &caps_of(vec![dir_cap(&root)])).expect("ok");
     }
 }
