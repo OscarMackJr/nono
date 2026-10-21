@@ -1,5 +1,6 @@
 //! Path utilities shared across nono library and CLI.
 
+use crate::error::{NonoError, Result};
 use std::path::{Path, PathBuf};
 
 /// Canonicalize a path using an ancestor-walk fallback.
@@ -200,6 +201,129 @@ pub fn windows_path_syntax_violation(raw: &str) -> Option<WindowsPathViolation> 
     None
 }
 
+/// Maximum number of link/reparse hops followed before failing closed (D-17).
+pub const MAX_SYMLINK_HOPS: usize = 40;
+
+/// How a reparse tag is treated by the launch-time link walk (D-13/D-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseKind {
+    /// SYMLINK or MOUNT_POINT: follow hop by hop.
+    Follow,
+    /// Not a name surrogate (AppExecLink, cloud, dedup, WOF): a plain file.
+    PlainFile,
+    /// Name surrogate that is not SYMLINK/MOUNT_POINT: refuse.
+    FailClosed,
+}
+
+/// True when the tag has the name-surrogate bit (0x2000_0000) set.
+#[must_use]
+pub const fn is_name_surrogate_tag(tag: u32) -> bool {
+    tag & 0x2000_0000 != 0
+}
+
+/// Classify a reparse tag per D-17 (name-surrogate bit only).
+///
+/// SYMLINK (0xA000000C) and MOUNT_POINT (0xA0000003) are followed. Every other
+/// name-surrogate tag (WSL symlink, etc.) fails closed. Non-surrogate tags
+/// (AppExecLink 0x8000001B, cloud placeholders, dedup, WOF) are plain files.
+#[must_use]
+pub const fn classify_reparse_tag(tag: u32) -> ReparseKind {
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    if !is_name_surrogate_tag(tag) {
+        return ReparseKind::PlainFile;
+    }
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        ReparseKind::Follow
+    } else {
+        ReparseKind::FailClosed
+    }
+}
+
+/// Collect every link location crossed while resolving `path`, in the order
+/// they are encountered (D-13).
+///
+/// Links are followed hop by hop (std reports every name-surrogate entry as
+/// `is_symlink()`, which covers SYMLINK and MOUNT_POINT). More than
+/// [`MAX_SYMLINK_HOPS`] hops, a link cycle, or a link whose target cannot be
+/// read is an error: the walk never truncates silently. Entries that carry
+/// only the reparse attribute (cloud placeholders, dedup, AppExecLink) are
+/// plain files and contribute no hop. Missing components end the walk without
+/// error.
+///
+/// # Errors
+///
+/// Returns [`NonoError::SandboxInit`] on hop-cap exhaustion, unreadable link
+/// targets, or metadata errors other than "not found".
+pub fn collect_link_hops(path: &Path) -> Result<Vec<PathBuf>> {
+    collect_link_hops_with(path, &|p: &Path| std::fs::read_link(p))
+}
+
+fn collect_link_hops_with(
+    path: &Path,
+    read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    use std::path::Component;
+
+    let mut hops: Vec<PathBuf> = Vec::new();
+    let mut current = path.to_path_buf();
+
+    'restart: loop {
+        let components: Vec<Component<'_>> = current.components().collect();
+        let mut prefix = PathBuf::new();
+        for (idx, component) in components.iter().enumerate() {
+            match component {
+                Component::CurDir => continue,
+                other => prefix.push(other.as_os_str()),
+            }
+            let meta = match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(hops),
+                Err(e) => {
+                    return Err(NonoError::SandboxInit(format!(
+                        "cannot inspect path component {}: {e}",
+                        prefix.display()
+                    )))
+                }
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let target = read_link(&prefix).map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "cannot read link target of {} (unreadable name surrogate): {e}",
+                    prefix.display()
+                ))
+            })?;
+            if hops.len() >= MAX_SYMLINK_HOPS {
+                return Err(NonoError::SandboxInit(format!(
+                    "more than {MAX_SYMLINK_HOPS} link hops while resolving {} (cycle or hop cap)",
+                    path.display()
+                )));
+            }
+            hops.push(prefix.clone());
+
+            let mut next = if target.is_absolute() || target.has_root() {
+                target
+            } else {
+                match prefix.parent() {
+                    Some(parent) => parent.join(target),
+                    None => target,
+                }
+            };
+            for rest in &components[idx + 1..] {
+                if !matches!(rest, Component::CurDir) {
+                    next.push(rest.as_os_str());
+                }
+            }
+            current = next;
+            continue 'restart;
+        }
+        return Ok(hops);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +517,139 @@ mod tests {
             let result = try_canonicalize(&link);
             assert_eq!(result, real_file.canonicalize().expect("test setup"));
         }
+    }
+
+    fn remove_link(path: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(path).expect("remove link");
+        #[cfg(not(windows))]
+        std::fs::remove_file(path).expect("remove link");
+    }
+
+    fn same(a: &[PathBuf], b: &[PathBuf]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| paths_eq(x, y))
+    }
+
+    /// Build `n` chained dir links: l1 -> real, l_k -> l_(k-1). Returns the head.
+    fn make_chain(root: &Path, n: usize) -> (PathBuf, Vec<PathBuf>) {
+        use crate::undo::link::fixtures::make_dir_link;
+        let real = root.join("real");
+        fs::create_dir(&real).expect("test setup");
+        let mut prev = real;
+        let mut links = Vec::new();
+        for k in 1..=n {
+            let link = root.join(format!("l{k}"));
+            make_dir_link(&link, &prev);
+            links.push(link.clone());
+            prev = link;
+        }
+        (prev, links)
+    }
+
+    #[test]
+    fn classify_reparse_follow_tags() {
+        assert_eq!(classify_reparse_tag(0xA000_000C), ReparseKind::Follow);
+        assert_eq!(classify_reparse_tag(0xA000_0003), ReparseKind::Follow);
+    }
+
+    #[test]
+    fn classify_reparse_plain_file_tags() {
+        for tag in [
+            0x8000_001B_u32,
+            0x9000_001A,
+            0x9000_6013,
+            0x8000_0013,
+            0x8000_0017,
+        ] {
+            assert_eq!(
+                classify_reparse_tag(tag),
+                ReparseKind::PlainFile,
+                "{tag:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_reparse_fail_closed_tags() {
+        for tag in [
+            0xA000_0019_u32,
+            0xA000_001D,
+            0xA000_001F,
+            0xA000_0022,
+            0xA000_0027,
+        ] {
+            assert_eq!(
+                classify_reparse_tag(tag),
+                ReparseKind::FailClosed,
+                "{tag:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn link_hops_chain_returns_all_hops_in_order() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, links) = make_chain(dir.path(), 3);
+        let hops = collect_link_hops(&head).expect("chain resolves");
+        let expected: Vec<PathBuf> = links.iter().rev().cloned().collect();
+        assert!(same(&hops, &expected), "{hops:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn link_hops_non_link_is_empty() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let hops = collect_link_hops(&dir.path().join("nothing").join("here")).expect("ok");
+        assert!(hops.is_empty());
+        let hops = collect_link_hops(dir.path()).expect("ok");
+        assert!(hops.is_empty());
+    }
+
+    #[test]
+    fn link_hops_missing_tail_is_tolerated() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, links) = make_chain(dir.path(), 1);
+        let hops = collect_link_hops(&head.join("missing").join("x")).expect("ok");
+        assert!(same(&hops, &links));
+    }
+
+    #[test]
+    fn link_hops_cap_accepts_40() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, _) = make_chain(dir.path(), MAX_SYMLINK_HOPS);
+        let hops = collect_link_hops(&head).expect("40 hops are accepted");
+        assert_eq!(hops.len(), MAX_SYMLINK_HOPS);
+    }
+
+    #[test]
+    fn link_hops_cap_rejects_41() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, _) = make_chain(dir.path(), MAX_SYMLINK_HOPS + 1);
+        let err = collect_link_hops(&head).expect_err("41 hops must fail closed");
+        assert!(err.to_string().contains("40"), "got: {err}");
+    }
+
+    #[test]
+    fn link_hops_cycle_fails_closed() {
+        use crate::undo::link::fixtures::make_dir_link;
+        let dir = tempfile::tempdir().expect("test setup");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).expect("test setup");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        make_dir_link(&a, &real);
+        make_dir_link(&b, &a);
+        remove_link(&a);
+        make_dir_link(&a, &b);
+        assert!(collect_link_hops(&a).is_err());
+    }
+
+    #[test]
+    fn link_hops_unreadable_surrogate_fails_closed() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, _) = make_chain(dir.path(), 1);
+        let failing = |_: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::other("unreadable surrogate"))
+        };
+        assert!(collect_link_hops_with(&head, &failing).is_err());
     }
 }
