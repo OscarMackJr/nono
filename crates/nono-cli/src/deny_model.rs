@@ -445,13 +445,28 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
     )))
 }
 
+/// How to resolve a deny-overlap refusal, shared by the Linux and Windows
+/// messages (R2 WR-02). It states what `bypass_protection` actually does in
+/// `policy::apply_deny_overrides`: it lifts only denies at or under the
+/// bypassed path, and only when a user allow covers that path. So it resolves
+/// a deny inside an allowed directory, but an allowed path inside a denied
+/// directory (or inside a glob root) is not resolved by bypassing a subpath;
+/// the whole deny has to be allowed and bypassed, the grant narrowed, or the
+/// deny's group excluded.
+const OVERLAP_REMEDY: &str = "Narrow or remove the allow so it neither contains a denied path nor lies inside one, \
+or exclude the group that contributes the deny.\n\
+bypass_protection lifts only denies at or under the bypassed path, and only when an allow covers that path. \
+Bypassing the denied path resolves an 'overlaps allowed parent' conflict. \
+An allowed path inside a denied directory or glob root is not resolved by bypassing a subpath: \
+the whole denied path must be allowed and bypassed.";
+
 #[cfg(not(windows))]
 fn overlap_message(count: usize, preview: &str, more: &str) -> String {
     format!(
         "Landlock deny-overlap is not enforceable on Linux. Refusing to start with conflicting policy.\n\
          {count} deny rule(s) cannot apply under an allowed parent directory.\n\
          Conflicts:\n{preview}{more}\n\
-         Remove the broad allow path, remove the deny path, or restructure permissions."
+         {OVERLAP_REMEDY}"
     )
 }
 
@@ -461,7 +476,7 @@ fn overlap_message(count: usize, preview: &str, more: &str) -> String {
         "Deny-within-allow is not enforceable on Windows. nono refuses to start rather than run with a deny it cannot apply.\n\
          {count} deny rule(s) conflict with an allowed path.\n\
          Conflicts:\n{preview}{more}\n\
-         Narrow the allow so it does not contain the denied path, or lift the deny with bypass_protection."
+         {OVERLAP_REMEDY}"
     )
 }
 
@@ -759,11 +774,13 @@ mod tests {
             if cfg!(windows) {
                 assert!(msg.contains("Windows"), "{msg}");
                 assert!(!msg.contains("Landlock"), "{msg}");
-                assert!(msg.contains("bypass_protection"), "{msg}");
-                assert!(msg.contains("Narrow the allow"), "{msg}");
             } else {
                 assert!(msg.contains("Landlock deny-overlap"), "{msg}");
             }
+            // R2 WR-02: both platforms carry the same accurate remedy.
+            assert!(msg.contains(OVERLAP_REMEDY), "{msg}");
+            assert!(msg.contains("Narrow or remove the allow"), "{msg}");
+            assert!(msg.contains("bypass_protection lifts only denies"), "{msg}");
             assert!(msg.contains("overlaps allowed parent"), "{msg}");
         }
     }

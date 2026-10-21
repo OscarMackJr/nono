@@ -4585,6 +4585,71 @@ mod tests {
         assert_eq!(deny.paths().len(), 1);
     }
 
+    /// R2 WR-02: the refusal text's bypass guidance matches what
+    /// `apply_deny_overrides` + `validate_deny_overlaps` actually do for a
+    /// directory grant inside a denied directory (CR-01 conflict kind).
+    /// Bypassing the granted subpath does not lift the broader deny;
+    /// bypassing the deny without an allow covering it is an error; only
+    /// allowing and bypassing the whole denied path resolves it. (On macOS
+    /// the subpath bypass works through Seatbelt allow rules; whether
+    /// Linux/Windows should accept it is an open operator decision.)
+    #[test]
+    fn dir_grant_inside_denied_dir_bypass_semantics_match_refusal_text() {
+        let (_t, root) = canon_tempdir();
+        let denied = root.join("docker");
+        let inner = denied.join("cli-plugins");
+        std::fs::create_dir_all(&inner).expect("mkdir");
+        let grant_inner = || {
+            let mut caps = CapabilitySet::new();
+            caps.add_fs(FsCapability::new_dir(&inner, AccessMode::Read).expect("dir cap"));
+            caps
+        };
+
+        // The refusal names the conflict kind and the accurate remedy.
+        if OVERLAP_REFUSES {
+            let deny = DenySet::from_parts(vec![denied.clone()], Vec::new());
+            let msg = validate_deny_overlaps(&deny, &grant_inner())
+                .expect_err("grant inside a denied directory refuses")
+                .to_string();
+            assert!(msg.contains("covers allowed directory"), "{msg}");
+            assert!(msg.contains("not resolved by bypassing a subpath"), "{msg}");
+            assert!(
+                !msg.contains("or lift the deny with bypass_protection"),
+                "{msg}"
+            );
+        }
+
+        // 1. Bypassing the granted subpath leaves the broader deny in place.
+        let mut deny = DenySet::from_parts(vec![denied.clone()], Vec::new());
+        let mut caps = grant_inner();
+        apply_deny_overrides(std::slice::from_ref(&inner), &mut deny, &mut caps)
+            .expect("the subpath is covered by the grant");
+        assert_eq!(
+            deny.paths().len(),
+            1,
+            "a subpath bypass never lifts the parent"
+        );
+        if OVERLAP_REFUSES {
+            validate_deny_overlaps(&deny, &caps).expect_err("still refused after subpath bypass");
+        }
+
+        // 2. Bypassing the denied directory without an allow covering it errors.
+        let mut deny = DenySet::from_parts(vec![denied.clone()], Vec::new());
+        let mut caps = grant_inner();
+        let err = apply_deny_overrides(std::slice::from_ref(&denied), &mut deny, &mut caps)
+            .expect_err("no allow covers the denied directory");
+        assert!(err.to_string().contains("has no matching grant"), "{err}");
+
+        // 3. Allowing and bypassing the whole denied directory resolves it.
+        let mut deny = DenySet::from_parts(vec![denied.clone()], Vec::new());
+        let mut caps = grant_inner();
+        caps.add_fs(FsCapability::new_dir(&denied, AccessMode::Read).expect("dir cap"));
+        apply_deny_overrides(std::slice::from_ref(&denied), &mut deny, &mut caps)
+            .expect("an allow covers the denied directory");
+        assert!(deny.paths().is_empty());
+        validate_deny_overlaps(&deny, &caps).expect("whole-deny bypass passes");
+    }
+
     #[cfg(windows)]
     #[test]
     fn apply_deny_overrides_case_variant_lifts_deny_on_windows() {

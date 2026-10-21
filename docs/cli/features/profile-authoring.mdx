@@ -322,6 +322,10 @@ nono why --scope abstract-unix-socket --profile my-agent
   `bypass_protection` only removes the deny rule. You must also grant access via `filesystem` or `policy.add_allow_*` for the path to be accessible. Canonical key since v0.47.0 (upstream f0abd413). The legacy `override_deny` — Deprecated, accepted indefinitely via serde alias per D-36-B3.
 </Note>
 
+<Warning>
+  On Linux and Windows, `bypass_protection` lifts only deny rules **at or under** the bypassed path, and the bypassed path must itself be covered by an allow. Bypassing a subpath of a denied directory therefore does not lift the broader deny: allowing `$HOME/.docker/cli-plugins` and bypassing that same path still refuses to start while `$HOME/.docker` is denied. To resolve such a refusal, allow and bypass the whole denied path (as above), narrow or remove the allow, or exclude the group that contributes the deny. On macOS, Seatbelt applies the subpath bypass as a more specific allow rule.
+</Warning>
+
 ### Glob Deny Entries
 
 `filesystem.deny` entries (and `policy.add_deny_access`) on Windows and Linux may contain the wildcards `*` and `**`; no other glob syntax is supported. A glob deny is a **launch-time safety assertion**: "refuse to run if my grants would expose anything matching this". It is never an in-tree carve-out, so nono does not punch a hole in an allowed directory to hide matching files.
@@ -330,7 +334,7 @@ nono why --scope abstract-unix-socket --profile my-agent
 - Globs are **deny-only**. A glob character in any allow field (`filesystem.allow`, `read`, `write`, `read_file`, `write_file`, `policy.add_allow_*`) is rejected when the profile loads.
 - Only `*` and `**` are wildcards. `?`, `[...]` and `{...}` are rejected.
 - On Windows the following are rejected at profile load: alternate data stream syntax (`file:stream`), drive-relative forms (`C:foo`), device and NT namespaces (`\\.\`, `\??\`) and literal `~N` short-name segments. Names that merely look like short names, such as `backup~1`, are refused too. Plain `\\?\C:\` verbatim paths are accepted, and UNC paths are accepted and compared case-folded.
-- When a launch is refused, the error names the glob and the allow that covers it. Narrow the allow, or lift the deny with `bypass_protection`.
+- When a launch is refused, the error names the glob and the allow that covers it. Narrow the allow so it cannot expose a matching path, or remove the deny entry. `bypass_protection` lifts a glob only when the bypassed path contains the glob's root and an allow covers that path, so an allow strictly inside the root is not resolved by bypassing a subpath of it.
 
 ### Exclude Inherited Groups
 
