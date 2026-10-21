@@ -1143,6 +1143,62 @@ mod tests {
         }
     }
 
+    /// R3 CR-02 (Windows): `outside\x\..\lj` is opened by Win32 as
+    /// `outside\lj` (the junction `x` is never traversed). The overlap check
+    /// must see the real chain `outside\lj -> proj\l2 -> other\app`, so a grant
+    /// spelled this way refuses under BOTH the literal and the glob deny of
+    /// `proj`, exactly like a grant of `proj\l2` itself.
+    #[cfg(windows)]
+    #[test]
+    fn grant_spelled_through_lexically_removed_link_refuses_under_both_mirrors() {
+        // A NON-verbatim base: `PathBuf::join("..")` on a verbatim (`\\?\`)
+        // path pops lexically, which would hide the spelling under test.
+        let (t, canon_root) = canon_dir();
+        let root = t.path().to_path_buf();
+        assert!(!root.to_string_lossy().starts_with(r"\\?\"), "{root:?}");
+        let deep = root.join("elsewhere").join("deep");
+        let app = root.join("other").join("app");
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        for d in [&deep, &app, &proj, &outside] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        make_dir_link(&outside.join("x"), &deep);
+        make_dir_link(&proj.join("l2"), &app);
+        make_dir_link(&outside.join("lj"), &proj.join("l2"));
+        // Deny roots are canonical, as add_deny_entry_inner records them.
+        let canon_proj = canon_root.join("proj");
+        let literal = deny_of(vec![canon_proj.clone()]);
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(
+                &format!(r"{}\*\*.key", canon_proj.display()),
+                &canon_proj,
+            )],
+        );
+        let spelled = outside.join("x").join("..").join("lj");
+        assert!(
+            spelled.components().any(|c| c == Component::ParentDir),
+            "{spelled:?}"
+        );
+        for grant in [spelled, proj.join("l2")] {
+            let caps = caps_of(vec![dir_cap(&grant)]);
+            for (label, deny) in [("literal", &literal), ("glob", &glob)] {
+                let msg = validate_deny_overlaps(deny, &caps)
+                    .expect_err("grant through proj\\l2 must refuse")
+                    .to_string();
+                // Refused as a deny CONFLICT naming the real hop, not as a
+                // walk error (a walk that diverged also refuses, but for the
+                // wrong reason and without finding the hop).
+                assert!(
+                    msg.contains("conflict with an allowed path"),
+                    "{label} {grant:?}: {msg}"
+                );
+                assert!(msg.contains("l2"), "{label} {grant:?}: {msg}");
+            }
+        }
+    }
+
     #[test]
     fn empty_deny_set_never_conflicts() {
         let (_t, root) = canon_dir();

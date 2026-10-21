@@ -269,13 +269,22 @@ pub const fn classify_reparse_tag(tag: u32) -> ReparseKind {
 /// [`MAX_SYMLINK_HOPS`] hops, a link cycle, or a link whose target cannot be
 /// read is an error: the walk never truncates silently. Entries that carry
 /// only the reparse attribute (cloud placeholders, dedup, AppExecLink) are
-/// plain files and contribute no hop. Missing components end the walk without
-/// error.
+/// plain files and contribute no hop.
+///
+/// The walk resolves `path` the way the OS does (R3 CR-02): a relative path
+/// is made absolute against the current directory, and on Windows `..`/`.`
+/// are removed lexically before any component is inspected, as Win32 path
+/// parsing does (`C:\a\x\..\b` never touches `x`), including after a relative
+/// link target. On other platforms `..` is resolved physically by the walk.
+/// `path` must exist: a missing component, or a walk whose end does not
+/// canonicalize to the same object as `path`, means the walk diverged from
+/// the OS and is an error, never a silent "no more hops".
 ///
 /// # Errors
 ///
 /// Returns [`NonoError::SandboxInit`] on hop-cap exhaustion, unreadable link
-/// targets, or metadata errors other than "not found".
+/// targets, a missing component, any metadata error, or a walk that diverged
+/// from OS resolution.
 pub fn collect_link_hops(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(collect_link_hop_spellings(path)?
         .into_iter()
@@ -306,7 +315,8 @@ fn collect_link_hops_with(
     use std::path::Component;
 
     let mut hops: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut current = path.to_path_buf();
+    let start = os_walk_form(path)?;
+    let mut current = start.clone();
 
     'restart: loop {
         let components: Vec<Component<'_>> = current.components().collect();
@@ -322,16 +332,18 @@ fn collect_link_hops_with(
             if matches!(component, Component::Prefix(_) | Component::RootDir) {
                 continue;
             }
-            let meta = match std::fs::symlink_metadata(&prefix) {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(hops),
-                Err(e) => {
-                    return Err(NonoError::SandboxInit(format!(
-                        "cannot inspect path component {}: {e}",
-                        prefix.display()
-                    )))
-                }
-            };
+            // R3 CR-02: every component of an existing path exists. A
+            // missing one means the walk diverged from the OS's resolution
+            // (or the path vanished); either way the hop list would be
+            // incomplete, so refuse instead of returning a truncated list.
+            let meta = std::fs::symlink_metadata(&prefix).map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "link walk cannot inspect {} while resolving {}: {e}; \
+                     refusing rather than skip the remaining link hops",
+                    prefix.display(),
+                    path.display()
+                ))
+            })?;
             if !meta.file_type().is_symlink() {
                 continue;
             }
@@ -363,10 +375,56 @@ fn collect_link_hops_with(
                     next.push(rest.as_os_str());
                 }
             }
-            current = next;
+            current = os_walk_form(&next)?;
             continue 'restart;
         }
+
+        // R3 CR-02: the walk must end at the object the OS resolves `path`
+        // to. A mismatch means the walk followed a different route (e.g. a
+        // link the OS never traverses), so its hop list cannot be trusted.
+        let canonical = |p: &Path| {
+            p.canonicalize().map_err(|e| {
+                NonoError::SandboxInit(format!(
+                    "link walk cannot canonicalize {} while resolving {}: {e}",
+                    p.display(),
+                    path.display()
+                ))
+            })
+        };
+        let walked = canonical(&current)?;
+        let resolved = canonical(&start)?;
+        if !paths_eq(&walked, &resolved) {
+            return Err(NonoError::SandboxInit(format!(
+                "link walk diverged from OS resolution while resolving {}: walk ended at {}, \
+                 the OS resolves {}",
+                path.display(),
+                walked.display(),
+                resolved.display()
+            )));
+        }
         return Ok(hops);
+    }
+}
+
+/// `path` in the form the OS resolves it from (R3 CR-02): absolute (relative
+/// to the current directory), and on Windows with `.`/`..` removed lexically
+/// as Win32 path parsing does (verbatim prefixes are stripped first, since
+/// the kernel does not normalize a verbatim path). On other platforms `..` is
+/// kept: it is resolved physically, component by component, by the walk.
+fn os_walk_form(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "cannot make {} absolute for the link walk: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(windows)]
+    {
+        Ok(normalize_verbatim(&absolute))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(absolute)
     }
 }
 
@@ -666,6 +724,7 @@ mod tests {
     fn link_hop_spellings_pair_each_hop_with_the_path_through_it() {
         let dir = tempfile::tempdir().expect("test setup");
         let (head, links) = make_chain(dir.path(), 2);
+        fs::create_dir_all(dir.path().join("real").join("sub").join("x")).expect("test setup");
         let target = head.join("sub").join("x");
         let pairs = collect_link_hop_spellings(&target).expect("chain resolves");
         let hops: Vec<PathBuf> = pairs.iter().map(|(h, _)| h.clone()).collect();
@@ -688,10 +747,93 @@ mod tests {
     #[test]
     fn link_hops_non_link_is_empty() {
         let dir = tempfile::tempdir().expect("test setup");
-        let hops = collect_link_hops(&dir.path().join("nothing").join("here")).expect("ok");
+        fs::create_dir_all(dir.path().join("plain").join("dir")).expect("test setup");
+        let hops = collect_link_hops(&dir.path().join("plain").join("dir")).expect("ok");
         assert!(hops.is_empty());
         let hops = collect_link_hops(dir.path()).expect("ok");
         assert!(hops.is_empty());
+    }
+
+    /// R3 CR-02: a missing component is never "no more hops". The callers
+    /// walk paths that were just canonicalized, so a missing component means
+    /// the walk diverged from the OS (or the path vanished): refuse.
+    #[test]
+    fn link_hops_missing_component_fails_closed() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let err = collect_link_hops(&dir.path().join("nothing").join("here"))
+            .expect_err("a missing component must fail closed");
+        assert!(err.to_string().contains("link walk"), "{err}");
+        // Missing tail behind a real hop: the hop alone is not returned.
+        let (head, _) = make_chain(dir.path(), 1);
+        collect_link_hops(&head.join("missing").join("x"))
+            .expect_err("a missing tail behind a hop must fail closed");
+    }
+
+    /// R3 CR-02: a walk that ends somewhere other than where the OS resolves
+    /// the path refuses (here a link target is misreported).
+    #[test]
+    fn link_hops_walk_diverging_from_os_fails_closed() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let (head, _) = make_chain(dir.path(), 1);
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).expect("test setup");
+        let lying = move |_: &Path| -> std::io::Result<PathBuf> { Ok(elsewhere.clone()) };
+        let err = collect_link_hops_with(&head, &lying).expect_err("divergence must refuse");
+        assert!(err.to_string().contains("diverged"), "{err}");
+    }
+
+    /// R3 CR-02 (Windows): Win32 removes `x\..` lexically, so
+    /// `outside\x\..\lj` opens `outside\lj` and never traverses the junction
+    /// `x`. The walk must agree: no spurious hop at `x`, and the real chain
+    /// `outside\lj -> proj\l2 -> other\app` is fully recorded.
+    #[cfg(windows)]
+    #[test]
+    fn link_hops_follow_win32_lexical_parent_dir_removal() {
+        use crate::undo::link::fixtures::make_dir_link;
+        let dir = tempfile::tempdir().expect("test setup");
+        let root = dir.path();
+        let deep = root.join("elsewhere").join("deep");
+        let app = root.join("other").join("app");
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        for d in [&deep, &app, &proj, &outside] {
+            fs::create_dir_all(d).expect("test setup");
+        }
+        make_dir_link(&outside.join("x"), &deep);
+        make_dir_link(&proj.join("l2"), &app);
+        make_dir_link(&outside.join("lj"), &proj.join("l2"));
+        let grant = outside.join("x").join("..").join("lj");
+        let hops = collect_link_hops(&grant).expect("walk agrees with Win32");
+        assert!(
+            !hops.iter().any(|h| paths_eq(h, &outside.join("x"))),
+            "spurious hop at x: {hops:?}"
+        );
+        assert!(
+            hops.iter().any(|h| paths_eq(h, &outside.join("lj"))),
+            "{hops:?}"
+        );
+        assert!(
+            hops.iter().any(|h| paths_eq(h, &proj.join("l2"))),
+            "{hops:?}"
+        );
+    }
+
+    /// R3 CR-02 (Unix): `..` after a symlink is physical, so the walk keeps
+    /// it and resolves it component by component, ending where the OS does.
+    #[cfg(unix)]
+    #[test]
+    fn link_hops_resolve_parent_dir_physically_on_unix() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let root = dir.path();
+        let deep = root.join("b").join("deep");
+        fs::create_dir_all(&deep).expect("test setup");
+        fs::create_dir_all(root.join("b").join("t")).expect("test setup");
+        fs::create_dir_all(root.join("a")).expect("test setup");
+        std::os::unix::fs::symlink(&deep, root.join("a").join("l")).expect("test setup");
+        // a/l/.. is b (physical), so a/l/../t is b/t.
+        let grant = root.join("a").join("l").join("..").join("t");
+        let hops = collect_link_hops(&grant).expect("physical walk agrees with the OS");
+        assert_eq!(hops.len(), 1, "{hops:?}");
     }
 
     #[test]
@@ -702,14 +844,6 @@ mod tests {
         let canonical = dir.path().canonicalize().expect("canonicalize");
         let hops = collect_link_hops(&canonical).expect("canonical path walks");
         assert!(hops.is_empty());
-    }
-
-    #[test]
-    fn link_hops_missing_tail_is_tolerated() {
-        let dir = tempfile::tempdir().expect("test setup");
-        let (head, links) = make_chain(dir.path(), 1);
-        let hops = collect_link_hops(&head.join("missing").join("x")).expect("ok");
-        assert!(same(&hops, &links));
     }
 
     #[test]
