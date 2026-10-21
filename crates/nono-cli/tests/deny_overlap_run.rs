@@ -339,3 +339,81 @@ fn run_config_manifest_with_unsupported_glob_deny_is_refused() {
         "expected the refusal to name the manifest deny entry, got:\n{stderr}"
     );
 }
+
+/// R2 WR-03: a `--config` manifest deny written as `$WORKDIR/...` and run
+/// from a working directory whose name contains `[ ] { }` must not be judged
+/// as glob syntax after expansion. The raw entry is what the user wrote.
+#[test]
+fn run_config_manifest_deny_under_bracketed_workdir_is_not_refused_as_glob() {
+    let (_tmp, home, _workspace) = setup_isolated_home();
+    let workspace = home.parent().expect("tmp root").join("proj [v2] {x}");
+    let granted = home.parent().expect("tmp root").join("granted");
+    fs::create_dir_all(workspace.join("secrets")).expect("create bracketed workspace");
+    fs::create_dir_all(&granted).expect("create granted dir");
+    let manifest = serde_json::json!({
+        "version": "0.1.0",
+        "filesystem": {
+            "grants": [{ "path": granted.to_string_lossy(), "access": "read" }],
+            "deny": [
+                { "path": "$WORKDIR/.env" },
+                { "path": "$WORKDIR/secrets/*.key" }
+            ]
+        },
+        "network": { "mode": "blocked" }
+    });
+    let manifest_path = home.join("bracket-workdir-manifest.json");
+    fs::write(&manifest_path, manifest.to_string()).expect("write manifest");
+
+    let exit_cmd = if cfg!(windows) {
+        vec!["cmd".to_string(), "/C".to_string(), "exit 0".to_string()]
+    } else {
+        vec!["/bin/true".to_string()]
+    };
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "--config".to_string(),
+        manifest_path.to_string_lossy().into_owned(),
+        "--".to_string(),
+    ];
+    args.extend(exit_cmd);
+
+    let mut child = nono_bin()
+        .args(&args)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("NONO_DETACHED_LAUNCH")
+        .env("PWD", &workspace)
+        .current_dir(&workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nono");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().expect("collect output");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = status.unwrap_or_else(|| panic!("nono did not exit within 60s\nstderr: {stderr}"));
+    assert!(
+        !stderr.contains("only '*' and '**'"),
+        "an expanded working directory must not be judged as glob syntax:\n{stderr}"
+    );
+    // The launch itself may stop later for reasons unrelated to the deny
+    // gate (e.g. Windows executable coverage); reaching sandbox application
+    // proves the manifest denies were accepted and minted.
+    assert!(
+        status.success() || stderr.contains("Applying sandbox"),
+        "the manifest must get past deny validation from a bracketed working \
+         directory\nstderr: {stderr}"
+    );
+}

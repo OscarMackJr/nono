@@ -734,8 +734,27 @@ pub(crate) fn add_deny_entry(
     caps: &mut CapabilitySet,
     deny: &mut DenySet,
 ) -> Result<()> {
+    add_expanded_deny_entry(path_str, path_str, caps, deny)
+}
+
+/// [`add_deny_entry`] for a caller that expanded the entry itself
+/// (`$WORKDIR`/`$HOME`/env vars, dynamic tokens) before handing it over
+/// (R2 WR-03).
+///
+/// `raw` is the entry exactly as the user wrote it; `expanded` is the path
+/// after the caller's expansion. Glob syntax is a property of what the user
+/// wrote, so the `? [ ] { }` gate and the glob-vs-literal decision are made
+/// on `raw` only: a working directory or env value that happens to contain
+/// `[ ] { }` (or `*`) is literal path text, not a wildcard.
+pub(crate) fn add_expanded_deny_entry(
+    raw: &str,
+    expanded: &str,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+) -> Result<()> {
     add_deny_entry_inner(
-        path_str,
+        raw,
+        expanded,
         caps,
         deny,
         GLOB_DENY_MAX_ENTRIES,
@@ -798,7 +817,12 @@ pub(crate) fn validate_raw_path_entry(
 /// inject I/O errors deterministically).
 type ReadDirFn<'a> = &'a dyn Fn(&Path) -> std::io::Result<std::fs::ReadDir>;
 
+/// `raw` is the entry as written (judged for glob syntax); `path_str` is the
+/// entry after any caller-side expansion (the path actually denied). For a
+/// caller that does no expansion of its own the two are the same string.
+#[allow(clippy::too_many_arguments)]
 fn add_deny_entry_inner(
+    raw: &str,
     path_str: &str,
     caps: &mut CapabilitySet,
     deny: &mut DenySet,
@@ -811,9 +835,12 @@ fn add_deny_entry_inner(
     // manifest). '?', '[', ']', '{' and '}' are rejected whether or not the
     // entry contains '*': otherwise such an entry is pushed as a literal path
     // that silently matches nothing.
-    if deny_body_has_rejected_meta(path_str) {
+    //
+    // R2 WR-03: judged on the RAW entry only. Expanded text (a `$WORKDIR`,
+    // `$HOME` or env value) is literal path text and is never re-judged.
+    if deny_body_has_rejected_meta(raw) {
         return Err(NonoError::ConfigParse(format!(
-            "deny entry {path_str:?}: only '*' and '**' are supported glob wildcards; \
+            "deny entry {raw:?}: only '*' and '**' are supported glob wildcards; \
              '?', '[', ']', '{{' and '}}' are rejected (D-11)"
         )));
     }
@@ -834,7 +861,10 @@ fn add_deny_entry_inner(
         }
     }
 
-    if !path_str.contains('*') {
+    // R2 WR-03: glob-vs-literal is decided by what the user wrote. A raw
+    // entry without '*' is a literal path even if its expansion contains '*'
+    // (legal in a Unix directory name).
+    if !raw.contains('*') {
         return add_deny_access_rules(path_str, caps, deny.paths_mut());
     }
 
@@ -849,16 +879,11 @@ fn add_deny_entry_inner(
             "glob deny entry {pattern:?} has no literal directory prefix before its wildcard"
         )));
     };
-    // A verbatim `\\?\` prefix is not a wildcard.
-    let prefix_body = prefix
-        .strip_prefix(r"\\?\")
-        .or_else(|| prefix.strip_prefix("//?/"))
-        .unwrap_or(prefix);
-    if prefix_body.contains(['?', '[', ']', '{', '}']) {
-        return Err(NonoError::ConfigParse(format!(
-            "glob deny entry {pattern:?}: '?', '[', ']', '{{' and '}}' are not supported"
-        )));
-    }
+    // The literal prefix is walked and compared as path text, never compiled
+    // as a glob, so `[ ] { }` that come from expansion (e.g. a working
+    // directory `proj [v2]`) are legal there; the raw entry was gated above
+    // (R2 WR-03). Expanded text that lands in the wildcard remainder is
+    // compiled and refused by `compile_remainder` (fail closed).
     let matcher = crate::deny_model::compile_remainder(remainder, windows)?;
 
     // Walk bound: without `**` the pattern can only match at a fixed depth.
@@ -5723,6 +5748,7 @@ mod tests {
         let mut deny = DenySet::default();
         add_deny_entry_inner(
             pattern,
+            pattern,
             &mut caps,
             &mut deny,
             max_entries,
@@ -5911,6 +5937,7 @@ mod tests {
         let locked = sub.clone();
         let err = add_deny_entry_inner(
             &pattern,
+            &pattern,
             &mut caps,
             &mut deny,
             1000,
@@ -5941,6 +5968,81 @@ mod tests {
                 .expect_err("unsupported glob syntax must refuse");
             assert!(err.to_string().contains("only '*' and '**'"), "{err}");
             assert!(deny.paths().is_empty(), "nothing may be pushed: {bad}");
+        }
+    }
+
+    /// R2 WR-03: glob syntax is judged on the RAW entry only. An expansion
+    /// (a working directory or env value) containing `[ ] { }` or `*` is
+    /// literal path text: a literal raw entry stays literal and is accepted,
+    /// and a glob raw entry keeps its expanded prefix as a literal root. A
+    /// raw entry that itself uses `? [ ] { }` still refuses (fail closed).
+    #[test]
+    fn expanded_deny_entry_judges_glob_syntax_on_raw_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonicalize");
+        let workdir = base.join("proj [v2] {x}");
+        let secrets = workdir.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir");
+        std::fs::write(secrets.join("a.key"), b"x").expect("write");
+
+        // Literal raw entry, bracketed expansion: accepted, literal path.
+        let expanded = workdir.join(".env");
+        let expanded = expanded.to_str().expect("utf-8");
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        add_expanded_deny_entry("$WORKDIR/.env", expanded, &mut caps, &mut deny)
+            .expect("expanded brackets are literal text");
+        assert!(
+            deny.paths().iter().any(|p| p.to_str() == Some(expanded)),
+            "{:?}",
+            deny.paths()
+        );
+        assert!(
+            deny.glob_roots().is_empty(),
+            "a literal raw entry is not a glob"
+        );
+
+        // Glob raw entry under a bracketed expansion: accepted, the literal
+        // prefix becomes the root and the existing match is denied.
+        let pattern = format!("{}/*.key", secrets.display());
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        add_expanded_deny_entry("$WORKDIR/secrets/*.key", &pattern, &mut caps, &mut deny)
+            .expect("expanded brackets in a glob prefix are literal text");
+        assert_eq!(deny.glob_roots().len(), 1);
+        assert!(nono::paths_eq(&deny.glob_roots()[0].root, &secrets));
+        assert!(deny
+            .paths()
+            .iter()
+            .any(|p| nono::paths_eq(p, &secrets.join("a.key"))));
+
+        // A '*' that only comes from expansion does not make a literal raw
+        // entry a glob.
+        let starred = format!("{}/we*ird/.env", base.display());
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        add_expanded_deny_entry("$HOME/.env", &starred, &mut caps, &mut deny)
+            .expect("expanded '*' is literal text");
+        assert!(deny.glob_roots().is_empty());
+        assert!(deny
+            .paths()
+            .iter()
+            .any(|p| p.to_str() == Some(starred.as_str())));
+
+        // Fail closed: '? [ ] { }' in the RAW entry still refuses, whatever
+        // the expansion looks like.
+        for raw in [
+            "$WORKDIR/id_[r]sa",
+            "$WORKDIR/id_?sa",
+            "$WORKDIR/{a}",
+            "$WORKDIR/x}",
+        ] {
+            let mut caps = CapabilitySet::new();
+            let mut deny = DenySet::default();
+            let err = add_expanded_deny_entry(raw, expanded, &mut caps, &mut deny)
+                .expect_err("raw glob metacharacters must refuse");
+            assert!(err.to_string().contains("only '*' and '**'"), "{err}");
+            assert!(deny.paths().is_empty() && deny.glob_roots().is_empty());
         }
     }
 

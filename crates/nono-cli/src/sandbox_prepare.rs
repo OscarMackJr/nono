@@ -458,6 +458,19 @@ pub(crate) fn prepare_sandbox_with_context(
         let mut manifest = nono::manifest::CapabilityManifest::from_json(&json)?;
         manifest.validate()?;
 
+        // R2 WR-03: keep the raw (pre-expansion) deny entries, index-aligned
+        // with `fs.deny`, so the deny gate judges glob syntax on what the
+        // user wrote, never on an expanded `$WORKDIR`/`$HOME` that may
+        // legitimately contain `[ ] { }` or `*`.
+        let raw_deny_entries: Vec<String> = match manifest.filesystem {
+            Some(ref fs) => fs
+                .deny
+                .iter()
+                .map(|d| d.path.as_str().to_string())
+                .collect(),
+            None => Vec::new(),
+        };
+
         if let Some(ref mut fs) = manifest.filesystem {
             // WR-01: manifest entries skip profile-load validation, so apply
             // the same D-09 / D-11 / D-18 syntax gate to the raw entries here
@@ -503,8 +516,18 @@ pub(crate) fn prepare_sandbox_with_context(
         // mint the typestate so the shared overlap check cannot be skipped.
         let mut manifest_deny = crate::deny_model::DenySet::default();
         if let Some(ref fs) = manifest.filesystem {
-            for deny in &fs.deny {
-                policy::add_deny_entry(deny.path.as_str(), &mut caps, &mut manifest_deny)?;
+            if raw_deny_entries.len() != fs.deny.len() {
+                return Err(NonoError::ConfigParse(
+                    "internal error: manifest deny entries changed during expansion".to_string(),
+                ));
+            }
+            for (raw, deny) in raw_deny_entries.iter().zip(&fs.deny) {
+                policy::add_expanded_deny_entry(
+                    raw,
+                    deny.path.as_str(),
+                    &mut caps,
+                    &mut manifest_deny,
+                )?;
             }
         }
         let caps = enforce_deny_within_allow(manifest_deny, caps)?;

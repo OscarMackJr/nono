@@ -1136,21 +1136,27 @@ impl CapabilitySetExt for CapabilitySet {
         // allow/read/write entries are already applied above — these branches
         // apply the remaining deny and deny-command surfaces.
         // Fork-side note: field is `profile.policy.add_deny_access` per Phase 36-01b rename.
-        let add_deny_access_expanded = expand_dynamic_tokens(
-            &profile.policy.add_deny_access,
-            Some(workdir),
-            &token_scope,
-            TokenListKind::Deny,
-        )?;
-        for path_template in &add_deny_access_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
-            let path_str = path.to_str().ok_or_else(|| {
-                NonoError::ConfigParse(format!(
-                    "Profile policy deny path contains non-UTF-8 bytes: {}",
-                    path.display()
-                ))
-            })?;
-            policy::add_deny_entry(path_str, &mut caps, &mut resolved.deny)?;
+        //
+        // R2 WR-03: each raw entry is expanded on its own so the deny gate
+        // judges glob syntax on what the user wrote (`raw`), never on the
+        // expansion (a `$WORKDIR` such as `proj [v2]` is literal text).
+        for raw in &profile.policy.add_deny_access {
+            let add_deny_access_expanded = expand_dynamic_tokens(
+                std::slice::from_ref(raw),
+                Some(workdir),
+                &token_scope,
+                TokenListKind::Deny,
+            )?;
+            for path_template in &add_deny_access_expanded {
+                let path = expand_profile_path(path_template, workdir)?;
+                let path_str = path.to_str().ok_or_else(|| {
+                    NonoError::ConfigParse(format!(
+                        "Profile policy deny path contains non-UTF-8 bytes: {}",
+                        path.display()
+                    ))
+                })?;
+                policy::add_expanded_deny_entry(raw, path_str, &mut caps, &mut resolved.deny)?;
+            }
         }
 
         for cmd in &profile.policy.add_deny_commands {
@@ -2162,6 +2168,45 @@ mod tests {
                 &prepared.glob_roots[0].root,
                 &canonical_secrets
             ));
+        });
+    }
+
+    /// R2 WR-03: a profile `$WORKDIR` deny run from a working directory whose
+    /// name contains `[ ] { }` is accepted (the expansion is literal text,
+    /// not glob syntax), for both a literal and a glob deny entry.
+    #[test]
+    fn test_profile_deny_under_bracketed_workdir_is_accepted() {
+        let dir = tempdir().expect("tmpdir");
+        let workdir = dir.path().join("proj [v2] {x}");
+        let secrets = workdir.join("secrets");
+        std::fs::create_dir_all(&secrets).expect("mkdir secrets");
+        std::fs::write(secrets.join("a.key"), b"x").expect("write a.key");
+        let canonical_secrets = secrets.canonicalize().expect("canonicalize");
+
+        let profile_json = serde_json::json!({
+            "meta": { "name": "bracket-workdir" },
+            "policy": {
+                "exclude_groups": ["system_write_linux"],
+                "add_deny_access": ["$WORKDIR/.env", "$WORKDIR/secrets/*.key"]
+            }
+        });
+        let profile_path = dir.path().join("bracket-workdir.json");
+        std::fs::write(&profile_path, profile_json.to_string()).expect("write profile");
+        let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+
+        with_env_lock(|| {
+            let prepared = CapabilitySet::from_profile(&profile, &workdir, &sandbox_args())
+                .expect("a bracketed workdir must not be judged as glob syntax");
+            assert!(
+                prepared
+                    .deny_paths
+                    .iter()
+                    .any(|p| nono::paths_eq(p, &canonical_secrets.join("a.key"))),
+                "{:?}",
+                prepared.deny_paths
+            );
+            assert_eq!(prepared.glob_roots.len(), 1);
+            assert!(prepared.deny_paths.iter().any(|p| p.ends_with(".env")));
         });
     }
 
