@@ -6281,12 +6281,81 @@ mod tests {
         assert!(!deny.glob_roots()[0].matches(&secrets.join("late.txt")));
     }
 
-    /// Restores the process working directory on drop (R3 WR-02 table).
-    struct CwdGuard(PathBuf);
-    impl Drop for CwdGuard {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
+    /// `(literal refuses, glob refuses)` for one grant spelling in the
+    /// spelling table: the literal deny of `canon_region` and the glob rooted
+    /// at it. Relative spellings resolve against the process's current
+    /// directory, so the table runs those rows in a child process.
+    fn spelling_mirror_decide(canon_region: &Path, grant: &Path) -> (bool, bool) {
+        let literal = DenySet::from_parts(vec![canon_region.to_path_buf()], Vec::new());
+        let glob = DenySet::from_parts(
+            Vec::new(),
+            vec![GlobDenyRoot {
+                pattern: format!("{}/*/secrets/*.key", canon_region.display()),
+                root: canon_region.to_path_buf(),
+                via_link: None,
+            }],
+        );
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            nono::FsCapability::new_dir(grant, AccessMode::Read)
+                .unwrap_or_else(|e| panic!("grant {grant:?}: {e}")),
+        );
+        (
+            validate_deny_overlaps(&literal, &caps).is_err(),
+            validate_deny_overlaps(&glob, &caps).is_err(),
+        )
+    }
+
+    const SPELLING_CHILD_TEST: &str = "policy::tests::spelling_class_relative_row_child";
+    const SPELLING_CHILD_REGION: &str = "NONO_TEST_SPELLING_REGION";
+    const SPELLING_CHILD_GRANT: &str = "NONO_TEST_SPELLING_GRANT";
+
+    /// R4 WR-07: run one relative-spelling row of the spelling table in a
+    /// child test process started in `cwd`, so this process never changes
+    /// its (process-global) working directory.
+    fn spelling_row_in_subprocess(canon_region: &Path, grant: &Path, cwd: &Path) -> (bool, bool) {
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                SPELLING_CHILD_TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SPELLING_CHILD_REGION, canon_region)
+            .env(SPELLING_CHILD_GRANT, grant)
+            .current_dir(cwd)
+            .output()
+            .expect("run child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = stdout
+            .lines()
+            .find_map(|l| l.split("SPELLING_ROW ").nth(1))
+            .unwrap_or_else(|| {
+                panic!(
+                    "child test reported no row for {grant:?}: {:?}\nstdout: {stdout}\nstderr: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+            });
+        (line.contains("literal=true"), line.contains("glob=true"))
+    }
+
+    /// The child half of [`spelling_row_in_subprocess`]: ignored unless run
+    /// by the table, which passes the row in the environment of a fresh
+    /// process whose working directory is the row's.
+    #[test]
+    #[ignore = "run only as a child process of spelling_class_mirror_table_literal_equals_glob"]
+    fn spelling_class_relative_row_child() {
+        let (Some(region), Some(grant)) = (
+            std::env::var_os(SPELLING_CHILD_REGION),
+            std::env::var_os(SPELLING_CHILD_GRANT),
+        ) else {
+            return;
+        };
+        let (lit, glb) = spelling_mirror_decide(Path::new(&region), Path::new(&grant));
+        println!("SPELLING_ROW literal={lit} glob={glb}");
     }
 
     /// The 8.3 short form of `path`, or `None` if the volume made none.
@@ -6348,13 +6417,8 @@ mod tests {
     /// message when the host cannot create them.
     #[test]
     fn spelling_class_mirror_table_literal_equals_glob() {
-        let _lock = match crate::test_env::ENV_LOCK.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
         // A long (8.3-eligible), non-ASCII region name.
         const REGION: &str = "ProjectLongName\u{d6}";
-        let original_cwd = std::env::current_dir().expect("cwd");
         let tmp = tempfile::tempdir().expect("tempdir");
         let raw_root = tmp.path().to_path_buf();
         let canon_root = raw_root.canonicalize().expect("canonicalize");
@@ -6377,15 +6441,6 @@ mod tests {
         cr04_dir_link(&outside.join("away"), &unrelated);
 
         let canon_region = canon_root.join(REGION);
-        let literal = DenySet::from_parts(vec![canon_region.clone()], Vec::new());
-        let glob = DenySet::from_parts(
-            Vec::new(),
-            vec![GlobDenyRoot {
-                pattern: format!("{}/*/secrets/*.key", canon_region.display()),
-                root: canon_region.clone(),
-                via_link: None,
-            }],
-        );
         let refuses = cfg!(any(target_os = "linux", target_os = "windows"));
 
         // (label, grant spelling, cwd for a relative spelling, expected)
@@ -6505,17 +6560,12 @@ mod tests {
         // spelling class that diverges.
         let mut failures = Vec::new();
         for (label, grant, cwd, expected) in rows {
-            let _restore = CwdGuard(original_cwd.clone());
-            if let Some(dir) = &cwd {
-                std::env::set_current_dir(dir).expect("chdir");
-            }
-            let mut caps = CapabilitySet::new();
-            caps.add_fs(
-                nono::FsCapability::new_dir(&grant, AccessMode::Read)
-                    .unwrap_or_else(|e| panic!("{label}: grant {grant:?}: {e}")),
-            );
-            let lit = validate_deny_overlaps(&literal, &caps).is_err();
-            let glb = validate_deny_overlaps(&glob, &caps).is_err();
+            // R4 WR-07: a relative row runs in a child process started in its
+            // directory; this process's working directory is never changed.
+            let (lit, glb) = match &cwd {
+                Some(dir) => spelling_row_in_subprocess(&canon_region, &grant, dir),
+                None => spelling_mirror_decide(&canon_region, &grant),
+            };
             if lit != expected || glb != expected {
                 failures.push(format!(
                     "{label} ({grant:?}): literal={lit} glob={glb} expected={expected}"
