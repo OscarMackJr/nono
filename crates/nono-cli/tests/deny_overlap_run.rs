@@ -184,3 +184,89 @@ fn run_allow_cwd_with_glob_deny_root_under_workdir_fails_closed() {
     });
     assert_refused(&profile_json, &home, &workspace, &secret_path);
 }
+
+/// `nono run --config <manifest>` takes a different preparation branch than
+/// `--profile`; its `filesystem.deny` must be honoured too (RESEARCH F-1, D-19).
+/// A grant covering a manifest deny is refused, and the secret never prints.
+///
+/// The run is bounded: if the refusal regressed the child would be launched,
+/// and a hung launch must fail the test rather than stall the suite.
+#[test]
+fn run_config_manifest_with_overlapping_deny_fails_closed() {
+    let (_tmp, home, workspace) = setup_isolated_home();
+
+    let ssh_dir = workspace.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let secret_path = ssh_dir.join("id_rsa");
+    fs::write(&secret_path, "fake-test-secret\n").expect("write fake secret");
+
+    let manifest = serde_json::json!({
+        "version": "0.1.0",
+        "filesystem": {
+            "grants": [{ "path": workspace.to_string_lossy(), "access": "read" }],
+            "deny": [{ "path": ssh_dir.to_string_lossy() }]
+        },
+        "network": { "mode": "blocked" }
+    });
+    let manifest_path = home.join("deny-overlap-manifest.json");
+    fs::write(&manifest_path, manifest.to_string()).expect("write manifest");
+
+    let mut args: Vec<String> = vec![
+        "run".to_string(),
+        "--config".to_string(),
+        manifest_path.to_string_lossy().into_owned(),
+        "--".to_string(),
+    ];
+    args.extend(read_command(&secret_path.to_string_lossy()));
+
+    let mut child = nono_bin()
+        .args(&args)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("NONO_DETACHED_LAUNCH")
+        .env("PWD", &workspace)
+        .current_dir(&workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nono");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let output = child.wait_with_output().expect("collect output");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "nono did not refuse within 60s (child launched?)\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        !status.success(),
+        "manifest deny overlapping a grant must fail closed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let expected = if cfg!(windows) {
+        "not enforceable on Windows"
+    } else {
+        "Landlock deny-overlap"
+    };
+    assert!(
+        stderr.contains(expected),
+        "expected the platform refusal sentence {expected:?}, got:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("fake-test-secret"),
+        "secret content leaked despite manifest deny:\n{stdout}"
+    );
+}

@@ -2275,6 +2275,185 @@ mod tests {
         });
     }
 
+    /// D-03 class test: every launch-path construction site is enumerated by
+    /// PATTERN across the whole `src/` tree (never one function located by
+    /// name), so a new site in any file changes a count and fails here.
+    ///
+    /// The typestate makes the compiler reject a `LaunchPlan` built from bare
+    /// caps; this test pins the human-visible side: who may construct a plan,
+    /// who may call the preparation entry points, who may apply a sandbox, and
+    /// that the two named exemptions (`nono why`, the hook wrapper) stay
+    /// exemptions. Plan 09 extends `EXEMPT_DAEMON` with the daemon route.
+    #[test]
+    fn launch_paths_route_through_deny_check() {
+        use crate::cfg_test_regions::scan_production;
+        use std::collections::BTreeMap;
+
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        // Production lines (comments and cfg(test) regions removed) per file.
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src_root, &mut files);
+        assert!(
+            files.len() > 50,
+            "scan found too few files: {}",
+            files.len()
+        );
+        let mut production: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for f in files {
+            let rel = f
+                .strip_prefix(&src_root)
+                .expect("prefix")
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let text = std::fs::read_to_string(&f).expect("read source");
+            let scan = scan_production(&text);
+            // A file the scanner cannot split cleanly (comment openers inside
+            // string fixtures, e.g. glob literals) is taken as RAW lines:
+            // conservative, a launch-site pattern anywhere in it still counts
+            // and fails the table instead of vanishing from the gate.
+            if scan.unterminated_block_comment.is_some() || !scan.unclosed_regions.is_empty() {
+                production.insert(rel, text.lines().map(str::to_string).collect());
+                continue;
+            }
+            // The non-vacuity check requires a test region; files without one
+            // are scanned whole, so there is nothing to leak.
+            if text.contains("#[cfg(test)]") {
+                scan.assert_split_is_correct(&rel);
+            }
+            production.insert(rel, scan.lines.into_iter().map(|(_, l)| l).collect());
+        }
+
+        // Count production lines matching `pred`, per file.
+        let hits = |pred: &dyn Fn(&str) -> bool| -> BTreeMap<String, usize> {
+            production
+                .iter()
+                .filter_map(|(file, lines)| {
+                    let n = lines.iter().filter(|l| pred(l)).count();
+                    (n > 0).then(|| (file.clone(), n))
+                })
+                .collect()
+        };
+        let expect = |got: BTreeMap<String, usize>, want: &[(&str, usize)], what: &str| {
+            let want: BTreeMap<String, usize> =
+                want.iter().map(|(f, n)| ((*f).to_string(), *n)).collect();
+            assert_eq!(
+                got, want,
+                "{what}: the set of sites changed; route the new site through ValidatedCaps \
+                 (or justify an exemption) and update this table"
+            );
+        };
+
+        // Rows are anchored on pieces so this file's own literals cannot match.
+        let launch_plan = ["Launch", "Plan {"].concat();
+        let prepare = ["prepare_", "sandbox"].concat();
+        let mint = ["enforce_deny_", "within_allow("].concat();
+        let apply = ["Sandbox::", "apply"].concat();
+
+        // 1. Who constructs a LaunchPlan (run = launch_runtime; shell/wrap = command_runtime).
+        expect(
+            hits(&|l| {
+                l.contains(launch_plan.as_str())
+                    && !l.contains("struct ")
+                    && !l.trim_start().starts_with("let ")
+            }),
+            &[("command_runtime.rs", 2), ("launch_runtime.rs", 1)],
+            "LaunchPlan construction",
+        );
+        // Every construction takes its caps from the prepared (validated) sandbox.
+        expect(
+            hits(&|l| l.trim() == "caps: prepared.caps,"),
+            &[("command_runtime.rs", 2), ("launch_runtime.rs", 1)],
+            "LaunchPlan caps origin",
+        );
+
+        // 2. Who calls the preparation entry points (the only mint sites).
+        expect(
+            hits(&|l| {
+                (l.contains(&format!("{prepare}("))
+                    || l.contains(&format!("{prepare}_with_context(")))
+                    && !l.contains("fn ")
+            }),
+            &[
+                ("command_runtime.rs", 5),
+                ("launch_runtime.rs", 1),
+                ("sandbox_prepare.rs", 1),
+            ],
+            "prepare_sandbox callers",
+        );
+
+        // 3. The typestate is minted exactly twice (manifest + CLI branch), both in sandbox_prepare.
+        expect(
+            hits(&|l| l.contains(mint.as_str()) && !l.contains("fn ")),
+            &[("sandbox_prepare.rs", 2), ("validated_caps.rs", 1)],
+            "mint sites",
+        );
+        // (Only sandbox_prepare.rs is counted: a PreparedSandbox built elsewhere
+        // would need a ValidatedCaps, which only the two mint sites can produce.)
+        assert_eq!(
+            production["sandbox_prepare.rs"]
+                .iter()
+                .filter(|l| {
+                    l.contains("PreparedSandbox {")
+                        && !l.contains("struct ")
+                        && !l.contains("impl ")
+                        && !l.contains("fn ")
+                })
+                .count(),
+            2,
+            "PreparedSandbox construction sites in sandbox_prepare.rs"
+        );
+
+        // 4. Who applies a sandbox: the shared pre-fork step and the exec strategies.
+        expect(
+            hits(&|l| l.contains(apply.as_str())),
+            &[("exec_strategy.rs", 2), ("execution_runtime.rs", 2)],
+            "Sandbox::apply sites",
+        );
+
+        // 5. Named exemptions.
+        // `nono why` is query-only: it builds caps but never launches.
+        let why = &production["why_runtime.rs"];
+        assert!(
+            !why.iter().any(|l| l.contains(launch_plan.as_str())
+                || l.contains("execute_sandboxed(")
+                || l.contains(apply.as_str())),
+            "why_runtime.rs is a query-only exemption and must not launch"
+        );
+        // The hook wrapper spawns a SEPARATE `nono run` process (which runs the
+        // full prepare path above) and builds no plan of its own.
+        let hook = &production["claude_code_hook.rs"];
+        assert!(
+            hook.iter()
+                .any(|l| l.contains("{nono_exe} run --profile") || l.contains(" run --profile ")),
+            "claude_code_hook.rs must wrap tool calls via a `nono run` subprocess"
+        );
+        assert!(
+            !hook.iter().any(|l| l.contains(launch_plan.as_str())
+                || l.contains(prepare.as_str())
+                || l.contains(apply.as_str())),
+            "claude_code_hook.rs must not prepare or apply a sandbox itself"
+        );
+        // Daemon route (plan 08/09 owns it): named so a new launch_agent site fails here.
+        const EXEMPT_DAEMON: &[(&str, usize)] = &[("agent_daemon/control_loop.rs", 1)];
+        let launch_agent = ["launch_", "agent("].concat();
+        expect(
+            hits(&|l| l.contains(launch_agent.as_str()) && !l.contains("fn ")),
+            EXEMPT_DAEMON,
+            "daemon launch_agent callers (plan 08/09)",
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_from_profile_policy_add_deny_access_participates_in_overlap_validation() {
