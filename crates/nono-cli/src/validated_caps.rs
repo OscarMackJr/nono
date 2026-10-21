@@ -172,11 +172,27 @@ mod tests {
             .fs_capabilities()
             .iter()
             .any(|c| nono::paths_eq(&c.resolved, &token));
-        assert!(
-            res.is_err() || !granted,
-            "System file grant equal to a deny must be refused or dropped"
-        );
+        // IN-07 (R2): each half of the CR-03 fix is pinned on its own.
+        //
+        // Half 1, the mint-time drop: the revalidation SUCCEEDS because the
+        // deny-equal System grant was dropped (reverting only the drop turns
+        // this into a refusal on Linux/Windows and a surviving grant on macOS).
+        res.expect("the mint drops the deny-equal System grant instead of refusing");
         assert!(!granted, "the deny-equal System grant must not survive");
+
+        // Half 2, no source exemption in the check: if such a grant ever
+        // reaches the check (the drop bypassed), it refuses rather than being
+        // waved through as non-user intent.
+        let mut undropped = caps_with(&root);
+        let mut cap = FsCapability::new_file(&token, AccessMode::Read).expect("file cap");
+        cap.source = nono::CapabilitySource::System;
+        undropped.add_fs(cap);
+        let deny = DenySet::from_parts(vec![token.clone()], Vec::new());
+        assert_eq!(
+            validate_deny_overlaps(&deny, &undropped).is_err(),
+            REFUSES,
+            "the check must refuse a deny-equal System grant (no source exemption)"
+        );
     }
 
     #[test]

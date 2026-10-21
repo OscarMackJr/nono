@@ -720,6 +720,17 @@ mod tests {
             &caps_of(vec![dir_cap(&keys)]),
         ) {
             assert!(msg.contains("keys"), "{msg}");
+            // IN-07 (R2): the conflict is classified as the CR-01 kind, not
+            // as a deny under an allowed parent.
+            assert!(
+                msg.contains(&format!(
+                    "deny '{}' covers allowed directory '{}'",
+                    denied.display(),
+                    keys.display()
+                )),
+                "{msg}"
+            );
+            assert!(!msg.contains("overlaps allowed parent '"), "{msg}");
         }
     }
 
