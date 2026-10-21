@@ -1785,6 +1785,69 @@ fn validate_profile_redaction(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+/// D-09 / D-18: reject unsafe path syntax and allow-side globs at profile load.
+fn validate_profile_path_patterns(profile: &Profile) -> Result<()> {
+    validate_path_pattern_entries(profile, cfg!(target_os = "windows"))
+}
+
+fn validate_path_pattern_entries(profile: &Profile, windows: bool) -> Result<()> {
+    const VERBATIM_PREFIX: &str = r"\\?\";
+    const GLOB_META: [char; 6] = ['*', '?', '[', ']', '{', '}'];
+    const DENY_REJECTED_META: [char; 5] = ['?', '[', ']', '{', '}'];
+
+    let fs = &profile.filesystem;
+    let deny_entries = fs.deny.iter().chain(profile.policy.add_deny_access.iter());
+    for pattern in deny_entries {
+        if windows {
+            if let Some(rule) = nono::windows_path_syntax_violation(pattern) {
+                let extra = if rule == nono::WindowsPathViolation::ShortName {
+                    "; real names such as 'backup~1' are also refused (fail-closed overreach)"
+                } else {
+                    ""
+                };
+                return Err(NonoError::ProfileParse(format!(
+                    "filesystem.deny entry {pattern:?}: {rule}{extra}"
+                )));
+            }
+        }
+        // A verbatim `\?\` prefix is not a glob metacharacter.
+        let body = pattern
+            .strip_prefix(VERBATIM_PREFIX)
+            .or_else(|| pattern.strip_prefix("//?/"))
+            .unwrap_or(pattern);
+        if body.contains(DENY_REJECTED_META) {
+            return Err(NonoError::ProfileParse(format!(
+                "filesystem.deny entry {pattern:?}: only '*' and '**' are supported \
+                 glob wildcards; '?', '[', ']', '{{' and '}}' are rejected (D-11)"
+            )));
+        }
+    }
+
+    let allow_fields: [(&str, &Vec<String>); 6] = [
+        ("allow", &fs.allow),
+        ("read", &fs.read),
+        ("write", &fs.write),
+        ("allow_file", &fs.allow_file),
+        ("read_file", &fs.read_file),
+        ("write_file", &fs.write_file),
+    ];
+    for (field, entries) in allow_fields {
+        for entry in entries {
+            let body = entry
+                .strip_prefix(VERBATIM_PREFIX)
+                .or_else(|| entry.strip_prefix("//?/"))
+                .unwrap_or(entry);
+            if body.contains(GLOB_META) {
+                return Err(NonoError::ProfileParse(format!(
+                    "filesystem.{field} entry {entry:?}: glob is deny-only (D-18); \
+                     wildcard characters are not permitted in grants"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
     for no_proxy_entry in &profile.network.no_proxy {
         for allow in &profile.network.allow_domain {
@@ -3340,6 +3403,7 @@ pub(crate) fn finalize_profile(mut profile: Profile) -> Result<Profile> {
     // (see `load_from_file`).
     validate_profile_no_proxy(&profile)?;
     validate_profile_network_entries(&profile)?;
+    validate_profile_path_patterns(&profile)?;
     Ok(profile)
 }
 
@@ -3447,6 +3511,7 @@ pub(crate) fn parse_profile_bytes(bytes: &[u8]) -> Result<Profile> {
     // base chain is merged.
     validate_profile_no_proxy(&profile)?;
     validate_profile_network_entries(&profile)?;
+    validate_profile_path_patterns(&profile)?;
     // Validate environment.set_vars keys (reserved/invalid keys are fatal)
     if let Some(env_config) = profile.environment.as_ref() {
         if !env_config.set_vars.is_empty() {
@@ -3516,6 +3581,7 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
     // base chain is merged.
     validate_profile_no_proxy(&profile)?;
     validate_profile_network_entries(&profile)?;
+    validate_profile_path_patterns(&profile)?;
 
     // Validate environment.set_vars keys (reserved/invalid keys are fatal)
     if let Some(env_config) = profile.environment.as_ref() {
@@ -5030,6 +5096,176 @@ mod tests {
     use crate::test_env::EnvVarGuard;
     use std::sync::MutexGuard;
     use tempfile::tempdir;
+
+    fn pp_profile(deny: &[&str], allow: &[&str]) -> Profile {
+        let mut p = Profile::default();
+        p.filesystem.deny = deny.iter().map(|s| s.to_string()).collect();
+        p.filesystem.allow = allow.iter().map(|s| s.to_string()).collect();
+        p
+    }
+
+    fn pp_err(p: &Profile, windows: bool) -> String {
+        validate_path_pattern_entries(p, windows)
+            .expect_err("expected rejection")
+            .to_string()
+    }
+
+    #[test]
+    fn path_pattern_rejects_ads_on_windows() {
+        let p = pp_profile(&[r"C:\a\b.txt:hidden"], &[]);
+        let e = pp_err(&p, true);
+        assert!(
+            e.contains("b.txt:hidden") && e.contains("alternate data stream"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn path_pattern_rejects_drive_relative_on_windows() {
+        let e = pp_err(&pp_profile(&["C:foo"], &[]), true);
+        assert!(e.contains("C:foo") && e.contains("drive-relative"), "{e}");
+    }
+
+    #[test]
+    fn path_pattern_rejects_device_namespace_on_windows() {
+        for raw in [r"\\.\pipe\x", r"\\?\GLOBALROOT\Device\x", r"\??\C:\x"] {
+            let e = pp_err(&pp_profile(&[raw], &[]), true);
+            assert!(e.contains("device or NT namespace"), "{raw}: {e}");
+        }
+    }
+
+    #[test]
+    fn path_pattern_rejects_short_name_on_windows() {
+        let e = pp_err(&pp_profile(&[r"$HOME\PROGRA~1\x"], &[]), true);
+        assert!(
+            e.contains("PROGRA~1") && e.contains("8.3") && e.contains("backup~1"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn path_pattern_accepts_plain_windows_forms() {
+        let p = pp_profile(
+            &[
+                r"\\?\C:\Users\x\.ssh",
+                "$HOME/.ssh/*",
+                r"C:\Users\x\**\secret",
+                r"\\srv\share\a",
+                "~/.ssh",
+                "~",
+            ],
+            &[],
+        );
+        validate_path_pattern_entries(&p, true).expect("plain forms accepted");
+    }
+
+    #[test]
+    fn path_pattern_windows_rules_not_applied_off_windows() {
+        // `a:b` is a legal unix file name.
+        validate_path_pattern_entries(&pp_profile(&["/tmp/a:b"], &[]), false)
+            .expect("unix colon accepted");
+    }
+
+    #[test]
+    fn path_pattern_rejects_allow_side_globs() {
+        for ch in ["*", "?", "[", "]", "{", "}"] {
+            let entry = format!("/tmp/a{ch}b");
+            let e = pp_err(&pp_profile(&[], &[&entry]), false);
+            assert!(e.contains(&entry) && e.contains("glob is deny-only"), "{e}");
+        }
+    }
+
+    #[test]
+    fn path_pattern_rejects_allow_side_globs_in_every_allow_field() {
+        for field in [
+            "allow",
+            "read",
+            "write",
+            "allow_file",
+            "read_file",
+            "write_file",
+        ] {
+            let mut p = Profile::default();
+            let v = vec!["/tmp/x*".to_string()];
+            match field {
+                "allow" => p.filesystem.allow = v,
+                "read" => p.filesystem.read = v,
+                "write" => p.filesystem.write = v,
+                "allow_file" => p.filesystem.allow_file = v,
+                "read_file" => p.filesystem.read_file = v,
+                _ => p.filesystem.write_file = v,
+            }
+            let e = pp_err(&p, false);
+            assert!(e.contains("glob is deny-only"), "{field}: {e}");
+        }
+    }
+
+    #[test]
+    fn path_pattern_deny_rejects_unsupported_metacharacters_everywhere() {
+        for ch in ["?", "[", "]", "{", "}"] {
+            let entry = format!("/tmp/a{ch}b");
+            for windows in [false, true] {
+                let e = pp_err(&pp_profile(&[&entry], &[]), windows);
+                assert!(e.contains(&entry), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_pattern_deny_accepts_star_and_globstar() {
+        validate_path_pattern_entries(&pp_profile(&["/tmp/*.key", "/tmp/**/x"], &[]), false)
+            .expect("star accepted");
+    }
+
+    #[test]
+    fn path_pattern_rejects_add_deny_access_syntax() {
+        let mut p = Profile::default();
+        p.policy.add_deny_access = vec![r"C:\a\f:ads".to_string()];
+        let e = pp_err(&p, true);
+        assert!(e.contains("f:ads"), "{e}");
+    }
+
+    #[test]
+    fn path_pattern_builtin_policy_data_passes_windows_rules() {
+        let policy: serde_json::Value =
+            serde_json::from_str(include_str!("../../data/policy.json")).expect("policy json");
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut checked = 0usize;
+        for (gname, g) in policy["groups"].as_object().expect("groups") {
+            for key in ["deny", "allow"] {
+                if let Some(section) = g.get(key).and_then(|s| s.as_object()) {
+                    for (kind, list) in section {
+                        let mut items = Vec::new();
+                        walk(list, &mut items);
+                        for it in items {
+                            checked += 1;
+                            assert!(
+                                nono::windows_path_syntax_violation(&it).is_none(),
+                                "group {gname} {key}.{kind} entry {it:?} violates windows rules"
+                            );
+                            assert!(
+                                !it.contains(['?', '[', ']', '{', '}']),
+                                "group {gname} {key}.{kind} entry {it:?} has a metacharacter"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "no group entries were checked");
+        for name in builtin::list_builtin() {
+            let p = builtin::get_builtin(&name).expect("builtin");
+            validate_path_pattern_entries(&p, true)
+                .unwrap_or_else(|e| panic!("builtin {name}: {e}"));
+        }
+    }
 
     #[cfg(target_os = "windows")]
     fn test_home() -> &'static str {
