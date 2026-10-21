@@ -195,6 +195,48 @@ impl GlobDenyRoot {
         }
         false
     }
+
+    /// Whether a DIRECTORY grant at `dir` could expose a path matching this
+    /// glob, now or after files are created mid-session (D-10, CR-02).
+    #[must_use]
+    pub fn may_match_under_dir(&self, dir: &Path) -> bool {
+        self.may_match_under_dir_with(dir, cfg!(target_os = "windows"))
+    }
+
+    /// [`Self::may_match_under_dir`] with an explicit platform flag.
+    ///
+    /// Conservative: a directory at or above the root always refuses; a
+    /// directory strictly inside the root refuses unless no path under it can
+    /// match. That is provable only when the pattern has no `**` and either
+    /// has fewer segments below the root than the directory's depth (every
+    /// descendant is deeper than any match), or exactly as many and the
+    /// directory itself does not match (every descendant is one level too
+    /// deep). An unparseable pattern refuses (fail closed).
+    #[must_use]
+    pub fn may_match_under_dir_with(&self, dir: &Path, windows: bool) -> bool {
+        if nono::paths_start_with(&self.root, dir) {
+            return true;
+        }
+        if !nono::paths_start_with(dir, &self.root) {
+            return false;
+        }
+        let Some((_, remainder)) = split_literal_prefix(&self.pattern, windows) else {
+            return true;
+        };
+        if remainder.contains("**") {
+            return true;
+        }
+        let depth = normal_component_count(dir).saturating_sub(normal_component_count(&self.root));
+        let segments = remainder
+            .split(|c| is_sep(c, windows))
+            .filter(|s| !s.is_empty())
+            .count();
+        match segments.cmp(&depth) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => self.matches_with(dir, windows),
+            std::cmp::Ordering::Less => false,
+        }
+    }
 }
 
 /// The ONE grant-overlaps-deny predicate (D-08), shared by the refuse path
@@ -234,8 +276,9 @@ const PREVIEW_LIMIT: usize = 5;
 /// link hop of each grant (D-13, a hop-collection error refuses), and glob
 /// deny roots (D-10, a launch-time assertion per D-11): an allowed directory
 /// containing a glob's root refuses, a file grant matching the glob refuses,
-/// and for `**` patterns any allowed directory inside the root refuses
-/// because files created mid-session could match.
+/// and an allowed directory inside the root refuses whenever a file created
+/// beneath it mid-session could match (see
+/// [`GlobDenyRoot::may_match_under_dir`]).
 ///
 /// **Must be called after all paths are finalized** (groups + profile + CLI overrides + CWD).
 ///
@@ -312,10 +355,9 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 let covers = if point_like {
                     glob.matches(loc)
                 } else {
-                    // Allowed dir contains the root, or (for `**`) lies
-                    // anywhere inside it.
-                    nono::paths_start_with(&glob.root, loc)
-                        || (glob.pattern.contains("**") && nono::paths_start_with(loc, &glob.root))
+                    // Allowed dir contains the root, or lies inside it where
+                    // a file created mid-session could match (CR-02).
+                    glob.may_match_under_dir(loc)
                 };
                 if covers {
                     fatal_conflicts.push(format!(
@@ -733,6 +775,47 @@ mod tests {
         );
         validate_deny_overlaps(&shallow, &caps_of(vec![dir_cap(&sub)]))
             .expect("single-star glob does not reach into a sub directory grant");
+    }
+
+    /// CR-02: a single-`*` pattern with more than one segment below the root
+    /// can match files created later under a directory grant inside the
+    /// root, so that grant refuses.
+    #[test]
+    fn glob_root_multi_segment_single_star_refuses_inside_root() {
+        let (_t, root) = canon_dir();
+        let r = root.join("proj");
+        let app = r.join("app");
+        let deep = app.join("secrets").join("deeper");
+        std::fs::create_dir_all(&deep).expect("mkdir");
+
+        let deny = DenySet::from_parts(
+            Vec::new(),
+            vec![root_of(&format!("{}/*/secrets/*.key", r.display()), &r)],
+        );
+        // `proj/app/secrets/new.key` (created mid-session) would match.
+        expect_conflict(&deny, &caps_of(vec![dir_cap(&app)]));
+        expect_conflict(&deny, &caps_of(vec![dir_cap(&app.join("secrets"))]));
+        // Too deep for any match: every descendant has more segments.
+        validate_deny_overlaps(&deny, &caps_of(vec![dir_cap(&deep)]))
+            .expect("directory deeper than the pattern cannot expose a match");
+    }
+
+    #[test]
+    fn may_match_under_dir_rule_table() {
+        let g = root("/p/*/secrets/*.key", "/p");
+        assert!(g.may_match_under_dir_with(Path::new("/"), false));
+        assert!(g.may_match_under_dir_with(Path::new("/p"), false));
+        assert!(g.may_match_under_dir_with(Path::new("/p/app"), false));
+        assert!(g.may_match_under_dir_with(Path::new("/p/app/secrets"), false));
+        assert!(!g.may_match_under_dir_with(Path::new("/p/app/secrets/x"), false));
+        assert!(!g.may_match_under_dir_with(Path::new("/q/app"), false));
+        let g = root("/p/*", "/p");
+        // The directory itself matches the pattern.
+        assert!(g.may_match_under_dir_with(Path::new("/p/app"), false));
+        let g = root("/p/*.key", "/p");
+        assert!(!g.may_match_under_dir_with(Path::new("/p/app"), false));
+        let g = root("/p/a/**/x", "/p/a");
+        assert!(g.may_match_under_dir_with(Path::new("/p/a/b/c/d"), false));
     }
 
     #[cfg(unix)]
