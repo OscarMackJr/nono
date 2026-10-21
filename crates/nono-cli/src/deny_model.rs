@@ -171,13 +171,17 @@ impl GlobDenyRoot {
     }
 
     /// [`Self::matches`] with an explicit platform flag (testable anywhere).
+    ///
+    /// Fails closed (WR-07): an unparseable or uncompilable pattern matches
+    /// every candidate, and so does a candidate under the root whose relative
+    /// part is not valid UTF-8 (the matcher cannot evaluate it).
     #[must_use]
     pub fn matches_with(&self, candidate: &Path, windows: bool) -> bool {
         let Some((prefix, remainder)) = split_literal_prefix(&self.pattern, windows) else {
-            return false;
+            return true;
         };
         let Ok(matcher) = compile_remainder(remainder, windows) else {
-            return false;
+            return true;
         };
         let original = if cfg!(target_os = "windows") {
             PathBuf::from(prefix.replace('/', "\\"))
@@ -186,7 +190,16 @@ impl GlobDenyRoot {
         };
         for base in [self.root.as_path(), original.as_path()] {
             if nono::paths_start_with(candidate, base) {
-                if let Some(rel) = relative_after(candidate, normal_component_count(base)) {
+                let skip = normal_component_count(base);
+                let non_utf8 = candidate
+                    .components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .skip(skip)
+                    .any(|c| c.as_os_str().to_str().is_none());
+                if non_utf8 {
+                    return true;
+                }
+                if let Some(rel) = relative_after(candidate, skip) {
                     if matcher.is_match(&rel) {
                         return true;
                     }
@@ -495,6 +508,36 @@ mod tests {
         let r = root("/var/secrets/*.key", "/private/var/secrets");
         assert!(r.matches_with(Path::new("/var/secrets/a.key"), false));
         assert!(r.matches_with(Path::new("/private/var/secrets/a.key"), false));
+    }
+
+    /// WR-07: internal errors make the glob predicate answer "matches".
+    #[test]
+    fn root_matching_fails_closed_on_bad_pattern() {
+        // Uncompilable remainder (unsupported metacharacter).
+        assert!(root("/srv/secrets/*.k?y", "/srv/secrets")
+            .matches_with(Path::new("/srv/secrets/a.txt"), false));
+        // No wildcard / no literal prefix: cannot be split.
+        assert!(root("/srv/secrets/plain", "/srv/secrets")
+            .matches_with(Path::new("/srv/secrets/a.txt"), false));
+    }
+
+    /// WR-07: a non-UTF-8 name under the root cannot be evaluated, so it
+    /// matches (fail closed); outside the root it does not.
+    #[test]
+    fn root_matching_fails_closed_on_non_utf8_candidate() {
+        #[cfg(unix)]
+        let bad: std::ffi::OsString = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"a\xff.txt").to_os_string()
+        };
+        #[cfg(windows)]
+        let bad: std::ffi::OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x74])
+        };
+        let r = root("/srv/secrets/*.key", "/srv/secrets");
+        assert!(r.matches_with(&Path::new("/srv/secrets").join(&bad), false));
+        assert!(!r.matches_with(&Path::new("/srv/other").join(&bad), false));
     }
 
     #[test]
