@@ -3,6 +3,7 @@
 //! Parses `policy.json` and resolves named groups into `CapabilitySet` entries
 //! and platform-specific rules using composable, platform-aware groups.
 
+use crate::deny_model::{DenySet, GlobDenyRoot};
 use crate::package;
 use crate::profile;
 use nono::{
@@ -448,7 +449,7 @@ pub struct ResolvedGroups {
     /// Expanded deny.access paths for post-resolution validation.
     /// On macOS these also generate platform_rules; on Linux they're
     /// validation-only since Landlock has no deny semantics.
-    pub deny_paths: Vec<PathBuf>,
+    pub deny: DenySet,
 }
 
 /// Resolve a list of group names into capability set entries and platform rules.
@@ -476,7 +477,7 @@ pub fn resolve_groups(
 ) -> Result<ResolvedGroups> {
     let mut resolved_groups = Vec::new();
     let mut needs_unlink_overrides = false;
-    let mut deny_paths = Vec::new();
+    let mut deny = DenySet::default();
 
     for name in group_names {
         let group = policy
@@ -494,7 +495,7 @@ pub fn resolve_groups(
             continue;
         }
 
-        if resolve_single_group(name, group, caps, &mut deny_paths)? {
+        if resolve_single_group(name, group, caps, &mut deny)? {
             needs_unlink_overrides = true;
         }
         resolved_groups.push(name.clone());
@@ -503,7 +504,7 @@ pub fn resolve_groups(
     Ok(ResolvedGroups {
         names: resolved_groups,
         needs_unlink_overrides,
-        deny_paths,
+        deny,
     })
 }
 
@@ -513,7 +514,7 @@ fn resolve_single_group(
     group_name: &str,
     group: &Group,
     caps: &mut CapabilitySet,
-    deny_paths: &mut Vec<PathBuf>,
+    deny_set: &mut DenySet,
 ) -> Result<bool> {
     let source = CapabilitySource::Group(group_name.to_string());
     let mut needs_unlink_overrides = false;
@@ -534,7 +535,7 @@ fn resolve_single_group(
     // Process deny operations
     if let Some(deny) = &group.deny {
         for path_str in &deny.access {
-            add_deny_access_rules(path_str, caps, deny_paths)?;
+            add_deny_entry(path_str, caps, deny_set)?;
         }
 
         // Seatbelt-only: global unlink denial. Landlock handles file/directory
@@ -702,6 +703,281 @@ fn resolve_parent_symlinks(path: &Path) -> Result<Option<PathBuf>> {
     }
 
     Ok((resolved != path).then_some(resolved))
+}
+
+// ============================================================================
+// Deny entries: literal paths and bounded glob expansion (WPATH-01)
+// ============================================================================
+
+/// Maximum directory entries visited while expanding one glob deny entry.
+pub(crate) const GLOB_DENY_MAX_ENTRIES: usize = 200_000;
+/// Maximum directory depth walked while expanding one glob deny entry.
+pub(crate) const GLOB_DENY_MAX_DEPTH: usize = 64;
+
+/// True when `prefix` is a UNC (redirector) path rather than a local disk path.
+fn is_unc_prefix(prefix: &str) -> bool {
+    let norm = prefix.replace('/', "\\");
+    if norm.starts_with(r"\\?\UNC\") {
+        return true;
+    }
+    norm.starts_with(r"\\") && !norm.starts_with(r"\\?\") && !norm.starts_with(r"\\.\")
+}
+
+/// Add one deny entry: a literal path (unchanged behaviour) or, when the entry
+/// contains `*`, a launch-time glob expansion plus a recorded glob root.
+///
+/// A glob deny is a launch-time safety assertion (D-11): matches that exist
+/// now become literal deny paths; files created later are covered only by the
+/// recorded [`GlobDenyRoot`].
+pub(crate) fn add_deny_entry(
+    path_str: &str,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+) -> Result<()> {
+    add_deny_entry_inner(
+        path_str,
+        caps,
+        deny,
+        GLOB_DENY_MAX_ENTRIES,
+        GLOB_DENY_MAX_DEPTH,
+        cfg!(target_os = "windows"),
+        &|dir| std::fs::read_dir(dir),
+    )
+}
+
+/// Directory-listing function used by the glob walk (a seam so tests can
+/// inject I/O errors deterministically).
+type ReadDirFn<'a> = &'a dyn Fn(&Path) -> std::io::Result<std::fs::ReadDir>;
+
+fn add_deny_entry_inner(
+    path_str: &str,
+    caps: &mut CapabilitySet,
+    deny: &mut DenySet,
+    max_entries: usize,
+    max_depth: usize,
+    windows: bool,
+    read_dir: ReadDirFn<'_>,
+) -> Result<()> {
+    let expanded = expand_path(path_str)?;
+    let pattern = expanded.to_string_lossy().into_owned();
+
+    // D-09: ADS / drive-relative / device namespace can arrive through an
+    // environment variable, so re-check after expansion. The 8.3 rule is not
+    // applied here (a home directory may legitimately contain a short name).
+    if windows {
+        if let Some(rule) = nono::windows_path_syntax_violation(&pattern) {
+            if rule != nono::WindowsPathViolation::ShortName {
+                return Err(NonoError::ConfigParse(format!(
+                    "deny entry {path_str:?} expands to {pattern:?}: {rule}"
+                )));
+            }
+        }
+    }
+
+    if !path_str.contains('*') {
+        return add_deny_access_rules(path_str, caps, deny.paths_mut());
+    }
+
+    if !expanded.is_absolute() {
+        return Err(NonoError::ConfigParse(format!(
+            "glob deny entry {path_str:?} must be an absolute pattern (got {pattern:?})"
+        )));
+    }
+    let Some((prefix, remainder)) = crate::deny_model::split_literal_prefix(&pattern, windows)
+    else {
+        return Err(NonoError::ConfigParse(format!(
+            "glob deny entry {pattern:?} has no literal directory prefix before its wildcard"
+        )));
+    };
+    // A verbatim `\\?\` prefix is not a wildcard.
+    let prefix_body = prefix
+        .strip_prefix(r"\\?\")
+        .or_else(|| prefix.strip_prefix("//?/"))
+        .unwrap_or(prefix);
+    if prefix_body.contains(['?', '[', ']', '{', '}']) {
+        return Err(NonoError::ConfigParse(format!(
+            "glob deny entry {pattern:?}: '?', '[', ']', '{{' and '}}' are not supported"
+        )));
+    }
+    let matcher = crate::deny_model::compile_remainder(remainder, windows)?;
+
+    // Walk bound: without `**` the pattern can only match at a fixed depth.
+    let has_globstar = remainder.contains("**");
+    let sep_is = |c: char| c == '/' || (windows && c == '\\');
+    let needed_depth = remainder.split(sep_is).filter(|s| !s.is_empty()).count();
+    if !has_globstar && needed_depth > max_depth {
+        return Err(NonoError::ConfigParse(format!(
+            "glob deny entry {pattern:?} is nested deeper than the walk limit ({max_depth})"
+        )));
+    }
+    let depth_limit = if has_globstar {
+        max_depth
+    } else {
+        needed_depth
+    };
+
+    // Verbatim (`\\?\`) paths do not accept `/`, so build the root with native
+    // separators on Windows.
+    let root_path = if cfg!(target_os = "windows") {
+        PathBuf::from(prefix.replace('/', "\\"))
+    } else {
+        PathBuf::from(prefix)
+    };
+    if windows && is_unc_prefix(prefix) {
+        // D-12: a UNC root whose redirector form cannot be resolved refuses.
+        let resolvable = root_path
+            .ancestors()
+            .any(|a| !a.as_os_str().is_empty() && a.canonicalize().is_ok());
+        if !resolvable {
+            return Err(NonoError::ConfigParse(format!(
+                "glob deny entry {pattern:?}: UNC root {prefix:?} could not be \
+                 canonicalized; refusing to start rather than skip the rule"
+            )));
+        }
+    }
+    let exists = root_path.try_exists().map_err(|e| {
+        NonoError::ConfigParse(format!(
+            "glob deny entry {pattern:?}: cannot inspect root {prefix:?}: {e}"
+        ))
+    })?;
+    let canonical_root = if exists {
+        root_path.canonicalize().map_err(|e| {
+            NonoError::ConfigParse(format!(
+                "glob deny entry {pattern:?}: cannot canonicalize root {prefix:?}: {e}"
+            ))
+        })?
+    } else {
+        nono::try_canonicalize(&root_path)
+    };
+
+    let matches = if exists {
+        walk_glob_matches(
+            &canonical_root,
+            &matcher,
+            depth_limit,
+            has_globstar,
+            max_entries,
+            &pattern,
+            read_dir,
+        )?
+    } else {
+        Vec::new()
+    };
+
+    #[cfg(target_os = "linux")]
+    warn!(
+        "glob deny entry {pattern:?} is a launch-time assertion only: files created after \
+         launch that match it are not blocked by Landlock"
+    );
+
+    let glob_root = GlobDenyRoot {
+        pattern,
+        root: canonical_root,
+    };
+    for m in matches {
+        // The expansion walk and the root matcher must agree; if they do not,
+        // later launch-time checks would be unsound, so refuse.
+        if !glob_root.matches_with(&m, windows) {
+            return Err(NonoError::ConfigParse(format!(
+                "glob deny entry {:?}: expansion matched {} but the glob-root matcher \
+                 disagrees; refusing",
+                glob_root.pattern,
+                m.display()
+            )));
+        }
+        add_deny_access_rules(&m.to_string_lossy(), caps, deny.paths_mut())?;
+    }
+    deny.push_glob_root(glob_root);
+    Ok(())
+}
+
+/// Bounded, link-non-following walk of `root`, returning entries whose
+/// `/`-joined relative path matches `matcher`. Any I/O error, cap overflow or
+/// non-UTF-8 name refuses (never skips).
+fn walk_glob_matches(
+    root: &Path,
+    matcher: &globset::GlobMatcher,
+    depth_limit: usize,
+    has_globstar: bool,
+    max_entries: usize,
+    pattern: &str,
+    read_dir: ReadDirFn<'_>,
+) -> Result<Vec<PathBuf>> {
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(NonoError::ConfigParse(format!(
+                "glob deny entry {pattern:?}: cannot stat root {}: {e}",
+                root.display()
+            )))
+        }
+    };
+    if !meta.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let mut visited: usize = 0;
+    // (directory, depth of its children, relative prefix)
+    let mut stack: Vec<(PathBuf, usize, String)> = vec![(root.to_path_buf(), 1, String::new())];
+    while let Some((dir, depth, rel_prefix)) = stack.pop() {
+        let read = read_dir(&dir).map_err(|e| {
+            NonoError::ConfigParse(format!(
+                "glob deny entry {pattern:?}: cannot read directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        for entry in read {
+            let entry = entry.map_err(|e| {
+                NonoError::ConfigParse(format!(
+                    "glob deny entry {pattern:?}: error reading {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            visited = visited.saturating_add(1);
+            if visited > max_entries {
+                return Err(NonoError::ConfigParse(format!(
+                    "glob deny entry {pattern:?}: walk exceeded {max_entries} entries; \
+                     narrow the pattern"
+                )));
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(NonoError::ConfigParse(format!(
+                    "glob deny entry {pattern:?}: non-UTF-8 name under {}",
+                    dir.display()
+                )));
+            };
+            let rel = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let path = entry.path();
+            if matcher.is_match(&rel) {
+                out.push(path.clone());
+            }
+            let file_type = entry.file_type().map_err(|e| {
+                NonoError::ConfigParse(format!(
+                    "glob deny entry {pattern:?}: cannot stat {}: {e}",
+                    path.display()
+                ))
+            })?;
+            // Links are matched but never followed.
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if depth < depth_limit {
+                    stack.push((path, depth + 1, rel));
+                } else if has_globstar {
+                    return Err(NonoError::ConfigParse(format!(
+                        "glob deny entry {pattern:?}: walk exceeded depth {depth_limit}; \
+                         narrow the pattern"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Add deny.access rules, collecting the expanded path for validation.
@@ -1333,7 +1609,7 @@ pub fn resolve_deny_paths_for_groups(
 ) -> Result<Vec<PathBuf>> {
     let mut tmp_caps = CapabilitySet::new();
     let resolved = resolve_groups(policy, group_names, &mut tmp_caps)?;
-    Ok(resolved.deny_paths)
+    Ok(resolved.deny.into_paths())
 }
 
 /// Check for deny paths that overlap with allowed paths on Linux.
@@ -2105,7 +2381,7 @@ mod tests {
             resolve_groups(&policy, &["test_deny".to_string()], &mut caps).expect("resolve failed");
 
         // Deny paths should always be collected regardless of platform
-        assert!(!resolved.deny_paths.is_empty());
+        assert!(!resolved.deny.paths().is_empty());
 
         if cfg!(target_os = "macos") {
             // On macOS, should have platform rules for deny
@@ -2882,11 +3158,12 @@ mod tests {
         // deny_paths should be populated with the expanded deny.access paths
         assert!(
             resolved
-                .deny_paths
+                .deny
+                .paths()
                 .iter()
                 .any(|path| path.to_string_lossy().contains("nonexistent/test/path")),
             "Expected deny path to contain 'nonexistent/test/path', got: {:?}",
-            resolved.deny_paths
+            resolved.deny.paths()
         );
     }
 
@@ -4647,5 +4924,278 @@ mod tests {
             "socket bypass must emit an exact network exception: {:?}",
             caps.platform_rules()
         );
+    }
+
+    // ------------------------------------------------------------------
+    // WPATH-01 glob deny entries (126-02)
+    // ------------------------------------------------------------------
+
+    fn glob_deny_run(
+        pattern: &str,
+        max_entries: usize,
+        max_depth: usize,
+        windows: bool,
+    ) -> Result<DenySet> {
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        add_deny_entry_inner(
+            pattern,
+            &mut caps,
+            &mut deny,
+            max_entries,
+            max_depth,
+            windows,
+            &|dir| std::fs::read_dir(dir),
+        )?;
+        Ok(deny)
+    }
+
+    fn glob_deny_default(pattern: &str) -> Result<DenySet> {
+        glob_deny_run(
+            pattern,
+            GLOB_DENY_MAX_ENTRIES,
+            GLOB_DENY_MAX_DEPTH,
+            cfg!(target_os = "windows"),
+        )
+    }
+
+    fn glob_deny_fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let secrets = tmp.path().join("secrets");
+        std::fs::create_dir(&secrets).expect("mkdir");
+        for name in ["a.key", "b.key", "c.txt"] {
+            std::fs::write(secrets.join(name), b"x").expect("write");
+        }
+        let canonical = secrets.canonicalize().expect("canonicalize");
+        (tmp, canonical)
+    }
+
+    fn glob_deny_has(deny: &DenySet, p: &Path) -> bool {
+        deny.paths().iter().any(|d| nono::paths_eq(d, p))
+    }
+
+    #[test]
+    fn glob_deny_expands_matches_and_records_root() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(glob_deny_has(&deny, &secrets.join("a.key")));
+        assert!(glob_deny_has(&deny, &secrets.join("b.key")));
+        assert!(!glob_deny_has(&deny, &secrets.join("c.txt")));
+        assert_eq!(deny.glob_roots().len(), 1);
+        assert!(nono::paths_eq(&deny.glob_roots()[0].root, &secrets));
+        assert!(deny.glob_roots()[0].pattern.ends_with("*.key"));
+    }
+
+    #[test]
+    fn glob_deny_root_is_never_a_literal_path() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(
+            !glob_deny_has(&deny, &secrets),
+            "root must not be pushed into the literal deny list: {:?}",
+            deny.paths()
+        );
+    }
+
+    #[test]
+    fn glob_deny_star_does_not_cross_separator() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let sub = secrets.join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        std::fs::write(sub.join("d.key"), b"x").expect("write");
+        let pattern = format!("{}/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(!glob_deny_has(&deny, &sub.join("d.key")));
+    }
+
+    #[test]
+    fn glob_deny_globstar_crosses_separator() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let sub = secrets.join("sub").join("deeper");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::write(sub.join("d.key"), b"x").expect("write");
+        let pattern = format!("{}/**/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(glob_deny_has(&deny, &sub.join("d.key")));
+    }
+
+    #[test]
+    fn glob_deny_windows_matching_is_case_insensitive() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.KEY", secrets.display());
+        let deny = glob_deny_run(&pattern, 1000, 8, true).expect("expand");
+        assert!(glob_deny_has(&deny, &secrets.join("a.key")));
+        // Case-sensitive platforms flag stays off.
+        let deny = glob_deny_run(&pattern, 1000, 8, false).expect("expand");
+        assert!(!glob_deny_has(&deny, &secrets.join("a.key")));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn glob_deny_windows_accepts_backslash_separators() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}\\*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(glob_deny_has(&deny, &secrets.join("a.key")));
+        assert_eq!(deny.glob_roots().len(), 1);
+    }
+
+    #[test]
+    fn glob_deny_late_file_is_covered_by_root_not_paths() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        let late = secrets.join("late.key");
+        std::fs::write(&late, b"x").expect("write");
+        assert!(!glob_deny_has(&deny, &late));
+        assert!(deny.glob_roots()[0].matches(&late));
+        assert!(!deny.glob_roots()[0].matches(&secrets.join("late.txt")));
+    }
+
+    #[test]
+    fn glob_deny_root_star_does_not_cross_separator() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        let root = &deny.glob_roots()[0];
+        assert!(root.matches(&secrets.join("late.key")));
+        assert!(!root.matches(&secrets.join("sub").join("late.key")));
+    }
+
+    #[test]
+    fn glob_deny_globstar_expansion_agrees_with_root_matcher() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let deep = secrets.join("sub").join("deeper");
+        std::fs::create_dir_all(&deep).expect("mkdir");
+        let pattern = format!("{}/**/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        let root = &deny.glob_roots()[0];
+        assert!(root.matches(&deep.join("late.key")));
+        assert!(root.matches(&secrets.join("late.key")));
+        assert!(!root.matches(&deep.join("late.txt")));
+    }
+
+    #[test]
+    fn glob_deny_rejects_unsupported_metacharacters() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        for bad in ["a?.key", "[ab].key", "{a,b}.key", "a].key"] {
+            let pattern = format!("{}/*{bad}", secrets.display());
+            assert!(glob_deny_default(&pattern).is_err(), "{pattern}");
+        }
+        let pattern = format!("{}/x[1]/*.key", secrets.display());
+        assert!(glob_deny_default(&pattern).is_err(), "prefix metachar");
+    }
+
+    #[test]
+    fn glob_deny_rejects_relative_pattern() {
+        assert!(glob_deny_default("*.key").is_err());
+        assert!(glob_deny_default("secrets/*.key").is_err());
+    }
+
+    #[test]
+    fn glob_deny_entry_cap_refuses() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let pattern = format!("{}/*.key", secrets.display());
+        let err = glob_deny_run(&pattern, 2, 8, cfg!(target_os = "windows"))
+            .expect_err("3 entries exceed a cap of 2");
+        assert!(err.to_string().contains("exceeded 2 entries"), "{err}");
+    }
+
+    #[test]
+    fn glob_deny_depth_cap_refuses() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let deep = secrets.join("l1").join("l2").join("l3");
+        std::fs::create_dir_all(&deep).expect("mkdir");
+        let pattern = format!("{}/**/*.key", secrets.display());
+        let err = glob_deny_run(&pattern, 1000, 2, cfg!(target_os = "windows"))
+            .expect_err("depth exceeds cap");
+        assert!(err.to_string().contains("depth"), "{err}");
+        // A fixed-depth pattern that is deeper than the cap refuses upfront.
+        let pattern = format!("{}/*/*/*/*.key", secrets.display());
+        assert!(glob_deny_run(&pattern, 1000, 2, cfg!(target_os = "windows")).is_err());
+    }
+
+    #[test]
+    fn glob_deny_io_error_refuses() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let sub = secrets.join("locked");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let pattern = format!("{}/**/*.key", secrets.display());
+        let mut caps = CapabilitySet::new();
+        let mut deny = DenySet::default();
+        let locked = sub.clone();
+        let err = add_deny_entry_inner(
+            &pattern,
+            &mut caps,
+            &mut deny,
+            1000,
+            8,
+            cfg!(target_os = "windows"),
+            &|dir| {
+                if dir == locked {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    std::fs::read_dir(dir)
+                }
+            },
+        )
+        .expect_err("an unreadable directory must refuse, not skip");
+        assert!(err.to_string().contains("cannot read directory"), "{err}");
+    }
+
+    #[test]
+    fn glob_deny_nonexistent_root_yields_no_matches_but_records_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pattern = format!("{}/not-there/*.key", tmp.path().display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(deny.paths().is_empty());
+        assert_eq!(deny.glob_roots().len(), 1);
+    }
+
+    #[test]
+    fn glob_deny_literal_entry_is_unchanged() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let target = secrets.join("a.key");
+        let deny = glob_deny_default(&target.to_string_lossy()).expect("literal");
+        assert!(glob_deny_has(&deny, &target));
+        assert!(deny.glob_roots().is_empty());
+    }
+
+    #[test]
+    fn glob_deny_post_expansion_syntax_refused_on_windows() {
+        for bad in [r"C:\x\a:ads", r"C:foo", r"\\.\pipe\x"] {
+            let err = glob_deny_run(bad, 10, 2, true).expect_err(bad);
+            assert!(err.to_string().contains("expands to"), "{bad}: {err}");
+        }
+        // Applies to glob entries too.
+        assert!(glob_deny_run(r"C:\x\a:ads\*.key", 10, 2, true).is_err());
+        // The 8.3 rule is NOT applied post-expansion.
+        glob_deny_run(r"C:\PROGRA~1\nono-test-missing", 10, 2, true)
+            .expect("short name accepted after expansion");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn glob_deny_unc_unresolvable_root_refuses() {
+        let err = glob_deny_run(r"\\127.0.0.1\nono-no-such-share-zz\*.key", 10, 2, true)
+            .expect_err("unresolvable UNC root must refuse");
+        assert!(err.to_string().contains("UNC root"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn glob_deny_does_not_follow_links() {
+        let (_tmp, secrets) = glob_deny_fixture();
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("z.key"), b"x").expect("write");
+        std::os::unix::fs::symlink(outside.path(), secrets.join("link")).expect("symlink");
+        let pattern = format!("{}/**/*.key", secrets.display());
+        let deny = glob_deny_default(&pattern).expect("expand");
+        assert!(!deny
+            .paths()
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n == "z.key")));
     }
 }

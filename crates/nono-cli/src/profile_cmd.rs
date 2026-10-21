@@ -3213,7 +3213,7 @@ fn resolve_to_manifest(
         .collect();
 
     // Add deny paths from resolved groups, filtering out overridden paths.
-    for deny_path in resolved_groups.deny_paths.iter().filter(|dp| {
+    for deny_path in resolved_groups.deny.paths().iter().filter(|dp| {
         !bypass_protection_expanded
             .iter()
             .any(|ovr| dp.starts_with(ovr))

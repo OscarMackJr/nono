@@ -24,6 +24,7 @@ mod command_runtime;
 mod completions;
 mod config;
 mod credential_runtime;
+mod deny_model;
 mod deprecated_policy;
 mod deprecated_schema;
 mod diagnostic;

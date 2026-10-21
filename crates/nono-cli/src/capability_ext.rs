@@ -766,7 +766,7 @@ impl CapabilitySetExt for CapabilitySet {
         Ok(PreparedCaps {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
-            deny_paths: resolved.deny_paths,
+            deny_paths: resolved.deny.into_paths(),
             blocked_grants,
         })
     }
@@ -1144,7 +1144,7 @@ impl CapabilitySetExt for CapabilitySet {
                     path.display()
                 ))
             })?;
-            policy::add_deny_access_rules(path_str, &mut caps, &mut resolved.deny_paths)?;
+            policy::add_deny_entry(path_str, &mut caps, &mut resolved.deny)?;
         }
 
         for cmd in &profile.policy.add_deny_commands {
@@ -1259,7 +1259,7 @@ impl CapabilitySetExt for CapabilitySet {
         Ok(PreparedCaps {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
-            deny_paths: resolved.deny_paths,
+            deny_paths: resolved.deny.into_paths(),
             blocked_grants,
         })
     }
@@ -1280,16 +1280,16 @@ fn finalize_caps(
     // Apply profile-level deny overrides first, then CLI overrides.
     // Profile overrides come from `policy.bypass_protection` in the profile JSON.
     // CLI `--bypass-protection` flags are applied on top.
-    policy::apply_deny_overrides(profile_bypass_protection, &mut resolved.deny_paths, caps)?;
-    policy::apply_deny_overrides(&args.bypass_protection, &mut resolved.deny_paths, caps)?;
+    policy::apply_deny_overrides(profile_bypass_protection, resolved.deny.paths_mut(), caps)?;
+    policy::apply_deny_overrides(&args.bypass_protection, resolved.deny.paths_mut(), caps)?;
 
     // Remove exact file grants for the deny paths that remain after overrides.
     // This lets profile deny patches override inherited file capabilities while
     // preserving `--override-deny` validation against the original grant set.
-    caps.remove_exact_file_caps_for_paths(&resolved.deny_paths);
+    caps.remove_exact_file_caps_for_paths(resolved.deny.paths());
 
     // Validate deny/allow overlaps (hard-fail on Linux where Landlock cannot enforce denies)
-    policy::validate_deny_overlaps(&resolved.deny_paths, caps)?;
+    policy::validate_deny_overlaps(resolved.deny.paths(), caps)?;
 
     // On macOS, collect user-granted paths that are silently blocked by deny
     // rules so the caller can surface them as one folded line in the capability
@@ -1297,7 +1297,7 @@ fn finalize_caps(
     // override earlier allow rules for content access, so the user's
     // --allow/--read/--write has no effect without --bypass-protection.
     let blocked_grants = if cfg!(target_os = "macos") {
-        policy::find_denied_user_grants(&resolved.deny_paths, caps, loaded_policy)
+        policy::find_denied_user_grants(resolved.deny.paths(), caps, loaded_policy)
     } else {
         Vec::new()
     };
