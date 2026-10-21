@@ -515,6 +515,25 @@ impl NetworkEnforcementGuard {
     }
 }
 
+/// Text view of the child argv for the pre-launch path-argument validator
+/// (never passed to the child).
+///
+/// A lone UTF-16 surrogate is rendered as `*`, a character that cannot occur
+/// in a real Windows file name (WR-05). A lossy U+FFFD rendering could alias
+/// a granted directory whose real name contains U+FFFD (a legal NTFS name)
+/// and make an out-of-policy argument look allowed; `*` never equals a real
+/// path component, so a surrogate component can only make the argument look
+/// LESS allowed, never more.
+fn argument_validation_view(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            char::decode_utf16(arg.encode_wide())
+                .map(|unit| unit.unwrap_or('*'))
+                .collect()
+        })
+        .collect()
+}
+
 fn prepare_live_windows_launch(
     config: &ExecConfig<'_>,
     session_id: Option<&str>,
@@ -532,12 +551,9 @@ fn prepare_live_windows_launch(
     )?;
     // D-14: the textual path-argument validator is a pre-launch policy check
     // only; its text view is NEVER passed to the child (the child receives the
-    // lossless `OsString` argv). A lone surrogate becomes U+FFFD in this view,
-    // which cannot make an otherwise-denied absolute path prefix look allowed.
-    let validation_view: Vec<String> = config.command[1..]
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    // lossless `OsString` argv). See `argument_validation_view` for how lone
+    // surrogates are rendered so they cannot alias a granted name (WR-05).
+    let validation_view = argument_validation_view(&config.command[1..]);
     Sandbox::validate_windows_command_args(
         &fs_policy,
         config.resolved_program,
@@ -1355,6 +1371,57 @@ pub(crate) fn resolve_interpreter_paths(program: &Path, declared: &[String]) -> 
             }
         })
         .collect()
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod argument_validation_view_tests {
+    use super::argument_validation_view;
+    use nono::{AccessMode, CapabilitySet, FsCapability, Sandbox};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+
+    /// WR-05: with a granted directory literally named U+FFFD, an argument
+    /// whose component is a lone surrogate (a DIFFERENT, ungranted name)
+    /// must not validate as inside the grant.
+    #[test]
+    fn lone_surrogate_cannot_alias_a_granted_replacement_char_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().canonicalize().expect("canonicalize");
+        let granted = base.join("\u{FFFD}");
+        std::fs::create_dir_all(&granted).expect("mkdir U+FFFD dir");
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(&granted, AccessMode::Read).expect("cap"));
+        let policy = Sandbox::windows_filesystem_policy(&caps);
+
+        // <base>\<D800>\x : the surrogate component is not the granted dir.
+        let plain = base.to_string_lossy();
+        let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
+        let mut wide: Vec<u16> = Path::new(&plain).as_os_str().encode_wide().collect();
+        wide.push(u16::from(b'\\'));
+        wide.push(0xD800);
+        wide.extend("\\x".encode_utf16());
+        let arg = OsString::from_wide(&wide);
+
+        let view = argument_validation_view(std::slice::from_ref(&arg));
+        assert!(!view[0].contains('\u{FFFD}'), "view: {:?}", view[0]);
+        let result =
+            Sandbox::validate_windows_command_args(&policy, Path::new("more.com"), &view, &granted);
+        assert!(
+            result.is_err(),
+            "an argument outside the grant must not validate: {:?}",
+            view[0]
+        );
+    }
+
+    #[test]
+    fn valid_unicode_arguments_are_unchanged() {
+        let args = vec![OsString::from("C:\\w\\caf\u{e9}"), OsString::from("-x")];
+        assert_eq!(
+            argument_validation_view(&args),
+            vec!["C:\\w\\caf\u{e9}".to_string(), "-x".to_string()]
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
