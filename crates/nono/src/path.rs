@@ -315,8 +315,7 @@ fn collect_link_hops_with(
     use std::path::Component;
 
     let mut hops: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let start = os_walk_form(path)?;
-    let mut current = start.clone();
+    let mut current = os_walk_form(path)?;
 
     'restart: loop {
         let components: Vec<Component<'_>> = current.components().collect();
@@ -402,7 +401,12 @@ fn collect_link_hops_with(
             })
         };
         let walked = canonical(&current)?;
-        let resolved = canonical(&start)?;
+        // R4 WR-03: compare with the caller's own spelling, not the walk's
+        // start. On Windows the start is the Win32-normalized form
+        // ([`os_walk_form`]), which can name a
+        // different object than a verbatim input (`\\?\D\lnk.` vs `D\lnk`);
+        // judging the walk against its own input could never catch that.
+        let resolved = canonical(path)?;
         if !paths_eq(&walked, &resolved) {
             return Err(NonoError::SandboxInit(format!(
                 "link walk diverged from OS resolution while resolving {}: walk ended at {}, \
@@ -1025,6 +1029,33 @@ mod tests {
         let (head, _) = make_chain(dir.path(), 1);
         collect_link_hops(&head.join("missing").join("x"))
             .expect_err("a missing tail behind a hop must fail closed");
+    }
+
+    /// R4 WR-03 (Windows): in verbatim form `lnk.` and `lnk` are distinct
+    /// names, but the walk's Win32 form drops the trailing dot. With `lnk.`
+    /// a junction and `lnk` a plain directory, the walk inspects the plain
+    /// directory and sees no hop; it must compare its end with where the
+    /// caller's own spelling resolves (through the junction) and refuse.
+    #[cfg(windows)]
+    #[test]
+    fn link_hops_verbatim_trailing_dot_divergence_fails_closed() {
+        use crate::undo::link::fixtures::make_dir_link;
+        let dir = tempfile::tempdir().expect("test setup");
+        let root = dir.path().canonicalize().expect("test setup");
+        let root = normalize_verbatim(&root);
+        let target = root.join("target");
+        fs::create_dir(&target).expect("test setup");
+        make_dir_link(&root.join("junction"), &target);
+        let verbatim = |name: &str| PathBuf::from(format!(r"\\?\{}\{name}", root.display()));
+        fs::rename(verbatim("junction"), verbatim("lnk.")).expect("rename to trailing dot");
+        fs::create_dir(root.join("lnk")).expect("test setup");
+        let grant = verbatim("lnk.");
+        assert!(
+            paths_eq(&grant.canonicalize().expect("test setup"), &target),
+            "fixture: the verbatim name must resolve through the junction"
+        );
+        let err = collect_link_hops(&grant).expect_err("divergence must refuse");
+        assert!(err.to_string().contains("diverged"), "{err}");
     }
 
     /// R3 CR-02: a walk that ends somewhere other than where the OS resolves
