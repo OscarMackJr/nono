@@ -92,6 +92,9 @@ tokio = { version = "1", features = ["test-util", "rt-multi-thread", "macros"] }
 # used identically by `tests/keyless_verify.rs`'s hermetic cert fixture) —
 # not a new external dependency introduced by this plan.
 rcgen = "0.13"
+# C4 sentinel capture tests: a scoped fmt subscriber records every tracing
+# event (all levels) so tests can prove no agent traffic content is logged.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [lints]
 workspace = true

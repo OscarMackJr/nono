@@ -470,6 +470,10 @@ mod tests {
     /// Loop-accepting TLS upstream on loopback whose certificate names
     /// `127.0.0.1` only. Counts TCP accepts and records every full request.
     async fn spawn_upstream() -> Upstream {
+        spawn_upstream_with_body("ok").await
+    }
+
+    async fn spawn_upstream_with_body(resp_body: &'static str) -> Upstream {
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
@@ -499,6 +503,13 @@ mod tests {
                 acc.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let reqs = Arc::clone(&reqs);
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Length: {}
+
+{resp_body}",
+                    resp_body.len()
+                );
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
@@ -514,9 +525,7 @@ mod tests {
                     reqs.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf).into_owned());
-                    let _ = tls
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                        .await;
+                    let _ = tls.write_all(resp.as_bytes()).await;
                     let _ = tls.flush().await;
                     let _ = tls.shutdown().await;
                 });
@@ -567,6 +576,32 @@ mod tests {
         session_token: &str,
         header_token: &str,
     ) -> Driven {
+        drive_full(
+            route_store,
+            credential_store,
+            upstream_cert,
+            audit_log,
+            path,
+            session_token,
+            header_token,
+            "",
+            b"",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_full(
+        route_store: &RouteStore,
+        credential_store: &CredentialStore,
+        upstream_cert: &rustls::pki_types::CertificateDer<'static>,
+        audit_log: Option<&crate::audit::SharedAuditLog>,
+        path: &str,
+        session_token: &str,
+        header_token: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Driven {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(upstream_cert.clone()).unwrap();
         let client_cfg = Arc::new(
@@ -602,14 +637,17 @@ mod tests {
         let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
         let mut server_stream = a.unwrap().0;
         let mut client = c.unwrap();
-        let first_line = format!("GET {path} HTTP/1.1");
-        let headers = format!("Host: 127.0.0.1\r\nAuthorization: Bearer {header_token}\r\n\r\n");
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        let first_line = format!("{method} {path} HTTP/1.1");
+        let headers = format!(
+            "Host: 127.0.0.1\r\nAuthorization: Bearer {header_token}\r\n{extra_headers}\r\n"
+        );
         let result = crate::reverse::handle_reverse_proxy(
             &first_line,
             &mut server_stream,
             headers.as_bytes(),
             &ctx,
-            &[],
+            body,
         )
         .await;
         drop(server_stream);
@@ -1273,5 +1311,228 @@ mod tests {
         assert!(!store.session_injected_host("xhometown.example.com"));
         // Un-normalisable input cannot be proven safe => refused.
         assert!(store.session_injected_host("a b"));
+    }
+
+    // ------------------------------------------------------------------
+    // C4: agent traffic content never reaches tracing output
+    // ------------------------------------------------------------------
+
+    const S_PATH: &str = "SENTINEL_PATH_SUFFIX_7f3a";
+    const S_QUERY: &str = "SENTINEL_QUERY_7f3a";
+    const S_BODY: &str = "SENTINEL_BODY_7f3a";
+    const S_HEADER: &str = "SENTINEL_HEADER_7f3a";
+    const S_RESP: &str = "SENTINEL_RESP_7f3a";
+
+    /// Every string that must never appear in captured tracing output.
+    const LOG_SENTINELS: [&str; 7] = [
+        S_PATH,
+        S_QUERY,
+        S_BODY,
+        S_HEADER,
+        S_RESP,
+        AGENT_KEY,
+        SESSION_TOKEN,
+    ];
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+        fn make_writer(&'a self) -> LogCapture {
+            self.clone()
+        }
+    }
+
+    /// Run `fut` on a current-thread runtime under a scoped TRACE-level
+    /// capturing subscriber (no global subscriber is installed, so nothing
+    /// leaks into sibling tests). Spawned tasks run on the same thread and
+    /// therefore inherit the scoped dispatcher.
+    fn capture_logs<F: std::future::Future>(fut: F) -> (F::Output, String) {
+        let cap = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(cap.clone())
+            .finish();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = tracing::subscriber::with_default(subscriber, || rt.block_on(fut));
+        let log = String::from_utf8_lossy(&cap.0.lock().unwrap()).into_owned();
+        (out, log)
+    }
+
+    fn leaked<'a>(log: &str, sentinels: &[&'a str]) -> Vec<&'a str> {
+        sentinels
+            .iter()
+            .copied()
+            .filter(|s| log.contains(s))
+            .collect()
+    }
+
+    /// Scanner perturbation: the same capture + scan used by the real tests
+    /// must report EVERY sentinel class when a leaking call is emitted, so an
+    /// all-clear from the real tests cannot be an artifact of a blind scanner
+    /// or a dead capture.
+    #[test]
+    fn session_route_log_sentinel_scanner_detects_every_class() {
+        let ((), log) = capture_logs(async {
+            tracing::debug!(
+                "leak path={} query={} body={} header={} resp={} key={} token={}",
+                S_PATH,
+                S_QUERY,
+                S_BODY,
+                S_HEADER,
+                S_RESP,
+                AGENT_KEY,
+                SESSION_TOKEN
+            );
+        });
+        assert_eq!(leaked(&log, &LOG_SENTINELS), LOG_SENTINELS.to_vec());
+        // Each class alone is detected too.
+        for s in LOG_SENTINELS {
+            let ((), one) = capture_logs(async move { tracing::trace!("x {}", s) });
+            assert_eq!(leaked(&one, &LOG_SENTINELS), vec![s], "{one}");
+        }
+    }
+
+    /// Real reverse-route request carrying a sentinel in the path suffix,
+    /// query, request body, an extra header and the upstream response body.
+    #[test]
+    fn session_route_log_sentinel_reverse_route_is_content_free() {
+        let (outcome, log) = capture_logs(async {
+            let up = spawn_upstream_with_body(S_RESP).await;
+            let (routes, creds) = stores_for(
+                "127.0.0.1",
+                up.port,
+                &[ServiceId::Hometown],
+                FAR_FUTURE,
+                None,
+            )
+            .await;
+            let d = drive_full(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                &format!("/svc/hometown/v1/{S_PATH}?q={S_QUERY}"),
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                &format!(
+                    "X-Test-Sentinel: {S_HEADER}\r\nContent-Length: {}\r\n",
+                    S_BODY.len()
+                ),
+                S_BODY.as_bytes(),
+            )
+            .await;
+            let seen = up.requests.lock().unwrap().clone();
+            (d.result.is_ok(), d.response, seen)
+        });
+        let (ok, response, upstream_saw) = outcome;
+        // The request really traversed the proxy and the sentinels really
+        // exist on the wire - otherwise "absent from logs" proves nothing.
+        assert!(ok, "request must succeed");
+        assert!(response.contains(S_RESP), "response body must reach client");
+        assert!(
+            upstream_saw
+                .iter()
+                .any(|r| r.contains(S_PATH) && r.contains(S_QUERY) && r.contains(S_HEADER)),
+            "sentinels must reach the upstream: {upstream_saw:?}"
+        );
+        // The capture is live: an empty capture can never pass.
+        assert!(
+            log.contains("Reverse proxy request"),
+            "capture recorded nothing: {log:?}"
+        );
+        assert_eq!(
+            leaked(&log, &LOG_SENTINELS),
+            Vec::<&str>::new(),
+            "tracing output leaked traffic content:\n{log}"
+        );
+    }
+
+    /// Structural facts (method, service id, status) are still logged, so
+    /// the log fix did not simply silence the reverse path.
+    #[test]
+    fn session_route_log_sentinel_structural_facts_remain() {
+        let (_, log) = capture_logs(async {
+            let up = spawn_upstream_with_body(S_RESP).await;
+            let (routes, creds) = stores_for(
+                "127.0.0.1",
+                up.port,
+                &[ServiceId::Hometown],
+                FAR_FUTURE,
+                None,
+            )
+            .await;
+            let d = drive(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                &format!("/svc/hometown/{S_PATH}?q={S_QUERY}"),
+                SESSION_TOKEN,
+            )
+            .await;
+            d.result.unwrap();
+        });
+        assert!(log.contains("GET"), "{log}");
+        assert!(log.contains("hometown"), "{log}");
+        assert!(leaked(&log, &LOG_SENTINELS).is_empty(), "{log}");
+    }
+
+    /// Live server: forward-HTTP and CONNECT refusals of the session host,
+    /// plus an expired-key reverse request, all carrying sentinels.
+    #[test]
+    fn session_route_log_sentinel_live_server_paths_are_content_free() {
+        let (token, log) = {
+            let token = Arc::new(Mutex::new(String::new()));
+            let t2 = Arc::clone(&token);
+            let ((), log) = capture_logs(async move {
+                let handle = session_proxy("hometown.example.com").await;
+                *t2.lock().unwrap() = handle.token.to_string();
+                let b = base64_basic(&handle.token);
+                let fwd = format!(
+                    "GET http://hometown.example.com/{S_PATH}?q={S_QUERY} HTTP/1.1\r\nHost: x\r\nX-Test-Sentinel: {S_HEADER}\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+                );
+                assert!(raw(handle.port, &fwd).await.starts_with("HTTP/1.1 403"));
+                let conn = format!(
+                    "CONNECT hometown.example.com:443 HTTP/1.1\r\nHost: x\r\nX-Test-Sentinel: {S_HEADER}\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+                );
+                assert!(raw(handle.port, &conn).await.starts_with("HTTP/1.1 403"));
+                let rev = format!(
+                    "GET /svc/hometown/{S_PATH}?q={S_QUERY} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Test-Sentinel: {S_HEADER}\r\nAuthorization: Bearer {}\r\n\r\n",
+                    *handle.token
+                );
+                let _ = raw(handle.port, &rev).await;
+                handle.shutdown();
+            });
+            let t = token.lock().unwrap().clone();
+            (t, log)
+        };
+        assert!(!token.is_empty());
+        assert!(
+            log.contains("nono_proxy"),
+            "capture recorded nothing: {log:?}"
+        );
+        let mut sentinels = LOG_SENTINELS.to_vec();
+        sentinels.push(token.as_str());
+        assert_eq!(
+            leaked(&log, &sentinels),
+            Vec::<&str>::new(),
+            "tracing output leaked traffic content:\n{log}"
+        );
     }
 }

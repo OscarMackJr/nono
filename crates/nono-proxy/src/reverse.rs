@@ -105,7 +105,7 @@ pub async fn handle_reverse_proxy(
     // Parse method, path, and HTTP version
     let (method, path, version) = parse_request_line(first_line)?;
     let phantom = ctx.session_token.as_str();
-    debug!("Reverse proxy: {} {}", method, path_target(&path, phantom));
+    debug!("Reverse proxy request: {}", method);
 
     // Extract service prefix from path (e.g., "/openai/v1/chat" -> ("openai", "/v1/chat"))
     let (service, upstream_path) =
@@ -126,12 +126,7 @@ pub async fn handle_reverse_proxy(
     // credential operations. Denied endpoints get 403 immediately.
     // This check runs regardless of whether a credential is configured.
     if !route.endpoint_rules.is_allowed(&method, &upstream_path) {
-        let reason = format!(
-            "endpoint denied: {} {} on service '{}'",
-            method,
-            path_target(&upstream_path, phantom),
-            service
-        );
+        let reason = format!("endpoint denied: {} on service '{}'", method, service);
         warn!("{}", reason);
         audit::log_denied(
             ctx.audit_log,
@@ -169,11 +164,8 @@ pub async fn handle_reverse_proxy(
         }
         EndpointPolicyOutcome::Deny { reason, rule_label } => {
             let deny_reason = format!(
-                "endpoint_policy denied: {} {} on service '{}' (rule: {})",
-                method,
-                path_target(&upstream_path, phantom),
-                service,
-                rule_label,
+                "endpoint_policy denied: {} on service '{}' (rule: {})",
+                method, service, rule_label,
             );
             if let Some(r) = reason {
                 warn!("{} — reason: {}", deny_reason, r);
@@ -200,11 +192,8 @@ pub async fn handle_reverse_proxy(
             // forwarding the request with the real upstream credential.
             let deny_reason = format!(
                 "endpoint_policy requires approval but no approval backend is configured \
-                 — failing closed: {} {} on service '{}' (rule: {})",
-                method,
-                path_target(&upstream_path, phantom),
-                service,
-                rule_label,
+                 — failing closed: {} on service '{}' (rule: {})",
+                method, service, rule_label,
             );
             warn!("{}", deny_reason);
             audit::log_denied(
@@ -1859,17 +1848,11 @@ async fn deny_forward_path_mismatch(
     ctx: &ReverseProxyCtx<'_>,
     service: &str,
     method: &str,
-    matched_path: &str,
+    _matched_path: &str,
 ) -> Result<()> {
     let reason = format!(
-        "endpoint_policy.forward_path_mismatch: {} {} on service '{}'",
-        method,
-        RedactedTarget {
-            upstream: "",
-            path: matched_path,
-            phantom: ctx.session_token.as_str(),
-        },
-        service
+        "endpoint_policy.forward_path_mismatch: {} on service '{}'",
+        method, service
     );
     warn!("{}", reason);
     audit::log_denied(

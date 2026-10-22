@@ -289,7 +289,6 @@ pub fn log_l7_request(
         host = info.host,
         port = info.port,
         method = info.method,
-        path = info.path,
         status = info.status,
         decision = "allow",
         "proxy L7 request forwarded"
@@ -332,7 +331,6 @@ pub fn log_reverse_proxy(
         mode = "reverse",
         service = service,
         method = method,
-        path = path,
         status = status,
         "reverse proxy response"
     );
