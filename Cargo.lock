@@ -2502,6 +2502,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
  "url",
  "urlencoding",
  "webpki-roots",
