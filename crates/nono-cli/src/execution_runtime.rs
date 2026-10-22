@@ -662,6 +662,9 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             .is_some_and(|p| p.windows_low_il_broker),
         // Plan 71-04 Task 2: resolved interpreter paths (D-07).
         interpreters: windows_resolved_interpreters,
+        // Phase 126.1: populated by the agent launch plans (10/11); `None` for every
+        // non-agent session.
+        agent_session: None,
     };
 
     // Resource limits are now kernel-enforced on Linux (cgroup v2) and macOS

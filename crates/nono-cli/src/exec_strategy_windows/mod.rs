@@ -201,6 +201,10 @@ pub struct ExecConfig<'a> {
     /// diagnostic (Plan 03). Windows-only-meaningful; field exists on all
     /// platforms to avoid cfg splits.
     pub interpreters: Vec<PathBuf>,
+    /// Phase 126.1: the key-free carrier for an agent session (ids, key id,
+    /// expiry, record paths, env names to strip). `None` for every non-agent
+    /// session. Never holds the agent key or the user key.
+    pub agent_session: Option<agent_session::AgentSessionContext>,
 }
 
 pub struct SupervisorConfig<'a> {
@@ -880,7 +884,7 @@ pub(crate) mod attestation;
 // itself) because this entire `exec_strategy_windows` tree is only
 // `#[path]`-included on `target_os = "windows"` (main.rs) and is never
 // included by `nono-agentd.rs`.
-mod agent_session;
+pub(crate) mod agent_session;
 pub(crate) mod attestation_downgrade_event;
 mod dacl_guard;
 mod labels_guard;

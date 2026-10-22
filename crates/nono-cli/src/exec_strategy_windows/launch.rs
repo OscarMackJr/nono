@@ -24,6 +24,7 @@ use windows_sys::Win32::System::Threading::GetProcessId;
 // wires in at `spawn_windows_child`'s suspended-child window (Plan 10).
 use super::attestation;
 use super::layer_registry;
+use crate::agent_session_files::SessionDir;
 
 // Phase 31 D-06: `OwnedHandle` and its `raw()` / `Drop` impls were lifted into
 // the `nono` crate (`nono::OwnedHandle`); both `nono-cli` and
@@ -2422,6 +2423,93 @@ fn emit_pre_gate_refusal_receipt(
         // moot in production too.
         None,
     );
+}
+
+/// Phase 126.1 D-07: the receipt for an agent session whose key mint was
+/// refused BEFORE any process existed.
+///
+/// There is no child and no job, so both handles are null (every live probe
+/// then classifies `Unconfirmed`, the honest answer), `pid` is 0, the entry
+/// path is `DirectCli` with no token arm, and the `AgentKeyInjection` row is
+/// `Unconfirmed` (`agent_key_injection: Some(false)`, `agent_key_confirmed:
+/// false`). `pid == 0` is valid only together with `Refused` (see
+/// `nono::EnforcementReceipt::pid`).
+fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt {
+    let entry_path = layer_registry::EntryPath::DirectCli;
+    let applied = layer_registry::AppliedLayers {
+        agent_key_injection: Some(false),
+        ..layer_registry::AppliedLayers::default()
+    };
+    let census = census_for_pre_gate_refusal(
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        entry_path,
+        None,
+        false,
+        applied,
+        None,
+    );
+    attestation::build_enforcement_receipt(
+        census,
+        session_id.to_string(),
+        0,
+        entry_path,
+        None,
+        nono::SessionOutcome::Refused,
+    )
+}
+
+/// Write the pre-spawn `Refused` receipt for a failed agent-key mint.
+///
+/// Best effort by design (the launch is already refused, D-07): a sink
+/// resolution or write failure is logged without secrets and never turns into
+/// a second error. Deliberately NOT routed through
+/// `apply_startup_attestation_gate` (no process to gate) and never writes a
+/// `<session_id>.agent.json` (REQ-END-20: a refused session has no agent
+/// record). When `session_dir` exists the same serialized receipt is also
+/// written there as the child-readable `<session_id>.receipt.json` projection.
+pub(super) fn emit_unspawned_refusal_receipt(session_id: &str, session_dir: Option<&SessionDir>) {
+    let Ok(sink_dir) = crate::receipt_sink::resolve_sink_dir() else {
+        tracing::warn!(
+            "receipt_sink: could not resolve a trustworthy sink directory — skipping the \
+             pre-spawn agent refusal receipt"
+        );
+        return;
+    };
+    emit_unspawned_refusal_receipt_in(&sink_dir, session_id, session_dir);
+}
+
+fn emit_unspawned_refusal_receipt_in(
+    sink_dir: &Path,
+    session_id: &str,
+    session_dir: Option<&SessionDir>,
+) {
+    let receipt = build_unspawned_refusal_receipt(session_id);
+    let chained = crate::receipt_sink::ensure_sink_guarded(sink_dir, None, None)
+        .and_then(|()| crate::receipt_sink::ReceiptWriter::new(session_id.to_string(), sink_dir))
+        .and_then(|writer| writer.write_receipt(&receipt));
+    if let Err(e) = chained {
+        tracing::warn!(
+            target: "nono_security::telemetry_degraded",
+            "pre-spawn agent refusal receipt was not durably recorded: {e}"
+        );
+    }
+    if let Some(dir) = session_dir {
+        match serde_json::to_vec(&receipt) {
+            Ok(bytes) => {
+                if let Err(e) = dir.write_receipt_json(&bytes) {
+                    tracing::warn!("pre-spawn agent refusal receipt projection not written: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("pre-spawn agent refusal receipt not serializable: {e}"),
+        }
+    }
+}
+
+/// `pid == 0` is legal only for a `Refused` receipt of a never-spawned session.
+#[cfg(test)]
+fn receipt_pid_invariant_holds(receipt: &nono::EnforcementReceipt) -> bool {
+    receipt.pid != 0 || receipt.outcome == nono::SessionOutcome::Refused
 }
 
 // Phase 117 Plan 10 added the `network_enforcement` parameter (Warning-5
@@ -6911,6 +6999,7 @@ mod env_filter_tests {
             prefers_low_il_broker: false,
             // Test helper: no interpreter coverage required for launch.rs unit tests.
             interpreters: Vec::new(),
+            agent_session: None,
         }
     }
 
@@ -8085,5 +8174,119 @@ mod assign_failure_tests {
                 "expected NonoError::LayerAttestationFailed while forced unavailable, got {other:?}"
             ),
         }
+    }
+}
+
+// Phase 126.1 plan 09 (D-07 / REQ-END-20): the pre-spawn Refused receipt for a
+// refused agent-key mint.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod agent_unspawned_refusal_tests {
+    use super::*;
+
+    fn agent_row_status(receipt: &nono::EnforcementReceipt) -> nono::LayerAttestationStatus {
+        receipt
+            .layers
+            .iter()
+            .find(|r| r.id == nono::LayerId::AgentKeyInjection)
+            .map(|r| r.status)
+            .unwrap()
+    }
+
+    fn read_chain_receipt(sink_dir: &Path, session_id: &str) -> nono::EnforcementReceipt {
+        let contents =
+            std::fs::read_to_string(sink_dir.join(format!("{session_id}.jsonl"))).unwrap();
+        let line = contents.lines().next_back().unwrap();
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        serde_json::from_value(value["receipt"].clone()).unwrap()
+    }
+
+    #[test]
+    fn agent_refusal_unspawned_receipt_shape() {
+        let r = build_unspawned_refusal_receipt("20261022-000000-9");
+        assert_eq!(r.schema_version, 2);
+        assert_eq!(r.layers.len(), 14);
+        assert_eq!(r.pid, 0);
+        assert_eq!(r.outcome, nono::SessionOutcome::Refused);
+        assert_eq!(r.entry_path, layer_registry::EntryPath::DirectCli);
+        assert!(r.token_arm.is_none());
+        assert_eq!(
+            agent_row_status(&r),
+            nono::LayerAttestationStatus::Unconfirmed
+        );
+        assert!(receipt_pid_invariant_holds(&r));
+    }
+
+    #[test]
+    fn agent_refusal_pid_zero_implies_refused() {
+        let build = |pid: u32, outcome: nono::SessionOutcome| {
+            attestation::build_enforcement_receipt(
+                Vec::new(),
+                "20261022-000000-9".to_string(),
+                pid,
+                layer_registry::EntryPath::DirectCli,
+                None,
+                outcome,
+            )
+        };
+        assert!(!receipt_pid_invariant_holds(&build(
+            0,
+            nono::SessionOutcome::Ran
+        )));
+        assert!(receipt_pid_invariant_holds(&build(
+            0,
+            nono::SessionOutcome::Refused
+        )));
+        assert!(receipt_pid_invariant_holds(&build(
+            42,
+            nono::SessionOutcome::Ran
+        )));
+        // The real producer always satisfies it.
+        assert!(receipt_pid_invariant_holds(
+            &build_unspawned_refusal_receipt("20261022-000000-9")
+        ));
+    }
+
+    #[test]
+    fn agent_refusal_unspawned_receipt_written_without_agent_record() {
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "20261022-000000-7";
+        let dir = SessionDir::create_in(sink.path(), sid).unwrap();
+        emit_unspawned_refusal_receipt_in(sink.path(), sid, Some(&dir));
+
+        let chained = read_chain_receipt(sink.path(), sid);
+        assert_eq!(chained.pid, 0);
+        assert_eq!(chained.outcome, nono::SessionOutcome::Refused);
+        assert_eq!(
+            agent_row_status(&chained),
+            nono::LayerAttestationStatus::Unconfirmed
+        );
+
+        // Plain projection exists and is the same receipt; no agent record.
+        let bytes = std::fs::read(&dir.paths().receipt).unwrap();
+        let plain: nono::EnforcementReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plain, chained);
+        assert!(!dir.paths().agent.exists(), "REQ-END-20: no .agent.json");
+        assert!(!dir.paths().end.exists());
+    }
+
+    #[test]
+    fn agent_refusal_unspawned_receipt_without_session_dir() {
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "20261022-000000-6";
+        emit_unspawned_refusal_receipt_in(sink.path(), sid, None);
+        let chained = read_chain_receipt(sink.path(), sid);
+        assert_eq!(chained.outcome, nono::SessionOutcome::Refused);
+        assert!(!sink.path().join(sid).exists(), "no directory is created");
+    }
+
+    #[test]
+    fn agent_refusal_unspawned_receipt_sink_failure_is_swallowed() {
+        let sink = tempfile::tempdir().unwrap();
+        // A regular file where the sink directory should be.
+        let blocker = sink.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        // Must neither panic nor return an error type: the launch is already refused.
+        emit_unspawned_refusal_receipt_in(&blocker, "20261022-000000-5", None);
     }
 }

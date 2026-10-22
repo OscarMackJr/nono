@@ -2327,6 +2327,7 @@ mod tests {
             denied_env_vars: None,
             prefers_low_il_broker: false,
             interpreters: Vec::new(),
+            agent_session: None,
         };
         let probe_config = make_test_probe_config();
 
@@ -2395,6 +2396,7 @@ mod tests {
             denied_env_vars: None,
             prefers_low_il_broker: false,
             interpreters: Vec::new(),
+            agent_session: None,
         };
         let probe_config = make_test_probe_config();
 
@@ -2523,6 +2525,7 @@ mod tests {
             denied_env_vars: None,
             prefers_low_il_broker: false,
             interpreters: Vec::new(),
+            agent_session: None,
         }
     }
 

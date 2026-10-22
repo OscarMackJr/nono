@@ -765,10 +765,27 @@ const WFP_EGRESS_FILTERS_EXPECTANCY: [ArmExpectancy; 6] = DACL_PACKAGE_SID_SCOPE
 const FIREWALL_RULES_EGRESS_EXPECTANCY: [ArmExpectancy; 5] = ALL_DIRECT_CLI_ARMS_EXPECTANCY;
 
 /// The agent-key census row applies to `DirectCli` on every token arm (the
-/// agent session is minted by `nono.exe` itself). There is deliberately NO
+/// agent session is minted by `nono.exe` itself), plus the `(DirectCli, None)`
+/// cell: a mint refused BEFORE any process exists (Phase 126.1 D-07) has no
+/// token arm yet, and its pre-spawn `Refused` receipt must still show the row
+/// `Unconfirmed` rather than `NotApplicable`. There is deliberately NO
 /// `Broker` or `Daemon` cell: those entry paths classify `NotApplicable`
 /// (the daemon refuses agent profiles, D-14).
-const AGENT_KEY_INJECTION_EXPECTANCY: [ArmExpectancy; 5] = ALL_DIRECT_CLI_ARMS_EXPECTANCY;
+const AGENT_KEY_INJECTION_EXPECTANCY: [ArmExpectancy; 6] = {
+    let arms = ALL_DIRECT_CLI_ARMS_EXPECTANCY;
+    [
+        arms[0],
+        arms[1],
+        arms[2],
+        arms[3],
+        arms[4],
+        ArmExpectancy {
+            entry_path: EntryPath::DirectCli,
+            token_arm: None,
+            expected: true,
+        },
+    ]
+};
 
 /// `MinifilterAbsence` applies uniformly to every `(entry_path, None)` —
 /// the one row with no per-arm variation (RESEARCH §A).
