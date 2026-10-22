@@ -1061,7 +1061,7 @@ mod windows_impl {
         // — deliberate per WR-06, because an absent ancestor traverse
         // under-grants reach and never widens confinement.
         // Phase 118 Plan 08 (RCPT-01/D-02/D-03/D-15): probe ONCE, derive BOTH
-        // the decision AND the 13-row census from the SAME two booleans —
+        // the decision AND the 14-row census from the SAME two booleans —
         // mirrors Plan 118-07's "census built from the SAME entries/input the
         // decision consumes" pattern
         // (`exec_strategy_windows::launch::apply_startup_attestation_gate_with_sink_dir`)
@@ -1893,11 +1893,11 @@ mod windows_impl {
         nono::LayerId::DaclAncestorTraverse,
     ];
 
-    /// D-16 (Finding 1c, Phase 118 Plan 04): the 8 `LayerId`s
+    /// D-16 (Finding 1c, Phase 118 Plan 04): the 9 `LayerId`s
     /// [`daemon_census_rows`] does not model, classified per each row's
     /// REAL `(EntryPath::Daemon, ..)` expectancy cell in
     /// `layer_registry.rs::REGISTRY_ENTRIES` — verified by direct read of
-    /// every one of the 8 rows before writing this table (see this plan's
+    /// every one of the 9 rows before writing this table (see this plan's
     /// SUMMARY.md for the row-by-row citation), not assumed to be
     /// uniformly `NotApplicable`. All 8 happen to classify `NotApplicable`
     /// today: seven have NO `(EntryPath::Daemon, expected: true)` cell at
@@ -1913,12 +1913,12 @@ mod windows_impl {
     /// Drift-guarded against `layer_registry.rs` by
     /// `daemon_expectancy_cross_check::every_daemon_expected_registry_row_has_a_matching_daemon_local_classification`
     /// below — a new `(EntryPath::Daemon, expected: true)` cell added to the
-    /// registry for any of these 8 `LayerId`s (or a 14th `LayerId` entirely)
+    /// registry for any of these 9 `LayerId`s (or a 15th `LayerId` entirely)
     /// without a matching update here fails that test.
     const DAEMON_UNMODELLED_LAYER_EXPECTANCY: [(
         nono::LayerId,
         nono::attestation::LayerAttestationStatus,
-    ); 8] = [
+    ); 9] = [
         (
             nono::LayerId::RestrictedToken,
             nono::attestation::LayerAttestationStatus::NotApplicable,
@@ -1957,12 +1957,18 @@ mod windows_impl {
             nono::LayerId::InterpreterCoverageGate,
             nono::attestation::LayerAttestationStatus::NotApplicable,
         ),
+        // Phase 126.1 (D-14): the daemon refuses agent profiles, so the
+        // agent-key row can never apply on a daemon session.
+        (
+            nono::LayerId::AgentKeyInjection,
+            nono::attestation::LayerAttestationStatus::NotApplicable,
+        ),
     ];
 
     /// D-01/D-12 (Phase 118 Plan 04): assembles the daemon's own
     /// [`nono::EnforcementReceipt`] from a 5-row modelled census
     /// ([`daemon_census_rows`]) plus [`DAEMON_UNMODELLED_LAYER_EXPECTANCY`]'s
-    /// 8 rows, into the full 13-row census D-01 requires. Wired into the live
+    /// 9 rows, into the full 14-row census D-01 requires. Wired into the live
     /// `launch_agent` gate by Phase 118 Plan 08 — see
     /// [`daemon_attest_decide_and_census`] and
     /// [`daemon_emit_enforcement_receipt`].
@@ -2002,7 +2008,7 @@ mod windows_impl {
 
     /// D-01/D-02/D-03/D-15 (Phase 118 Plan 08): probes both live OS signals
     /// EXACTLY ONCE, then derives BOTH [`daemon_attest_and_decide`]'s
-    /// decision and this launch's 13-row census
+    /// decision and this launch's 14-row census
     /// ([`daemon_census_rows`]) from the SAME two booleans — mirrors Plan
     /// 118-07's "census built from the SAME entries/input the decision
     /// consumes, before the decision" pattern
@@ -3479,7 +3485,7 @@ mod windows_impl {
 
         /// Test 1 (Task 1 Behavior 1): the `Proceed` branch's shape — a
         /// fully-attested live child produces a `Ran` outcome with a full
-        /// 13-row census, durably written to the sink BEFORE this test's own
+        /// 14-row census, durably written to the sink BEFORE this test's own
         /// stand-in for `ResumeThread` would run (this test calls the write
         /// path directly, matching `launch_agent`'s own ordering: census →
         /// receipt write → [ResumeThread, not exercised by this isolated
@@ -3522,8 +3528,8 @@ mod windows_impl {
             assert_eq!(receipts[0].outcome, SessionOutcome::Ran);
             assert_eq!(
                 receipts[0].layers.len(),
-                13,
-                "must be the full 13-row census"
+                14,
+                "must be the full 14-row census"
             );
             assert_eq!(receipts[0].entry_path, nono::EntryPath::Daemon);
         }
@@ -3985,7 +3991,7 @@ mod windows_impl {
         /// pass by construction. Operates on an in-test synthetic string
         /// only, never a real file mutation.
         ///
-        /// A REAL `LayerId` cannot be used for this perturbation: all 13
+        /// A REAL `LayerId` cannot be used for this perturbation: all 14
         /// real variants are, by design, covered by either
         /// `DAEMON_MODELLED_LAYER_IDS` or `DAEMON_UNMODELLED_LAYER_EXPECTANCY`
         /// today (that IS the property the previous test asserts) — there is
@@ -4003,7 +4009,7 @@ const SYNTHETIC_EXPECTANCY: [ArmExpectancy; 1] = [
         expected: true,
     },
 ];
-const REGISTRY_ENTRIES: [LayerRegistryEntry; 13] = [
+const REGISTRY_ENTRIES: [LayerRegistryEntry; 14] = [
     LayerRegistryEntry {
         id: LayerId::HypotheticalFutureLayer,
         name: "synthetic-row",
@@ -4106,14 +4112,14 @@ const REGISTRY_ENTRIES: [LayerRegistryEntry; 13] = [
                 nono::SessionOutcome::Ran,
             );
 
-            assert_eq!(receipt.layers.len(), 13);
+            assert_eq!(receipt.layers.len(), 14);
             assert_eq!(receipt.outcome, nono::SessionOutcome::Ran);
 
             let ancestor_row = receipt
                 .layers
                 .iter()
                 .find(|row| row.id == nono::LayerId::DaclAncestorTraverse)
-                .expect("DaclAncestorTraverse row must be present in a 13-row receipt");
+                .expect("DaclAncestorTraverse row must be present in a 14-row receipt");
             assert_eq!(
                 ancestor_row.status,
                 LayerAttestationStatus::Unconfirmed,

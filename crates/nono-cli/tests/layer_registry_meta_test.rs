@@ -15,7 +15,7 @@
 //!
 //! Three tests, all discovery-based (Phase 115 V-01 lesson: "a test that
 //! names its targets is blind by construction" — none of these hardcode the
-//! 13 `LayerId` names themselves; all three read `LayerId::ALL` fresh out of
+//! 14 `LayerId` names themselves; all three read `LayerId::ALL` fresh out of
 //! `crates/nono/src/receipt.rs`'s source text on every run (Phase 118 Plan
 //! 03, D-12: promoted from `layer_registry.rs`, whose own `ALL` now resolves
 //! directly to `nono::LayerId::ALL` instead of duplicating the array),
@@ -136,7 +136,7 @@ fn extract_all_layer_id_names(src: &str) -> Vec<String> {
 /// `PascalCase` -> `snake_case`, matching the naming convention
 /// `layer_force_unavailable.rs`'s function names use
 /// (`force_unavailable_<snake_case_name>`). Inserts `_` before every
-/// uppercase ASCII letter that is not the first character. None of the 13
+/// uppercase ASCII letter that is not the first character. None of the 14
 /// current `LayerId` names contain a back-to-back-acronym run (e.g. no
 /// "SID" in all-caps — always "Sid"), so this simple rule is exact for the
 /// names this file discovers; it is re-derived from source on every run
@@ -202,7 +202,7 @@ const MANUALLY_VERIFIED: &[(&str, &str)] = &[
 /// the tree, but not under `layer_force_unavailable.rs`'s
 /// `fn force_unavailable_<snake>` external-subprocess-spawn convention —
 /// that convention is specifically for the black-box, whole-process
-/// force-unavailable shape; these 8 rows instead have a direct, in-process
+/// force-unavailable shape; these 9 rows instead have a direct, in-process
 /// unit test that calls the guarded function or the real attestation gate
 /// directly. Each entry is (LayerId name, workspace-root-relative file
 /// path, function name); `also_automated_entries_are_non_vacuous` below
@@ -249,6 +249,11 @@ const ALSO_AUTOMATED: &[(&str, &str, &str)] = &[
         "InterpreterCoverageGate",
         "crates/nono/src/sandbox/windows.rs",
         "validate_launch_paths_refuses_uncovered_interpreter",
+    ),
+    (
+        "AgentKeyInjection",
+        "crates/nono-cli/src/exec_strategy_windows/attestation.rs",
+        "agent_key_injection_mint_failure_is_unconfirmed_and_aborts",
     ),
 ];
 
@@ -326,16 +331,16 @@ fn contains_fn_exact(src: &str, fn_name: &str) -> bool {
 /// `ALSO_AUTOMATED` entry whose cited file (read fresh from disk) contains
 /// its cited function (Plan 18 broadening — see `ALSO_AUTOMATED`'s doc
 /// comment). Discovery-based: this test reads `LayerId::ALL` fresh from
-/// `layer_registry.rs` on every run — it does NOT hardcode the 13 current
-/// names. Adding a 14th `LayerId` variant without a corresponding test
+/// `layer_registry.rs` on every run — it does NOT hardcode the 14 current
+/// names. Adding a 15th `LayerId` variant without a corresponding test
 /// function (or a `MANUALLY_VERIFIED`/`ALSO_AUTOMATED` entry) fails here.
 #[test]
 fn every_registry_row_has_a_test() {
     let registry_src = read_core_layer_id_module();
     let variant_names = extract_all_layer_id_names(&registry_src);
     assert!(
-        variant_names.len() >= 13,
-        "expected at least 13 LayerId variants (the 117-01 inventory), found {}: {variant_names:?}",
+        variant_names.len() >= 14,
+        "expected at least 14 LayerId variants (the 117-01 inventory + AgentKeyInjection), found {}: {variant_names:?}",
         variant_names.len()
     );
 
@@ -402,9 +407,9 @@ fn every_registry_row_has_a_test() {
 /// mod tests` (`nono-cli` has no `[lib]` target, so this `tests/*.rs` file
 /// cannot call the `pub(crate)` function directly — see this plan's
 /// `<interfaces>` block): its
-/// `census_from_entries_returns_all_13_rows_even_when_the_first_row_would_abort`
+/// `census_from_entries_returns_all_14_rows_even_when_the_first_row_would_abort`
 /// test asserts `census_from_entries(layer_registry::all_entries(),
-/// &input).len() == 13` against the REAL, Windows-populated registry, for
+/// &input).len() == 14` against the REAL, Windows-populated registry, for
 /// an input that makes `decide_from_entries` abort at the very first row.
 ///
 /// This test complements that runtime proof with what a runtime call
@@ -412,7 +417,7 @@ fn every_registry_row_has_a_test() {
 /// function body, read fresh from `attestation.rs`'s source text on every
 /// run (discovery-based, Phase 115 V-01 lesson), must contain no `return`
 /// keyword (the exact early-return shape `decide_from_entries` uses, and
-/// `census_from_entries` must NOT — D-01: a full 13-row census on every
+/// `census_from_entries` must NOT — D-01: a full 14-row census on every
 /// session, never stopping at the first failure) and must iterate the
 /// `entries` parameter directly (registry-driven), not a hardcoded
 /// per-`LayerId` match — so a future edit that reintroduces an early
@@ -475,7 +480,7 @@ fn census_from_entries_has_no_early_return_and_is_registry_driven() {
         !body.contains("return"),
         "census_from_entries's body contains a `return` keyword — this is the exact \
          early-return shape decide_from_entries uses, and census_from_entries must NOT use it \
-         (D-01: a full 13-row census on every session, never stopping at the first failure). \
+         (D-01: a full 14-row census on every session, never stopping at the first failure). \
          Body:\n{body}"
     );
     assert!(
@@ -533,7 +538,7 @@ fn also_automated_entries_are_non_vacuous() {
 /// 3 ..." and "The remaining 10 rows are on `MANUALLY_VERIFIED`". Both
 /// numbers were wrong: only two `#[test] fn force_unavailable_*` functions
 /// exist (117-44's WR-05 removed a duplicate), and the real split is
-/// 2 + 8 `ALSO_AUTOMATED` + 3 `MANUALLY_VERIFIED` = 13. A reader auditing
+/// 2 + 9 `ALSO_AUTOMATED` + 3 `MANUALLY_VERIFIED` = 14. A reader auditing
 /// coverage from that doc went looking for a test that does not exist.
 ///
 /// Prose drifts silently; this cannot. It also enforces DISJOINTNESS, which
@@ -719,7 +724,7 @@ fn word_occurrences(haystack: &str, word: &str) -> Vec<usize> {
 /// gate checks that declaration against the lists themselves.
 ///
 /// `coverage_split_accounts_for_every_layer_id` above enforces the ARITHMETIC
-/// (2 + 8 + 3 = 13) and DISJOINTNESS, and is structurally blind to WHICH list
+/// (2 + 9 + 3 = 14) and DISJOINTNESS, and is structurally blind to WHICH list
 /// the prose names — which is precisely how that doc came to state that two
 /// `ALSO_AUTOMATED` rows were on `MANUALLY_VERIFIED`, sending an auditor
 /// hunting for manual reproduction steps that were not those rows' coverage
@@ -742,7 +747,7 @@ fn word_occurrences(haystack: &str, word: &str) -> Vec<usize> {
 /// # Why SENTENCE-scoped and nearest-preceding, not paragraph-scoped
 ///
 /// A paragraph-scoped rule would have to skip any paragraph naming both
-/// lists — and the `Of the 13 LayerId rows` paragraph, which carries 11 of the
+/// lists — and the `Of the 14 LayerId rows` paragraph, which carries 11 of the
 /// doc's 18 row mentions and ALL of its primary per-row assignment claims,
 /// names both. Such a rule would check 2 mentions out of 18 and be blind in
 /// exactly the region WR-07 already had to correct once. Worse, it would hand
@@ -776,8 +781,8 @@ fn module_doc_assigns_each_claimed_row_to_the_list_it_is_on() {
     let registry_src = read_core_layer_id_module();
     let row_names = extract_all_layer_id_names(&registry_src);
     assert!(
-        row_names.len() >= 13,
-        "expected at least 13 LayerId variants (the 117-01 inventory), found {}: {row_names:?}",
+        row_names.len() >= 14,
+        "expected at least 14 LayerId variants (the 117-01 inventory + AgentKeyInjection), found {}: {row_names:?}",
         row_names.len()
     );
 

@@ -1515,6 +1515,58 @@ mod tests {
         );
     }
 
+    /// D-15: the `TokenArm` / `WindowsTokenArm` variant list is pinned. The
+    /// agent-key row deliberately rides on the existing five arms; a new
+    /// AppContainer arm must be a conscious, reviewed change (it would also
+    /// need expectancy cells on every row), not something that slips in
+    /// unnoticed. Both matches are exhaustive with no wildcard, so adding a
+    /// variant fails to compile here until this pin is updated.
+    #[test]
+    fn token_arm_variants_are_pinned_d15() {
+        // D-15: AppContainer variant is deferred.
+        fn core_name(arm: nono::TokenArm) -> &'static str {
+            match arm {
+                nono::TokenArm::Null => token_arm_names::NULL,
+                nono::TokenArm::WriteRestricted => token_arm_names::WRITE_RESTRICTED,
+                nono::TokenArm::LowIlPrimary => token_arm_names::LOW_IL_PRIMARY,
+                nono::TokenArm::BrokerLaunch => token_arm_names::BROKER_LAUNCH,
+                nono::TokenArm::BrokerLaunchNoPty => token_arm_names::BROKER_LAUNCH_NO_PTY,
+            }
+        }
+        fn windows_name(arm: super::super::launch::WindowsTokenArm) -> &'static str {
+            use super::super::launch::WindowsTokenArm as A;
+            match arm {
+                A::Null => token_arm_names::NULL,
+                A::WriteRestricted => token_arm_names::WRITE_RESTRICTED,
+                A::LowIlPrimary => token_arm_names::LOW_IL_PRIMARY,
+                A::BrokerLaunch => token_arm_names::BROKER_LAUNCH,
+                A::BrokerLaunchNoPty => token_arm_names::BROKER_LAUNCH_NO_PTY,
+            }
+        }
+        let core = [
+            nono::TokenArm::Null,
+            nono::TokenArm::WriteRestricted,
+            nono::TokenArm::LowIlPrimary,
+            nono::TokenArm::BrokerLaunch,
+            nono::TokenArm::BrokerLaunchNoPty,
+        ];
+        let names: Vec<&str> = core.iter().map(|a| core_name(*a)).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Null",
+                "WriteRestricted",
+                "LowIlPrimary",
+                "BrokerLaunch",
+                "BrokerLaunchNoPty"
+            ]
+        );
+        assert_eq!(
+            windows_name(super::super::launch::WindowsTokenArm::BrokerLaunchNoPty),
+            "BrokerLaunchNoPty"
+        );
+    }
+
     /// Sanity check that the registry actually has broker-expected rows to
     /// exercise the invariant above (a vacuously-true loop over zero
     /// matching rows would be a weaker test than it appears).

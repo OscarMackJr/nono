@@ -41,7 +41,7 @@ explicitly out of scope for this phase (see CONTEXT.md's Deferred Ideas).
 
 ## Layer registry
 
-One row per `LayerId` variant (13 total), transcribed directly from
+One row per `LayerId` variant (14 total), transcribed directly from
 `crates/nono-cli/src/exec_strategy_windows/layer_registry.rs`. Each row's "Expected on" column
 summarizes the `ArmExpectancy` matrix (D-08); see the registry source for the exact per-arm
 cells. The four-value D-05 outcome vocabulary plus D-06's `FailOpen` is used verbatim from
@@ -62,6 +62,7 @@ cells. The four-value D-05 outcome vocabulary plus D-06's `FailOpen` is used ver
 | `JobObjectContainment` | job-object-containment | `launch.rs::create_process_containment`, `launch.rs::apply_process_handle_to_containment`, `agent_daemon/launch.rs::create_agent_job`, `agent_daemon/launch.rs::assign_process_to_agent_job` | All 5 `DirectCli` arms + `Daemon` | `Abort` | `LiveTokenOrJobQuery` |
 | `BrokerAuthenticodeTrustGate` | broker-authenticode-trust-gate | `launch.rs::verify_broker_authenticode`, `launch.rs::spawn_windows_child` | `DirectCli` / `BrokerLaunch` and `BrokerLaunchNoPty` arms only (scoped to the arms that spawn `nono-shell-broker.exe`) | `Abort` | `ConfiguredOnly` |
 | `InterpreterCoverageGate` | interpreter-coverage-gate | `crates/nono/src/sandbox/windows.rs::validate_launch_paths`, `crates/nono/src/sandbox/mod.rs::Sandbox::validate_windows_launch_paths`, `mod.rs::prepare_live_windows_launch` | All 5 `DirectCli` arms (runs once, before arm selection) | `Abort` | `NotApplicable` — pre-flight, build-time-of-the-launch-plan gate; validated before spawn, not re-checked against a live child afterward |
+| `AgentKeyInjection` | agent-key-injection | `launch.rs::apply_startup_attestation_gate` | All 5 `DirectCli` arms; no `Broker` or `Daemon` cell (the daemon refuses agent profiles, D-14). Conditional on the session being an agent session: `NotApplicable` for a non-agent session, `Confirmed` only when a valid per-session agent key was minted, `Unconfirmed` (and abort) when the mint failed. Own evidence channel (`agent_key_confirmed`), never `wfp_preconfirmed` (WR-08). | `Abort` | `ConfirmedByEnforcingComponentReport` |
 
 ## Windows layers only — the Unix boundary (D-12)
 
@@ -368,12 +369,12 @@ loud by `crates/nono-cli/tests/layer_registry_meta_test.rs`'s `host_gated_rows_a
 
 ### `LayerId`-scoped rows
 
-**Current count (Plan 117-18, SC3 gap closure):** 10 of 13 rows are automated — 2 via
-`layer_force_unavailable.rs`'s external-subprocess `force_unavailable_*` convention, 8 via
+**Current count (Plan 117-18, SC3 gap closure):** 11 of 14 rows are automated — 2 via
+`layer_force_unavailable.rs`'s external-subprocess `force_unavailable_*` convention, 9 via
 direct in-process/gate-level tests discovered by `layer_registry_meta_test.rs`'s
 `ALSO_AUTOMATED` mechanism (`RestrictedToken`, `JobObjectContainment`, `DaclAncestorTraverse`,
 `DaclAncestorReadAttrs`, `WfpEgressFilters`, `FirewallRulesEgress`, `AppContainerProfile`,
-`InterpreterCoverageGate`). The 3 rows below are the operator-accepted, genuinely host-gated or
+`InterpreterCoverageGate`, `AgentKeyInjection`). The 3 rows below are the operator-accepted, genuinely host-gated or
 structural remainder — this session's locked decision was "automate what is automatable; for
 the genuinely host-gated/structural remainder, record an explicit per-row accepted downgrade
 naming why the row cannot be automated" (2026-08-10 gap-closure session).

@@ -539,13 +539,13 @@ mod broker {
         }
     }
 
-    /// D-27's runtime fail-safe (T-118-18): builds a real 13-row census from
+    /// D-27's runtime fail-safe (T-118-18): builds a real 14-row census from
     /// the widened wire contract. A row named in `not_applicable_raw`
     /// classifies `NotApplicable`; a row named in `required_layers_raw`
     /// classifies via [`broker_required_row_status`]; a row named in
     /// NEITHER channel — a version-skewed nono-cli/nono-shell-broker pair,
     /// or a `LayerId` this broker binary predates — fails toward
-    /// `Unconfirmed`, never silently dropped from the 13-row output and
+    /// `Unconfirmed`, never silently dropped from the 14-row output and
     /// never silently promoted to `Confirmed`/`NotApplicable`.
     ///
     /// Deviation from this plan's literal `<interfaces>` signature
@@ -590,7 +590,7 @@ mod broker {
                 // `NONO_BROKER_NOT_APPLICABLE_LAYERS`). Their disjointness is
                 // guaranteed only on the PRODUCER side (`broker_role`'s
                 // partition, pinned by
-                // `broker_wire_contract_partitions_all_13_layer_ids_with_zero_overlap_or_gap`);
+                // `broker_wire_contract_partitions_all_14_layer_ids_with_zero_overlap_or_gap`);
                 // this consumer previously took that on faith and, checking
                 // `not_applicable` first, would report a layer as
                 // `NotApplicable` — RCPT-03's "not expected in this
@@ -2729,7 +2729,7 @@ mod broker {
         }
     }
 
-    /// Phase 118 Plan 06 (D-15/D-27): the broker's own 13-row census,
+    /// Phase 118 Plan 06 (D-15/D-27): the broker's own 14-row census,
     /// receipt-record shape, and D-14 sentinel round-trip.
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]
@@ -2757,7 +2757,7 @@ mod broker {
         /// D-27: a `LayerId` named in NEITHER wire-contract channel — a
         /// version-skewed nono-cli/nono-shell-broker pair is the real-world
         /// shape this proves safe for — must classify `Unconfirmed`, never
-        /// be silently dropped from the 13-row census. Uses a REAL
+        /// be silently dropped from the 14-row census. Uses a REAL
         /// `LayerId` (`RestrictedToken`) that is genuinely absent from both
         /// test strings.
         #[test]
@@ -2771,8 +2771,8 @@ mod broker {
             );
             assert_eq!(
                 census.len(),
-                13,
-                "the census must always name all 13 rows, never a filtered subset"
+                14,
+                "the census must always name all 14 rows, never a filtered subset"
             );
             let row = census
                 .iter()

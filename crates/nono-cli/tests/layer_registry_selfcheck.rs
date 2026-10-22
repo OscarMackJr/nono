@@ -429,7 +429,7 @@ fn registry_call_sites_exist() {
     // floor mirrors layer_registry.rs's own `every_call_site_string_is_symbol_form`.
     let regions = call_sites_regions(&src).len();
     assert!(
-        regions >= 13,
+        regions >= 14,
         "only {regions} `call_sites: &[` list(s) found in layer_registry.rs, but every \
          LayerRegistryEntry declares one. The region marker has stopped matching, so this \
          test is now scanning almost nothing."
@@ -551,9 +551,9 @@ fn spec_matches_registry() {
     let variant_names = extract_all_layer_id_names(&registry_src);
 
     assert!(
-        variant_names.len() >= 13,
-        "expected at least 13 LayerId variants in crates/nono/src/receipt.rs's ALL const \
-         (the 13-row Phase 117 Plan 01 inventory), found {}: {variant_names:?}",
+        variant_names.len() >= 14,
+        "expected at least 14 LayerId variants in crates/nono/src/receipt.rs's ALL const \
+         (the 14-row inventory incl. AgentKeyInjection), found {}: {variant_names:?}",
         variant_names.len()
     );
 
@@ -778,8 +778,8 @@ fn spec_call_site_cells_match_registry_call_sites() {
     let spec_map = spec_layer_registry_table_citations(&spec_text);
 
     assert!(
-        registry_map.len() >= 13,
-        "expected at least 13 entries parsed from layer_registry.rs's REGISTRY_ENTRIES (one per \
+        registry_map.len() >= 14,
+        "expected at least 14 entries parsed from layer_registry.rs's REGISTRY_ENTRIES (one per \
          `id: LayerId::` occurrence), found {}: {registry_map:?} — the segmentation marker may \
          have gone stale",
         registry_map.len()
