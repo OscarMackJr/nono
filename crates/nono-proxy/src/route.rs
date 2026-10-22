@@ -149,6 +149,11 @@ impl std::fmt::Debug for LoadedRoute {
 #[derive(Debug)]
 pub struct RouteStore {
     routes: HashMap<String, LoadedRoute>,
+    /// Normalised (punycode, lowercase, no trailing dot) FQDNs of the
+    /// session's injected services (Phase 126.1 D-02). Empty for non-agent
+    /// sessions, in which case [`RouteStore::session_injected_host`] is always
+    /// `false` and behaviour is unchanged.
+    session_hosts: std::collections::HashSet<String>,
 }
 
 impl RouteStore {
@@ -291,7 +296,10 @@ impl RouteStore {
             );
         }
 
-        Ok(Self { routes: loaded })
+        Ok(Self {
+            routes: loaded,
+            session_hosts: std::collections::HashSet::new(),
+        })
     }
 
     /// Create an empty route store (no routes configured).
@@ -299,6 +307,49 @@ impl RouteStore {
     pub fn empty() -> Self {
         Self {
             routes: HashMap::new(),
+            session_hosts: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Merge session routes (already loaded) and record their injected FQDNs.
+    ///
+    /// Fails closed on any prefix collision with an existing route.
+    pub(crate) fn merge_session_routes(
+        &mut self,
+        session: RouteStore,
+        hosts: std::collections::HashSet<String>,
+    ) -> Result<()> {
+        for (prefix, route) in session.routes {
+            if self.routes.contains_key(&prefix) {
+                return Err(ProxyError::Config(format!(
+                    "session route '{prefix}' collides with an existing route"
+                )));
+            }
+            self.routes.insert(prefix, route);
+        }
+        self.session_hosts.extend(hosts);
+        Ok(())
+    }
+
+    /// Host-only predicate (D-02): does `raw_host` name an injected service
+    /// FQDN of this session, in ANY spelling (port is NOT part of the input;
+    /// case, trailing dot, IDNA/punycode and percent-decoded forms all
+    /// normalise through `nono::net_filter::normalize_host`)?
+    ///
+    /// Fail closed: when the session has injected hosts, a host that cannot
+    /// be normalised at all (malformed delimiters, control chars, ...) also
+    /// reports `true`, because it cannot be proven NOT to be an injected
+    /// host and would be rejected by the allowlist anyway. IP literals
+    /// never match a domain. Without session hosts this is always `false`.
+    #[must_use]
+    pub fn session_injected_host(&self, raw_host: &str) -> bool {
+        if self.session_hosts.is_empty() {
+            return false;
+        }
+        match nono::net_filter::normalize_host(raw_host) {
+            Ok(nono::net_filter::NormalizedHost::Domain(d)) => self.session_hosts.contains(&d),
+            Ok(nono::net_filter::NormalizedHost::Ip(_)) => false,
+            Err(_) => true,
         }
     }
 
@@ -314,7 +365,10 @@ impl RouteStore {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn from_loaded_routes(routes: HashMap<String, LoadedRoute>) -> Self {
-        Self { routes }
+        Self {
+            routes,
+            session_hosts: std::collections::HashSet::new(),
+        }
     }
 
     /// Get a loaded route by normalised prefix, if configured.

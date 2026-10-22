@@ -286,6 +286,12 @@ pub enum NetworkAuditDenialCategory {
     /// implementation at all); this variant denies on the RIGHT path
     /// because the buffer/parse/rewrite step itself failed closed.
     CaptureBufferOrRewriteFailed,
+    /// An agent session's CONNECT or absolute-form forward-HTTP request
+    /// targeted a host that is an injected service FQDN. The only path to
+    /// such a host is its injecting reverse route (Phase 126.1 D-02), so the
+    /// tunnel / forward is refused whatever the port, case, trailing dot or
+    /// IDNA spelling.
+    SessionInjectedHostBypass,
 }
 
 impl NetworkAuditDenialCategory {
@@ -341,6 +347,7 @@ impl NetworkAuditDenialCategory {
         NetworkAuditDenialCategory::SpiffeUnsupportedPath,
         NetworkAuditDenialCategory::CaptureUnsupportedPath,
         NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed,
+        NetworkAuditDenialCategory::SessionInjectedHostBypass,
     ];
 }
 
@@ -372,7 +379,8 @@ fn assert_all_variants_covered(category: &NetworkAuditDenialCategory) {
         | NetworkAuditDenialCategory::ExternalProxyRejected
         | NetworkAuditDenialCategory::SpiffeUnsupportedPath
         | NetworkAuditDenialCategory::CaptureUnsupportedPath
-        | NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed => {}
+        | NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed
+        | NetworkAuditDenialCategory::SessionInjectedHostBypass => {}
     }
 }
 
@@ -687,7 +695,8 @@ mod tests {
     use super::*;
 
     /// D-09/D-11 (Phase 115-02, DRAIN-02/DRAIN-03): `ALL` must list exactly
-    /// the 10 variants remaining after `InterceptHandshakeFailed`'s removal,
+    /// the 11 variants (10 remaining after `InterceptHandshakeFailed`'s
+    /// removal, plus Phase 126.1's `SessionInjectedHostBypass`),
     /// and every entry must pass the exhaustive-match guard (which itself
     /// fails to compile, not just fails this assertion, if it has drifted
     /// from the enum — see `assert_all_variants_covered`'s own doc comment).
@@ -695,9 +704,10 @@ mod tests {
     fn all_denial_categories_present_and_guard_covers_every_entry() {
         assert_eq!(
             NetworkAuditDenialCategory::ALL.len(),
-            10,
+            11,
             "NetworkAuditDenialCategory::ALL must list every variant \
-             (10, post-D-09 removal of InterceptHandshakeFailed) — update \
+             (11: post-D-09 removal of InterceptHandshakeFailed, plus \
+             SessionInjectedHostBypass) — update \
              both ALL and assert_all_variants_covered together when a \
              variant is added or removed"
         );

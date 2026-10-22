@@ -90,9 +90,19 @@ pub struct ProxyHandle {
     /// Startup diagnostics from credential loading (empty in this fork — no
     /// load_with_diagnostics integration yet).
     diagnostics: Vec<crate::diagnostic::ProxyDiagnostic>,
+    /// Services with an injecting session route (empty for non-agent
+    /// sessions). Drives [`ProxyHandle::session_env_vars`].
+    session_services: Vec<nono::ServiceId>,
 }
 
 impl ProxyHandle {
+    /// The `NONO_SERVICE_<NAME>_URL` variables for this proxy's session
+    /// routes (D-04): one per injected service, nothing else.
+    #[must_use]
+    pub fn session_env_vars(&self) -> Vec<(String, String)> {
+        crate::session_route::session_service_env_vars(self.port, &self.session_services)
+    }
+
     /// Startup diagnostics from credential loading.
     #[must_use]
     pub fn diagnostics(&self) -> &[crate::diagnostic::ProxyDiagnostic] {
@@ -572,6 +582,15 @@ struct ProxyState {
 /// Returns a `ProxyHandle` with the assigned port and session token.
 /// The server runs until the handle is dropped or `shutdown()` is called.
 pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
+    start_inner(config, None).await
+}
+
+/// Shared start path. `session` is `Some` only for
+/// [`crate::session_route::start_with_session_routes`].
+pub(crate) async fn start_inner(
+    config: ProxyConfig,
+    session: Option<crate::session_route::SessionSetup>,
+) -> Result<ProxyHandle> {
     // WR-04: an unauthenticated proxy must never be reachable from another
     // host. Checked first, before anything is bound.
     validate_auth_bind_pairing(&config)?;
@@ -609,20 +628,30 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
     // for ALL routes, regardless of credential presence. This happens before
     // the no_proxy/route-conflict check below so a route/no_proxy conflict
     // fails configuration instead of being silently omitted.
-    let route_store = if config.routes.is_empty() {
+    let mut route_store = if config.routes.is_empty() {
         RouteStore::empty()
     } else {
         RouteStore::load(&config.routes).await?
     };
+    // Phase 126.1: merge the session's injecting routes (and record their
+    // FQDNs for the host-only refusal) before route hosts are computed.
+    let mut session_services = Vec::new();
+    if let Some(sess) = session.as_ref() {
+        sess.install_routes(&mut route_store).await?;
+        session_services = sess.services();
+    }
     let route_hosts = route_store.route_upstream_hosts();
     validate_no_proxy_route_conflicts(&config.no_proxy, &route_hosts)?;
 
     // Load credentials for reverse proxy routes (only routes with credential_key)
-    let credential_store = if config.routes.is_empty() {
+    let mut credential_store = if config.routes.is_empty() {
         CredentialStore::empty()
     } else {
         CredentialStore::load(&config.routes).await?
     };
+    if let Some(sess) = session {
+        sess.install_credentials(&mut credential_store)?;
+    }
     // WR-01: `loaded_prefixes()` now includes routes that declare a direct
     // `route.spiffe` (JWT-SVID) auth source alongside static/AWS/OAuth2
     // credentials — see `CredentialStore::declared_spiffe_routes`'s doc
@@ -783,6 +812,7 @@ pub async fn start(config: ProxyConfig) -> Result<ProxyHandle> {
         managed_loopback_upstream,
         canonical_no_proxy_hosts,
         diagnostics: vec![],
+        session_services,
     })
 }
 
@@ -832,6 +862,23 @@ async fn accept_loop(
             }
         }
     }
+}
+
+/// Host part of a CONNECT authority (`host`, `host:port`, `[v6]`, `[v6]:port`),
+/// split the same way `connect::parse_connect_target` does (last `:`), with
+/// bracketed IPv6 kept whole. Anything odd is returned as-is so the caller's
+/// normaliser rejects it rather than this function guessing.
+fn connect_authority_host(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return match authority.find(']') {
+            Some(i) => &authority[..=i],
+            None => authority,
+        };
+    }
+    authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
 }
 
 /// Parse host and port from a non-CONNECT request line's absolute-form
@@ -1075,6 +1122,27 @@ async fn handle_forward_http(
     // route's auth requirement does not depend on whether session-token
     // auth happens to be enabled for this proxy instance.
     let host_port = format!("{}:{}", host, port);
+
+    // Phase 126.1 D-02: an agent session's injected service FQDNs are
+    // reachable ONLY through their injecting reverse route. Host-only
+    // predicate (any port/case/trailing dot/IDNA spelling), applied here and
+    // at the CONNECT gate. Unconditional - not gated on `require_auth`.
+    if state.route_store.session_injected_host(&host) {
+        warn!("Blocked forward-HTTP request to a session-injected service host");
+        audit::log_denied(
+            state.audit_log.as_ref(),
+            audit::ProxyMode::Reverse,
+            nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass,
+            &audit::EventContext::default(),
+            &host,
+            port,
+            "session-injected service host: reachable only through its injecting route",
+        );
+        let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        stream.write_all(response.as_bytes()).await?;
+        return Ok(());
+    }
+
     if state.route_store.spiffe_declared_for_upstream(&host_port) {
         warn!(
             "Blocked forward-HTTP request to SPIFFE-declared route upstream {} — this path has \
@@ -1421,7 +1489,15 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 // precedent (Plan 113-05) and takes priority.
                 let is_spiffe_route = state.route_store.spiffe_declared_for_upstream(&host_port);
                 let is_capture_route = state.route_store.capture_declared_for_upstream(&host_port);
-                if state.route_store.is_route_upstream(&host_port)
+                // Phase 126.1 D-02: HOST-ONLY predicate over the normalised
+                // host (any port, case, trailing dot, IDNA spelling). Placed
+                // in the OR so it can actually deny; it is NOT nested inside
+                // the exact `host:port` `is_route_upstream` match.
+                let is_session_injected = state
+                    .route_store
+                    .session_injected_host(connect_authority_host(authority));
+                if is_session_injected
+                    || state.route_store.is_route_upstream(&host_port)
                     || is_spiffe_route
                     || is_capture_route
                 {
@@ -1429,14 +1505,18 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                         .rsplit_once(':')
                         .map(|(h, p)| (h, p.parse::<u16>().unwrap_or(443)))
                         .unwrap_or((&host_port, 443));
-                    let denial_category = if is_spiffe_route {
+                    let denial_category = if is_session_injected {
+                        nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass
+                    } else if is_spiffe_route {
                         nono::undo::NetworkAuditDenialCategory::SpiffeUnsupportedPath
                     } else if is_capture_route {
                         nono::undo::NetworkAuditDenialCategory::CaptureUnsupportedPath
                     } else {
                         nono::undo::NetworkAuditDenialCategory::ConnectBypassesL7
                     };
-                    let denial_reason = if is_spiffe_route {
+                    let denial_reason = if is_session_injected {
+                        "session-injected service host: reachable only through its injecting route"
+                    } else if is_spiffe_route {
                         "SPIFFE-declared route upstream: CONNECT path has no SPIFFE implementation"
                     } else if is_capture_route {
                         "OAuth-capture-declared route upstream: CONNECT path has no \
@@ -2287,6 +2367,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
         let config = ProxyConfig {
@@ -2346,6 +2427,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
         let config = ProxyConfig {
@@ -2423,6 +2505,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
         };
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
@@ -2508,6 +2591,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
         let config = ProxyConfig {
@@ -2593,6 +2677,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 
@@ -2689,6 +2774,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
         let config_no_env_var = ProxyConfig {
@@ -2734,6 +2820,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
         let config_fixed = ProxyConfig {
@@ -2783,6 +2870,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 
@@ -2815,6 +2903,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 
@@ -2850,6 +2939,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 
@@ -2889,6 +2979,7 @@ mod tests {
             managed_loopback_upstream: true,
             canonical_no_proxy_hosts: Vec::new(),
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 
@@ -2917,6 +3008,7 @@ mod tests {
             managed_loopback_upstream: false,
             canonical_no_proxy_hosts: vec!["redis".to_string()],
             diagnostics: vec![],
+            session_services: vec![],
             spiffe_routes: std::collections::HashSet::new(),
         };
 

@@ -1,0 +1,1277 @@
+//! Session-scoped injecting reverse routes for agent sessions (Phase 126.1).
+//!
+//! An agent session mints one short-lived key. The proxy is the only
+//! component that puts that key on the wire: for every `inject_on` service it
+//! registers a reverse route at `ServiceId::route_path()` (`/svc/<service>`)
+//! whose upstream is `https://<fqdn>`, and it refuses CONNECT and absolute-form
+//! forward-HTTP to those FQDNs in any host spelling (D-02), so the injecting
+//! route is the only way to reach them.
+//!
+//! Design notes:
+//! - D-01: routes are synthesised as ordinary [`RouteConfig`] values (no new
+//!   field); TLS interception is not involved.
+//! - C3: route registration and the `NONO_SERVICE_<NAME>_URL` env values both
+//!   derive their path from the single `ServiceId::route_path()`.
+//! - D-12: the key lives in the [`crate::CredentialStore`] with an expiry
+//!   deadline; an expired key yields 401, never a credential-less passthrough.
+//! - The key is never part of [`ProxyConfig`] (which is `Clone`/`Serialize`);
+//!   it travels only as the single [`KeyMaterial`] argument below.
+//! - The caller must make sure each `fqdn` is acceptable to the configured
+//!   host filter (an allowlist that excludes it denies the route's upstream
+//!   leg); this module never widens the allowlist.
+
+use std::collections::HashSet;
+
+use nono::net_filter::{normalize_host, NormalizedHost};
+use nono::ServiceId;
+
+use crate::agent_key::KeyMaterial;
+use crate::config::{InjectMode, ProxyConfig, RouteConfig};
+use crate::credential::CredentialStore;
+use crate::error::{ProxyError, Result};
+use crate::route::RouteStore;
+use crate::server::ProxyHandle;
+
+/// Header the agent key is injected under.
+const INJECT_HEADER: &str = "Authorization";
+
+/// One injected service: which service, and the FQDN its upstream lives at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRouteSpec {
+    /// The service the key is injected on.
+    pub service: ServiceId,
+    /// The service's fully qualified domain name (no scheme, port or path).
+    pub fqdn: String,
+}
+
+/// Route key (prefix) for a service: `ServiceId::route_path()` without the
+/// leading slash, e.g. `svc/hometown`. The ONE derivation used for route
+/// registration (C3).
+fn route_key(service: ServiceId) -> String {
+    service.route_path().trim_start_matches('/').to_string()
+}
+
+/// Synthesise the internal route for one service (D-01).
+fn session_route_config(service: ServiceId, upstream: String) -> RouteConfig {
+    RouteConfig {
+        prefix: route_key(service),
+        upstream,
+        credential_key: None,
+        inject_mode: InjectMode::Header,
+        inject_header: INJECT_HEADER.to_string(),
+        credential_format: None,
+        path_pattern: None,
+        path_replacement: None,
+        query_param_name: None,
+        env_var: None,
+        endpoint_rules: Vec::new(),
+        tls_ca: None,
+        oauth2: None,
+        aws_auth: None,
+        spiffe: None,
+        capture: None,
+        endpoint_policy: None,
+    }
+}
+
+/// The `NONO_SERVICE_<NAME>_URL` variables for `services` (D-04): exactly one
+/// pair per entry, in order, nothing else. The URL is
+/// `http://127.0.0.1:<port>` + `ServiceId::route_path()` (C1: http scheme, IPv4
+/// literal, no userinfo/query/fragment/trailing slash) - the same path the
+/// route is registered under (C3).
+#[must_use]
+pub fn session_service_env_vars(port: u16, services: &[ServiceId]) -> Vec<(String, String)> {
+    services
+        .iter()
+        .map(|service| {
+            (
+                format!("NONO_SERVICE_{}_URL", service.as_str().to_ascii_uppercase()),
+                format!("http://127.0.0.1:{port}{}", service.route_path()),
+            )
+        })
+        .collect()
+}
+
+/// Validated session inputs, consumed by `server::start_inner`.
+pub(crate) struct SessionSetup {
+    key: KeyMaterial,
+    expires_at_unix: u64,
+    /// `(service, normalised host, upstream URL)`
+    routes: Vec<(ServiceId, String, String)>,
+}
+
+impl SessionSetup {
+    fn from_specs(
+        key: KeyMaterial,
+        expires_at_unix: u64,
+        specs: &[SessionRouteSpec],
+    ) -> Result<Self> {
+        let mut routes = Vec::with_capacity(specs.len());
+        let mut seen = HashSet::new();
+        for spec in specs {
+            if !seen.insert(spec.service) {
+                return Err(ProxyError::Config(format!(
+                    "duplicate session route for service '{}'",
+                    spec.service.as_str()
+                )));
+            }
+            let host = match normalize_host(&spec.fqdn) {
+                Ok(NormalizedHost::Domain(d)) => d,
+                _ => {
+                    return Err(ProxyError::Config(format!(
+                        "session route for service '{}': fqdn is not a valid domain name",
+                        spec.service.as_str()
+                    )))
+                }
+            };
+            // `normalize_host` accepts only a bare host; reject anything that
+            // would smuggle a port, path or userinfo into the upstream URL.
+            if spec
+                .fqdn
+                .chars()
+                .any(|c| matches!(c, '/' | ':' | '@' | '?' | '#' | '%' | '[' | ']' | '\\'))
+            {
+                return Err(ProxyError::Config(format!(
+                    "session route for service '{}': fqdn must be a bare host name",
+                    spec.service.as_str()
+                )));
+            }
+            let upstream = format!("https://{host}");
+            routes.push((spec.service, host, upstream));
+        }
+        Ok(Self {
+            key,
+            expires_at_unix,
+            routes,
+        })
+    }
+
+    /// Test constructor with explicit upstream URLs (hermetic TLS upstreams
+    /// live on loopback, which `from_specs` deliberately cannot express).
+    #[cfg(test)]
+    fn for_test(
+        key: KeyMaterial,
+        expires_at_unix: u64,
+        routes: Vec<(ServiceId, String, String)>,
+    ) -> Self {
+        Self {
+            key,
+            expires_at_unix,
+            routes,
+        }
+    }
+
+    pub(crate) fn services(&self) -> Vec<ServiceId> {
+        self.routes.iter().map(|(s, _, _)| *s).collect()
+    }
+
+    /// Load the session routes and merge them into `store`, recording the
+    /// injected FQDNs for the host-only refusal.
+    pub(crate) async fn install_routes(&self, store: &mut RouteStore) -> Result<()> {
+        let configs: Vec<RouteConfig> = self
+            .routes
+            .iter()
+            .map(|(service, _, upstream)| session_route_config(*service, upstream.clone()))
+            .collect();
+        let loaded = RouteStore::load(&configs).await?;
+        let hosts: HashSet<String> = self.routes.iter().map(|(_, h, _)| h.clone()).collect();
+        store.merge_session_routes(loaded, hosts)
+    }
+
+    /// Insert one expiring credential per route (a per-route duplicate of the
+    /// single key).
+    pub(crate) fn install_credentials(&self, store: &mut CredentialStore) -> Result<()> {
+        for (service, _, _) in &self.routes {
+            let copy = self.key.duplicate_for_route();
+            store.insert_session(
+                &route_key(*service),
+                &copy,
+                INJECT_HEADER,
+                self.expires_at_unix,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Start a proxy with session-scoped injecting routes.
+///
+/// `key` is validated agent-key material; it is duplicated internally per
+/// route so the caller holds exactly one. `expires_at_unix` is the key's
+/// deadline (seconds since the epoch); once reached, requests on the session
+/// routes are answered 401 and never forwarded.
+///
+/// # Errors
+///
+/// Fails closed on an invalid or duplicate `fqdn`/service, and on any error
+/// the underlying proxy start reports.
+pub async fn start_with_session_routes(
+    cfg: ProxyConfig,
+    key: KeyMaterial,
+    expires_at_unix: u64,
+    routes: Vec<SessionRouteSpec>,
+) -> Result<ProxyHandle> {
+    let setup = SessionSetup::from_specs(key, expires_at_unix, &routes)?;
+    crate::server::start_inner(cfg, Some(setup)).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use zeroize::Zeroizing;
+
+    const AGENT_KEY: &str = "agentkey-AAAA-1111-secret";
+    const FAR_FUTURE: u64 = 4_000_000_000;
+
+    fn key() -> KeyMaterial {
+        KeyMaterial::new(Zeroizing::new(AGENT_KEY.to_string())).unwrap()
+    }
+
+    // ------------------------------------------------------------------
+    // C1 / C3 / D-04: env URLs
+    // ------------------------------------------------------------------
+
+    fn assert_c1_form(raw: &str, port: u16, service: ServiceId) {
+        let u = url::Url::parse(raw).unwrap();
+        assert_eq!(u.scheme(), "http", "{raw}");
+        assert_eq!(
+            u.host(),
+            Some(url::Host::Ipv4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+            "host must be the IPv4 literal 127.0.0.1: {raw}"
+        );
+        assert_eq!(u.port_or_known_default(), Some(port), "{raw}");
+        assert_eq!(u.username(), "", "{raw}");
+        assert!(u.password().is_none(), "{raw}");
+        assert!(u.query().is_none(), "{raw}");
+        assert!(u.fragment().is_none(), "{raw}");
+        assert_eq!(u.path(), service.route_path(), "{raw}");
+        assert!(!raw.ends_with('/'), "no trailing slash: {raw}");
+        assert_eq!(
+            raw,
+            format!("http://127.0.0.1:{port}{}", service.route_path())
+        );
+    }
+
+    #[test]
+    fn session_route_env_urls_exact_form() {
+        let vars = session_service_env_vars(40123, ServiceId::ALL);
+        assert_eq!(vars.len(), ServiceId::ALL.len());
+        for (service, (name, url)) in ServiceId::ALL.iter().zip(vars.iter()) {
+            assert_eq!(
+                name,
+                &format!("NONO_SERVICE_{}_URL", service.as_str().to_ascii_uppercase())
+            );
+            assert_c1_form(url, 40123, *service);
+        }
+    }
+
+    /// Perturbation: the same assertion helper must reject `localhost`.
+    #[test]
+    #[should_panic]
+    fn session_route_env_url_localhost_is_rejected_by_c1_helper() {
+        let bad = format!("http://localhost:40123{}", ServiceId::Hometown.route_path());
+        assert_c1_form(&bad, 40123, ServiceId::Hometown);
+    }
+
+    #[test]
+    #[should_panic]
+    fn session_route_env_url_trailing_slash_is_rejected_by_c1_helper() {
+        let bad = format!("http://127.0.0.1:40123{}/", ServiceId::Olive.route_path());
+        assert_c1_form(&bad, 40123, ServiceId::Olive);
+    }
+
+    #[test]
+    fn session_route_env_only_for_requested_services() {
+        let vars = session_service_env_vars(1234, &[ServiceId::Olive, ServiceId::Gateway]);
+        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["NONO_SERVICE_OLIVE_URL", "NONO_SERVICE_GATEWAY_URL"]
+        );
+        assert!(session_service_env_vars(1234, &[]).is_empty());
+    }
+
+    /// C3: the prefix a route is registered under equals the env URL's path.
+    #[tokio::test]
+    async fn session_route_registration_and_env_agree_for_every_service() {
+        for service in ServiceId::ALL {
+            let url = &session_service_env_vars(9, &[*service])[0].1;
+            let path = url::Url::parse(url).unwrap().path().to_string();
+            assert_eq!(path.trim_start_matches('/'), route_key(*service));
+
+            let setup = SessionSetup::for_test(
+                key(),
+                FAR_FUTURE,
+                vec![(
+                    *service,
+                    "h.example.com".to_string(),
+                    "https://h.example.com".to_string(),
+                )],
+            );
+            let mut store = RouteStore::empty();
+            setup.install_routes(&mut store).await.unwrap();
+            assert!(
+                store.get(&route_key(*service)).is_some(),
+                "route registered under the same key the env URL names"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // start_with_session_routes: validation + handle env
+    // ------------------------------------------------------------------
+
+    fn spec(service: ServiceId, fqdn: &str) -> SessionRouteSpec {
+        SessionRouteSpec {
+            service,
+            fqdn: fqdn.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_route_start_rejects_bad_fqdns() {
+        for bad in [
+            "",
+            "a/b.example.com",
+            "host.example.com:443",
+            "user@host.example.com",
+            "1.2.3.4",
+            "[::1]",
+            "host.example.com?x",
+            "host .example.com",
+            "host%2eexample.com",
+        ] {
+            let r = start_with_session_routes(
+                ProxyConfig::default(),
+                key(),
+                FAR_FUTURE,
+                vec![spec(ServiceId::Hometown, bad)],
+            )
+            .await;
+            assert!(r.is_err(), "fqdn {bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_route_start_rejects_duplicate_service() {
+        let r = start_with_session_routes(
+            ProxyConfig::default(),
+            key(),
+            FAR_FUTURE,
+            vec![
+                spec(ServiceId::Hometown, "a.example.com"),
+                spec(ServiceId::Hometown, "b.example.com"),
+            ],
+        )
+        .await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_route_handle_env_has_only_d04_vars_no_base_url() {
+        let handle = start_with_session_routes(
+            ProxyConfig::default(),
+            key(),
+            FAR_FUTURE,
+            vec![
+                spec(ServiceId::Hometown, "hometown.example.com"),
+                spec(ServiceId::Olive, "olive.example.com"),
+            ],
+        )
+        .await
+        .unwrap();
+        let env = handle.env_vars();
+        assert!(
+            env.iter().all(|(k, v)| !k.ends_with("_BASE_URL")
+                && !k.starts_with("NONO_SERVICE_")
+                && !v.contains(AGENT_KEY)),
+            "base proxy env must carry no session-route or key material: {env:?}"
+        );
+        let session = handle.session_env_vars();
+        assert_eq!(session.len(), 2);
+        assert_c1_form(&session[0].1, handle.port, ServiceId::Hometown);
+        assert_c1_form(&session[1].1, handle.port, ServiceId::Olive);
+        assert!(
+            !session.iter().any(|(k, _)| k.contains("GATEWAY")),
+            "no var for a service outside inject_on"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn session_route_credential_debug_is_redacted() {
+        let mut store = CredentialStore::empty();
+        store
+            .insert_session("svc/hometown", &key(), INJECT_HEADER, FAR_FUTURE)
+            .unwrap();
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains(AGENT_KEY), "{dbg}");
+        assert!(!format!("{:?}", key()).contains(AGENT_KEY));
+    }
+
+    // ------------------------------------------------------------------
+    // Tri-state lookup with an injected clock (no sleeping)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn session_route_expiry_lookup_is_tri_state() {
+        use crate::credential::CredentialLookup;
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let mut store = CredentialStore::empty();
+        store.set_test_clock(Arc::clone(&clock));
+        store
+            .insert_session("svc/hometown", &key(), INJECT_HEADER, 1_005)
+            .unwrap();
+        assert!(matches!(
+            store.lookup("svc/hometown"),
+            CredentialLookup::Active(_)
+        ));
+        assert!(matches!(store.lookup("svc/olive"), CredentialLookup::None));
+        clock.store(1_004, Ordering::SeqCst);
+        assert!(matches!(
+            store.lookup("svc/hometown"),
+            CredentialLookup::Active(_)
+        ));
+        clock.store(1_005, Ordering::SeqCst);
+        assert!(
+            matches!(store.lookup("svc/hometown"), CredentialLookup::Expired),
+            "deadline reached => Expired (not None)"
+        );
+        clock.store(9_999, Ordering::SeqCst);
+        assert!(matches!(
+            store.lookup("svc/hometown"),
+            CredentialLookup::Expired
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Hermetic TLS upstream + reverse-proxy driver
+    // ------------------------------------------------------------------
+
+    struct Upstream {
+        port: u16,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        accepted: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Upstream {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Loop-accepting TLS upstream on loopback whose certificate names
+    /// `127.0.0.1` only. Counts TCP accepts and records every full request.
+    async fn spawn_upstream() -> Upstream {
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (acc, reqs) = (Arc::clone(&accepted), Arc::clone(&requests));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let reqs = Arc::clone(&reqs);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    reqs.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    let _ = tls.flush().await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Upstream {
+            port,
+            cert: cert_der,
+            accepted,
+            requests,
+            task,
+        }
+    }
+
+    struct Driven {
+        result: Result<()>,
+        response: String,
+    }
+
+    /// Drive one request through `handle_reverse_proxy` with a client TLS
+    /// config that trusts `upstream_cert` only.
+    async fn drive(
+        route_store: &RouteStore,
+        credential_store: &CredentialStore,
+        upstream_cert: &rustls::pki_types::CertificateDer<'static>,
+        audit_log: Option<&crate::audit::SharedAuditLog>,
+        path: &str,
+        session_token: &str,
+    ) -> Driven {
+        drive_with(
+            route_store,
+            credential_store,
+            upstream_cert,
+            audit_log,
+            path,
+            session_token,
+            session_token,
+        )
+        .await
+    }
+
+    async fn drive_with(
+        route_store: &RouteStore,
+        credential_store: &CredentialStore,
+        upstream_cert: &rustls::pki_types::CertificateDer<'static>,
+        audit_log: Option<&crate::audit::SharedAuditLog>,
+        path: &str,
+        session_token: &str,
+        header_token: &str,
+    ) -> Driven {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(upstream_cert.clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&client_cfg));
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&client_cfg), false);
+        let token = Zeroizing::new(session_token.to_string());
+        let filter = crate::filter::ProxyFilter::allow_all();
+        let capture = crate::capture::CapturePhantomStore::new();
+        let limiter = crate::rate_limit::RouteRateLimiter::default();
+        let ctx = crate::reverse::ReverseProxyCtx {
+            route_store,
+            credential_store,
+            session_token: &token,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &client_cfg,
+            upstream_pool: &pool,
+            audit_log,
+            capture_store: &capture,
+            require_auth: true,
+            rate_limiter: &limiter,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut server_stream = a.unwrap().0;
+        let mut client = c.unwrap();
+        let first_line = format!("GET {path} HTTP/1.1");
+        let headers = format!("Host: 127.0.0.1\r\nAuthorization: Bearer {header_token}\r\n\r\n");
+        let result = crate::reverse::handle_reverse_proxy(
+            &first_line,
+            &mut server_stream,
+            headers.as_bytes(),
+            &ctx,
+            &[],
+        )
+        .await;
+        drop(server_stream);
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf).await;
+        Driven {
+            result,
+            response: String::from_utf8_lossy(&buf).into_owned(),
+        }
+    }
+
+    async fn stores_for(
+        upstream_host: &str,
+        upstream_port: u16,
+        services: &[ServiceId],
+        expires_at: u64,
+        clock: Option<Arc<AtomicU64>>,
+    ) -> (RouteStore, CredentialStore) {
+        let setup = SessionSetup::for_test(
+            key(),
+            expires_at,
+            services
+                .iter()
+                .map(|s| {
+                    (
+                        *s,
+                        upstream_host.to_string(),
+                        format!("https://{upstream_host}:{upstream_port}"),
+                    )
+                })
+                .collect(),
+        );
+        let mut routes = RouteStore::empty();
+        setup.install_routes(&mut routes).await.unwrap();
+        let mut creds = CredentialStore::empty();
+        setup.install_credentials(&mut creds).unwrap();
+        if let Some(c) = clock {
+            creds.set_test_clock(c);
+        }
+        (routes, creds)
+    }
+
+    const SESSION_TOKEN: &str = "sessiontoken-ZZZZ-9999";
+
+    #[tokio::test]
+    async fn session_route_injects_agent_key_on_hometown() {
+        let up = spawn_upstream().await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown, ServiceId::Olive],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/hometown/v1/x?q=1",
+            SESSION_TOKEN,
+        )
+        .await;
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+        let reqs = up.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("GET /v1/x?q=1 HTTP/1.1"), "{}", reqs[0]);
+        assert!(
+            reqs[0].contains(&format!("Bearer {AGENT_KEY}")),
+            "agent key injected: {}",
+            reqs[0]
+        );
+        assert!(
+            !reqs[0].contains(SESSION_TOKEN),
+            "the child's session token must not reach the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_route_olive_carries_the_same_session_key() {
+        let up = spawn_upstream().await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown, ServiceId::Olive],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive(&routes, &creds, &up.cert, None, "/svc/olive", SESSION_TOKEN).await;
+        d.result.unwrap();
+        let reqs = up.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].starts_with("GET / HTTP/1.1"), "{}", reqs[0]);
+        assert!(reqs[0].contains(&format!("Bearer {AGENT_KEY}")));
+    }
+
+    #[tokio::test]
+    async fn session_route_wrong_session_token_is_refused_and_not_forwarded() {
+        let up = spawn_upstream().await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive_with(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/hometown",
+            SESSION_TOKEN,
+            "not-the-session-token",
+        )
+        .await;
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 401"), "{}", d.response);
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn session_route_unconfigured_service_is_not_found_and_not_forwarded() {
+        let up = spawn_upstream().await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/gateway/x",
+            SESSION_TOKEN,
+        )
+        .await;
+        assert!(d.result.is_err(), "unconfigured service => UnknownService");
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn session_route_hostile_paths_do_not_select_a_route() {
+        let up = spawn_upstream().await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        for path in [
+            "/svc/hometown%2f../x",
+            "/svc/hometown%2F",
+            "/svc//hometown",
+            "/SVC/hometown",
+            "/Svc/hometown/x",
+            "/svc/Hometown",
+            "/svc/HOMETOWN/x",
+            "/svc/hometown%00/x",
+            "/svc/hometownx",
+            "/svc/",
+            "/svc",
+            "//svc/hometown",
+            "/./svc/hometown",
+            "/svc/./hometown",
+            "/svc/../svc/hometown",
+        ] {
+            let d = drive(&routes, &creds, &up.cert, None, path, SESSION_TOKEN).await;
+            assert!(
+                d.result.is_err() || !d.response.starts_with("HTTP/1.1 200"),
+                "{path}: must not be served by the hometown route: {:?}",
+                d.response
+            );
+        }
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            0,
+            "no hostile spelling may reach the upstream"
+        );
+        // Control: the exact spelling does reach it.
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/hometown",
+            SESSION_TOKEN,
+        )
+        .await;
+        d.result.unwrap();
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_route_expiry_denies_401_audits_and_never_forwards() {
+        let up = spawn_upstream().await;
+        let clock = Arc::new(AtomicU64::new(100));
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            105,
+            Some(Arc::clone(&clock)),
+        )
+        .await;
+        let log = crate::audit::new_audit_log();
+
+        // Active: forwards.
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            Some(&log),
+            "/svc/hometown",
+            SESSION_TOKEN,
+        )
+        .await;
+        d.result.unwrap();
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
+
+        // Deadline passes.
+        clock.store(105, Ordering::SeqCst);
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            Some(&log),
+            "/svc/hometown",
+            SESSION_TOKEN,
+        )
+        .await;
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 401"), "{}", d.response);
+        assert!(
+            d.response.contains("Content-Length: 0") && d.response.ends_with("\r\n\r\n"),
+            "401 must have an empty body: {:?}",
+            d.response
+        );
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            1,
+            "an expired key must produce ZERO further upstream requests"
+        );
+        let events = crate::audit::drain_audit_events(&log);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Deny
+                    && e.denial_category
+                        == Some(
+                            nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable
+                        )),
+            "expiry must be audited: {events:?}"
+        );
+    }
+
+    /// Why Expired must not be None: a store with NO credential for the
+    /// route (what the old `get()` returned for an expired key) forwards
+    /// the request without injection - the fail-open this plan closes.
+    #[tokio::test]
+    async fn session_route_expiry_passthrough_control_would_forward() {
+        let up = spawn_upstream().await;
+        let (routes, _creds) =
+            stores_for("127.0.0.1", up.port, &[ServiceId::Hometown], 1, None).await;
+        let no_creds = CredentialStore::empty();
+        let log = crate::audit::new_audit_log();
+        // No credential configured => validate_proxy_auth path; send the
+        // session token as Proxy-Authorization instead.
+        let d = drive_no_cred(&routes, &no_creds, &up.cert, &log).await;
+        d.result.unwrap();
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            1,
+            "treating Expired as None would have forwarded"
+        );
+    }
+
+    async fn drive_no_cred(
+        routes: &RouteStore,
+        creds: &CredentialStore,
+        cert: &rustls::pki_types::CertificateDer<'static>,
+        log: &crate::audit::SharedAuditLog,
+    ) -> Driven {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&client_cfg));
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&client_cfg), false);
+        let token = Zeroizing::new(SESSION_TOKEN.to_string());
+        let filter = crate::filter::ProxyFilter::allow_all();
+        let capture = crate::capture::CapturePhantomStore::new();
+        let limiter = crate::rate_limit::RouteRateLimiter::default();
+        let ctx = crate::reverse::ReverseProxyCtx {
+            route_store: routes,
+            credential_store: creds,
+            session_token: &token,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &client_cfg,
+            upstream_pool: &pool,
+            audit_log: Some(log),
+            capture_store: &capture,
+            require_auth: false,
+            rate_limiter: &limiter,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut server_stream = a.unwrap().0;
+        let mut client = c.unwrap();
+        let result = crate::reverse::handle_reverse_proxy(
+            "GET /svc/hometown HTTP/1.1",
+            &mut server_stream,
+            b"Host: 127.0.0.1\r\n\r\n",
+            &ctx,
+            &[],
+        )
+        .await;
+        drop(server_stream);
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf).await;
+        Driven {
+            result,
+            response: String::from_utf8_lossy(&buf).into_owned(),
+        }
+    }
+
+    /// D-03: the upstream leg verifies the server's hostname. The upstream's
+    /// certificate names only `127.0.0.1`; reaching it as `localhost` must
+    /// be refused even though the certificate itself is trusted. The
+    /// control proves the same server is reachable when the name matches.
+    #[tokio::test]
+    async fn session_route_upstream_hostname_mismatch_is_refused() {
+        let up = spawn_upstream().await;
+
+        // Control: matching name succeeds.
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/hometown",
+            SESSION_TOKEN,
+        )
+        .await;
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+        let before = up.requests.lock().unwrap().len();
+        assert_eq!(before, 1);
+
+        // Mismatch: same trusted cert, different hostname.
+        let (routes, creds) = stores_for(
+            "localhost",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            "/svc/hometown",
+            SESSION_TOKEN,
+        )
+        .await;
+        assert!(
+            d.result.is_err() || !d.response.starts_with("HTTP/1.1 200"),
+            "hostname mismatch must not succeed: {:?}",
+            d.response
+        );
+        assert_eq!(
+            up.requests.lock().unwrap().len(),
+            before,
+            "no HTTP request may complete over a hostname-mismatched TLS session"
+        );
+        // The TCP connection DID reach the upstream (so the refusal is not a
+        // connect failure) and the certificate is trusted, so the only thing
+        // that can have failed the handshake is hostname verification.
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            2,
+            "mismatch attempt must reach TLS and be rejected there"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Live server: expiry over a real socket
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn session_route_live_server_expired_key_is_401() {
+        let handle = start_with_session_routes(
+            ProxyConfig {
+                enable_network_audit: true,
+                ..ProxyConfig::default()
+            },
+            key(),
+            1, // long expired
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await
+        .unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /svc/hometown/x HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+            *handle.token
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        let events = handle.drain_audit_events();
+        assert!(events.iter().any(|e| e.denial_category
+            == Some(nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable)));
+        handle.shutdown();
+    }
+
+    // ------------------------------------------------------------------
+    // Task 2: host-only CONNECT / forward refusal
+    // ------------------------------------------------------------------
+
+    async fn raw(port: u16, request: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Send `request`; report (response, whether the SESSION gate itself
+    /// denied it). Asserting on the audit category, not only on 403, is what
+    /// makes the tables fail under the old exact `host:port` predicate: an
+    /// unresolvable name is otherwise refused by the allowlist anyway.
+    async fn gate_verdict(handle: &ProxyHandle, request: &str) -> (String, bool) {
+        let _ = handle.drain_audit_events();
+        let resp = raw(handle.port, request).await;
+        let hit = handle.drain_audit_events().iter().any(|e| {
+            e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass)
+        });
+        (resp, hit)
+    }
+
+    async fn session_proxy(fqdn: &str) -> ProxyHandle {
+        start_with_session_routes(
+            ProxyConfig {
+                enable_network_audit: true,
+                ..ProxyConfig::default()
+            },
+            key(),
+            FAR_FUTURE,
+            vec![spec(ServiceId::Hometown, fqdn)],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_route_connect_refusal_spelling_table() {
+        let handle = session_proxy("hometown.example.com").await;
+        let refused = [
+            "hometown.example.com:443",
+            "hometown.example.com:8443",
+            "hometown.example.com:1",
+            "hometown.example.com",
+            "HOMETOWN.Example.COM:443",
+            "hometown.example.com.:443",
+            "Hometown.Example.Com.:8443",
+            "hometown.example.com?:443",
+            "hometown.example.com#:443",
+            "hometown.example.com%00:443",
+            "evil.example@hometown.example.com:443",
+            "hometown.example.com\\:443",
+        ];
+        for authority in refused {
+            let (resp, by_session_gate) = gate_verdict(
+                &handle,
+                &format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403") && by_session_gate,
+                "CONNECT {authority} must be refused BY THE SESSION GATE, got {resp:?}"
+            );
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_route_connect_refusal_idn_spelling() {
+        // bücher.example <-> xn--bcher-kva.example
+        let handle = session_proxy("xn--bcher-kva.example").await;
+        for authority in [
+            "xn--bcher-kva.example:443",
+            "b\u{fc}cher.example:443",
+            "B\u{dc}CHER.example:8443",
+        ] {
+            let (resp, by_session_gate) = gate_verdict(
+                &handle,
+                &format!("CONNECT {authority} HTTP/1.1\r\nHost: x\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403") && by_session_gate,
+                "{authority}: {resp:?}"
+            );
+        }
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_route_connect_refusal_forward_http_table() {
+        let handle = session_proxy("hometown.example.com").await;
+        let token = handle.token.to_string();
+        let refused = [
+            "http://hometown.example.com/x",
+            "http://hometown.example.com:80/x",
+            "http://hometown.example.com:8080/x",
+            "http://Hometown.Example.Com.:8080/x",
+            "http://evil.example@hometown.example.com/x",
+            "http://hometown%2eexample.com/x",
+            "HTTP://HOMETOWN.EXAMPLE.COM/x",
+        ];
+        for target in refused {
+            let (resp, by_session_gate) = gate_verdict(
+                &handle,
+                &format!(
+                    "GET {target} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                    base64_basic(&token)
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403") && by_session_gate,
+                "forward {target} must be refused BY THE SESSION GATE, got {resp:?}"
+            );
+        }
+        // Userinfo naming the session host does NOT make evil.invalid one.
+        let _ = handle.drain_audit_events();
+        let resp = raw(
+            handle.port,
+            &format!(
+                "GET http://hometown.example.com@evil.invalid/x HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                base64_basic(&token)
+            ),
+        )
+        .await;
+        let events = handle.drain_audit_events();
+        assert!(
+            !events.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass)),
+            "evil.invalid follows normal allowlist rules, not the session refusal: {resp:?} {events:?}"
+        );
+        // Absolute https forward stays 400 as before.
+        let resp = raw(
+            handle.port,
+            &format!(
+                "GET https://hometown.example.com/x HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                base64_basic(&token)
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp:?}");
+        handle.shutdown();
+    }
+
+    fn base64_basic(token: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(format!("nono:{token}"))
+    }
+
+    /// Class completeness (REQ-END-14): a host that is NOT an injected
+    /// service still tunnels, and IP literals never match a session FQDN.
+    #[tokio::test]
+    async fn session_route_connect_refusal_non_injected_host_still_tunnels() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut b = [0u8; 16];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        });
+        let handle = session_proxy("hometown.example.com").await;
+        let token = handle.token.to_string();
+        let mut s = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        s.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {}\r\n\r\n",
+                base64_basic(&token)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "non-injected host must tunnel: {:?}",
+            String::from_utf8_lossy(&head)
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn session_route_connect_refusal_predicate_ip_literals_and_empty_session() {
+        let mut store = RouteStore::empty();
+        // Empty session: never refuses, whatever the input.
+        for h in ["hometown.example.com", "", "[::1]", "a b"] {
+            assert!(!store.session_injected_host(h));
+        }
+        let hosts: HashSet<String> = ["hometown.example.com".to_string()].into_iter().collect();
+        store
+            .merge_session_routes(RouteStore::empty(), hosts)
+            .unwrap();
+        for ip in ["127.0.0.1", "10.0.0.1", "[::1]", "[2001:db8::1]", "0x7f.1"] {
+            assert!(!store.session_injected_host(ip), "{ip} is an IP literal");
+        }
+        assert!(store.session_injected_host("hometown.example.com"));
+        assert!(store.session_injected_host("HOMETOWN.example.com."));
+        assert!(!store.session_injected_host("other.example.com"));
+        assert!(!store.session_injected_host("hometown.example.com.evil.example"));
+        assert!(!store.session_injected_host("xhometown.example.com"));
+        // Un-normalisable input cannot be proven safe => refused.
+        assert!(store.session_injected_host("a b"));
+    }
+}

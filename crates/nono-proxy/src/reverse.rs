@@ -108,7 +108,11 @@ pub async fn handle_reverse_proxy(
     debug!("Reverse proxy: {} {}", method, path_target(&path, phantom));
 
     // Extract service prefix from path (e.g., "/openai/v1/chat" -> ("openai", "/v1/chat"))
-    let (service, upstream_path) = parse_service_prefix(&path)?;
+    let (service, upstream_path) =
+        match parse_session_service(&path).filter(|(key, _)| ctx.route_store.get(key).is_some()) {
+            Some(session) => session,
+            None => parse_service_prefix(&path)?,
+        };
 
     // Look up route for service (required — provides upstream URL and L7 filtering)
     let route = ctx
@@ -259,8 +263,34 @@ pub async fn handle_reverse_proxy(
         .await;
     }
 
-    // Look up credential for service (optional — not all routes inject credentials)
-    let cred = ctx.credential_store.get(&service);
+    // Look up credential for service (optional — not all routes inject credentials).
+    // Tri-state (D-12): an Expired session credential is DENIED here and never
+    // falls through to the no-credential passthrough below.
+    let cred = match ctx.credential_store.lookup(&service) {
+        crate::credential::CredentialLookup::None => None,
+        crate::credential::CredentialLookup::Active(c) => Some(c),
+        crate::credential::CredentialLookup::Expired => {
+            warn!("Session credential for service '{}' has expired", service);
+            audit::log_denied(
+                ctx.audit_log,
+                audit::ProxyMode::Reverse,
+                nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable,
+                &audit::EventContext {
+                    route_id: Some(&service),
+                    managed_credential_active: Some(false),
+                    ..Default::default()
+                },
+                &service,
+                0,
+                "session credential expired",
+            );
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+    };
     let aws_route = ctx.credential_store.get_aws(&service);
 
     // Authenticate the request. Every reverse proxy request must prove
@@ -1337,6 +1367,32 @@ fn parse_request_line(line: &str) -> Result<(String, String, String)> {
         parts[1].to_string(),
         parts[2].to_string(),
     ))
+}
+
+/// Phase 126.1 session routes: exactly `svc/<segment>` (literal, lowercase,
+/// case-sensitive; the segment ends at the first `/` or `?`) selects the
+/// two-segment service key `svc/<segment>`.
+///
+/// Returns `None` for anything else (`/SVC/x`, `/svc//x`, `/svc/x%2f..`, a
+/// bare `/svc`), so hostile spellings fall back to first-segment parsing,
+/// which resolves to a different (non-session) key. The caller additionally
+/// requires the key to be a REGISTERED route before using it, so ordinary
+/// routes whose own prefix happens to be `svc` are untouched.
+fn parse_session_service(path: &str) -> Option<(String, String)> {
+    let after = path.strip_prefix("/svc/")?;
+    let end = after.find(['/', '?']).unwrap_or(after.len());
+    let (segment, rest) = after.split_at(end);
+    if segment.is_empty() {
+        return None;
+    }
+    let upstream_path = if rest.is_empty() {
+        "/".to_string()
+    } else if rest.starts_with('?') {
+        format!("/{rest}")
+    } else {
+        rest.to_string()
+    };
+    Some((format!("svc/{segment}"), upstream_path))
 }
 
 /// Extract service prefix from path.
@@ -5272,7 +5328,15 @@ mod tests {
 
     #[test]
     fn wr01_structural_url_parse_allowlist() {
-        let allow = ["oauth2.rs", "route.rs", "server.rs", "reverse.rs"];
+        // agent_key.rs parses only the supervisor's own popeye base URL (never a
+        // request-derived or route-upstream URL), so it is not a forward-gate site.
+        let allow = [
+            "oauth2.rs",
+            "route.rs",
+            "server.rs",
+            "reverse.rs",
+            "agent_key.rs",
+        ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();

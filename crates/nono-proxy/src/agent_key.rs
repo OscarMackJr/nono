@@ -66,7 +66,7 @@ pub enum AgentKeyError {
     RevokeFailed,
 }
 
-fn validate_secret(s: &str) -> Result<(), AgentKeyError> {
+pub(crate) fn validate_secret(s: &str) -> Result<(), AgentKeyError> {
     if s.is_empty() || s.len() > MAX_KEY_LEN {
         return Err(AgentKeyError::KeyMaterialInvalid);
     }
@@ -88,9 +88,17 @@ impl KeyMaterial {
     }
 
     /// Crate-internal access to the key text.
-    #[allow(dead_code)] // consumed by the in-crate injection path (plan 126.1-05)
     pub(crate) fn expose(&self) -> &str {
         &self.0
+    }
+
+    /// Produce an independent copy of the key for one injecting route.
+    ///
+    /// `KeyMaterial` is deliberately not `Clone` so a caller can never fan the
+    /// key out; the session-route builder is the only place that needs one copy
+    /// per route and it holds the copies in zeroizing memory.
+    pub(crate) fn duplicate_for_route(&self) -> KeyMaterial {
+        KeyMaterial(Zeroizing::new(self.0.as_str().to_owned()))
     }
 }
 

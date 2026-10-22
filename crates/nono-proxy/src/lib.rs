@@ -37,6 +37,7 @@ mod redact;
 pub mod reverse;
 pub mod route;
 pub mod server;
+pub mod session_route;
 /// SPIFFE/SPIRE Workload API credential sources.
 ///
 /// Made `pub` (upstream `c831dade`/#1272 has `pub mod spiffe;` too) so
@@ -55,3 +56,4 @@ pub use credential::{CredentialLoadOutcome, CredentialStore};
 pub use diagnostic::{ProxyDiagnostic, ProxyDiagnosticCode, ProxyDiagnosticSeverity};
 pub use error::{ProxyError, Result};
 pub use server::{start, ProxyHandle};
+pub use session_route::{session_service_env_vars, start_with_session_routes, SessionRouteSpec};

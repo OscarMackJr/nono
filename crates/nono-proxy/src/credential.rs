@@ -205,6 +205,55 @@ pub struct CredentialStore {
     /// phantom API-key env var and `route_diagnostics()` misreport
     /// `"cred: none"` for a route with a live, working managed credential.
     declared_spiffe_routes: HashSet<String>,
+    /// Session-scoped credentials with an expiry deadline (Phase 126.1,
+    /// D-12). Keyed by the session route key (e.g. `svc/hometown`). Looked
+    /// up only through [`CredentialStore::lookup`], whose tri-state result
+    /// makes an expired entry distinguishable from an absent one so it can
+    /// never fall through to the no-credential passthrough.
+    session_credentials: HashMap<String, SessionCredential>,
+    /// Test-only injected clock (seconds since the Unix epoch). When `Some`,
+    /// replaces the system clock so expiry tests need no sleeping.
+    #[cfg(test)]
+    test_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+/// A credential that is only valid until `expires_at_unix`.
+struct SessionCredential {
+    cred: LoadedCredential,
+    expires_at_unix: u64,
+}
+
+impl std::fmt::Debug for SessionCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCredential")
+            .field("cred", &self.cred)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+/// Tri-state result of a credential lookup (D-12).
+///
+/// `Expired` is deliberately a distinct state: callers MUST deny it and never
+/// treat it as [`CredentialLookup::None`], which means "no credential
+/// configured, forward without injection".
+#[derive(Debug)]
+pub enum CredentialLookup<'a> {
+    /// No credential is configured for this prefix.
+    None,
+    /// A usable credential.
+    Active(&'a LoadedCredential),
+    /// A session credential exists but its deadline has passed.
+    Expired,
+}
+
+/// Seconds since the Unix epoch. A clock before the epoch yields `u64::MAX`
+/// so every session credential reads as expired (fail closed).
+fn system_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(u64::MAX)
 }
 
 impl CredentialStore {
@@ -428,6 +477,9 @@ impl CredentialStore {
             aws_routes,
             spiffe_assertion_routes,
             declared_spiffe_routes,
+            session_credentials: HashMap::new(),
+            #[cfg(test)]
+            test_clock: None,
         })
     }
 
@@ -439,7 +491,75 @@ impl CredentialStore {
             aws_routes: HashMap::new(),
             spiffe_assertion_routes: HashMap::new(),
             declared_spiffe_routes: HashSet::new(),
+            session_credentials: HashMap::new(),
+            #[cfg(test)]
+            test_clock: None,
         }
+    }
+
+    fn now_unix(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.test_clock {
+            return clock.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        system_now_unix()
+    }
+
+    /// Register a session-scoped credential valid until `expires_at_unix`.
+    ///
+    /// The value is re-validated here (printable ASCII, no CR/LF/space,
+    /// bounded) because this is the point the header value is built.
+    pub(crate) fn insert_session(
+        &mut self,
+        route_key: &str,
+        key: &crate::agent_key::KeyMaterial,
+        header_name: &str,
+        expires_at_unix: u64,
+    ) -> Result<()> {
+        crate::agent_key::validate_secret(key.expose())
+            .map_err(|_| ProxyError::Credential("session key failed validation".to_string()))?;
+        let cred = LoadedCredential {
+            inject_mode: InjectMode::Header,
+            raw_credential: Zeroizing::new(key.expose().to_owned()),
+            header_name: header_name.to_string(),
+            header_value: Zeroizing::new(format!("Bearer {}", key.expose())),
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+        };
+        self.session_credentials.insert(
+            route_key.to_string(),
+            SessionCredential {
+                cred,
+                expires_at_unix,
+            },
+        );
+        Ok(())
+    }
+
+    /// Tri-state credential lookup covering static AND session credentials.
+    ///
+    /// A session credential whose deadline has passed (`now >= expires_at`)
+    /// yields [`CredentialLookup::Expired`], never `None`.
+    #[must_use]
+    pub fn lookup(&self, prefix: &str) -> CredentialLookup<'_> {
+        if let Some(entry) = self.session_credentials.get(prefix) {
+            return if self.now_unix() >= entry.expires_at_unix {
+                CredentialLookup::Expired
+            } else {
+                CredentialLookup::Active(&entry.cred)
+            };
+        }
+        match self.credentials.get(prefix) {
+            Some(cred) => CredentialLookup::Active(cred),
+            None => CredentialLookup::None,
+        }
+    }
+
+    /// Test-only: pin the store's clock.
+    #[cfg(test)]
+    pub(crate) fn set_test_clock(&mut self, clock: Arc<std::sync::atomic::AtomicU64>) {
+        self.test_clock = Some(clock);
     }
 
     /// Get a credential for a route prefix, if configured.
@@ -485,6 +605,7 @@ impl CredentialStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.credentials.is_empty()
+            && self.session_credentials.is_empty()
             && self.aws_routes.is_empty()
             && self.spiffe_assertion_routes.is_empty()
             && self.declared_spiffe_routes.is_empty()
@@ -495,6 +616,7 @@ impl CredentialStore {
     #[must_use]
     pub fn len(&self) -> usize {
         self.credentials.len()
+            + self.session_credentials.len()
             + self.aws_routes.len()
             + self.spiffe_assertion_routes.len()
             + self.declared_spiffe_routes.len()
