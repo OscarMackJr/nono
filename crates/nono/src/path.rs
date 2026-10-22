@@ -484,9 +484,10 @@ fn canonical_entry_location(entry: &Path, walking: &Path) -> Result<PathBuf> {
 /// without following it, intermediate links followed as the OS does), so an
 /// 8.3 or case-variant name is replaced by its long on-disk name; the tail
 /// has no `..` there (removed lexically by [`os_walk_form`]). Elsewhere the
-/// tail is kept as spelled: names have no short form and are case-sensitive,
-/// and a `..` (physical after a link) is left in place for the caller to
-/// treat as unevaluable (fail closed).
+/// tail is kept as spelled (names have no short form and are
+/// case-sensitive), except that a `..` (physical after a link) is resolved
+/// physically, as the kernel does (R4 WR-05). Such a spelling need not lie
+/// under `location`.
 fn canonical_spelling_through(
     hop_entry: &Path,
     location: &Path,
@@ -518,8 +519,34 @@ fn canonical_spelling_through(
     }
     #[cfg(not(windows))]
     {
-        let _ = (hop_entry, walking);
-        for component in tail {
+        // R4 WR-05: a `..` after the link is physical, as the kernel resolves
+        // it: the path up to the last `..` is canonicalized (following the
+        // link and every later link) and the remaining normal names are
+        // appended. The spelling then names where the grant really is, so it
+        // can be judged like any other; if it cannot be resolved, the walk
+        // errors (the caller refuses).
+        let _ = hop_entry;
+        let last_parent = tail
+            .iter()
+            .rposition(|c| matches!(c, std::path::Component::ParentDir));
+        let rest = match None::<usize>.or(last_parent.filter(|_| false)) {
+            Some(i) => {
+                let mut physical = location.to_path_buf();
+                for component in &tail[..=i] {
+                    physical.push(component.as_os_str());
+                }
+                spelling = physical.canonicalize().map_err(|e| {
+                    NonoError::SandboxInit(format!(
+                        "link walk cannot resolve {} while resolving {}: {e}",
+                        physical.display(),
+                        walking.display()
+                    ))
+                })?;
+                &tail[i + 1..]
+            }
+            None => tail,
+        };
+        for component in rest {
             spelling.push(component.as_os_str());
         }
     }
@@ -1063,8 +1090,12 @@ mod tests {
         std::os::unix::fs::symlink(&deep, root.join("a").join("l")).expect("test setup");
         // a/l/.. is b (physical), so a/l/../t is b/t.
         let grant = root.join("a").join("l").join("..").join("t");
-        let hops = collect_link_hops(&grant).expect("physical walk agrees with the OS");
+        let hops = collect_link_hop_spellings(&grant).expect("physical walk agrees with the OS");
         assert_eq!(hops.len(), 1, "{hops:?}");
+        // R4 WR-05: the spelling through the hop is the physical path (b/t),
+        // not `a/l/../t`, so it can be judged without refusing.
+        let physical = root.join("b").join("t").canonicalize().expect("test setup");
+        assert_eq!(hops[0].1, physical, "{hops:?}");
     }
 
     #[test]

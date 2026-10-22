@@ -465,12 +465,11 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 fatal_conflicts.push(unc_grant_conflict(cap, &spelling, Some(&hop)));
                 continue;
             }
-            // R3 CR-03: hop locations are canonical, but on Unix a `..` that
-            // follows a link in the grant's spelling stays in the spelling
-            // (it is physical there, so no lexical reading is correct). Such
-            // a spelling cannot be judged against any deny, literal or glob,
-            // so it refuses under both alike instead of letting the two
-            // checks read it differently.
+            // R3 CR-03 / R4 WR-05: hop locations and spellings are
+            // canonical (on Unix a `..` after a link is resolved physically
+            // by the walk), so a dotted one is never expected here. If one
+            // still appears it cannot be judged, so it refuses under every
+            // deny, literal and glob alike (fail closed).
             if has_dot_components(&hop) || has_dot_components(&spelling) {
                 fatal_conflicts.push(format!(
                     "allowed '{}' is spelled through link '{}' with a '.' or '..' after the link \
@@ -540,7 +539,15 @@ pub fn validate_deny_overlaps(deny: &DenySet, caps: &CapabilitySet) -> Result<()
                 // through the hop is judged exactly like the resolved grant,
                 // so a DIRECTORY reached through a link inside the glob root
                 // gets the directory rule (CR-02), not the point rule.
-                let covers = glob_covers_grant(glob, cap.is_file, loc, via.is_some(), spelling);
+                //
+                // R4 WR-05: on Unix a `..` after the link is physical, so the
+                // spelling can leave the link (`l/../x`). The grant still
+                // traversed the link, and the literal rule refuses whenever
+                // the hop lies in a deny region whatever follows it; the glob
+                // analogue is a hop through which a match could exist.
+                let escaped = via.is_some() && !nono::paths_start_with(spelling, loc);
+                let covers = glob_covers_grant(glob, cap.is_file, loc, via.is_some(), spelling)
+                    || (escaped && glob.may_match_under_dir(loc));
                 if covers {
                     let root_note = glob
                         .via_link
@@ -1526,32 +1533,61 @@ mod tests {
         }
     }
 
-    /// R3 CR-03 (Unix): a `..` that follows a link in the grant's spelling
-    /// is physical, so the spelling through that link cannot be judged.
-    /// Both mirrors refuse it alike, even for a link outside the deny region.
+    /// R4 WR-05 (Unix): a `..` that follows a link in the grant's spelling
+    /// is resolved physically, as the kernel does, and judged like any other
+    /// spelling: unrelated to the deny it is accepted (it used to refuse
+    /// under every deny); through a link in the deny region, or landing in
+    /// it, it refuses. Literal and glob agree on every row.
     #[cfg(unix)]
     #[test]
-    fn dot_after_link_spelling_refuses_under_both_mirrors() {
+    fn dot_after_link_spelling_is_judged_physically_under_both_mirrors() {
         let (_t, root) = canon_dir();
         let proj = root.join("proj");
         let outside = root.join("outside");
         let app = root.join("other").join("app");
-        for d in [&proj, &outside, &app, &root.join("other").join("x")] {
+        for d in [
+            &proj.join("inner"),
+            &proj.join("y"),
+            &outside,
+            &app,
+            &root.join("other").join("x"),
+        ] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         std::os::unix::fs::symlink(&app, outside.join("l")).expect("symlink");
-        let grant = outside.join("l").join("..").join("x");
-        let caps = caps_of(vec![dir_cap(&grant)]);
+        std::os::unix::fs::symlink(&app, proj.join("l")).expect("symlink");
+        std::os::unix::fs::symlink(proj.join("inner"), outside.join("m")).expect("symlink");
         let literal = deny_of(vec![proj.clone()]);
         let glob = DenySet::from_parts(
             Vec::new(),
             vec![root_of(&format!("{}/*/*.key", proj.display()), &proj)],
         );
-        for (label, deny) in [("literal", &literal), ("glob", &glob)] {
-            let msg = validate_deny_overlaps(deny, &caps)
-                .expect_err("unjudgeable spelling must refuse")
-                .to_string();
-            assert!(msg.contains("cannot be judged"), "{label}: {msg}");
+        let rows = [
+            ("unrelated", outside.join("l").join("..").join("x"), false),
+            (
+                "through a link in the region",
+                proj.join("l").join("..").join("x"),
+                true,
+            ),
+            (
+                "landing in the region",
+                outside.join("m").join("..").join("y"),
+                true,
+            ),
+        ];
+        for (label, grant, expected) in rows {
+            let caps = caps_of(vec![dir_cap(&grant)]);
+            let lit = validate_deny_overlaps(&literal, &caps);
+            let glb = validate_deny_overlaps(&glob, &caps);
+            for (mirror, result) in [("literal", &lit), ("glob", &glb)] {
+                assert_eq!(result.is_err(), expected, "{label} {mirror}: {result:?}");
+                if let Err(e) = result {
+                    assert!(
+                        !e.to_string().contains("cannot be judged"),
+                        "{label} {mirror}: {e}"
+                    );
+                }
+            }
         }
     }
 
