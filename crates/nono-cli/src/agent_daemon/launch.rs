@@ -3193,7 +3193,7 @@ mod windows_impl {
         /// could only ever observe the FIRST failure (`AppContainerProfile`),
         /// never `JobObjectContainment`, because the early return prevented
         /// `probe_in_job` from ever being called for that input. This is a
-        /// perturbation-proofed equivalence test, not a "13 rows present"
+        /// perturbation-proofed equivalence test, not a "14 rows present"
         /// count: it pins the exact `layer` name the decision aborts on, in
         /// source-order precedence, for 7 distinct input combinations (≥6
         /// required by this plan).
@@ -3577,7 +3577,7 @@ mod windows_impl {
             let receipts = read_jsonl_receipts(sink.path(), tenant_id);
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].outcome, SessionOutcome::Refused);
-            assert_eq!(receipts[0].layers.len(), 13);
+            assert_eq!(receipts[0].layers.len(), 14);
             let dacl_row = receipts[0]
                 .layers
                 .iter()
