@@ -312,8 +312,6 @@ pub(crate) struct ExecutionFlags {
     pub(crate) override_audit: Option<crate::cli::OverrideAuditMeta>,
     /// Phase 126.1: the validated agent-key launch request (`nono run` on
     /// Windows with an agent profile and `--purpose`); `None` for ordinary runs.
-    #[cfg_attr(not(test), allow(dead_code))]
-    // WIRING-TODO(126.1-10): execution_runtime consumes this
     pub(crate) agent: Option<crate::profile::agent::AgentLaunchRequest>,
 }
 

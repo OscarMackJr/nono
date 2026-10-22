@@ -23,9 +23,6 @@
 //!
 //! Nothing in this module logs key material, user-key URIs or response bodies.
 
-// WIRING-TODO(126.1-10): remove when execution_runtime consumes this (plan 126.1-12 asserts it is gone).
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +40,8 @@ use windows_sys::Win32::System::Console::{
 
 use crate::agent_session_files::{SessionDir, SessionPaths};
 use crate::profile::agent::{AgentLaunchRequest, ValidatedAgent};
+use crate::proxy_runtime::ActiveProxyRuntime;
+use nono_proxy::session_route::SessionRouteSpec;
 
 /// Layer name carried in refusal errors.
 const LAYER: &str = "AgentKeyInjection";
@@ -513,6 +512,198 @@ impl AgentSessionContext {
             paths,
             denied_env,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Launch orchestration (plan 126.1-10)
+// ---------------------------------------------------------------------------
+
+/// The side-effecting steps of an agent launch, behind a seam so the ORDER
+/// (validate, directory, mint, proxy) and the fail-closed cleanup are testable
+/// without a real console, registry or sink.
+pub(crate) trait AgentLaunchSteps {
+    /// Create the per-session directory (D-06). No key exists yet.
+    fn create_session_dir(&mut self, session_id: &str) -> Result<SessionDir>;
+    /// Trade the user key for the session key (D-07/D-08).
+    fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession>;
+    /// Start the proxy with the session routes. Consumes the single key.
+    fn start_proxy(
+        &mut self,
+        key: KeyMaterial,
+        expires_at_unix: u64,
+        routes: Vec<SessionRouteSpec>,
+    ) -> Result<ActiveProxyRuntime>;
+    /// Write the pre-spawn `Refused` receipt after a refused mint (best effort).
+    fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>);
+}
+
+/// Everything `execute_sandboxed` needs once the agent steps succeeded.
+pub(crate) struct PreparedAgentLaunch {
+    /// Key-free carrier placed on `ExecConfig::agent_session`.
+    pub(crate) context: AgentSessionContext,
+    /// Revocation guard; MUST be `finish`ed before every `process::exit`.
+    pub(crate) guard: AgentKeySession,
+    /// The running session proxy (its env already carries the service URLs).
+    pub(crate) proxy: ActiveProxyRuntime,
+    /// `NONO_RECEIPT_PATH` / `NONO_AGENT_RECORD_PATH` for the child (D-06).
+    pub(crate) record_env: Vec<(String, String)>,
+}
+
+/// The routes to register: exactly the `inject_on` services (D-01).
+fn session_routes(agent: &ValidatedAgent) -> Result<Vec<SessionRouteSpec>> {
+    agent
+        .inject_on
+        .iter()
+        .map(|service| {
+            let fqdn = agent
+                .services
+                .get(service)
+                .ok_or_else(|| refuse("an inject_on service has no services entry"))?;
+            Ok(SessionRouteSpec {
+                service: *service,
+                fqdn: fqdn.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Run the agent launch steps in the only safe order (T-126.1-45):
+///
+/// 1. validate the injection FQDNs against the FINAL allowlist (no I/O);
+/// 2. create the per-session directory (no key exists yet);
+/// 3. mint (the proxy needs the key at construction, so this precedes it);
+///    a refusal writes the `Refused` receipt and returns, no proxy ever binds;
+/// 4. arm the guard with the session directory (a failure from here on drops
+///    the guard, which revokes the key and writes `.end.json`);
+/// 5. start the proxy with the session routes;
+/// 6. derive the child env and the context from the proxy's ACTUAL port.
+///
+/// The console control handler is installed by `mint_agent_session` at mint
+/// success (earlier than step 5, so strictly safer than arming after the proxy).
+///
+/// # Errors
+///
+/// Any step's error; in every case no process exists yet.
+pub(crate) fn prepare_agent_launch(
+    steps: &mut impl AgentLaunchSteps,
+    req: &AgentLaunchRequest,
+    session_id: &str,
+    allowed_hosts: &[String],
+) -> Result<PreparedAgentLaunch> {
+    crate::profile::agent::validate_inject_allowlist(&req.agent, allowed_hosts)?;
+    let routes = session_routes(&req.agent)?;
+
+    let dir = steps.create_session_dir(session_id)?;
+
+    let minted = match steps.mint(req) {
+        Ok(minted) => minted,
+        Err(e) => {
+            steps.emit_refusal(session_id, Some(&dir));
+            return Err(e);
+        }
+    };
+    // From here on `guard` revokes on any early return.
+    minted.guard.attach_session(session_id, dir.clone());
+
+    let paths = dir.paths().clone();
+    let denied_env = denied_env_for(&req.agent.user_key);
+    let key_id = minted.key_id;
+    let expires = minted.key_expires_at_unix;
+    let MintedSession { key, guard, .. } = minted;
+
+    let proxy = steps.start_proxy(key, expires, routes)?;
+    let port = proxy
+        .handle
+        .as_ref()
+        .map(|h| h.port)
+        .ok_or_else(|| refuse("the session proxy did not start"))?;
+
+    let mut record_env = Vec::with_capacity(2);
+    for (name, value) in paths.env_pairs() {
+        let value = value
+            .to_str()
+            .ok_or_else(|| refuse("session record path is not valid UTF-8"))?;
+        record_env.push((name.to_string(), value.to_string()));
+    }
+
+    let context = AgentSessionContext {
+        session_id: session_id.to_string(),
+        agent_id: req.agent.agent_id,
+        purpose: req.purpose,
+        key_id,
+        key_expires_at_unix: expires,
+        injected_on: req.agent.inject_on.clone(),
+        direct_gateway: req.agent.inject_on.contains(&ServiceId::Gateway),
+        profile_version: req.agent.profile_version,
+        proxy_port: port,
+        paths,
+        denied_env,
+    };
+    Ok(PreparedAgentLaunch {
+        context,
+        guard,
+        proxy,
+        record_env,
+    })
+}
+
+/// Production steps: real sink directory, real mint (HKLM override honoured),
+/// session proxy started through the capability revalidation path (D-03).
+pub(crate) struct ProductionSteps<'a> {
+    pub(crate) caps: &'a mut crate::validated_caps::ValidatedCaps,
+    pub(crate) network: &'a crate::launch_runtime::NetworkIntent,
+}
+
+/// Start the session proxy under capability revalidation (shared by the
+/// production steps and the tests).
+pub(crate) fn start_session_proxy(
+    caps: &mut crate::validated_caps::ValidatedCaps,
+    network: &crate::launch_runtime::NetworkIntent,
+    key: KeyMaterial,
+    expires_at_unix: u64,
+    routes: Vec<SessionRouteSpec>,
+) -> Result<ActiveProxyRuntime> {
+    let mut slot = None;
+    caps.revalidate_in_place(|c| {
+        slot = Some(crate::proxy_runtime::start_proxy_runtime_with_session(
+            network,
+            c,
+            key,
+            expires_at_unix,
+            routes,
+        )?);
+        Ok(())
+    })?;
+    slot.ok_or_else(|| {
+        NonoError::SandboxInit("session proxy start did not produce a result".to_string())
+    })
+}
+
+impl AgentLaunchSteps for ProductionSteps<'_> {
+    fn create_session_dir(&mut self, session_id: &str) -> Result<SessionDir> {
+        SessionDir::create(session_id)
+    }
+
+    fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession> {
+        // `read_agent_key_exchange_url`, not `read_machine_egress_policy`: the
+        // latter returns Ok(None) for override-only policies. An unreadable or
+        // malformed value is an error, never "unset".
+        let override_url = nono::read_agent_key_exchange_url()?;
+        mint_agent_session(req, &req.agent.user_key, override_url)
+    }
+
+    fn start_proxy(
+        &mut self,
+        key: KeyMaterial,
+        expires_at_unix: u64,
+        routes: Vec<SessionRouteSpec>,
+    ) -> Result<ActiveProxyRuntime> {
+        start_session_proxy(self.caps, self.network, key, expires_at_unix, routes)
+    }
+
+    fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>) {
+        super::emit_unspawned_refusal_receipt(session_id, dir);
     }
 }
 
@@ -1005,6 +1196,330 @@ mod tests {
                 !t.to_ascii_lowercase().contains("fallback"),
                 "unexpected fallback code: {t}"
             );
+        }
+    }
+
+    // -- Plan 126.1-10: launch orchestration (agent_wiring_*) ----------------
+
+    use crate::launch_runtime::{NetworkIntent, ProxyLaunchOptions};
+    use crate::profile::AllowDomainEntry;
+
+    struct TestSteps {
+        log: Vec<&'static str>,
+        sink: tempfile::TempDir,
+        client: Arc<AgentKeyClient>,
+        caps: crate::validated_caps::ValidatedCaps,
+        network: NetworkIntent,
+        fail_dir: bool,
+        fail_proxy: bool,
+        refusal_had_dir: Option<bool>,
+    }
+
+    impl TestSteps {
+        fn new(stub: &PopeyeStub, hosts: &[&str]) -> Self {
+            Self {
+                log: Vec::new(),
+                sink: tempfile::tempdir().unwrap(),
+                client: client_for(stub),
+                caps: crate::validated_caps::validated_for_test(nono::CapabilitySet::new()),
+                network: NetworkIntent::ProxyFiltered(Box::new(ProxyLaunchOptions {
+                    active: true,
+                    allow_domain: hosts
+                        .iter()
+                        .map(|h| AllowDomainEntry::Plain((*h).to_string()))
+                        .collect(),
+                    ..ProxyLaunchOptions::default()
+                })),
+                fail_dir: false,
+                fail_proxy: false,
+                refusal_had_dir: None,
+            }
+        }
+
+        fn allowed(&self) -> Vec<String> {
+            crate::proxy_runtime::resolve_allowed_hosts(&self.network).unwrap()
+        }
+    }
+
+    impl AgentLaunchSteps for TestSteps {
+        fn create_session_dir(&mut self, session_id: &str) -> Result<SessionDir> {
+            self.log.push("dir");
+            if self.fail_dir {
+                return Err(refuse("test: directory refused"));
+            }
+            SessionDir::create_in(self.sink.path(), session_id)
+        }
+
+        fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession> {
+            self.log.push("mint");
+            mint_with_client(&self.client, req, real_now)
+        }
+
+        fn start_proxy(
+            &mut self,
+            key: KeyMaterial,
+            expires_at_unix: u64,
+            routes: Vec<SessionRouteSpec>,
+        ) -> Result<ActiveProxyRuntime> {
+            self.log.push("proxy");
+            if self.fail_proxy {
+                return Err(refuse("test: proxy start refused"));
+            }
+            start_session_proxy(&mut self.caps, &self.network, key, expires_at_unix, routes)
+        }
+
+        fn emit_refusal(&mut self, _session_id: &str, dir: Option<&SessionDir>) {
+            self.log.push("refusal");
+            self.refusal_had_dir = Some(dir.is_some());
+        }
+    }
+
+    fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn agent_wiring_order_is_dir_then_mint_then_proxy() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let prepared = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-1",
+            &allowed,
+        )
+        .unwrap();
+        assert_eq!(steps.log, vec!["dir", "mint", "proxy"]);
+        assert_eq!(stub.exchange_calls(), 1);
+        assert!(prepared.guard.finish(0));
+        assert_eq!(stub.revoke_calls(), 1);
+    }
+
+    #[test]
+    fn agent_wiring_allowlist_violation_refuses_before_dir_and_mint() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["other.example.com"]);
+        let allowed = steps.allowed();
+        let err = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-2",
+            &allowed,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(err.to_string().contains("allowlist"), "{err}");
+        assert!(steps.log.is_empty(), "no step may run: {:?}", steps.log);
+        assert_eq!(stub.exchange_calls(), 0, "zero stub exchange calls");
+    }
+
+    #[test]
+    fn agent_wiring_directory_failure_refuses_before_mint() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        steps.fail_dir = true;
+        let allowed = steps.allowed();
+        assert!(prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-3",
+            &allowed
+        )
+        .is_err());
+        assert_eq!(steps.log, vec!["dir"]);
+        assert_eq!(stub.exchange_calls(), 0);
+    }
+
+    #[test]
+    fn agent_wiring_mint_failure_emits_refusal_and_never_starts_proxy() {
+        let stub = spawn_stub(StubMode::Http500);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let err = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-4",
+            &allowed,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(err, NonoError::LayerAttestationFailed { .. }),
+            "{err:?}"
+        );
+        assert_eq!(steps.log, vec!["dir", "mint", "refusal"]);
+        assert_eq!(steps.refusal_had_dir, Some(true));
+        assert_eq!(stub.revoke_calls(), 0, "no key, so no revoke");
+        // The proxy never ran, so the caps never became ProxyOnly.
+        assert!(!matches!(
+            steps.caps.network_mode(),
+            nono::NetworkMode::ProxyOnly { .. }
+        ));
+    }
+
+    #[test]
+    fn agent_wiring_proxy_failure_after_mint_revokes_and_records_end() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        steps.fail_proxy = true;
+        let allowed = steps.allowed();
+        assert!(prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-5",
+            &allowed
+        )
+        .is_err());
+        assert_eq!(steps.log, vec!["dir", "mint", "proxy"]);
+        assert_eq!(stub.revoke_calls(), 1, "the guard's Drop revoked the key");
+        let end = steps
+            .sink
+            .path()
+            .join("sess-wire-5")
+            .join("sess-wire-5.end.json");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(end).unwrap()).unwrap();
+        assert_eq!(v["key_revoked"], true);
+    }
+
+    /// C1/C2: the env URL port is the proxy's bound port AND the context port;
+    /// the record paths in the env are the context's paths (REQ-END-25).
+    #[test]
+    fn agent_proxy_env_port_matches_context_port() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let p = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-6",
+            &allowed,
+        )
+        .unwrap();
+        let bound = p.proxy.handle.as_ref().unwrap().port;
+        assert_eq!(p.context.proxy_port, bound);
+        let url = env_value(&p.proxy.env_vars, "NONO_SERVICE_HOMETOWN_URL").unwrap();
+        assert_eq!(
+            url,
+            format!("http://127.0.0.1:{}/svc/hometown", p.context.proxy_port)
+        );
+        assert_eq!(
+            env_value(&p.record_env, "NONO_RECEIPT_PATH").unwrap(),
+            p.context.paths.receipt.to_str().unwrap()
+        );
+        assert_eq!(
+            env_value(&p.record_env, "NONO_AGENT_RECORD_PATH").unwrap(),
+            p.context.paths.agent.to_str().unwrap()
+        );
+        assert_eq!(p.record_env.len(), 2);
+        assert!(matches!(
+            steps.caps.network_mode(),
+            nono::NetworkMode::ProxyOnly { port, .. } if *port == bound
+        ));
+        p.guard.finish(0);
+    }
+
+    #[test]
+    fn agent_wiring_env_has_only_inject_on_services() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let p = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-7",
+            &allowed,
+        )
+        .unwrap();
+        // services has gateway AND hometown, inject_on only hometown.
+        let names: Vec<&str> = p
+            .proxy
+            .env_vars
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| k.starts_with("NONO_SERVICE_"))
+            .collect();
+        assert_eq!(names, vec!["NONO_SERVICE_HOMETOWN_URL"]);
+        assert_eq!(p.context.injected_on, vec![ServiceId::Hometown]);
+        assert!(!p.context.direct_gateway);
+        p.guard.finish(0);
+
+        // Perturbation: adding gateway to inject_on adds exactly its var.
+        let stub2 = spawn_stub(StubMode::Normal);
+        let mut steps2 = TestSteps::new(&stub2, &["hometown.example.com", "gateway.example.com"]);
+        let allowed2 = steps2.allowed();
+        let p2 = prepare_agent_launch(
+            &mut steps2,
+            &launch_req(3600, &["gateway", "hometown"]),
+            "sess-wire-8",
+            &allowed2,
+        )
+        .unwrap();
+        assert!(env_value(&p2.proxy.env_vars, "NONO_SERVICE_GATEWAY_URL").is_some());
+        assert!(p2.context.direct_gateway);
+        p2.guard.finish(0);
+    }
+
+    #[test]
+    fn agent_wiring_denied_env_names_the_user_key_variable() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let p = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-9",
+            &allowed,
+        )
+        .unwrap();
+        assert_eq!(
+            p.context.denied_env,
+            vec!["NONO_TEST_AGENT_USER_KEY_126_1".to_string()]
+        );
+        p.guard.finish(0);
+    }
+
+    #[test]
+    fn agent_wiring_no_key_material_in_context_or_child_env() {
+        let stub = spawn_stub(StubMode::Sentinel);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let p = prepare_agent_launch(
+            &mut steps,
+            &launch_req(3600, &["hometown"]),
+            "sess-wire-10",
+            &allowed,
+        )
+        .unwrap();
+        let mut seen = format!("{:?}", p.context);
+        for (k, v) in p.record_env.iter() {
+            seen.push_str(&format!("{k}={v}"));
+        }
+        for (k, v) in p.proxy.env_vars.iter() {
+            seen.push_str(&format!("{k}={v}"));
+        }
+        assert!(!seen.contains(SENTINEL_AGENT_KEY), "agent key leaked");
+        assert!(!seen.contains(SENTINEL_USER_KEY), "user key leaked");
+        p.guard.finish(0);
+    }
+
+    /// D-14: nothing in the daemon code (or its binary) can reach the agent
+    /// launch wiring.
+    #[test]
+    fn agent_wiring_unreachable_from_daemon_code() {
+        let daemon = [
+            include_str!("../agent_daemon/mod.rs"),
+            include_str!("../bin/nono-agentd.rs"),
+        ];
+        for src in daemon {
+            for needle in [
+                "prepare_agent_launch",
+                "mint_agent_session",
+                "agent_session::",
+                "AgentKeySession",
+            ] {
+                assert!(!src.contains(needle), "daemon references {needle}");
+            }
         }
     }
 }

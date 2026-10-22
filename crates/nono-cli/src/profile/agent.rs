@@ -16,12 +16,15 @@
 //!
 //! This module is cross-platform (no cfg gating) so Unix builds can detect and
 //! refuse agent profiles (D-13).
-#![cfg_attr(not(test), allow(dead_code))] // WIRING-TODO(126.1-10): remove when execution_runtime consumes this
 
 use nono::net_filter::{normalize_host, NormalizedHost};
-use nono::{AgentId, FilterResult, HostFilter, NonoError, PurposeId, Result, ServiceId};
+use nono::{AgentId, NonoError, PurposeId, Result, ServiceId};
+#[cfg(windows)]
+use nono::{FilterResult, HostFilter};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// Maximum accepted session key TTL (seconds). Assumed cap.
@@ -277,6 +280,7 @@ pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
 ///
 /// `NonoError::ConfigParse` when an allowlist entry is malformed or an
 /// injection FQDN is not allowed.
+#[cfg(windows)]
 pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String]) -> Result<()> {
     let filter = HostFilter::try_new_strict(allowed_hosts)?;
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -591,18 +595,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_exact_entry_allows() {
         let allowed = vec!["hometown.example.com".to_string()];
         assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_wildcard_entry_allows() {
         let allowed = vec!["*.example.com".to_string()];
         assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_entry_spelling_class_allows() {
         for entry in [
             "Hometown.Example.COM",
@@ -618,6 +625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_missing_host_refused() {
         let allowed = vec!["other.example.com".to_string()];
         let e = validate_inject_allowlist(&validated(), &allowed)
@@ -627,6 +635,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_lookalike_and_empty_refused() {
         // `contains`/suffix-string matching would accept these.
         for entry in [
@@ -644,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_wildcard_does_not_match_apex() {
         let mut c = cfg();
         c.services.insert("hometown".into(), "example.com".into());
@@ -653,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_gateway_exempt() {
         // Gateway is in inject_on but NOT on the allowlist; hometown is.
         let allowed = vec!["hometown.example.com".to_string()];
@@ -660,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn agent_profile_allowlist_malformed_entry_refused() {
         let allowed = vec!["hometown.example.com:443".to_string()];
         assert!(validate_inject_allowlist(&validated(), &allowed).is_err());

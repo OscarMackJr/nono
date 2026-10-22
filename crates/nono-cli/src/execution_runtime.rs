@@ -18,6 +18,33 @@ use std::time::Duration;
 use tracing::{error, info};
 use zeroize::Zeroize;
 
+fn start_ordinary_proxy(
+    network: &crate::launch_runtime::NetworkIntent,
+    caps: &mut crate::validated_caps::ValidatedCaps,
+) -> Result<crate::proxy_runtime::ActiveProxyRuntime> {
+    let mut active_proxy_slot = None;
+    caps.revalidate_in_place(|c| {
+        active_proxy_slot = Some(start_proxy_runtime(network, c)?);
+        Ok(())
+    })?;
+    active_proxy_slot.ok_or_else(|| {
+        NonoError::SandboxInit("proxy runtime start did not produce a result".to_string())
+    })
+}
+
+/// Revoke the agent session key and write its end record (D-10). MUST run
+/// directly after the child's run returns (Ok or Err) and before every
+/// `process::exit`, because `Drop` does not run there. A no-op for ordinary runs.
+#[cfg(windows)]
+fn finish_agent_session(
+    guard: &mut Option<exec_strategy::agent_session::AgentKeySession>,
+    exit_code: i32,
+) {
+    if let Some(g) = guard.take() {
+        g.finish(exit_code);
+    }
+}
+
 fn apply_pre_fork_sandbox(
     strategy: exec_strategy::ExecStrategy,
     caps: &CapabilitySet,
@@ -264,16 +291,53 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         ));
     }
 
+    // Phase 126.1: agent-key session launch (Windows `nono run` with an agent
+    // profile). Order is load-bearing and fail-closed: validate the injection
+    // FQDNs against the final allowlist -> session directory -> mint -> proxy
+    // with session routes (see `agent_session::prepare_agent_launch`). A
+    // failure at any step refuses the launch; a minted key is revoked by the
+    // guard's Drop. Ordinary runs (`flags.agent == None`) are untouched.
+    #[cfg(windows)]
+    let prepared_agent: Option<exec_strategy::agent_session::PreparedAgentLaunch> =
+        match flags.agent.as_ref() {
+            Some(req) => {
+                let allowed_hosts = crate::proxy_runtime::resolve_allowed_hosts(network)?;
+                let mut steps = exec_strategy::agent_session::ProductionSteps {
+                    caps: &mut caps,
+                    network,
+                };
+                Some(exec_strategy::agent_session::prepare_agent_launch(
+                    &mut steps,
+                    req,
+                    flags.session.session_id.as_str(),
+                    &allowed_hosts,
+                )?)
+            }
+            None => None,
+        };
+    // Split so the guard can be `finish`ed independently of the rest.
+    #[cfg(windows)]
+    let (mut agent_guard, agent_ctx, agent_record_env, agent_proxy) = match prepared_agent {
+        Some(p) => (Some(p.guard), Some(p.context), p.record_env, Some(p.proxy)),
+        None => (None, None, Vec::new(), None),
+    };
+    // D-13 defense in depth: the launch resolver already refuses agent
+    // profiles off Windows; never launch one here either.
+    #[cfg(not(windows))]
+    if flags.agent.is_some() {
+        crate::profile::agent::agent_platform_check(false, true)?;
+    }
+
     // D-03: proxy start mutates the caps (network mode, socket isolation), so
     // it goes through `revalidate_in_place`, which re-runs the deny check.
-    let mut active_proxy_slot = None;
-    caps.revalidate_in_place(|c| {
-        active_proxy_slot = Some(start_proxy_runtime(network, c)?);
-        Ok(())
-    })?;
-    let active_proxy = active_proxy_slot.ok_or_else(|| {
-        NonoError::SandboxInit("proxy runtime start did not produce a result".to_string())
-    })?;
+    // The agent path already started its (session-route) proxy above.
+    #[cfg(windows)]
+    let active_proxy = match agent_proxy {
+        Some(proxy) => proxy,
+        None => start_ordinary_proxy(network, &mut caps)?,
+    };
+    #[cfg(not(windows))]
+    let active_proxy = start_ordinary_proxy(network, &mut caps)?;
     let proxy_env_vars = active_proxy.env_vars;
     let proxy_handle = active_proxy.handle;
 
@@ -426,6 +490,11 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         .map(|secret| (secret.env_var.as_str(), secret.value.as_str()))
         .collect();
     for (key, value) in &proxy_env_vars {
+        env_vars.push((key.as_str(), value.as_str()));
+    }
+    // REQ-END-25 / D-06: where the child finds its receipt and agent record.
+    #[cfg(windows)]
+    for (key, value) in &agent_record_env {
         env_vars.push((key.as_str(), value.as_str()));
     }
     #[cfg(target_os = "windows")]
@@ -662,9 +731,9 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             .is_some_and(|p| p.windows_low_il_broker),
         // Plan 71-04 Task 2: resolved interpreter paths (D-07).
         interpreters: windows_resolved_interpreters,
-        // Phase 126.1: populated by the agent launch plans (10/11); `None` for every
-        // non-agent session.
-        agent_session: None,
+        // Phase 126.1: the key-free agent carrier; `None` for every non-agent
+        // session.
+        agent_session: agent_ctx,
     };
 
     // Resource limits are now kernel-enforced on Linux (cgroup v2) and macOS
@@ -676,11 +745,14 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         exec_strategy::ExecStrategy::Direct => {
             #[cfg(target_os = "windows")]
             {
-                let exit_code = exec_strategy::execute_direct(
+                let direct_result = exec_strategy::execute_direct(
                     &config,
                     &flags.resource_limits,
                     Some(flags.session.session_id.as_str()),
-                )?;
+                );
+                // D-10: revoke on Ok AND Err, before the after-hook and exit.
+                finish_agent_session(&mut agent_guard, *direct_result.as_ref().unwrap_or(&-1));
+                let exit_code = direct_result?;
                 cleanup_capability_state_file(&cap_file_path);
                 // Drop config before after-hook: config holds &str borrows into
                 // hook_env_vars_owned (via env_vars field). Dropping config here releases
@@ -755,7 +827,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             }
         }
         exec_strategy::ExecStrategy::Supervised => {
-            let exit_code = execute_supervised_runtime(SupervisedRuntimeContext {
+            let supervised_result = execute_supervised_runtime(SupervisedRuntimeContext {
                 config: &config,
                 caps: &caps,
                 command: &command,
@@ -778,7 +850,11 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 // can call `Profile::resolve_aipc_allowlist()` at Windows
                 // `SupervisorConfig` construction time.
                 loaded_profile: loaded_profile.as_ref(),
-            })?;
+            });
+            // D-10: revoke on Ok AND Err, before the after-hook and exit.
+            #[cfg(windows)]
+            finish_agent_session(&mut agent_guard, *supervised_result.as_ref().unwrap_or(&-1));
+            let exit_code = supervised_result?;
 
             // ---- After-hook execution ----
             // FORK DIVERGENCE (D-04): ? propagates Err so CI sees non-zero exit.
@@ -1059,5 +1135,140 @@ mod tests {
             binary.canonicalize().expect("canonical")
         );
         assert_eq!(identity.sha256.as_bytes(), &<[u8; 32]>::from(expected));
+    }
+
+    // -- Phase 126.1 plan 10: D-10 finish-before-exit, structural guards ------
+
+    /// Byte offsets of every `process::exit(` call in `src` that is not
+    /// preceded by a `finish_agent_session(` call since the previous exit site
+    /// (or the start of its function, whichever is later), so one branch's
+    /// finish never covers another branch's exit. Comment lines are ignored;
+    /// the function boundary is the nearest preceding line that starts a `fn`
+    /// item at column 0.
+    fn exit_sites_missing_finish(src: &str) -> Vec<usize> {
+        let mut missing = Vec::new();
+        let mut window_start = 0usize;
+        let mut offset = 0usize;
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("//") {
+                if line.starts_with("fn ")
+                    || line.starts_with("pub fn ")
+                    || line.starts_with("pub(crate) fn ")
+                {
+                    window_start = offset;
+                }
+                if line.contains("process::exit(") {
+                    if !src[window_start..offset].contains("finish_agent_session(") {
+                        missing.push(offset);
+                    }
+                    window_start = offset;
+                }
+            }
+            offset += line.len() + 1;
+        }
+        missing
+    }
+
+    fn production_source() -> &'static str {
+        let src = include_str!("execution_runtime.rs");
+        src.split("#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests")
+            .next()
+            .unwrap_or(src)
+    }
+
+    #[test]
+    fn agent_wiring_every_exit_site_follows_a_finish_call() {
+        let src = production_source();
+        assert!(src.contains("process::exit("), "scan would be vacuous");
+        assert_eq!(
+            exit_sites_missing_finish(src),
+            Vec::<usize>::new(),
+            "every std::process::exit needs finish_agent_session earlier in its function"
+        );
+        // Both the Direct (Windows) and Supervised branches are covered.
+        assert!(src.matches("finish_agent_session(&mut agent_guard").count() >= 2);
+    }
+
+    /// Perturbation: the scanner must flag an exit with no finish, and accept
+    /// one that has it.
+    #[test]
+    fn agent_wiring_exit_scan_flags_missing_finish() {
+        let bad = "fn run() {\n    let c = go();\n    std::process::exit(c);\n}\n";
+        assert_eq!(exit_sites_missing_finish(bad).len(), 1);
+        let good = "fn run() {\n    let c = go();\n    finish_agent_session(&mut g, c);\n    std::process::exit(c);\n}\n";
+        assert!(exit_sites_missing_finish(good).is_empty());
+        // A finish in a PREVIOUS function does not cover a later one.
+        // One branch's finish does not cover a second exit in the same function.
+        let two_exits = concat!(
+            "fn a() {\n",
+            "    finish_agent_session(&mut g, 0);\n",
+            "    std::process::exit(0);\n",
+            "    std::process::exit(1);\n",
+            "}\n"
+        );
+        assert_eq!(exit_sites_missing_finish(two_exits).len(), 1);
+        let other_fn = "fn a() {\n    finish_agent_session(&mut g, 0);\n}\nfn b() {\n    std::process::exit(1);\n}\n";
+        assert_eq!(exit_sites_missing_finish(other_fn).len(), 1);
+        // Commented-out exits are not sites.
+        assert!(
+            exit_sites_missing_finish("fn a() {\n    // std::process::exit(1)\n}\n").is_empty()
+        );
+    }
+
+    /// The finish call sits directly after the run returns and before the
+    /// after-hook in the Supervised branch.
+    #[test]
+    fn agent_wiring_finish_precedes_after_hook() {
+        let src = production_source();
+        let finish = src
+            .find("finish_agent_session(&mut agent_guard, *supervised_result")
+            .expect("supervised finish call");
+        let hook = src[finish..]
+            .find("hook_runtime_windows::execute_after_hook(")
+            .expect("after hook after finish");
+        assert!(hook > 0);
+        let run = src.find("let supervised_result =").expect("run call");
+        assert!(run < finish);
+    }
+
+    /// The mint gate is ordered before the proxy start in `execute_sandboxed`
+    /// (the proxy needs the minted key at construction).
+    #[test]
+    fn agent_wiring_prepare_precedes_ordinary_proxy_start() {
+        let src = production_source();
+        let prepare = src.find("prepare_agent_launch(").expect("prepare call");
+        let ordinary = src
+            .find("start_ordinary_proxy(network, &mut caps)")
+            .expect("ordinary start");
+        assert!(prepare < ordinary);
+    }
+
+    /// Dry-run returns before any launch plan or mint code is reachable.
+    #[test]
+    fn agent_wiring_dry_run_never_reaches_mint() {
+        let cmd = include_str!("command_runtime.rs");
+        let dry = cmd.find("if args.dry_run {").expect("dry-run branch");
+        let ret = cmd[dry..].find("return Ok(());").expect("dry-run returns") + dry;
+        let region = &cmd[dry..ret];
+        for needle in [
+            "execute_sandboxed",
+            "prepare_agent_launch",
+            "mint_agent_session",
+        ] {
+            assert!(
+                !region.contains(needle),
+                "dry-run region references {needle}"
+            );
+        }
+        for src in [
+            include_str!("command_runtime.rs"),
+            include_str!("output.rs"),
+        ] {
+            assert!(!src.contains("mint_agent_session"));
+            assert!(!src.contains("prepare_agent_launch"));
+        }
+        // The only caller of the launch steps is execute_sandboxed.
+        assert!(production_source().contains("prepare_agent_launch("));
     }
 }
