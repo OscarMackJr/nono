@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 /// row (`MinifilterAbsence`, ADR-65/D-33).
 ///
 /// Promoted verbatim from `crates/nono-cli/src/exec_strategy_windows/layer_registry.rs`
-/// (D-12) — same 13 variant names, same declaration order as the CLI-side
+/// (D-12) — same 14 variant names, same declaration order as the CLI-side
 /// registry's own `LayerId` and `ALL` const. The CLI's `layer_registry.rs`
 /// remains the single source of truth for *policy* (which arms expect which
 /// layers); this enum is only the *identity* vocabulary, moved here so it
@@ -125,6 +125,10 @@ pub enum LayerId {
     /// policy already cover the program, cwd, and every resolved
     /// interpreter path the wrapper will spawn.
     InterpreterCoverageGate,
+    /// Agent key exchange confirmed by the enforcing component (spec
+    /// v0.4.3 section 3). `Confirmed` only when a valid per-session agent
+    /// key was minted; `NotApplicable` for non-agent sessions.
+    AgentKeyInjection,
 }
 
 impl LayerId {
@@ -146,6 +150,7 @@ impl LayerId {
         LayerId::JobObjectContainment,
         LayerId::BrokerAuthenticodeTrustGate,
         LayerId::InterpreterCoverageGate,
+        LayerId::AgentKeyInjection,
     ];
 }
 
@@ -236,10 +241,15 @@ pub enum SessionOutcome {
     /// The attestation gate aborted the launch before `ResumeThread` — the
     /// suspended child was terminated instead. This is still the
     /// highest-value record there is (D-02): it names the state of all
-    /// thirteen layers, including the one that caused the refusal, via the
+    /// fourteen layers, including the one that caused the refusal, via the
     /// accompanying `layers` census.
     Refused,
 }
+
+/// Current on-disk schema version for every receipt producer
+/// (`nono.exe`, `nono-agentd.exe`, `nono-shell-broker.exe`). Schema 2 adds
+/// the fourteenth census layer, [`LayerId::AgentKeyInjection`].
+pub const RECEIPT_SCHEMA_VERSION: u16 = 2;
 
 /// A single, policy-free enforcement receipt — the full census of every
 /// registry row's observed state at the moment one confined session's
@@ -277,7 +287,9 @@ pub struct EnforcementReceipt {
     /// `&'static str`, since it is not statically known at compile time.
     pub session_id: String,
     /// The confined child's process id (D-05) — a bare integer, not a
-    /// content-shaped value.
+    /// content-shaped value. `0` occurs only on a `Refused` receipt for a
+    /// session that never spawned (D-07: pid = 0 is expressible; no
+    /// `CREATE_SUSPENDED` is required to obtain a pid).
     pub pid: u32,
     /// Which binary/entry point produced this receipt. Same identity vocab
     /// as the CLI-side `EntryPath` (`DirectCli` / `Broker` / `Daemon`), now a
@@ -738,16 +750,17 @@ mod tests {
     }
 
     #[test]
-    fn layer_id_all_has_thirteen_entries_in_declaration_order() {
-        assert_eq!(LayerId::ALL.len(), 13);
+    fn layer_id_all_has_fourteen_entries_in_declaration_order() {
+        assert_eq!(LayerId::ALL.len(), 14);
         assert_eq!(LayerId::ALL[0], LayerId::RestrictedToken);
         assert_eq!(LayerId::ALL[12], LayerId::InterpreterCoverageGate);
+        assert_eq!(LayerId::ALL[13], LayerId::AgentKeyInjection);
     }
 
     #[test]
-    fn enforcement_receipt_serializes_a_full_thirteen_row_census() {
+    fn enforcement_receipt_serializes_a_full_fourteen_row_census() {
         let receipt = EnforcementReceipt {
-            schema_version: 1,
+            schema_version: RECEIPT_SCHEMA_VERSION,
             session_id: "20260816-000000-1".to_string(),
             pid: 4242,
             entry_path: EntryPath::DirectCli,
@@ -762,9 +775,9 @@ mod tests {
                 .collect(),
         };
         let json = serde_json::to_string(&receipt).expect("receipt must serialize");
-        assert!(json.contains("\"schema_version\":1"));
+        assert!(json.contains(&format!("\"schema_version\":{RECEIPT_SCHEMA_VERSION}")));
         assert!(json.contains("\"session_id\":\"20260816-000000-1\""));
-        assert_eq!(receipt.layers.len(), 13);
+        assert_eq!(receipt.layers.len(), 14);
     }
 
     #[test]
@@ -798,7 +811,7 @@ mod tests {
     #[test]
     fn enforcement_receipt_round_trips_through_an_owned_buffer() {
         let ran_receipt = EnforcementReceipt {
-            schema_version: 1,
+            schema_version: RECEIPT_SCHEMA_VERSION,
             session_id: "20260816-000001-2".to_string(),
             pid: 4343,
             entry_path: EntryPath::DirectCli,
@@ -822,7 +835,7 @@ mod tests {
         assert_eq!(ran_receipt, round_tripped);
 
         let refused_receipt = EnforcementReceipt {
-            schema_version: 1,
+            schema_version: RECEIPT_SCHEMA_VERSION,
             session_id: "20260816-000002-3".to_string(),
             pid: 4444,
             entry_path: EntryPath::Broker,

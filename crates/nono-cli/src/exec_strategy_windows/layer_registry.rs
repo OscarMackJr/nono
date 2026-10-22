@@ -448,6 +448,12 @@ pub(crate) struct AppliedLayers {
     /// non-broker arm, or under the compile-time-baked dev-build-layout
     /// detector where the gate is deliberately not part of the composition.
     pub broker_authenticode_trust_gate: Option<bool>,
+    /// `Some(true)` when an agent session minted a valid key (spec v0.4.3
+    /// section 4.4 checks passed); `Some(false)` when an agent session was
+    /// requested and the mint failed; `None` for a non-agent session.
+    /// The enforcing component's confirmation is carried separately by
+    /// `AttestationInput::agent_key_confirmed` (never `wfp_preconfirmed`).
+    pub agent_key_injection: Option<bool>,
     // CR-14: there is deliberately NO `interpreter_coverage_gate` field.
     // `LayerId::InterpreterCoverageGate`'s registry row declares
     // `ProbeKind::NotApplicable` (it is a pre-flight, pre-spawn gate with
@@ -483,6 +489,7 @@ impl AppliedLayers {
             LayerId::BrokerAuthenticodeTrustGate => {
                 from_tristate(self.broker_authenticode_trust_gate)
             }
+            LayerId::AgentKeyInjection => from_tristate(self.agent_key_injection),
             // CR-14: pre-flight gate, `ProbeKind::NotApplicable` — never
             // consulted by `classify_row`, so there is nothing honest to
             // report here.
@@ -757,6 +764,12 @@ const WFP_EGRESS_FILTERS_EXPECTANCY: [ArmExpectancy; 6] = DACL_PACKAGE_SID_SCOPE
 /// `ALL_DIRECT_CLI_ARMS_EXPECTANCY` with `InterpreterCoverageGate`.
 const FIREWALL_RULES_EGRESS_EXPECTANCY: [ArmExpectancy; 5] = ALL_DIRECT_CLI_ARMS_EXPECTANCY;
 
+/// The agent-key census row applies to `DirectCli` on every token arm (the
+/// agent session is minted by `nono.exe` itself). There is deliberately NO
+/// `Broker` or `Daemon` cell: those entry paths classify `NotApplicable`
+/// (the daemon refuses agent profiles, D-14).
+const AGENT_KEY_INJECTION_EXPECTANCY: [ArmExpectancy; 5] = ALL_DIRECT_CLI_ARMS_EXPECTANCY;
+
 /// `MinifilterAbsence` applies uniformly to every `(entry_path, None)` —
 /// the one row with no per-arm variation (RESEARCH §A).
 const MINIFILTER_ABSENCE_EXPECTANCY: [ArmExpectancy; 3] = [
@@ -829,10 +842,10 @@ const BROKER_AUTHENTICODE_TRUST_GATE_EXPECTANCY: [ArmExpectancy; 2] = [
     },
 ];
 
-/// The 13-row Windows fail-direction layer registry (D-01/D-10). Every
+/// The 14-row Windows fail-direction layer registry (D-01/D-10). Every
 /// `outcome` is spelled out explicitly (Item-1 fix, checker pass 3) —
 /// never inferred from `probe` or `call_sites` alone.
-const REGISTRY_ENTRIES: [LayerRegistryEntry; 13] = [
+const REGISTRY_ENTRIES: [LayerRegistryEntry; 14] = [
     LayerRegistryEntry {
         id: LayerId::RestrictedToken,
         name: "restricted-token",
@@ -1054,6 +1067,16 @@ const REGISTRY_ENTRIES: [LayerRegistryEntry; 13] = [
         // post-spawn attestation against a live child (RESEARCH §A).
         probe: ProbeKind::NotApplicable,
     },
+    LayerRegistryEntry {
+        id: LayerId::AgentKeyInjection,
+        name: "agent-key-injection",
+        call_sites: &["launch.rs::apply_startup_attestation_gate"],
+        expectancy: &AGENT_KEY_INJECTION_EXPECTANCY,
+        outcome: ContractOutcome::Abort,
+        // Own evidence channel (`AttestationInput::agent_key_confirmed`),
+        // never `wfp_preconfirmed` (WR-08).
+        probe: ProbeKind::ConfirmedByEnforcingComponentReport,
+    },
 ];
 
 /// Every `LayerId` variant, in declaration order. Phase 118 Plan 03 (D-12):
@@ -1087,7 +1110,8 @@ fn assert_all_layer_ids_covered(id: &LayerId) {
         | LayerId::MinifilterAbsence
         | LayerId::JobObjectContainment
         | LayerId::BrokerAuthenticodeTrustGate
-        | LayerId::InterpreterCoverageGate => {}
+        | LayerId::InterpreterCoverageGate
+        | LayerId::AgentKeyInjection => {}
     }
 }
 
@@ -1133,6 +1157,7 @@ mod tests {
             firewall_rules_egress: Some(true),
             wfp_egress_filters: Some(true),
             broker_authenticode_trust_gate: Some(true),
+            agent_key_injection: Some(true),
         };
 
         for id in ALL {
@@ -1203,6 +1228,7 @@ mod tests {
             firewall_rules_egress: Some(true),
             wfp_egress_filters: Some(true),
             broker_authenticode_trust_gate: Some(true),
+            agent_key_injection: Some(true),
         };
 
         for entry in all_entries() {
@@ -1478,7 +1504,7 @@ mod tests {
 
         assert_eq!(
             rows,
-            vec![LayerId::WfpEgressFilters],
+            vec![LayerId::WfpEgressFilters, LayerId::AgentKeyInjection],
             "ProbeKind::ConfirmedByEnforcingComponentReport is consumed in \
              attestation.rs::classify_row by an arm whose evidence \
              (`AttestationInput::wfp_preconfirmed`) is WFP-SPECIFIC. Rows carrying this probe \

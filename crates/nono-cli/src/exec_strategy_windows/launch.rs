@@ -1939,6 +1939,9 @@ fn apply_startup_attestation_gate_with_sink_dir(
         entry_path,
         token_arm,
         wfp_preconfirmed,
+        // Agent-session minting is plumbed by a later plan; until then no
+        // launch path can confirm the agent key (fail secure).
+        agent_key_confirmed: false,
         // Phase 117 review CR-09: the caller states which layers it actually
         // applied for THIS launch, instead of this module assuming every
         // `ConfiguredOnly` row was established.
@@ -1968,7 +1971,7 @@ fn apply_startup_attestation_gate_with_sink_dir(
         machine_required_layers: &[],
     };
 
-    // Phase 118 Plan 07 (RCPT-01/D-01/D-02/D-03): the SAME 13-row census
+    // Phase 118 Plan 07 (RCPT-01/D-01/D-02/D-03): the SAME 14-row census
     // `attest_and_decide`'s internal `decide_from_entries` walks, built from
     // the SAME `entries`/`input` — BEFORE the decision, so a census call can
     // never be constructed from an `AttestationInput` that has already
@@ -2339,6 +2342,9 @@ fn census_for_pre_gate_refusal(
         entry_path,
         token_arm,
         wfp_preconfirmed,
+        // Agent-session minting is plumbed by a later plan; until then no
+        // launch path can confirm the agent key (fail secure).
+        agent_key_confirmed: false,
         applied,
         expected_session_sid,
         // D-26: no CLI-flag or machine-policy tightening at this gap-closure
@@ -4258,6 +4264,7 @@ mod attestation_gate_tests {
             firewall_rules_egress: None,
             wfp_egress_filters: None,
             broker_authenticode_trust_gate: None,
+            agent_key_injection: None,
         }
     }
 
@@ -4557,6 +4564,7 @@ mod attestation_gate_tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied,
             expected_session_sid: None,
             required_layers_override: &[],
@@ -5356,6 +5364,7 @@ mod attestation_gate_tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied,
             expected_session_sid: None,
             required_layers_override: &[],
@@ -5872,6 +5881,7 @@ mod attestation_gate_tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied,
             expected_session_sid: None,
             required_layers_override: &[],

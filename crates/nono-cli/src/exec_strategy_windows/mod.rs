@@ -441,6 +441,7 @@ impl PreparedWindowsLaunch {
             // Recorded by `spawn_windows_child`, which is where the
             // broker-arm decision and the Authenticode comparison live.
             broker_authenticode_trust_gate: None,
+            agent_key_injection: None,
             // CR-14: no `interpreter_coverage_gate` field exists any more.
             // `Sandbox::validate_windows_launch_paths` ran fail-closed at the
             // top of `prepare_live_windows_launch`, but that row's probe kind

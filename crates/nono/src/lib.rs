@@ -99,7 +99,7 @@ pub use path::{
 pub use receipt::{
     AgentId, AgentSessionRecord, EnforcementReceipt, EntryPath, KeyId, KeyIdError, LayerId,
     LayerReceiptRow, PurposeId, ServiceId, SessionEndRecord, SessionOutcome, TokenArm,
-    AGENT_RECORD_SCHEMA_VERSION, END_RECORD_SCHEMA_VERSION,
+    AGENT_RECORD_SCHEMA_VERSION, END_RECORD_SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION,
 };
 pub use receipt_chain::{
     hash_receipt_chain, hash_receipt_event, RECEIPT_CHAIN_DOMAIN, RECEIPT_EVENT_DOMAIN,

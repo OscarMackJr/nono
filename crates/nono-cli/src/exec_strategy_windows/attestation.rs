@@ -120,7 +120,7 @@ pub(crate) const BROKER_REQUIRED_LAYERS_ENV_VAR: &str = "NONO_BROKER_REQUIRED_LA
 /// ...)` rows that are NOT this broker spawn's responsibility — either no
 /// Broker expectancy cell at all for this arm, or a Broker-expected row
 /// whose `outcome` is not `ContractOutcome::Abort` (`MinifilterAbsence`,
-/// D-21). The broker's own 13-row receipt census (Plan 06) classifies every
+/// D-21). The broker's own 14-row receipt census (Plan 06) classifies every
 /// name on this channel `NotApplicable`, so it can report a full census
 /// without inventing its own copy of registry expectancy. Value shape
 /// matches [`BROKER_REQUIRED_LAYERS_ENV_VAR`]: a comma-separated list of
@@ -191,6 +191,11 @@ pub(crate) struct AttestationInput<'a> {
     /// reads it for `LayerId::WfpEgressFilters`'s
     /// `ProbeKind::ConfirmedByEnforcingComponentReport` classification.
     pub wfp_preconfirmed: bool,
+    /// The enforcing component's confirmation that a valid per-session agent
+    /// key was minted (spec v0.4.3 section 4.4 checks passed) for
+    /// `LayerId::AgentKeyInjection`. Its OWN evidence channel: never
+    /// `wfp_preconfirmed` (WR-08). Fail-secure default is `false`.
+    pub agent_key_confirmed: bool,
     /// Phase 117 review CR-09: which layers the caller actually applied for
     /// THIS launch. `ProbeKind::ConfiguredOnly` rows used to classify
     /// `EstablishedNotIndependentlyObservable` unconditionally — a free pass
@@ -341,7 +346,8 @@ fn classify_live_probe(
         | LayerId::FirewallRulesEgress
         | LayerId::MinifilterAbsence
         | LayerId::BrokerAuthenticodeTrustGate
-        | LayerId::InterpreterCoverageGate => {
+        | LayerId::InterpreterCoverageGate
+        | LayerId::AgentKeyInjection => {
             // Defensive fallback (D-19 fail-secure): no live probe is
             // defined for these IDs today; reached only on a
             // registry/dispatch drift.
@@ -474,6 +480,7 @@ fn classify_row(
                     // branch is a backstop, not the intended path.
                     let component_confirmed = match entry.id {
                         layer_registry::LayerId::WfpEgressFilters => input.wfp_preconfirmed,
+                        layer_registry::LayerId::AgentKeyInjection => input.agent_key_confirmed,
                         _ => false,
                     };
                     if component_confirmed {
@@ -652,7 +659,7 @@ fn decide_from_entries(
     }
 }
 
-/// Phase 118 Plan 03 (RCPT-01/D-01): a full 13-row census of `entries`
+/// Phase 118 Plan 03 (RCPT-01/D-01): a full 14-row census of `entries`
 /// against `input`, built as a SEPARATE pure pass alongside
 /// [`decide_from_entries`] — never inside it (Research Finding 1, Pitfall
 /// 4). Every row is pushed unconditionally, every iteration: unlike
@@ -717,7 +724,7 @@ pub(crate) fn build_enforcement_receipt(
     outcome: nono::SessionOutcome,
 ) -> nono::EnforcementReceipt {
     nono::EnforcementReceipt {
-        schema_version: 1,
+        schema_version: nono::RECEIPT_SCHEMA_VERSION,
         session_id,
         pid,
         entry_path,
@@ -858,7 +865,7 @@ pub(crate) fn required_layers_for_broker(
 /// D-27's sibling producer: the wire-contract channel naming every row
 /// [`required_layers_for_broker`] does NOT select, for the SAME
 /// `(entries, spawn_arm)` pair — the `(EntryPath::Broker, ...)`
-/// `NotApplicable` rows a full 13-row broker census needs, without giving
+/// `NotApplicable` rows a full 14-row broker census needs, without giving
 /// the broker a third, hardcoded copy of registry knowledge (D-27
 /// explicitly rejected that shape as a drift-prone duplicate of
 /// `layer_registry.rs`). Sent over [`BROKER_NOT_APPLICABLE_LAYERS_ENV_VAR`].
@@ -1005,6 +1012,7 @@ mod tests {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied,
             expected_session_sid: None,
             required_layers_override: &[],
@@ -1413,6 +1421,7 @@ mod tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &overrides,
@@ -1436,6 +1445,7 @@ mod tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &[],
@@ -1457,6 +1467,7 @@ mod tests {
             entry_path: layer_registry::EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &overrides,
@@ -1486,6 +1497,7 @@ mod tests {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::WriteRestricted),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &[],
@@ -1498,13 +1510,13 @@ mod tests {
     /// very first row — proving the census does NOT stop at the first
     /// failure the way the decision function does.
     #[test]
-    fn census_from_entries_returns_all_13_rows_even_when_the_first_row_would_abort() {
+    fn census_from_entries_returns_all_14_rows_even_when_the_first_row_would_abort() {
         let input = abort_on_first_row_input();
         let census = census_from_entries(layer_registry::all_entries(), &input);
         assert_eq!(
             census.len(),
-            13,
-            "census_from_entries must return a full 13-row census regardless of any single \
+            14,
+            "census_from_entries must return a full 14-row census regardless of any single \
              row's failure (D-01), even though decide_from_entries aborts on the first row \
              for this exact input"
         );
@@ -1534,8 +1546,8 @@ mod tests {
         let census = census_from_entries(entries, &input);
         assert_eq!(
             census.len(),
-            13,
-            "census_from_entries must stay a full 13-row census for the SAME input that made \
+            14,
+            "census_from_entries must stay a full 14-row census for the SAME input that made \
              decide_from_entries abort at the first row"
         );
     }
@@ -1625,13 +1637,131 @@ mod tests {
             input.token_arm,
             nono::SessionOutcome::Refused,
         );
-        assert_eq!(receipt.schema_version, 1);
+        assert_eq!(receipt.schema_version, nono::RECEIPT_SCHEMA_VERSION);
+        assert_eq!(receipt.schema_version, 2);
         assert_eq!(receipt.session_id, "20260816-000003-4");
         assert_eq!(receipt.pid, 4545);
         assert_eq!(receipt.entry_path, nono::EntryPath::DirectCli);
         assert_eq!(receipt.token_arm, Some(nono::TokenArm::WriteRestricted));
         assert_eq!(receipt.outcome, nono::SessionOutcome::Refused);
-        assert_eq!(receipt.layers.len(), 13);
+        assert_eq!(receipt.layers.len(), 14);
+    }
+
+    // ---- AgentKeyInjection census row (Phase 126.1 Plan 03, REQ-END-18) ----
+
+    fn agent_key_status(input: &AttestationInput) -> LayerAttestationStatus {
+        census_from_entries(layer_registry::all_entries(), input)
+            .into_iter()
+            .find(|row| row.id == LayerId::AgentKeyInjection)
+            .map(|row| row.status)
+            .expect("census always contains the AgentKeyInjection row")
+    }
+
+    fn agent_key_entry_only() -> &'static [LayerRegistryEntry] {
+        let entry = layer_registry::all_entries()
+            .iter()
+            .find(|e| e.id == LayerId::AgentKeyInjection)
+            .expect("AgentKeyInjection has a registry row");
+        std::slice::from_ref(entry)
+    }
+
+    #[test]
+    fn agent_key_injection_non_agent_session_is_not_applicable() {
+        let input = null_arm_input(layer_registry::AppliedLayers::default());
+        assert_eq!(
+            agent_key_status(&input),
+            LayerAttestationStatus::NotApplicable
+        );
+    }
+
+    #[test]
+    fn agent_key_injection_valid_key_is_confirmed() {
+        let mut input = null_arm_input(layer_registry::AppliedLayers {
+            agent_key_injection: Some(true),
+            ..Default::default()
+        });
+        input.agent_key_confirmed = true;
+        assert_eq!(agent_key_status(&input), LayerAttestationStatus::Confirmed);
+    }
+
+    #[test]
+    fn agent_key_injection_mint_failure_is_unconfirmed_and_aborts() {
+        let input = null_arm_input(layer_registry::AppliedLayers {
+            agent_key_injection: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            agent_key_status(&input),
+            LayerAttestationStatus::Unconfirmed
+        );
+        // Every other row satisfied: the decision over the agent row alone
+        // must be an Abort naming AgentKeyInjection.
+        assert_eq!(
+            decide_from_entries(agent_key_entry_only(), &input, &HashSet::new()),
+            AttestationDecision::Abort {
+                layer: LayerId::AgentKeyInjection,
+                status: LayerAttestationStatus::Unconfirmed,
+            }
+        );
+    }
+
+    #[test]
+    fn agent_key_injection_missing_evidence_is_unconfirmed() {
+        // Reported applied, but the enforcing component never confirmed.
+        let input = null_arm_input(layer_registry::AppliedLayers {
+            agent_key_injection: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            agent_key_status(&input),
+            LayerAttestationStatus::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn agent_key_injection_not_confirmed_by_wfp_preconfirmed() {
+        let mut input = null_arm_input(layer_registry::AppliedLayers {
+            agent_key_injection: Some(true),
+            ..Default::default()
+        });
+        input.wfp_preconfirmed = true;
+        assert_eq!(
+            agent_key_status(&input),
+            LayerAttestationStatus::Unconfirmed,
+            "wfp_preconfirmed must never confirm the agent key row (WR-08)"
+        );
+    }
+
+    #[test]
+    fn agent_key_injection_evidence_does_not_confirm_wfp() {
+        let mut input = null_arm_input(layer_registry::AppliedLayers {
+            wfp_egress_filters: Some(true),
+            ..Default::default()
+        });
+        input.agent_key_confirmed = true;
+        let status = census_from_entries(layer_registry::all_entries(), &input)
+            .into_iter()
+            .find(|row| row.id == LayerId::WfpEgressFilters)
+            .map(|row| row.status)
+            .expect("WFP row present");
+        assert_eq!(status, LayerAttestationStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn agent_key_injection_receipt_is_schema_2_with_14_rows() {
+        let input = null_arm_input(layer_registry::AppliedLayers::default());
+        let census = census_from_entries(layer_registry::all_entries(), &input);
+        let receipt = build_enforcement_receipt(
+            census,
+            "20261022-000000-1".to_string(),
+            1,
+            input.entry_path,
+            input.token_arm,
+            nono::SessionOutcome::Ran,
+        );
+        assert_eq!(receipt.schema_version, nono::RECEIPT_SCHEMA_VERSION);
+        assert_eq!(receipt.schema_version, 2);
+        assert_eq!(receipt.layers.len(), 14);
     }
 
     // ---- Sentinel round-trip (Phase 118 Plan 03, Task 2 — D-14 half 2) ----
@@ -1715,6 +1845,7 @@ mod registry_tests {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &[],
@@ -1748,6 +1879,7 @@ mod registry_tests {
                 entry_path: EntryPath::DirectCli,
                 token_arm: Some(arm),
                 wfp_preconfirmed: false,
+                agent_key_confirmed: false,
                 applied: layer_registry::AppliedLayers::default(),
                 expected_session_sid: None,
                 required_layers_override: &[],
@@ -1785,6 +1917,7 @@ mod registry_tests {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::WriteRestricted),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: Some("S-1-5-117-1-2-3-4"),
             required_layers_override: &[],
@@ -1831,6 +1964,7 @@ mod registry_tests {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::Null),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &[],
@@ -1861,6 +1995,7 @@ mod registry_tests {
             entry_path: EntryPath::Daemon,
             token_arm: None,
             wfp_preconfirmed: true,
+            agent_key_confirmed: false,
             // CR-04: the WFP backend must be the one this launch selected,
             // else the row is NotApplicable rather than Confirmed.
             applied: layer_registry::AppliedLayers {
@@ -1882,6 +2017,7 @@ mod registry_tests {
             entry_path: EntryPath::Daemon,
             token_arm: None,
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers {
                 wfp_egress_filters: Some(false),
                 ..Default::default()
@@ -1916,6 +2052,7 @@ mod registry_tests {
                 entry_path,
                 token_arm,
                 wfp_preconfirmed: false,
+                agent_key_confirmed: false,
                 applied: layer_registry::AppliedLayers::default(),
                 expected_session_sid: None,
                 required_layers_override: &[],
@@ -2060,7 +2197,7 @@ mod broker_wire_contract_tests {
     /// must return exactly the 11 `LayerId`s `required_layers_for_broker`
     /// does not, and the two sets must be disjoint.
     #[test]
-    fn required_not_applicable_for_broker_returns_the_11_row_complement_for_the_nopty_arm() {
+    fn required_not_applicable_for_broker_returns_the_12_row_complement_for_the_nopty_arm() {
         let entries = layer_registry::all_entries();
         let spawn_arm = WindowsTokenArm::BrokerLaunchNoPty;
 
@@ -2079,8 +2216,8 @@ mod broker_wire_contract_tests {
         let not_applicable = required_not_applicable_for_broker(entries, spawn_arm);
         assert_eq!(
             not_applicable.len(),
-            11,
-            "expected exactly 11 not-applicable rows on the NoPty arm (13 total - 2 required), \
+            12,
+            "expected exactly 12 not-applicable rows on the NoPty arm (14 total - 2 required), \
              got {not_applicable:?}"
         );
 
@@ -2096,13 +2233,13 @@ mod broker_wire_contract_tests {
     }
 
     /// Task 1 Test 2 (Phase 118 Plan 06, D-27 perturbation proof): a real
-    /// set-equality/partition check, not an arithmetic `11 + 2 == 13`
+    /// set-equality/partition check, not an arithmetic `12 + 2 == 14`
     /// count — the latter would still pass if a row were double-counted on
     /// one channel while a DIFFERENT row silently fell off both. Runs for
     /// BOTH broker spawn shapes, since `AppContainerProfile`'s
     /// classification genuinely differs between them (CR-03.1).
     #[test]
-    fn broker_wire_contract_partitions_all_13_layer_ids_with_zero_overlap_or_gap() {
+    fn broker_wire_contract_partitions_all_14_layer_ids_with_zero_overlap_or_gap() {
         let entries = layer_registry::all_entries();
         let all_names: HashSet<String> = layer_registry::ALL
             .iter()
@@ -2198,6 +2335,7 @@ mod latency_measurement {
             entry_path: EntryPath::DirectCli,
             token_arm: Some(WindowsTokenArm::WriteRestricted),
             wfp_preconfirmed: false,
+            agent_key_confirmed: false,
             applied: layer_registry::AppliedLayers::default(),
             expected_session_sid: None,
             required_layers_override: &[],
