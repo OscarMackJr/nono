@@ -529,7 +529,7 @@ fn canonical_spelling_through(
         let last_parent = tail
             .iter()
             .rposition(|c| matches!(c, std::path::Component::ParentDir));
-        let rest = match None::<usize>.or(last_parent.filter(|_| false)) {
+        let rest = match last_parent {
             Some(i) => {
                 let mut physical = location.to_path_buf();
                 for component in &tail[..=i] {
