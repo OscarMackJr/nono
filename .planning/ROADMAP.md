@@ -46,7 +46,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 124: Unix-Tier Security Parity** — 8/8 plans (completed 2026-10-19)
 - [x] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 11/11 plans (completed 2026-10-20)
 - [ ] **Phase 126: Path-Semantics Adaptations** — 10/10 plans executed; 2 review rounds fixed; verification human_needed (awaiting operator close)
-- [ ] **Phase 126.1: Agent-Key Session Contract (NONO v0.4.1-v0.4.3)** (INSERTED) — 0/? plans
+- [ ] **Phase 126.1: Agent-Key Session Contract (NONO v0.4.1-v0.4.3)** (INSERTED) — 0/13 plans
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
 
 </details>
@@ -609,7 +609,21 @@ Plans:
   4. `<session_id>.receipt.json`, `.agent.json`, `.end.json` are written; `NONO_RECEIPT_PATH` and `NONO_AGENT_RECORD_PATH` are passed to the child and are not writable by it.
   5. REQ-END-18..25 pass with a clean tracked tree; popeye stub acceptable in CI.
 **Open (from spec)**: v0.4.3 O1 (token_arm value for AppContainer DirectCli — Liam measures), O3 (receipt directory + ACL).
-**Plans**: TBD
+**Plans**: 13 plans
+Plans:
+- [ ] 126.1-01-PLAN.md - core types (KeyId, records, enums), scan extension, delete session_credential
+- [ ] 126.1-02-PLAN.md - popeye exchange/revoke client + scripted HTTPS stub
+- [ ] 126.1-03-PLAN.md - 14th census layer, registry/attestation ripple, schema-2 constant
+- [ ] 126.1-04-PLAN.md - profile agent block, schema, validation, vocabulary drift
+- [ ] 126.1-05-PLAN.md - session routes /svc/<id>, expiry, host-only CONNECT refusal, log audit
+- [ ] 126.1-06-PLAN.md - schema-2 producers (daemon, broker), schema-1 compat, producer scan
+- [ ] 126.1-07-PLAN.md - --purpose, Unix/daemon/non-run refusals
+- [ ] 126.1-08-PLAN.md - ACL spike, protected DACL helper, per-session files writer
+- [ ] 126.1-09-PLAN.md - mint gate, revoke guard, pre-spawn Refused receipt, HKLM override
+- [ ] 126.1-10-PLAN.md - supervisor wiring (mint before proxy, env vars, finish before exit)
+- [ ] 126.1-11-PLAN.md - gate writes, reconcile, child env scrub
+- [ ] 126.1-12-PLAN.md - end-to-end REQ-END-18..25, sentinel scans, full gates
+- [ ] 126.1-13-PLAN.md - contract doc, UAT script, REQ-END-25 human checkpoint
 
 ### Phase 127: NEP Alignment + Release Cut
 **Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
