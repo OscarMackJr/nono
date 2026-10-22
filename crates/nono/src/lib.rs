@@ -63,7 +63,6 @@ pub mod receipt;
 pub mod receipt_chain;
 pub mod sandbox;
 pub mod scrub;
-pub mod session_credential;
 pub mod state;
 pub mod supervisor;
 pub mod trust;
@@ -98,7 +97,9 @@ pub use path::{
     WindowsPathViolation,
 };
 pub use receipt::{
-    EnforcementReceipt, EntryPath, LayerId, LayerReceiptRow, SessionOutcome, TokenArm,
+    AgentId, AgentSessionRecord, EnforcementReceipt, EntryPath, KeyId, KeyIdError, LayerId,
+    LayerReceiptRow, PurposeId, ServiceId, SessionEndRecord, SessionOutcome, TokenArm,
+    AGENT_RECORD_SCHEMA_VERSION, END_RECORD_SCHEMA_VERSION,
 };
 pub use receipt_chain::{
     hash_receipt_chain, hash_receipt_event, RECEIPT_CHAIN_DOMAIN, RECEIPT_EVENT_DOMAIN,
@@ -131,11 +132,6 @@ pub use sandbox::{
 pub use scrub::{
     scrub_argv, scrub_argv_with_policy, scrub_header, scrub_header_with_policy, scrub_value,
     scrub_value_with_policy, ScrubPolicy, ScrubPolicyDiff,
-};
-pub use session_credential::{
-    issue_session_credential_or_fail_closed, IssueError, SessionCredential,
-    SessionCredentialIssuer, SessionCredentialKey, SessionCredentialRequest,
-    WorkspaceVisibleSessionCredential,
 };
 pub use state::SandboxState;
 #[cfg(target_os = "windows")]
