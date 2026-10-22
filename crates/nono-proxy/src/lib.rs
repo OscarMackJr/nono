@@ -17,6 +17,7 @@
 //! The proxy runs **unsandboxed** in the supervisor process. The sandboxed
 //! child can only reach `localhost:<port>` via `NetworkMode::ProxyOnly`.
 
+pub mod agent_key;
 pub mod audit;
 mod auth;
 pub mod capture;
@@ -29,6 +30,8 @@ pub mod external;
 pub mod filter;
 pub mod oauth2;
 pub mod pool;
+#[cfg(any(test, feature = "test-support"))]
+pub mod popeye_stub;
 pub mod rate_limit;
 mod redact;
 pub mod reverse;
