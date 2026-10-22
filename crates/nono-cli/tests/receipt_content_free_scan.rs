@@ -150,11 +150,31 @@ const ALLOWED_TYPES: &[&str] = &[
     "Vec<LayerReceiptRow>",
 ];
 
+/// Allowlist for `AgentSessionRecord` (v0.4.3 section 7). No `String` here:
+/// the single `session_id` exception is applied by [`classify_fields`].
+const AGENT_RECORD_ALLOWED: &[&str] = &[
+    "u16",
+    "u32",
+    "u64",
+    "bool",
+    "AgentId",
+    "PurposeId",
+    "KeyId",
+    "Vec<ServiceId>",
+];
+
+/// Allowlist for `SessionEndRecord` (v0.4.3 section 7).
+const END_RECORD_ALLOWED: &[&str] = &["u16", "u64", "bool", "KeyId"];
+
+/// Every field name permitted to be an owned `String`, across ALL scanned
+/// structs. Kept as ONE list so a per-struct String exception cannot be
+/// added silently (REQ-END-22).
+const STRING_EXCEPTION_FIELDS: &[&str] = &["session_id"];
+
 /// The single named exception D-05 permits: an opaque, per-session,
 /// never-path-derived identifier stored as an owned `String` rather than
 /// `&'static str`, because it is generated per-session, not statically
 /// known. No OTHER field named anything else may be typed `String`.
-const SESSION_ID_EXCEPTION_FIELD: &str = "session_id";
 const SESSION_ID_EXCEPTION_TYPE: &str = "String";
 
 /// Classifies `fields` against [`ALLOWED_TYPES`] plus the named
@@ -166,13 +186,13 @@ const SESSION_ID_EXCEPTION_TYPE: &str = "String";
 /// [`SESSION_ID_EXCEPTION_TYPE`] — the one D-05-sanctioned owned-`String`
 /// identity field. Any field named something else but typed `String` (or
 /// any other non-allowlisted type, including `PathBuf`) is a violation.
-fn classify_fields(fields: &[(String, String)]) -> Vec<(String, String)> {
+fn classify_fields(fields: &[(String, String)], allowed: &[&str]) -> Vec<(String, String)> {
     fields
         .iter()
         .filter(|(name, type_text)| {
-            let is_session_id_exception =
-                name == SESSION_ID_EXCEPTION_FIELD && type_text == SESSION_ID_EXCEPTION_TYPE;
-            let is_allowlisted = ALLOWED_TYPES.contains(&type_text.as_str());
+            let is_session_id_exception = STRING_EXCEPTION_FIELDS.contains(&name.as_str())
+                && type_text == SESSION_ID_EXCEPTION_TYPE;
+            let is_allowlisted = allowed.contains(&type_text.as_str());
             !(is_session_id_exception || is_allowlisted)
         })
         .cloned()
@@ -187,7 +207,7 @@ fn enforcement_receipt_current_shape_passes_the_type_allowlist_scan() {
         !fields.is_empty(),
         "parser found zero fields on the real EnforcementReceipt struct — discovery failure, not a real pass"
     );
-    let violations = classify_fields(&fields);
+    let violations = classify_fields(&fields, ALLOWED_TYPES);
     assert!(
         violations.is_empty(),
         "EnforcementReceipt has non-allowlisted field types: {violations:?}"
@@ -203,7 +223,7 @@ fn perturbation_proof_rejects_a_pathbuf_field_and_a_misnamed_string_field() {
                       \x20\x20\x20\x20pub entry_path: &'static str,\n\
                       }\n";
     let fields = field_types_in_struct(synthetic, "EnforcementReceipt");
-    let violations = classify_fields(&fields);
+    let violations = classify_fields(&fields, ALLOWED_TYPES);
     assert!(
         !violations.is_empty(),
         "perturbation proof failed: the scan did not flag a PathBuf field / a mis-named String field"
@@ -241,7 +261,7 @@ fn allows_a_synthetic_struct_containing_only_allowlisted_types() {
         7,
         "parser did not find all 7 synthetic fields: {fields:?}"
     );
-    let violations = classify_fields(&fields);
+    let violations = classify_fields(&fields, ALLOWED_TYPES);
     assert!(
         violations.is_empty(),
         "converse proof failed: an allowlisted-only synthetic struct was flagged: {violations:?}"
@@ -253,4 +273,120 @@ fn allows_a_synthetic_struct_containing_only_allowlisted_types() {
 fn panics_loudly_when_the_struct_cannot_be_located() {
     let synthetic = "pub struct SomethingElse {\n    pub x: u16,\n}\n";
     let _ = field_types_in_struct(synthetic, "EnforcementReceipt");
+}
+
+// ---------------------------------------------------------------------------
+// REQ-END-22: AgentSessionRecord and SessionEndRecord, each against its own
+// allowlist, with the same single `session_id: String` exception.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_exception_list_has_exactly_one_entry() {
+    assert_eq!(
+        STRING_EXCEPTION_FIELDS,
+        &["session_id"],
+        "no new String exception may be added without an explicit decision"
+    );
+}
+
+#[test]
+fn agent_session_record_current_shape_passes_the_type_allowlist_scan() {
+    let source = read_receipt_source();
+    let fields = field_types_in_struct(&source, "AgentSessionRecord");
+    assert_eq!(
+        fields.len(),
+        11,
+        "parser must discover all 11 AgentSessionRecord fields: {fields:?}"
+    );
+    let violations = classify_fields(&fields, AGENT_RECORD_ALLOWED);
+    assert!(
+        violations.is_empty(),
+        "AgentSessionRecord has non-allowlisted field types: {violations:?}"
+    );
+}
+
+#[test]
+fn session_end_record_current_shape_passes_the_type_allowlist_scan() {
+    let source = read_receipt_source();
+    let fields = field_types_in_struct(&source, "SessionEndRecord");
+    assert_eq!(
+        fields.len(),
+        5,
+        "parser must discover all 5 SessionEndRecord fields: {fields:?}"
+    );
+    let violations = classify_fields(&fields, END_RECORD_ALLOWED);
+    assert!(
+        violations.is_empty(),
+        "SessionEndRecord has non-allowlisted field types: {violations:?}"
+    );
+}
+
+fn assert_perturbation_flags(struct_name: &str, allowed: &[&str]) {
+    let synthetic = format!(
+        "pub struct {struct_name} {{\n    pub schema_version: u16,\n    pub workspace: String,\n    pub log_path: PathBuf,\n}}\n"
+    );
+    let fields = field_types_in_struct(&synthetic, struct_name);
+    let violations = classify_fields(&fields, allowed);
+    let names: Vec<&str> = violations.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"workspace"),
+        "{struct_name}: {violations:?}"
+    );
+    assert!(names.contains(&"log_path"), "{struct_name}: {violations:?}");
+    assert!(
+        !names.contains(&"schema_version"),
+        "{struct_name}: allowlisted field flagged: {violations:?}"
+    );
+}
+
+#[test]
+fn perturbation_proof_agent_session_record() {
+    assert_perturbation_flags("AgentSessionRecord", AGENT_RECORD_ALLOWED);
+}
+
+#[test]
+fn perturbation_proof_session_end_record() {
+    assert_perturbation_flags("SessionEndRecord", END_RECORD_ALLOWED);
+}
+
+#[test]
+fn converse_proof_agent_session_record() {
+    let synthetic = "pub struct AgentSessionRecord {\n\
+                      \x20\x20\x20\x20pub schema_version: u16,\n\
+                      \x20\x20\x20\x20pub session_id: String,\n\
+                      \x20\x20\x20\x20pub key_id: KeyId,\n\
+                      \x20\x20\x20\x20pub injected_on: Vec<ServiceId>,\n\
+                      \x20\x20\x20\x20pub direct_gateway: bool,\n\
+                      }\n";
+    let fields = field_types_in_struct(synthetic, "AgentSessionRecord");
+    assert_eq!(fields.len(), 5);
+    assert!(classify_fields(&fields, AGENT_RECORD_ALLOWED).is_empty());
+}
+
+#[test]
+fn converse_proof_session_end_record() {
+    let synthetic = "pub struct SessionEndRecord {\n\
+                      \x20\x20\x20\x20pub schema_version: u16,\n\
+                      \x20\x20\x20\x20pub session_id: String,\n\
+                      \x20\x20\x20\x20pub key_id: KeyId,\n\
+                      \x20\x20\x20\x20pub key_revoked: bool,\n\
+                      \x20\x20\x20\x20pub ended_at_unix: u64,\n\
+                      }\n";
+    let fields = field_types_in_struct(synthetic, "SessionEndRecord");
+    assert_eq!(fields.len(), 5);
+    assert!(classify_fields(&fields, END_RECORD_ALLOWED).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "could not locate")]
+fn panics_loudly_when_agent_session_record_cannot_be_located() {
+    let synthetic = "pub struct SomethingElse {\n    pub x: u16,\n}\n";
+    let _ = field_types_in_struct(synthetic, "AgentSessionRecord");
+}
+
+#[test]
+#[should_panic(expected = "could not locate")]
+fn panics_loudly_when_session_end_record_cannot_be_located() {
+    let synthetic = "pub struct SomethingElse {\n    pub x: u16,\n}\n";
+    let _ = field_types_in_struct(synthetic, "SessionEndRecord");
 }

@@ -348,7 +348,7 @@ impl KeyId {
                 _ => return Err(KeyIdError),
             };
             let byte_idx = nibbles / 2;
-            if nibbles % 2 == 0 {
+            if nibbles & 1 == 0 {
                 out[byte_idx] = v << 4;
             } else {
                 out[byte_idx] |= v;
