@@ -81,6 +81,9 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
     // profile resolution (i.e. dry-run must NOT trigger auto-pull either).
     let resolve_ctx = crate::profile::ResolveContext {
         no_auto_pull: run_args.profile_resolver.no_auto_pull,
+        // Phase 126.1: `nono run` is the only launcher that may carry an
+        // agent profile; launch-time rules are enforced after resolution.
+        allow_agent: true,
     };
 
     // D-30 (Phase 117-04): wire the --dangerous-force-wfp-ready flag to the
@@ -177,6 +180,17 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
         // path) is a bypass, not a guard.
         validate_deny_domain_requires_allow_domain(&args, &prepared)?;
         validate_external_proxy_bypass(&args, &prepared)?;
+        // Phase 126.1: dry-run validates the agent profile and purpose with the
+        // same pure rules as a real run, and NEVER mints (no client is built).
+        crate::profile::agent::resolve_agent_launch(
+            cfg!(windows),
+            prepared
+                .loaded_profile
+                .as_ref()
+                .and_then(|p| p.agent.as_ref()),
+            run_args.purpose.as_deref(),
+            run_args.detached,
+        )?;
         if !prepared.secrets.is_empty() && !silent {
             eprintln!(
                 "  Would inject {} credential(s) as environment variables",
@@ -330,6 +344,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
     // `wrap_args.profile_resolver` are consumed by the conversion below.
     let resolve_ctx = crate::profile::ResolveContext {
         no_auto_pull: wrap_args.profile_resolver.no_auto_pull,
+        allow_agent: false,
     };
     let args: SandboxArgs = wrap_args.sandbox.into();
     let command = wrap_args.command;

@@ -51,6 +51,23 @@
 #[cfg(target_os = "windows")]
 pub(crate) use windows_impl::run_control_loop;
 
+/// Phase 126.1 D-14: framed refusal when `profile_name` declares an agent
+/// block, `None` otherwise. The predicate is injected so the guard is testable
+/// with a fixture policy; production passes `embedded_profile_declares_agent`.
+#[cfg(any(target_os = "windows", test))]
+fn agent_profile_refusal(profile_name: &str, declares_agent: fn(&str) -> bool) -> Option<String> {
+    if !declares_agent(profile_name) {
+        return None;
+    }
+    tracing::warn!(
+        profile_name = %profile_name,
+        "handle_launch: agent profile refused (D-14 — agent sessions start only via `nono run`)"
+    );
+    Some(format!(
+        "error: profile '{profile_name}' declares an agent block; agent sessions are only          supported by `nono run` (D-14) (fail-secure: agent not launched)"
+    ))
+}
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::super::DaemonState;
@@ -501,6 +518,15 @@ mod windows_impl {
                 "error: unknown profile '{profile_name}' — \
                  run `nono profile list` for valid names (fail-secure: agent not launched)"
             );
+        }
+
+        // Phase 126.1 D-14: an agent profile must never start here; the
+        // key-mint gate only exists on the `nono run` path.
+        if let Some(refusal) = super::agent_profile_refusal(
+            profile_name,
+            super::super::embedded_profile_declares_agent,
+        ) {
+            return refusal;
         }
 
         // Split cmd into exe + args.
@@ -1049,6 +1075,30 @@ mod windows_impl {
 mod tests {
     use super::super::DaemonState;
     use std::sync::Arc;
+
+    #[test]
+    fn agent_launch_refuses_agent_profile_before_launch() {
+        let refusal = super::agent_profile_refusal("liam", |_| true).unwrap();
+        assert!(refusal.starts_with("error:"), "{refusal}");
+        assert!(refusal.contains("D-14"), "{refusal}");
+        assert!(
+            refusal.contains("fail-secure: agent not launched"),
+            "{refusal}"
+        );
+        assert!(super::agent_profile_refusal("default", |_| false).is_none());
+    }
+
+    #[test]
+    fn agent_launch_refuses_embedded_policy_agent_builtin() {
+        // The production predicate runs the shared gate over the embedded
+        // policy; a fixture policy with an agent block must be refused.
+        let json = r#"{"profiles":{"liam-builtin":{"agent":{}}}}"#;
+        assert!(
+            super::super::agent_profile_gate::policy_profile_declares_agent(json, "liam-builtin")
+        );
+        // No shipped built-in carries an agent block today.
+        assert!(!super::super::embedded_profile_declares_agent("default"));
+    }
 
     fn empty_state() -> Arc<DaemonState> {
         Arc::new(DaemonState::new())

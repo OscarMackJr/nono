@@ -3137,6 +3137,12 @@ pub struct ResolveContext {
     /// Default `false` preserves the legacy code path (auto-pull from
     /// registry on first reference).
     pub no_auto_pull: bool,
+    /// Phase 126.1 D-14/D-13: when `false` (the default), resolving a profile
+    /// that carries an `agent` block is refused. Only `nono run` (and tooling
+    /// that merely inspects a profile) sets this to `true`; `shell`, `wrap`,
+    /// `learn`, and `nono agent launch` keep the default so an agent profile
+    /// can never run without the key-mint gate.
+    pub allow_agent: bool,
 }
 
 /// Load a profile by name or file path
@@ -3164,6 +3170,48 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 /// locally, returns [`NonoError::ProfileNotFound`] verbatim (D-11) instead
 /// of triggering auto-pull.
 pub fn load_profile_with_context(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
+    let profile = load_profile_unchecked(name_or_path, ctx)?;
+    if profile.agent.is_some() && !ctx.allow_agent {
+        return Err(NonoError::ProfileParse(format!(
+            "profile '{name_or_path}' declares an agent block; agent sessions are only              supported by `nono run` (fail-secure: not started)"
+        )));
+    }
+    Ok(profile)
+}
+
+/// Load a profile for inspection tooling (`nono profile show/diff/...`),
+/// which never launches anything: agent blocks are permitted.
+pub fn load_profile_for_inspection(name_or_path: &str) -> Result<Profile> {
+    load_profile_with_context(
+        name_or_path,
+        &ResolveContext {
+            allow_agent: true,
+            ..ResolveContext::default()
+        },
+    )
+}
+
+/// D-14: does the named/pathed profile declare an agent block?
+///
+/// ONE shared predicate for the client (`nono agent launch`) and the daemon.
+/// The embedded `policy.json` is checked on the raw JSON (fail-closed: an
+/// unparseable policy counts as declaring an agent) through the same
+/// path-included helper the daemon binary uses; user/pack/registry profiles
+/// are resolved with `allow_agent = true`. A profile that cannot be resolved
+/// declares nothing here; callers' existing unknown-profile guards refuse it.
+pub fn profile_declares_agent(name_or_path: &str) -> bool {
+    if crate::agent_profile_gate::policy_profile_declares_agent(
+        crate::config::embedded::embedded_policy_json(),
+        name_or_path,
+    ) {
+        return true;
+    }
+    load_profile_for_inspection(name_or_path)
+        .map(|p| p.agent.is_some())
+        .unwrap_or(false)
+}
+
+fn load_profile_unchecked(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
     // Registry reference (namespace/name) — detect before the file path check
     // since the `/` would otherwise be treated as a path separator.
     if is_registry_ref(name_or_path) {
@@ -5569,6 +5617,60 @@ mod tests {
         let profile = load_profile("claude-code").expect("Failed to load profile");
         assert_eq!(profile.meta.name, "claude-code");
         assert!(!profile.network.block); // network allowed by default
+    }
+
+    fn write_agent_profile(dir: &Path) -> PathBuf {
+        let path = dir.join("agentp.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "meta": { "name": "agentp" },
+                "security": { "groups": ["node_runtime"] },
+                "agent": {
+                    "agent_id": "liam",
+                    "purpose_source": "launch_arg",
+                    "key_ttl_seconds": 3600,
+                    "inject_on": ["gateway"],
+                    "services": { "gateway": "gateway.example.com" },
+                    "user_key": "keyring://nono/user-key",
+                    "profile_version": 1
+                }
+            }"#,
+        )
+        .expect("write profile");
+        path
+    }
+
+    #[test]
+    fn agent_profile_resolve_context_defaults_to_refusing() {
+        assert!(!ResolveContext::default().allow_agent);
+        let dir = tempdir().expect("tmpdir");
+        let path = write_agent_profile(dir.path());
+        let p = path.to_str().expect("utf8");
+        let err = load_profile_with_context(p, &ResolveContext::default())
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("declares an agent block"), "{err}");
+        // load_profile (shell/wrap/learn path) is the default context.
+        assert!(load_profile(p).is_err());
+        let ok = load_profile_with_context(
+            p,
+            &ResolveContext {
+                allow_agent: true,
+                ..ResolveContext::default()
+            },
+        )
+        .expect("nono run context allows agent");
+        assert!(ok.agent.is_some());
+        assert!(load_profile_for_inspection(p).is_ok());
+        assert!(profile_declares_agent(p));
+    }
+
+    #[test]
+    fn agent_profile_non_agent_profile_unaffected_by_allow_agent() {
+        assert!(load_profile("claude-code").is_ok());
+        assert!(!profile_declares_agent("claude-code"));
     }
 
     #[test]
@@ -10745,7 +10847,10 @@ mod resolve_context_tests {
         // Smoke test that ResolveContext is a regular struct (not a global,
         // not a thread-local) and can be field-matched. Enforces D-12
         // structural placement.
-        let ctx = ResolveContext { no_auto_pull: true };
+        let ctx = ResolveContext {
+            no_auto_pull: true,
+            ..ResolveContext::default()
+        };
         assert!(ctx.no_auto_pull);
     }
 
@@ -10770,7 +10875,10 @@ mod resolve_context_tests {
         ]);
         _guard.remove("NONO_TEST_HOME");
 
-        let ctx = ResolveContext { no_auto_pull: true };
+        let ctx = ResolveContext {
+            no_auto_pull: true,
+            ..ResolveContext::default()
+        };
         let result = load_profile_with_context("phase37-test/fixture-pack", &ctx);
 
         match result {

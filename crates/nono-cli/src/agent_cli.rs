@@ -602,6 +602,7 @@ pub(crate) fn run_agent(args: AgentArgs) -> Result<()> {
 fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
     // D-21: refuse arguments the UTF-8 daemon protocol cannot carry BEFORE any
     // platform handling or I/O. Nothing is substituted; no request is sent.
+    refuse_agent_profile(&launch_args.profile, crate::profile::profile_declares_agent)?;
     let payload_str = build_launch_payload(&launch_args.profile, launch_args.cmd)?;
 
     #[cfg(target_os = "windows")]
@@ -627,6 +628,17 @@ fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
             "nono agent launch is Windows-only (requires nono-agentd)".into(),
         ))
     }
+}
+
+/// Phase 126.1 D-14 (client side): `nono agent launch` never starts an agent
+/// profile; the daemon enforces the same rule server-side. Nothing is sent.
+fn refuse_agent_profile(profile: &str, declares_agent: fn(&str) -> bool) -> Result<()> {
+    if declares_agent(profile) {
+        return Err(NonoError::SandboxInit(format!(
+            "nono agent launch: profile '{profile}' declares an agent block; agent sessions are              only supported by `nono run` (D-14) (fail-secure: no request was sent)"
+        )));
+    }
+    Ok(())
 }
 
 /// Build the JSON `launch` request, failing closed (D-21) when any argument is
@@ -1090,7 +1102,22 @@ pub(crate) fn is_pipe_not_found(err: &nono::NonoError) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::build_launch_payload;
+    use super::{build_launch_payload, refuse_agent_profile};
+
+    #[test]
+    fn agent_launch_refuses_agent_profile_client_side() {
+        let e = refuse_agent_profile("liam", |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("D-14") && e.contains("no request was sent"),
+            "{e}"
+        );
+        assert!(refuse_agent_profile("default", |_| false).is_ok());
+        // Real predicate: a shipped built-in does not declare an agent.
+        assert!(!crate::profile::profile_declares_agent("default"));
+    }
+
     use crate::cli::{AgentArgs, AgentCommands, Cli, Commands, DaemonArgs, DaemonCommands};
     use clap::Parser;
 

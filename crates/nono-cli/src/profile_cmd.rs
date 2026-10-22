@@ -1208,7 +1208,7 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
     let mut user_profiles: Vec<(String, Result<Profile>)> = Vec::new();
 
     for name in &all_names {
-        let p = profile::load_profile(name);
+        let p = profile::load_profile_for_inspection(name);
         // Categorize by actual source: user overrides of built-in names
         // go under user section to make shadowing visible.
         if builtin_names.contains(name) && !profile::is_user_override(name) {
@@ -1397,7 +1397,7 @@ fn network_section_has_content(net: &profile::NetworkConfig) -> bool {
 
 pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
     let raw_extends = profile::load_profile_extends(&args.profile);
-    let profile = profile::load_profile(&args.profile)?;
+    let profile = profile::load_profile_for_inspection(&args.profile)?;
 
     if matches!(args.format, Some(crate::cli::ProfileShowFormat::Manifest)) {
         let workdir = std::env::current_dir().map_err(|e| {
@@ -1918,8 +1918,8 @@ fn profile_to_json(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
-    let p1 = profile::load_profile(&args.profile1)?;
-    let p2 = profile::load_profile(&args.profile2)?;
+    let p1 = profile::load_profile_for_inspection(&args.profile1)?;
+    let p2 = profile::load_profile_for_inspection(&args.profile2)?;
 
     if args.json {
         let val = diff_to_json(&args.profile1, &args.profile2, &p1, &p2)?;

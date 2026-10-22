@@ -2832,6 +2832,11 @@ pub struct RunArgs {
     #[arg(long, help_heading = "OPTIONS")]
     pub detached: bool,
 
+    /// Declared purpose of an agent session (Phase 126.1). Required for, and
+    /// only valid with, a profile that carries an `agent` block.
+    #[arg(long, value_name = "PURPOSE", help_heading = "OPTIONS")]
+    pub purpose: Option<String>,
+
     /// How long (seconds) to wait for a detached session to become attachable.
     /// Only meaningful with --detached. Env: NONO_DETACH_STARTUP_TIMEOUT.
     #[arg(

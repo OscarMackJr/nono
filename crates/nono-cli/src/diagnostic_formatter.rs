@@ -59,7 +59,10 @@ mod diagnostic_footer_tests {
     #[test]
     fn diagnostic_footer_notes_no_auto_pull_when_set() {
         let err = NonoError::ProfileNotFound("namespace/foo".to_string());
-        let ctx = ResolveContext { no_auto_pull: true };
+        let ctx = ResolveContext {
+            no_auto_pull: true,
+            ..ResolveContext::default()
+        };
         let footer = format_error_footer(&err, &ctx)
             .expect("footer must fire on ProfileNotFound under --no-auto-pull");
         assert!(
@@ -88,7 +91,10 @@ mod diagnostic_footer_tests {
         // Even with --no-auto-pull set, other error variants must NOT trigger
         // the suppression footer (no false positives).
         let err = NonoError::ProfileParse("malformed JSON".to_string());
-        let ctx = ResolveContext { no_auto_pull: true };
+        let ctx = ResolveContext {
+            no_auto_pull: true,
+            ..ResolveContext::default()
+        };
         assert!(
             format_error_footer(&err, &ctx).is_none(),
             "footer MUST be specific to ProfileNotFound; ProfileParse must not fire it"

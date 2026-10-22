@@ -17,6 +17,8 @@ mod classify_runtime;
 // agent verbs (nono agent launch|list) — Phase 74 D-05 operator CLI surface.
 // NOT cfg-gated: the module stubs non-Windows paths via cfg blocks internally.
 mod agent_cli;
+// Phase 126.1 D-14: shared agent-profile predicate core (also path-included by nono-agentd).
+mod agent_profile_gate;
 mod claude_code_hook;
 mod cli;
 mod cli_bootstrap;

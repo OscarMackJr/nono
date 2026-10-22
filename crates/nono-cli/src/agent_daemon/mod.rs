@@ -41,6 +41,11 @@ pub(crate) mod reap;
 #[path = "../windows_wfp_contract.rs"]
 pub(crate) mod wfp_contract;
 
+/// Phase 126.1 D-14: shared agent-profile predicate core, path-included so the
+/// daemon and the `nono` client refuse agent profiles through ONE implementation.
+#[path = "../agent_profile_gate.rs"]
+pub(crate) mod agent_profile_gate;
+
 // ─── Embedded policy data ─────────────────────────────────────────────────────
 
 /// Policy-group deny resolution for the daemon launch path (Phase 126 D-20).
@@ -76,6 +81,12 @@ pub(crate) fn is_known_profile(profile_name: &str) -> bool {
         .and_then(|p| p.as_object())
         .map(|profiles| profiles.contains_key(profile_name))
         .unwrap_or(false)
+}
+
+/// D-14: return `true` if the embedded policy's `profile_name` carries an
+/// `agent` block (fail-closed on a malformed policy).
+pub(crate) fn embedded_profile_declares_agent(profile_name: &str) -> bool {
+    agent_profile_gate::policy_profile_declares_agent(EMBEDDED_POLICY_JSON, profile_name)
 }
 
 /// Resolve the Windows directory via `GetWindowsDirectoryW`.

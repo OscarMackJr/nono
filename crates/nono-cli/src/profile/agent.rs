@@ -97,6 +97,76 @@ impl AgentLaunchRequest {
     }
 }
 
+/// D-13: agent sessions exist only on Windows in this release. Pure so both
+/// platform values are testable on any host.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` when `uses_agent` is true and `is_windows` is false.
+pub(crate) fn agent_platform_check(is_windows: bool, uses_agent: bool) -> Result<()> {
+    if uses_agent && !is_windows {
+        return Err(NonoError::ConfigParse(
+            "agent sessions are Windows-only in this release".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn valid_purposes() -> String {
+    PurposeId::ALL
+        .iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Decide the agent launch for `nono run` (pure; no I/O, never mints).
+///
+/// - no agent block and no `--purpose`: `Ok(None)` (ordinary run);
+/// - `--purpose` without an agent profile: refused;
+/// - agent profile without `--purpose`: refused;
+/// - agent profile with `--detached`: refused (the revoke guard must outlive
+///   the foreground supervisor);
+/// - unknown purpose: refused with the valid list;
+/// - non-Windows: refused (D-13) before anything else.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` for every refusal above, plus any
+/// `validate_agent_config` refusal.
+pub(crate) fn resolve_agent_launch(
+    is_windows: bool,
+    agent: Option<&AgentConfig>,
+    purpose: Option<&str>,
+    detached: bool,
+) -> Result<Option<AgentLaunchRequest>> {
+    agent_platform_check(is_windows, agent.is_some() || purpose.is_some())?;
+    match (agent, purpose) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(refuse(
+            "--purpose requires an agent profile (the selected profile has no agent block)",
+        )),
+        (Some(_), None) => Err(refuse(format!(
+            "an agent profile requires --purpose <PURPOSE> (valid purposes: {})",
+            valid_purposes()
+        ))),
+        (Some(_), Some(_)) if detached => Err(refuse(
+            "agent sessions cannot be run with --detached (the session key lifetime is bound to the foreground supervisor)",
+        )),
+        (Some(cfg), Some(purpose)) => {
+            let validated = validate_agent_config(cfg)?;
+            AgentLaunchRequest::new(validated, purpose)
+                .map(Some)
+                .map_err(|_| {
+                    refuse(format!(
+                        "unknown --purpose (valid purposes: {})",
+                        valid_purposes()
+                    ))
+                })
+        }
+    }
+}
+
 fn refuse(msg: impl Into<String>) -> NonoError {
     NonoError::ConfigParse(format!("agent profile: {}", msg.into()))
 }
@@ -235,6 +305,7 @@ pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -250,6 +321,100 @@ mod tests {
             ]),
             user_key: "keyring://nono/user-key".into(),
             profile_version: 1,
+        }
+    }
+
+    #[test]
+    fn agent_profile_platform_check_matrix() {
+        assert!(agent_platform_check(true, true).is_ok());
+        assert!(agent_platform_check(true, false).is_ok());
+        assert!(agent_platform_check(false, false).is_ok());
+        let e = agent_platform_check(false, true).map(|_| ()).unwrap_err();
+        assert!(e
+            .to_string()
+            .contains("agent sessions are Windows-only in this release"));
+    }
+
+    #[test]
+    fn agent_profile_launch_ordinary_run_is_none() {
+        assert!(matches!(
+            resolve_agent_launch(true, None, None, false),
+            Ok(None)
+        ));
+        assert!(matches!(
+            resolve_agent_launch(false, None, None, true),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn agent_profile_launch_valid_request() {
+        let c = cfg();
+        let r = resolve_agent_launch(true, Some(&c), Some("servicing"), false);
+        match r {
+            Ok(Some(req)) => assert_eq!(req.purpose, PurposeId::Servicing),
+            other => panic!("expected request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_profile_launch_missing_purpose_refused() {
+        let c = cfg();
+        let e = resolve_agent_launch(true, Some(&c), None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("requires --purpose"), "{e}");
+        assert!(e.contains("servicing"), "{e}");
+    }
+
+    #[test]
+    fn agent_profile_launch_purpose_without_agent_refused() {
+        let e = resolve_agent_launch(true, None, Some("servicing"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--purpose requires an agent profile"), "{e}");
+    }
+
+    #[test]
+    fn agent_profile_launch_unknown_purpose_spellings_refused() {
+        let c = cfg();
+        for bad in [
+            "foo",
+            "Servicing",
+            "SERVICING",
+            "",
+            " servicing",
+            "servicing ",
+            "compliance_review",
+        ] {
+            let e = resolve_agent_launch(true, Some(&c), Some(bad), false)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("valid purposes"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn agent_profile_launch_detached_refused() {
+        let c = cfg();
+        let e = resolve_agent_launch(true, Some(&c), Some("servicing"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--detached"), "{e}");
+    }
+
+    #[test]
+    fn agent_profile_launch_non_windows_refused_first() {
+        let c = cfg();
+        for (agent, purpose) in [
+            (Some(&c), Some("servicing")),
+            (Some(&c), None),
+            (None, Some("servicing")),
+        ] {
+            let e = resolve_agent_launch(false, agent, purpose, false)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("Windows-only in this release"), "{e}");
         }
     }
 

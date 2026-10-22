@@ -310,6 +310,11 @@ pub(crate) struct ExecutionFlags {
     /// consumed by `execute_sandboxed`'s AUD-04 pre-spawn gate to commit
     /// a `PolicyOverrideApplied` event to the HMAC chain before any spawn.
     pub(crate) override_audit: Option<crate::cli::OverrideAuditMeta>,
+    /// Phase 126.1: the validated agent-key launch request (`nono run` on
+    /// Windows with an agent profile and `--purpose`); `None` for ordinary runs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // WIRING-TODO(126.1-10): execution_runtime consumes this
+    pub(crate) agent: Option<crate::profile::agent::AgentLaunchRequest>,
 }
 
 impl ExecutionFlags {
@@ -351,6 +356,7 @@ impl ExecutionFlags {
             session_hooks: crate::profile::SessionHooks::default(),
             // Phase 92: no override audit by default (MUT-05: standard path unchanged).
             override_audit: None,
+            agent: None,
         })
     }
 }
@@ -373,7 +379,10 @@ pub(crate) fn prepare_run_launch_plan(
     // are moved out of `run_args` below.
     let resolve_ctx = crate::profile::ResolveContext {
         no_auto_pull: run_args.profile_resolver.no_auto_pull,
+        allow_agent: true,
     };
+    // Phase 126.1 D-13: refuse --purpose off Windows before any other work.
+    crate::profile::agent::agent_platform_check(cfg!(windows), run_args.purpose.is_some())?;
     let args = run_args.sandbox;
     let no_diagnostics = run_args.no_diagnostics;
     let diagnostics_json = run_args.diagnostics_json;
@@ -387,6 +396,18 @@ pub(crate) fn prepare_run_launch_plan(
 
     let mut prepared =
         crate::sandbox_prepare::prepare_sandbox_with_context(&args, silent, &resolve_ctx)?;
+    // Phase 126.1: validate the agent launch (purpose, detached, platform)
+    // before anything else is built. The validated request rides in
+    // `ExecutionFlags::agent` for plan 126.1-10; no key is minted here.
+    let agent_request = crate::profile::agent::resolve_agent_launch(
+        cfg!(windows),
+        prepared
+            .loaded_profile
+            .as_ref()
+            .and_then(|p| p.agent.as_ref()),
+        run_args.purpose.as_deref(),
+        run_args.detached,
+    )?;
     // D-17: profile redaction extras widen the run's scrub policy.
     let redaction_policy =
         apply_profile_redaction(redaction_policy, prepared.loaded_profile.as_ref())?;
@@ -546,6 +567,7 @@ pub(crate) fn prepare_run_launch_plan(
                     })
                 })
                 .transpose()?,
+            agent: agent_request,
         },
     })
 }
