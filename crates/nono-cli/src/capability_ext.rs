@@ -2306,53 +2306,264 @@ mod tests {
         }
     }
 
-    /// R3 CR-05 class guard: every array-valued profile schema key whose name
-    /// says "deny" is either a path-deny source wired through
-    /// `profile_deny_sources`, or explicitly classified here as not a path
-    /// deny. A new deny key added to the schema fails until it is wired.
-    #[test]
-    fn profile_schema_deny_keys_are_all_classified() {
-        fn walk(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
-            if let Some(map) = value.as_object() {
-                for (k, v) in map {
-                    let key = if path.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{path}.{k}")
-                    };
-                    if v.is_array() && k.contains("deny") {
-                        out.push(key.clone());
-                    }
-                    walk(v, &key, out);
+    /// Every array-valued key in a profile JSON schema, as a dotted path
+    /// (`*` for a map's values). Follows `$ref`, `anyOf`/`oneOf`/`allOf`
+    /// (so keys under nullable sections are found) and
+    /// `additionalProperties`; independent of serde defaults and
+    /// `skip_serializing_if`.
+    fn schema_array_keys(schema: &serde_json::Value) -> Vec<String> {
+        fn walk(
+            node: &serde_json::Value,
+            defs: &serde_json::Value,
+            path: &str,
+            stack: &mut Vec<String>,
+            out: &mut Vec<String>,
+        ) {
+            if let Some(r) = node.get("$ref").and_then(|r| r.as_str()) {
+                let name = r.trim_start_matches("#/$defs/").to_string();
+                if stack.contains(&name) {
+                    return;
+                }
+                let target = defs.get(&name).expect("dangling $ref in profile schema");
+                stack.push(name);
+                walk(target, defs, path, stack, out);
+                stack.pop();
+                return;
+            }
+            for alt in ["anyOf", "oneOf", "allOf"] {
+                for a in node
+                    .get(alt)
+                    .and_then(|a| a.as_array())
+                    .into_iter()
+                    .flatten()
+                {
+                    walk(a, defs, path, stack, out);
                 }
             }
+            let is_array = match node.get("type") {
+                Some(serde_json::Value::String(t)) => t == "array",
+                Some(serde_json::Value::Array(ts)) => ts.iter().any(|t| t == "array"),
+                _ => false,
+            };
+            if is_array {
+                if !out.iter().any(|k| k == path) {
+                    out.push(path.to_string());
+                }
+                return;
+            }
+            let join = |k: &str| {
+                if path.is_empty() {
+                    k.to_string()
+                } else {
+                    format!("{path}.{k}")
+                }
+            };
+            if let Some(props) = node.get("properties").and_then(|p| p.as_object()) {
+                for (k, v) in props {
+                    walk(v, defs, &join(k), stack, out);
+                }
+            }
+            if let Some(ap) = node.get("additionalProperties").filter(|a| a.is_object()) {
+                walk(ap, defs, &join("*"), stack, out);
+            }
         }
-        let value = serde_json::to_value(Profile::default()).expect("serialize profile");
-        let mut found = Vec::new();
-        walk(&value, "", &mut found);
+        let defs = schema.get("$defs").cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        walk(schema, &defs, "", &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// Array keys of the profile schema that are not path-deny sources,
+    /// each class with the reason. Exhaustive: a key missing from both this
+    /// table and `profile_deny_sources` fails the guard.
+    const PROFILE_ARRAY_KEYS_NOT_PATH_DENIES: &[(&str, &[&str])] = &[
+        (
+            "grants (allow lists)",
+            &[
+                "filesystem.allow",
+                "filesystem.allow_file",
+                "filesystem.read",
+                "filesystem.read_file",
+                "filesystem.write",
+                "filesystem.write_file",
+                "policy.add_allow_read",
+                "policy.add_allow_readwrite",
+                "policy.add_allow_write",
+            ],
+        ),
+        (
+            "deny relaxations, not deny sources",
+            &[
+                "filesystem.bypass_protection",
+                "policy.bypass_protection",
+                "policy.override_deny",
+                "policy.exclude_groups",
+            ],
+        ),
+        (
+            "group names, resolved through policy.json groups",
+            &["security.groups"],
+        ),
+        (
+            "commands, not paths",
+            &[
+                "command_args",
+                "commands.allow",
+                "commands.deny",
+                "security.allowed_commands",
+            ],
+        ),
+        (
+            "network hosts, ports, proxies and credentials",
+            &[
+                "network.allow_domain",
+                "network.allow_port",
+                "network.allow_proxy",
+                "network.credentials",
+                "network.custom_credentials.*.auth.client_assertion.audience",
+                "network.custom_credentials.*.capture.request_nonce_fields",
+                "network.custom_credentials.*.capture.response_fields",
+                "network.custom_credentials.*.endpoint_rules",
+                "network.custom_credentials.*.spiffe.audience",
+                "network.deny_domain",
+                "network.external_proxy_bypass",
+                "network.listen_port",
+                "network.listen_port_range",
+                "network.no_proxy",
+                "network.open_port",
+                "network.open_port_range",
+                "network.port_allow",
+                "network.proxy_allow",
+                "network.proxy_credentials",
+                "network.upstream_bypass",
+                "open_urls.allow_origins",
+            ],
+        ),
+        (
+            "Windows IPC object grants",
+            &[
+                "capabilities.aipc.event",
+                "capabilities.aipc.job_object",
+                "capabilities.aipc.mutex",
+                "capabilities.aipc.pipe",
+                "capabilities.aipc.socket",
+            ],
+        ),
+        (
+            "rollback/undo snapshot exclusions and save prompts, not access control",
+            &[
+                "rollback.exclude_globs",
+                "rollback.exclude_patterns",
+                "undo.exclude_globs",
+                "undo.exclude_patterns",
+                "filesystem.suppress_save_prompt",
+            ],
+        ),
+        (
+            "credential and secret conditions",
+            &["env_credentials.*.when", "secrets.*.when"],
+        ),
+        (
+            "diagnostics output",
+            &[
+                "diagnostics.redaction.extra_env_vars",
+                "diagnostics.suppress_system_services",
+            ],
+        ),
+        ("profile composition", &["extends", "packs"]),
+        (
+            "raw Seatbelt rules (macOS escape valve, not a path-deny list)",
+            &["unsafe_macos_seatbelt_rules"],
+        ),
+        (
+            "Windows interpreter launch rules",
+            &["windows_interpreters"],
+        ),
+    ];
+
+    /// Schema array keys that are neither wired path-deny sources nor
+    /// classified in [`PROFILE_ARRAY_KEYS_NOT_PATH_DENIES`].
+    fn unclassified_profile_array_keys(keys: &[String]) -> Vec<String> {
         let wired: Vec<&str> = profile_deny_sources(&Profile::default())
             .iter()
             .map(|(key, _)| *key)
             .collect();
-        // Command and network-domain denies, not filesystem path denies.
-        let not_path_denies = [
-            "policy.add_deny_commands",
-            "commands.deny",
-            "network.deny_domain",
-        ];
-        for key in &found {
+        keys.iter()
+            .filter(|k| {
+                !wired.contains(&k.as_str())
+                    && !PROFILE_ARRAY_KEYS_NOT_PATH_DENIES
+                        .iter()
+                        .any(|(_, ks)| ks.contains(&k.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// R3 CR-05 / R4 IN-01 class guard: every array-valued key in the
+    /// profile JSON schema is either a path-deny source wired through
+    /// `profile_deny_sources` or explicitly classified as not a path deny.
+    /// Walking the schema (not a serialized `Profile::default()`) also
+    /// reaches keys under nullable sections and behind
+    /// `skip_serializing_if`, and judging every array key (not only names
+    /// containing "deny") catches a deny list named e.g. `never_grant`.
+    #[test]
+    fn profile_schema_deny_keys_are_all_classified() {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_profile_schema())
+                .expect("parse profile schema");
+        let keys = schema_array_keys(&schema);
+        assert!(
+            keys.len() >= 50,
+            "schema walk found too few array keys: {keys:?}"
+        );
+        let missing = unclassified_profile_array_keys(&keys);
+        assert!(
+            missing.is_empty(),
+            "profile schema array key(s) {missing:?} are neither wired through \
+             profile_deny_sources nor classified in PROFILE_ARRAY_KEYS_NOT_PATH_DENIES \
+             (R3 CR-05 / R4 IN-01)"
+        );
+        for (key, _) in profile_deny_sources(&Profile::default()) {
             assert!(
-                wired.contains(&key.as_str()) || not_path_denies.contains(&key.as_str()),
-                "profile schema key {key:?} looks like a deny list but is not wired \
-                 through profile_deny_sources (R3 CR-05)"
+                keys.iter().any(|k| k == key),
+                "{key} not in schema: {keys:?}"
             );
         }
-        for key in &wired {
-            assert!(
-                found.iter().any(|k| k == key),
-                "{key} not in schema: {found:?}"
-            );
+        for (class, ks) in PROFILE_ARRAY_KEYS_NOT_PATH_DENIES {
+            for k in *ks {
+                assert!(
+                    keys.iter().any(|s| s == k),
+                    "stale classification {k:?} ({class}): not in schema"
+                );
+            }
         }
+    }
+
+    /// R4 IN-01: the guard reaches the classes the serialized-default guard
+    /// missed. A deny list without "deny" in its name, in a nullable `$ref`
+    /// section, is reported as unclassified.
+    #[test]
+    fn profile_schema_guard_flags_unnamed_deny_in_nullable_section() {
+        let schema = serde_json::json!({
+            "$defs": {
+                "Fs": {
+                    "type": "object",
+                    "properties": { "never_grant": { "type": "array" } }
+                }
+            },
+            "type": "object",
+            "properties": {
+                "filesystem": {
+                    "anyOf": [ { "$ref": "#/$defs/Fs" }, { "type": "null" } ]
+                }
+            }
+        });
+        let keys = schema_array_keys(&schema);
+        assert_eq!(keys, vec!["filesystem.never_grant".to_string()]);
+        assert_eq!(
+            unclassified_profile_array_keys(&keys),
+            vec!["filesystem.never_grant".to_string()]
+        );
     }
 
     /// A profile that denies `$WORKDIR/.ssh` must not be silently neutralised
