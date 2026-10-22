@@ -46,6 +46,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 124: Unix-Tier Security Parity** — 8/8 plans (completed 2026-10-19)
 - [x] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 11/11 plans (completed 2026-10-20)
 - [ ] **Phase 126: Path-Semantics Adaptations** — 10/10 plans executed; 2 review rounds fixed; verification human_needed (awaiting operator close)
+- [ ] **Phase 126.1: Agent-Key Session Contract (NONO v0.4.1-v0.4.3)** (INSERTED) — 0/? plans
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
 
 </details>
@@ -594,6 +595,21 @@ Plans:
 - [x] 126-08-PLAN.md — daemon deny resolution, explicit env/cwd
 - [x] 126-09-PLAN.md — daemon argv refusal (D-21), structural launch_agent row
 - [x] 126-10-PLAN.md — spike/finding/disposition artifacts, docs, phase gates
+
+### Phase 126.1: Agent-Key Session Contract (NONO v0.4.1-v0.4.3) (INSERTED)
+**Goal**: Implement the ratified (2026-10-19) NONO v0.4.1 §3–§4, v0.4.2 §2–§3 and v0.4.3 §3–§9 so a launcher can run `nono run --profile <p> --purpose <p> -- <agent>` and get a per-session agent key, a schema-2 receipt and an agent record. Consumer: Liam Phase 2 gate 1.
+**Depends on**: Phase 126 (same branch; code-independent)
+**Requirements**: REQ-END-18..25 (from specs/NONO_v0.4.3.md)
+**Inputs**: `specs/NONO_v0.4.1.md`, `specs/NONO_v0.4.2.md`, `specs/NONO_v0.4.3.md`; brief `C:\Users\OMack\liam\.planning\phases\02-real-nono-session\02-NONO-WORK-BRIEF.md`; vocabulary + reference sources in `C:\Users\OMack\liam\specs\_agent_inputs\`
+**Operator decision (2026-10-22)**: the v0.4.1 agent-key exchange REPLACES the `crates/nono/src/session_credential.rs` "Session Credential Contract v0.1" scaffold.
+**Success Criteria** (what must be TRUE):
+  1. Agent profiles with `purpose_source = "launch_arg"`; `--purpose` is validated against a vendored `vocabulary.yaml`; the agent key is minted via popeye's exchange using the user's key, injected by nono-proxy, never silently re-minted, revoked at session end; any failure refuses (no user-key fallback).
+  2. Injection scope, profile `inject_on`, and `direct_gateway` declared at mint (v0.4.2 §2–§3).
+  3. `LayerId::AgentKeyInjection` is the 14th layer (after `InterpreterCoverageGate`), mirrored in `layer_registry.rs`; receipt `schema_version = 2`; `KeyId` (16 bytes, canonical lowercase UUID only); `AgentSessionRecord` schema 1 (11 fields) and `SessionEndRecord`; content-free scan covers all three with no new String exception.
+  4. `<session_id>.receipt.json`, `.agent.json`, `.end.json` are written; `NONO_RECEIPT_PATH` and `NONO_AGENT_RECORD_PATH` are passed to the child and are not writable by it.
+  5. REQ-END-18..25 pass with a clean tracked tree; popeye stub acceptable in CI.
+**Open (from spec)**: v0.4.3 O1 (token_arm value for AppContainer DirectCli — Liam measures), O3 (receipt directory + ACL).
+**Plans**: TBD
 
 ### Phase 127: NEP Alignment + Release Cut
 **Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
