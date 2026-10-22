@@ -674,6 +674,94 @@ pub(crate) fn start_proxy_runtime(
     intent: &NetworkIntent,
     caps: &mut CapabilitySet,
 ) -> Result<ActiveProxyRuntime> {
+    start_proxy_runtime_with(
+        intent,
+        caps,
+        |rt, cfg| {
+            rt.block_on(async { nono_proxy::server::start(cfg).await })
+                .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy: {}", e)))
+        },
+        &[],
+    )
+}
+
+/// The FINAL expanded allowlist the proxy will enforce for `intent`
+/// (Phase 126.1 D-02/T-126.1-47).
+///
+/// This is the `allowed_hosts` of the exact `ProxyConfig` that
+/// [`start_proxy_runtime`] / [`start_proxy_runtime_with_session`] build (both
+/// go through `build_proxy_config_from_flags`), so the list used to validate
+/// injection FQDNs can never diverge from the enforced one. An agent session
+/// needs an active filtering proxy: any other intent is refused.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` when the intent has no active proxy, or any error
+/// `build_proxy_config_from_flags` reports.
+#[cfg(windows)]
+pub(crate) fn resolve_allowed_hosts(intent: &NetworkIntent) -> Result<Vec<String>> {
+    match intent {
+        NetworkIntent::ProxyFiltered(opts) if opts.active => {
+            Ok(build_proxy_config_from_flags(opts)?.allowed_hosts)
+        }
+        _ => Err(NonoError::ConfigParse(
+            "agent sessions require an active network proxy with an allowlist covering the              injected services"
+                .to_string(),
+        )),
+    }
+}
+
+/// [`start_proxy_runtime`] with session-scoped injecting routes (Phase 126.1).
+///
+/// `key` is the single minted agent key (moved in; the proxy duplicates it per
+/// route). `routes` are the `inject_on` services only; the returned env vars
+/// carry exactly one `NONO_SERVICE_<NAME>_URL` per route (D-04) built from the
+/// proxy's actual bound port, in addition to the usual proxy variables.
+///
+/// # Errors
+///
+/// Anything [`start_proxy_runtime`] reports, plus a route/key refusal from
+/// `nono_proxy::session_route::start_with_session_routes`.
+#[cfg(windows)]
+pub(crate) fn start_proxy_runtime_with_session(
+    intent: &NetworkIntent,
+    caps: &mut CapabilitySet,
+    key: nono_proxy::agent_key::KeyMaterial,
+    expires_at_unix: u64,
+    routes: Vec<nono_proxy::session_route::SessionRouteSpec>,
+) -> Result<ActiveProxyRuntime> {
+    let services: Vec<nono::ServiceId> = routes.iter().map(|r| r.service).collect();
+    start_proxy_runtime_with(
+        intent,
+        caps,
+        move |rt, cfg| {
+            rt.block_on(async {
+                nono_proxy::session_route::start_with_session_routes(
+                    cfg,
+                    key,
+                    expires_at_unix,
+                    routes,
+                )
+                .await
+            })
+            .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy: {}", e)))
+        },
+        &services,
+    )
+}
+
+/// Shared proxy start. `start` receives the built config and the runtime and
+/// returns the bound handle; `session_services` adds one
+/// `NONO_SERVICE_<NAME>_URL` per entry (empty for ordinary runs).
+fn start_proxy_runtime_with(
+    intent: &NetworkIntent,
+    caps: &mut CapabilitySet,
+    start: impl FnOnce(
+        &tokio::runtime::Runtime,
+        nono_proxy::config::ProxyConfig,
+    ) -> Result<nono_proxy::server::ProxyHandle>,
+    session_services: &[nono::ServiceId],
+) -> Result<ActiveProxyRuntime> {
     let proxy = match intent {
         NetworkIntent::ProxyFiltered(opts) if opts.active => opts.as_ref(),
         _ => {
@@ -697,9 +785,7 @@ pub(crate) fn start_proxy_runtime(
         .enable_all()
         .build()
         .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy runtime: {}", e)))?;
-    let handle = rt
-        .block_on(async { nono_proxy::server::start(proxy_config.clone()).await })
-        .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy: {}", e)))?;
+    let handle = start(&rt, proxy_config.clone())?;
 
     let port = handle.port;
     if proxy.allow_bind_ports.is_empty() {
@@ -749,6 +835,13 @@ pub(crate) fn start_proxy_runtime(
     for (key, value) in handle.credential_env_vars(&proxy_config) {
         env_vars.push((key, value));
     }
+
+    // D-04: per-session service URLs, built from the actually bound port and
+    // from nowhere else.
+    env_vars.extend(nono_proxy::session_route::session_service_env_vars(
+        port,
+        session_services,
+    ));
 
     std::mem::forget(rt);
 
@@ -2041,5 +2134,189 @@ mod tests {
             "credential upstream must not widen the allowlist: {:?}",
             config.allowed_hosts
         );
+    }
+}
+
+/// Phase 126.1 plan 10: allowlist resolution and the session-route proxy start.
+/// Windows-only like the code under test (D-13).
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod agent_proxy_tests {
+    use super::*;
+    use crate::profile::AllowDomainEntry;
+    use nono::ServiceId;
+    use nono_proxy::agent_key::KeyMaterial;
+    use nono_proxy::session_route::SessionRouteSpec;
+    use zeroize::Zeroizing;
+
+    fn intent(entries: &[&str]) -> NetworkIntent {
+        NetworkIntent::ProxyFiltered(Box::new(ProxyLaunchOptions {
+            active: true,
+            allow_domain: entries
+                .iter()
+                .map(|e| AllowDomainEntry::Plain((*e).to_string()))
+                .collect(),
+            ..ProxyLaunchOptions::default()
+        }))
+    }
+
+    fn key() -> KeyMaterial {
+        KeyMaterial::new(Zeroizing::new("agentkey-AAAA-1111-secret".to_string())).unwrap()
+    }
+
+    fn spec(service: ServiceId, fqdn: &str) -> SessionRouteSpec {
+        SessionRouteSpec {
+            service,
+            fqdn: fqdn.to_string(),
+        }
+    }
+
+    fn start(
+        entries: &[&str],
+        routes: Vec<SessionRouteSpec>,
+    ) -> (ActiveProxyRuntime, CapabilitySet) {
+        let mut caps = CapabilitySet::new();
+        let runtime = start_proxy_runtime_with_session(
+            &intent(entries),
+            &mut caps,
+            key(),
+            4_000_000_000,
+            routes,
+        )
+        .expect("session proxy starts");
+        (runtime, caps)
+    }
+
+    fn service_vars(env: &[(String, String)]) -> Vec<&(String, String)> {
+        env.iter()
+            .filter(|(k, _)| k.starts_with("NONO_SERVICE_"))
+            .collect()
+    }
+
+    /// The validated allowlist is the enforced one: capture the config the
+    /// real start path builds (through the start seam, no socket bound) and
+    /// compare, with a group-expanded name and a wildcard in the profile.
+    #[test]
+    fn agent_proxy_allowed_hosts_equal_enforced_config() {
+        let net = intent(&["llm_apis", "*.example.org", "hometown.example.com"]);
+        let resolved = resolve_allowed_hosts(&net).expect("resolve");
+        assert!(
+            resolved.contains(&"api.openai.com".to_string()),
+            "group expanded"
+        );
+        assert!(
+            resolved.contains(&"*.example.org".to_string()),
+            "wildcard kept"
+        );
+        assert!(resolved.contains(&"hometown.example.com".to_string()));
+
+        let mut captured = None;
+        let mut caps = CapabilitySet::new();
+        let res = start_proxy_runtime_with(
+            &net,
+            &mut caps,
+            |_rt, cfg| {
+                captured = Some(cfg);
+                Err(NonoError::SandboxInit("seam: not started".to_string()))
+            },
+            &[],
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            captured
+                .expect("config reached the start seam")
+                .allowed_hosts,
+            resolved,
+            "validated list must equal the enforced list"
+        );
+    }
+
+    /// Perturbation of the equality: a different intent yields a different list.
+    #[test]
+    fn agent_proxy_allowed_hosts_differ_for_different_intent() {
+        let a = resolve_allowed_hosts(&intent(&["hometown.example.com"])).unwrap();
+        let b = resolve_allowed_hosts(&intent(&["olive.example.com"])).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn agent_proxy_resolve_refuses_without_active_proxy() {
+        assert!(resolve_allowed_hosts(&NetworkIntent::Unrestricted).is_err());
+        assert!(resolve_allowed_hosts(&NetworkIntent::BlockAll).is_err());
+        let inactive = NetworkIntent::ProxyFiltered(Box::new(ProxyLaunchOptions {
+            active: false,
+            ..ProxyLaunchOptions::default()
+        }));
+        assert!(resolve_allowed_hosts(&inactive).is_err());
+    }
+
+    /// The session env carries the usual proxy vars plus exactly one
+    /// `NONO_SERVICE_*_URL` per route, in the C1 exact form, on the bound port.
+    #[test]
+    fn agent_proxy_env_exactly_the_route_services_in_c1_form() {
+        let (rt, _caps) = start(
+            &["hometown.example.com", "olive.example.com"],
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        );
+        let port = rt.handle.as_ref().expect("handle").port;
+        let svc = service_vars(&rt.env_vars);
+        assert_eq!(svc.len(), 1, "{svc:?}");
+        assert_eq!(svc[0].0, "NONO_SERVICE_HOMETOWN_URL");
+        assert_eq!(svc[0].1, format!("http://127.0.0.1:{port}/svc/hometown"));
+        assert!(!svc[0].1.contains("localhost"));
+        assert!(
+            rt.env_vars.iter().any(|(k, _)| k == "HTTP_PROXY"),
+            "{:?}",
+            rt.env_vars
+        );
+        assert!(rt.env_vars.iter().any(|(k, _)| k == "NONO_PROXY_TOKEN"));
+        // Perturbation: no var for a service outside the routes.
+        assert!(!rt
+            .env_vars
+            .iter()
+            .any(|(k, _)| k == "NONO_SERVICE_OLIVE_URL"));
+        assert!(!rt
+            .env_vars
+            .iter()
+            .any(|(k, _)| k == "NONO_SERVICE_GATEWAY_URL"));
+    }
+
+    /// Two routes give exactly two vars (the set follows the routes, nothing else).
+    #[test]
+    fn agent_proxy_env_follows_route_set() {
+        let (rt, _caps) = start(
+            &["hometown.example.com", "olive.example.com"],
+            vec![
+                spec(ServiceId::Hometown, "hometown.example.com"),
+                spec(ServiceId::Olive, "olive.example.com"),
+            ],
+        );
+        let names: Vec<&str> = service_vars(&rt.env_vars)
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["NONO_SERVICE_HOMETOWN_URL", "NONO_SERVICE_OLIVE_URL"]
+        );
+    }
+
+    /// Ordinary starts are unchanged: no handle, no env, no service vars.
+    #[test]
+    fn agent_proxy_ordinary_start_unchanged_and_inert() {
+        let mut caps = CapabilitySet::new();
+        let rt = start_proxy_runtime(&NetworkIntent::Unrestricted, &mut caps).unwrap();
+        assert!(rt.env_vars.is_empty());
+        assert!(rt.handle.is_none());
+    }
+
+    /// The service URL construction never spells the host `localhost` (C1).
+    #[test]
+    fn agent_proxy_service_url_source_has_no_localhost() {
+        let src = include_str!("proxy_runtime.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for line in prod.lines().filter(|l| l.contains("NONO_SERVICE")) {
+            assert!(!line.contains("localhost"), "{line}");
+        }
     }
 }
