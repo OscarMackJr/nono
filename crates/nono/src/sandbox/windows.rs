@@ -1970,6 +1970,304 @@ pub fn grant_sid_read_on_path(path: &Path, sid: &str) -> Result<()> {
     edit_dacl_for_sid(path, sid, PACKAGE_SID_READ_MASK, SET_ACCESS, NO_INHERITANCE)
 }
 
+/// One allow-ACE for [`apply_protected_dacl`].
+///
+/// Phase 126.1 plan 08 (D-06): the agent-session record files need a DACL that
+/// is built from scratch (never merged onto an inherited one) so that no
+/// inherited principal can sneak write access in.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedAce {
+    /// SDDL SID string (e.g. `"S-1-5-18"`).
+    pub sid: String,
+    /// Raw access mask (e.g. `FILE_GENERIC_READ`, or `0x1F01FF` for full).
+    pub mask: u32,
+    /// When true the ACE is container+object inheritable (directories only).
+    pub inherit: bool,
+}
+
+/// `FILE_ALL_ACCESS` (0x1F01FF) — the full-control mask used for SYSTEM and
+/// Administrators ACEs in [`ProtectedAce`] lists.
+#[cfg(target_os = "windows")]
+pub const PROTECTED_ACE_FULL_CONTROL: u32 = 0x001F_01FF;
+
+/// `FILE_GENERIC_READ` (0x120089) — read-only mask for [`ProtectedAce`].
+#[cfg(target_os = "windows")]
+pub const PROTECTED_ACE_READ: u32 = PACKAGE_SID_READ_MASK;
+
+/// Replaces the DACL on `path` with a freshly built, PROTECTED DACL holding
+/// exactly `entries` (allow ACEs). Inherited ACEs are NOT copied and future
+/// parent changes do not propagate (`PROTECTED_DACL_SECURITY_INFORMATION`).
+///
+/// Unlike the merge-style helpers in this module this never reads the existing
+/// DACL: the result is exactly the supplied list.
+///
+/// # Errors
+///
+/// `NonoError::DaclApplyFailed` on an empty entry list (an empty protected
+/// DACL would deny everyone and is almost certainly a bug), an unparsable SID,
+/// or a Win32 failure. Fail-closed at every step.
+#[cfg(target_os = "windows")]
+pub fn apply_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SetEntriesInAclW, SET_ACCESS};
+    use windows_sys::Win32::Security::{
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    if entries.is_empty() {
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: 0,
+            hint: "apply_protected_dacl refused an empty ACE list".to_string(),
+        });
+    }
+
+    let mut sids = Vec::with_capacity(entries.len());
+    for entry in entries {
+        sids.push(parse_sid(path, &entry.sid)?);
+    }
+    let access: Vec<_> = entries
+        .iter()
+        .zip(sids.iter())
+        .map(|(entry, sid)| {
+            let inheritance = if entry.inherit {
+                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+            } else {
+                NO_INHERITANCE
+            };
+            build_explicit_access(sid.0, entry.mask, SET_ACCESS, inheritance)
+        })
+        .collect();
+
+    let count = u32::try_from(access.len()).map_err(|_| NonoError::DaclApplyFailed {
+        path: path.to_path_buf(),
+        hresult: 0,
+        hint: "too many ACEs".to_string(),
+    })?;
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let status = unsafe {
+        // SAFETY: `access` is a valid array of `count` EXPLICIT_ACCESS_W whose
+        // trustee SID pointers are backed by `sids`, alive across this call.
+        // The old-ACL argument is null so a fresh ACL is built. On success
+        // `new_dacl` is OS-allocated and freed by OwnedAcl's Drop.
+        SetEntriesInAclW(count, access.as_ptr(), std::ptr::null(), &mut new_dacl)
+    };
+    if status != 0 {
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: status,
+            hint: format!(
+                "SetEntriesInAclW returned 0x{status:08X} building a protected DACL for {}",
+                path.display()
+            ),
+        });
+    }
+    let _new_dacl_guard = OwnedAcl(new_dacl);
+
+    let status = unsafe {
+        // SAFETY: `wide_path` is a valid nul-terminated UTF-16 buffer and
+        // `new_dacl` is owned by `_new_dacl_guard` for the duration of the call.
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr() as *mut u16,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: status,
+            hint: format!(
+                "SetNamedSecurityInfoW(DACL|PROTECTED) returned 0x{status:08X} for {}",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Returns the DACL of `path` as an SDDL string (e.g. `D:PAI(A;;FA;;;SY)`),
+/// for structural inspection. Read-only.
+///
+/// # Errors
+///
+/// `NonoError::DaclApplyFailed` if the DACL cannot be read or converted.
+#[cfg(target_os = "windows")]
+pub fn dacl_to_sddl(path: &Path) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        // SAFETY: valid nul-terminated path buffer and live out-pointers; the
+        // SD is freed by `_sd_guard`.
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: status,
+            hint: format!("GetNamedSecurityInfoW returned 0x{status:08X} reading the DACL"),
+        });
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        // SAFETY: `sd` is a valid self-relative SD owned by `_sd_guard`;
+        // `sddl_ptr` is a valid out-pointer; on success the string is
+        // LocalAlloc'd and freed below.
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        let gle = unsafe {
+            // SAFETY: GetLastError has no preconditions.
+            GetLastError()
+        };
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: gle,
+            hint: format!(
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW failed (GLE={gle})"
+            ),
+        });
+    }
+    let sddl = unsafe {
+        // SAFETY: `sddl_ptr` is a nul-terminated UTF-16 string allocated by
+        // the call above; we measure to the nul and copy before freeing.
+        let mut len = 0usize;
+        while *sddl_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, len));
+        let _ = LocalFree(sddl_ptr as _);
+        text
+    };
+    Ok(sddl)
+}
+
+/// Returns the SDDL SID string of the user in the current process token.
+///
+/// # Errors
+///
+/// `NonoError::SandboxInit` if the token cannot be queried.
+#[cfg(target_os = "windows")]
+pub fn current_user_sid_string() -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a
+        // valid out-pointer.
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+    };
+    if ok == 0 {
+        return Err(NonoError::SandboxInit(
+            "OpenProcessToken failed while resolving the current user SID".to_string(),
+        ));
+    }
+    struct Closer(HANDLE);
+    impl Drop for Closer {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by OpenProcessToken and is closed once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _closer = Closer(token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: size-probe call with a null buffer; `needed` is a valid out-pointer.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(NonoError::SandboxInit(
+            "GetTokenInformation(TokenUser) size probe returned 0".to_string(),
+        ));
+    }
+    // u64 backing keeps the buffer 8-byte aligned for TOKEN_USER.
+    let words = (needed as usize).div_ceil(8);
+    let mut buf: Vec<u64> = vec![0; words];
+    let ok = unsafe {
+        // SAFETY: `buf` provides at least `needed` writable bytes.
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(NonoError::SandboxInit(
+            "GetTokenInformation(TokenUser) failed".to_string(),
+        ));
+    }
+    let user_sid = unsafe {
+        // SAFETY: on success the buffer begins with a TOKEN_USER whose SID
+        // pointer points inside `buf`, which outlives this use.
+        (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid
+    };
+    let mut str_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        // SAFETY: `user_sid` is a valid SID; `str_ptr` is a valid out-pointer.
+        ConvertSidToStringSidW(user_sid, &mut str_ptr)
+    };
+    if ok == 0 || str_ptr.is_null() {
+        return Err(NonoError::SandboxInit(
+            "ConvertSidToStringSidW failed for the current user SID".to_string(),
+        ));
+    }
+    let text = unsafe {
+        // SAFETY: nul-terminated UTF-16 allocated by the call above; copied
+        // before being freed.
+        let mut len = 0usize;
+        while *str_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(str_ptr, len));
+        let _ = LocalFree(str_ptr as _);
+        text
+    };
+    Ok(text)
+}
+
 /// Adds an allow-ACE to the DACL of `path` granting the SDDL SID string `sid`
 /// `FILE_READ_ATTRIBUTES`-only rights ([`PACKAGE_SID_READ_ATTRS_MASK`] = 0x80),
 /// PRESERVING the existing DACL (including inherited ACEs).
@@ -6401,6 +6699,149 @@ mod dacl_grant_tests {
         assert!(
             matches!(err, NonoError::DaclApplyFailed { .. }),
             "malformed SID must yield DaclApplyFailed; got {err:?}"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod protected_dacl_tests {
+    use super::{
+        apply_protected_dacl, current_user_sid_string, dacl_to_sddl, ProtectedAce,
+        PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
+    };
+    use tempfile::tempdir;
+
+    const UNRELATED_SID: &str = "S-1-5-117-9-8-7-6";
+
+    fn base_entries() -> Vec<ProtectedAce> {
+        vec![
+            ProtectedAce {
+                sid: "S-1-5-18".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: "S-1-5-32-544".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: current_user_sid_string().unwrap(),
+                mask: PROTECTED_ACE_READ,
+                inherit: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn protected_dacl_sddl_has_protected_flag_and_exact_aces() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.json");
+        std::fs::write(&file, b"{}").unwrap();
+        apply_protected_dacl(&file, &base_entries()).unwrap();
+        let sddl = dacl_to_sddl(&file).unwrap();
+        assert!(sddl.starts_with("D:P"), "DACL must be protected: {sddl}");
+        assert!(sddl.contains(";FA;;;SY)"), "SYSTEM full control: {sddl}");
+        assert!(
+            sddl.contains(";FA;;;BA)"),
+            "Administrators full control: {sddl}"
+        );
+        assert_eq!(sddl.matches("(A;").count(), 3, "exactly 3 ACEs: {sddl}");
+    }
+
+    #[test]
+    fn protected_dacl_has_no_ace_for_unrelated_sid() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.json");
+        std::fs::write(&file, b"{}").unwrap();
+        apply_protected_dacl(&file, &base_entries()).unwrap();
+        let sddl = dacl_to_sddl(&file).unwrap();
+        assert!(!sddl.contains(UNRELATED_SID), "{sddl}");
+        // Perturbation: adding the unrelated SID must be visible in the SDDL.
+        let mut entries = base_entries();
+        entries.push(ProtectedAce {
+            sid: UNRELATED_SID.to_string(),
+            mask: PROTECTED_ACE_READ,
+            inherit: false,
+        });
+        apply_protected_dacl(&file, &entries).unwrap();
+        assert!(dacl_to_sddl(&file).unwrap().contains(UNRELATED_SID));
+    }
+
+    #[test]
+    fn protected_dacl_refuses_empty_list_and_bad_sid() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.json");
+        std::fs::write(&file, b"{}").unwrap();
+        assert!(apply_protected_dacl(&file, &[]).is_err());
+        let bad = [ProtectedAce {
+            sid: "not-a-sid".to_string(),
+            mask: PROTECTED_ACE_READ,
+            inherit: false,
+        }];
+        assert!(apply_protected_dacl(&file, &bad).is_err());
+    }
+
+    #[test]
+    fn protected_dacl_current_user_sid_is_well_formed() {
+        let sid = current_user_sid_string().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    /// Phase 126.1 plan 08 Wave-0 spike (A4, A14). Run with
+    /// `cargo test -p nono-sandbox --lib protected_dacl_spike -- --ignored --nocapture`
+    /// from a NON-elevated shell. Measurements are recorded in
+    /// 126.1-SPIKE-ACL.md.
+    #[test]
+    #[ignore = "spike: prints measurements, run manually"]
+    fn protected_dacl_spike_a4_a14() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+
+        // A4: create, write via creating handle, THEN apply protected DACL
+        // (SY:F BA:F user:R); owner can still read; same-user write fails.
+        let f = dir.path().join("a4.json");
+        {
+            let mut h = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&f)
+                .unwrap();
+            h.write_all(b"initial").unwrap();
+            apply_protected_dacl(&f, &base_entries()).unwrap();
+            // Same creating handle still writes after DACL change:
+            let more = h.write_all(b"-more");
+            println!("A4 creating-handle write after DACL: {:?}", more.is_ok());
+        }
+        println!("A4 owner read: {:?}", std::fs::read(&f).map(|b| b.len()));
+        println!(
+            "A4 fresh write open: {:?}",
+            std::fs::OpenOptions::new().write(true).open(&f).map(|_| ())
+        );
+        println!("A4 sddl: {}", dacl_to_sddl(&f).unwrap());
+
+        // A14: OWNER RIGHTS (S-1-3-4) read-only ACE side effects.
+        let g = dir.path().join("a14.json");
+        std::fs::write(&g, b"x").unwrap();
+        let mut e = base_entries();
+        e.retain(|a| a.mask != PROTECTED_ACE_READ);
+        e.push(ProtectedAce {
+            sid: "S-1-3-4".to_string(),
+            mask: PROTECTED_ACE_READ,
+            inherit: false,
+        });
+        apply_protected_dacl(&g, &e).unwrap();
+        println!("A14 sddl: {}", dacl_to_sddl(&g).unwrap());
+        println!("A14 owner read: {:?}", std::fs::read(&g).map(|b| b.len()));
+        println!(
+            "A14 owner write open: {:?}",
+            std::fs::OpenOptions::new().write(true).open(&g).map(|_| ())
+        );
+        // Can owner (no WRITE_DAC due to OWNER RIGHTS) still re-apply DACL?
+        println!(
+            "A14 owner re-apply DACL: {:?}",
+            apply_protected_dacl(&g, &base_entries()).map(|_| ())
         );
     }
 }

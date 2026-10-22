@@ -114,6 +114,11 @@ pub use sandbox::windows::{
     path_is_owned_by_current_user, revoke_sid_on_path, try_set_mandatory_label,
     AppContainerProfile, OwnedAppContainerSid, OwnedHandle,
 };
+#[cfg(target_os = "windows")]
+pub use sandbox::windows::{
+    apply_protected_dacl, current_user_sid_string, dacl_to_sddl, ProtectedAce,
+    PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
+};
 // AgentRegistry and AgentClassification are available on all platforms
 // (classify returns NotAnAgent on non-Windows; insert works everywhere).
 pub use agent::{AgentClassification, AgentRegistry};
