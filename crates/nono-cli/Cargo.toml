@@ -196,6 +196,8 @@ httpmock = "0.7"
 jsonschema = "0.46"
 proptest = "1"
 rcgen = "0.13"
+# Phase 126.1: in-process popeye stub (AgentKeyClient::with_extra_root + PopeyeStub) for agent_session tests.
+nono-proxy = { version = "0.70.0", path = "../nono-proxy", package = "nono-sandbox-proxy", default-features = false, features = ["test-support"] }
 
 [lints]
 workspace = true

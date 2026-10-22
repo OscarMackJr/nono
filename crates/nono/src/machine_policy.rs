@@ -319,6 +319,65 @@ pub struct MachineEgressPolicy {
     /// set).
     #[serde(default)]
     pub require_receipts: bool,
+
+    /// Enterprise override of the agent-key exchange base URL (Phase 126.1 D-09).
+    ///
+    /// Populated from `HKLM\SOFTWARE\Policies\nono\AgentKeyExchangeUrl`
+    /// (`REG_SZ`). When set it replaces the profile-derived
+    /// `https://<agent.services.gateway>` endpoint that the user key is sent to.
+    /// It must be `https`, carry no userinfo/query/fragment and have a
+    /// non-empty host ([`validate_agent_key_exchange_url`]); a present but
+    /// malformed value aborts the policy read (EGRESS lifecycle), never
+    /// degrades to "unset", because the value decides where a long-lived
+    /// credential is sent.
+    ///
+    /// **INVARIANT:** This field MUST NOT be counted in [`Self::is_unconfigured`]
+    /// (an admin who set only this override must not flip the daemon to strict
+    /// deny-all egress). Because `is_unconfigured()` policies are mapped to
+    /// `Ok(None)` by [`read_machine_egress_policy`], the supervisor reads this
+    /// value through the dedicated [`read_agent_key_exchange_url`] instead,
+    /// which does not go through that gate.
+    #[serde(default)]
+    pub agent_key_exchange_url: Option<String>,
+}
+
+/// Structural validation of an agent-key exchange URL override (D-09).
+///
+/// Accepts only `https://host[:port][/path]` with a non-empty host and no
+/// userinfo, query or fragment.
+///
+/// # Errors
+///
+/// A reason string (never echoing the URL, which an admin may have mistyped
+/// with credentials in it) when the value is not acceptable.
+pub fn validate_agent_key_exchange_url(raw: &str) -> std::result::Result<(), String> {
+    let raw = raw.trim();
+    // The `url` crate normalizes `https:///host` and `https:\\host` into a
+    // valid host; an authority that is not literally present is a malformed
+    // value, not something to silently reinterpret.
+    let after_scheme = raw
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .and_then(|_| raw.get(8..))
+        .unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with(['/', '\\']) {
+        return Err("AgentKeyExchangeUrl must be https://<host>[...]".to_string());
+    }
+    let url = url::Url::parse(raw)
+        .map_err(|_| "AgentKeyExchangeUrl is not a valid absolute URL".to_string())?;
+    if url.scheme() != "https" {
+        return Err("AgentKeyExchangeUrl must use https".to_string());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("AgentKeyExchangeUrl must have a non-empty host".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("AgentKeyExchangeUrl must not contain userinfo".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("AgentKeyExchangeUrl must not contain a query or fragment".to_string());
+    }
+    Ok(())
 }
 
 impl MachineEgressPolicy {
@@ -840,6 +899,39 @@ mod windows_reader {
         }
     }
 
+    /// Read the optional `AgentKeyExchangeUrl` `REG_SZ` (Phase 126.1 D-09).
+    ///
+    /// EGRESS lifecycle (abort): absent => `Ok(None)`; present but wrong type,
+    /// empty or structurally invalid => `Err` (the value decides where the
+    /// user key is sent, so it can never degrade to "unset").
+    pub(super) fn read_agent_key_exchange_url(
+        key: &RegKey,
+    ) -> std::result::Result<Option<String>, String> {
+        match read_optional_sz(key, "AgentKeyExchangeUrl")? {
+            None => Ok(None),
+            Some(v) => {
+                super::validate_agent_key_exchange_url(&v)?;
+                Ok(Some(v.trim().to_string()))
+            }
+        }
+    }
+
+    /// Dedicated, `is_unconfigured`-independent read of the exchange override.
+    pub fn read_agent_key_exchange_url_impl() -> Result<Option<String>> {
+        const POLICY_PATH: &str = r"SOFTWARE\Policies\nono";
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let key = match hklm.open_subkey_with_flags(POLICY_PATH, KEY_READ | KEY_WOW64_64KEY) {
+            Ok(k) => k,
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Ok(None),
+            Err(e) => {
+                return Err(NonoError::PolicyLoadFailed {
+                    reason: format!("machine policy key present but unreadable: {e}"),
+                })
+            }
+        };
+        read_agent_key_exchange_url(&key).map_err(|reason| NonoError::PolicyLoadFailed { reason })
+    }
+
     /// Inner parser: read all sub-keys from an already-opened policy `RegKey`.
     pub(super) fn parse_policy(key: &RegKey) -> std::result::Result<MachineEgressPolicy, String> {
         let allowed_suffixes = read_list_subkey(key, "AllowedSuffixes")?;
@@ -866,6 +958,8 @@ mod windows_reader {
         // malformed value straight to `read_machine_egress_policy_impl`'s
         // PolicyLoadFailed abort, the same as every egress list field above.
         let require_receipts = read_require_receipts(key)?;
+        // Phase 126.1 D-09: EGRESS lifecycle (abort-on-malformed) as well.
+        let agent_key_exchange_url = read_agent_key_exchange_url(key)?;
         let policy = MachineEgressPolicy {
             allowed_suffixes,
             allowed_hosts,
@@ -873,6 +967,7 @@ mod windows_reader {
             telemetry,
             required_layers,
             require_receipts,
+            agent_key_exchange_url,
         };
         // IN-01: validate structural sanity of all string fields after construction.
         // Any invalid entry returns Err(reason) which read_machine_egress_policy_impl
@@ -976,6 +1071,27 @@ pub fn read_machine_egress_policy() -> Result<Option<MachineEgressPolicy>> {
 /// Non-Windows stub: returns `Ok(None)` (no HKLM registry on Linux/macOS).
 #[cfg(not(target_os = "windows"))]
 pub fn read_machine_egress_policy() -> Result<Option<MachineEgressPolicy>> {
+    Ok(None)
+}
+
+/// Read only the `AgentKeyExchangeUrl` machine-policy override (Phase 126.1 D-09).
+///
+/// Independent of [`MachineEgressPolicy::is_unconfigured`]: an override-only
+/// HKLM key (no egress lists) is still honoured here, so the admin's choice of
+/// where the user key is sent can never be silently dropped. Absent key or
+/// value => `Ok(None)`; present but unreadable/malformed => `Err`.
+///
+/// # Errors
+///
+/// `NonoError::PolicyLoadFailed` on any unreadable or malformed value.
+#[cfg(target_os = "windows")]
+pub fn read_agent_key_exchange_url() -> Result<Option<String>> {
+    windows_reader::read_agent_key_exchange_url_impl()
+}
+
+/// Non-Windows stub: `Ok(None)`.
+#[cfg(not(target_os = "windows"))]
+pub fn read_agent_key_exchange_url() -> Result<Option<String>> {
     Ok(None)
 }
 
@@ -1219,6 +1335,7 @@ mod tests {
             },
             required_layers: RequiredLayersPolicy::default(),
             require_receipts: false,
+            agent_key_exchange_url: None,
         };
         assert!(
             policy.is_unconfigured(),
@@ -1241,6 +1358,7 @@ mod tests {
                 required: vec!["AppContainerProfile".to_string()],
             },
             require_receipts: false,
+            agent_key_exchange_url: None,
         };
         assert!(
             policy.is_unconfigured(),
@@ -1262,11 +1380,108 @@ mod tests {
             telemetry: TelemetryConfig::default(),
             required_layers: RequiredLayersPolicy::default(),
             require_receipts: true,
+            agent_key_exchange_url: None,
         };
         assert!(
             policy.is_unconfigured(),
             "is_unconfigured must ignore require_receipts; policy: {policy:?}"
         );
+    }
+
+    /// Phase 126.1 D-09: a policy that has ONLY `agent_key_exchange_url` set
+    /// must still be `is_unconfigured()` (mirrors the other invariants).
+    #[test]
+    fn is_unconfigured_ignores_agent_key_exchange_url_field() {
+        let policy = MachineEgressPolicy {
+            agent_key_exchange_url: Some("https://popeye.example.com".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            policy.is_unconfigured(),
+            "is_unconfigured must ignore agent_key_exchange_url; policy: {policy:?}"
+        );
+    }
+
+    /// An absent field deserializes to `None` (serde default) and does not
+    /// change `is_unconfigured`.
+    #[test]
+    fn agent_key_exchange_url_absent_is_none() {
+        let p: MachineEgressPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.agent_key_exchange_url, None);
+        assert!(p.is_unconfigured());
+    }
+
+    #[test]
+    fn agent_key_exchange_url_validation_matrix() {
+        assert!(validate_agent_key_exchange_url("https://popeye.example.com").is_ok());
+        assert!(validate_agent_key_exchange_url("https://popeye.example.com:8443/base").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "http://popeye.example.com",
+            "ftp://popeye.example.com",
+            "https://user@popeye.example.com",
+            "https://user:pw@popeye.example.com",
+            "https://popeye.example.com/?q=1",
+            "https://popeye.example.com/#frag",
+            "https:///path",
+            "popeye.example.com",
+            "not a url",
+        ] {
+            assert!(
+                validate_agent_key_exchange_url(bad).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    /// Windows registry round trip for the reader (HKCU test key): a valid
+    /// value is read, an `http://` value aborts, an absent value is `None`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_agent_key_exchange_url_reader_valid_malformed_absent() {
+        let _regkey_guard = NONO_TEST_REGKEY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_WOW64_64KEY};
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let path = r"SOFTWARE\nono-test\agent_key_exchange_url_test";
+        let (key, _disp) = hkcu
+            .create_subkey_with_flags(path, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+            .unwrap();
+        assert_eq!(
+            super::windows_reader::read_agent_key_exchange_url(&key).unwrap(),
+            None
+        );
+        key.set_value(
+            "AgentKeyExchangeUrl",
+            &"https://popeye.example.com".to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::windows_reader::read_agent_key_exchange_url(&key).unwrap(),
+            Some("https://popeye.example.com".to_string())
+        );
+        let policy = super::windows_reader::parse_policy(&key).unwrap();
+        assert_eq!(
+            policy.agent_key_exchange_url.as_deref(),
+            Some("https://popeye.example.com")
+        );
+        assert!(policy.is_unconfigured());
+        key.set_value(
+            "AgentKeyExchangeUrl",
+            &"http://popeye.example.com".to_string(),
+        )
+        .unwrap();
+        assert!(super::windows_reader::read_agent_key_exchange_url(&key).is_err());
+        assert!(super::windows_reader::parse_policy(&key).is_err());
+        key.set_value("AgentKeyExchangeUrl", &7u32).unwrap();
+        assert!(super::windows_reader::read_agent_key_exchange_url(&key).is_err());
+        drop(key);
+        hkcu.delete_subkey_all(path).unwrap();
+        let _ = hkcu.delete_subkey(r"SOFTWARE\nono-test");
     }
 
     /// D-14: TelemetryConfigInvalid variant displays the reason string.
@@ -1315,6 +1530,7 @@ mod tests {
                 required: vec!["AppContainerProfile".to_string()],
             },
             require_receipts: true,
+            agent_key_exchange_url: None,
         };
         let json = serde_json::to_string(&original).unwrap();
         let restored: MachineEgressPolicy = serde_json::from_str(&json).unwrap();

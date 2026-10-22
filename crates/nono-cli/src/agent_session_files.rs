@@ -136,7 +136,7 @@ pub fn session_paths(session_id: &str) -> Result<SessionPaths> {
 }
 
 /// A freshly created, ACL-protected per-session directory.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SessionDir {
     paths: SessionPaths,
     user_sid: String,

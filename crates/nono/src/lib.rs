@@ -89,7 +89,8 @@ pub use keystore::{
     validate_env_uri, validate_file_uri, validate_keyring_uri, validate_op_uri, LoadedSecret,
 };
 pub use machine_policy::{
-    read_machine_egress_policy, MachineEgressPolicy, TelemetryConfig, TelemetrySeverity,
+    read_agent_key_exchange_url, read_machine_egress_policy, validate_agent_key_exchange_url,
+    MachineEgressPolicy, TelemetryConfig, TelemetrySeverity,
 };
 pub use net_filter::{FilterResult, HostFilter};
 pub use path::{

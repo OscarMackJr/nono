@@ -1070,7 +1070,10 @@ const REGISTRY_ENTRIES: [LayerRegistryEntry; 14] = [
     LayerRegistryEntry {
         id: LayerId::AgentKeyInjection,
         name: "agent-key-injection",
-        call_sites: &["launch.rs::apply_startup_attestation_gate"],
+        call_sites: &[
+            "launch.rs::apply_startup_attestation_gate",
+            "agent_session.rs::mint_agent_session",
+        ],
         expectancy: &AGENT_KEY_INJECTION_EXPECTANCY,
         outcome: ContractOutcome::Abort,
         // Own evidence channel (`AttestationInput::agent_key_confirmed`),
