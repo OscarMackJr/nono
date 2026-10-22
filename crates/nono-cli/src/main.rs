@@ -110,6 +110,8 @@ mod receipt_commands;
 // bin/nono-agentd.rs). Windows-only (D-18): every FFI call it makes
 // (deny_sid_on_path, try_set_mandatory_label) is Windows-only in core too.
 #[cfg(target_os = "windows")]
+mod agent_session_files;
+#[cfg(target_os = "windows")]
 mod receipt_sink;
 mod registry_client;
 mod rollback_commands;
