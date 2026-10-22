@@ -739,7 +739,7 @@ mod tests {
 
     fn sample_receipt(session_id: &str, outcome: SessionOutcome) -> EnforcementReceipt {
         EnforcementReceipt {
-            schema_version: 1,
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id: session_id.to_string(),
             pid: 4242,
             entry_path: EntryPath::DirectCli,
@@ -982,7 +982,7 @@ mod tests {
         // ReceiptRecord, entry_path: Broker, token_arm: None (matching
         // 118-06's BrokerReceiptRecord's construction exactly).
         let receipt = EnforcementReceipt {
-            schema_version: 1,
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id: "broker-session".to_string(),
             pid: 9999,
             entry_path: EntryPath::Broker,
@@ -1246,7 +1246,7 @@ mod tests {
             .iter()
             .map(|&status| {
                 let receipt = EnforcementReceipt {
-                    schema_version: 1,
+                    schema_version: nono::RECEIPT_SCHEMA_VERSION,
                     session_id: format!("state-{status:?}"),
                     pid: 1,
                     entry_path: EntryPath::DirectCli,
@@ -1311,5 +1311,100 @@ mod tests {
             help: None,
         })
         .expect("run_receipt(List) must never fail merely because the sink is absent/empty");
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 126.1 D-05: schema-1 sinks written before the 14th layer
+    // landed must keep verifying, listing and showing.
+    //
+    // SCHEMA1-COMPAT-FIXTURE. The checked-in fixture
+    // `crates/nono-cli/tests/fixtures/receipt-schema1.jsonl` was generated
+    // ONCE by `schema1_record()` below (13 LayerId rows, schema_version 1,
+    // pid 0 Refused) run through the real `hash_receipt_event` /
+    // `hash_receipt_chain` code, then frozen. `schema1_fixture_matches_generator`
+    // pins that the file is exactly that output.
+    // -----------------------------------------------------------------
+    const SCHEMA1_FIXTURE: &str = "crates/nono-cli/tests/fixtures/receipt-schema1.jsonl";
+
+    fn schema1_record() -> ReceiptRecord {
+        // SCHEMA1-COMPAT-FIXTURE: literal 1 is intentional here.
+        let receipt = EnforcementReceipt {
+            schema_version: 1,
+            session_id: "schema1-compat".to_string(),
+            pid: 0,
+            entry_path: EntryPath::DirectCli,
+            token_arm: None,
+            outcome: SessionOutcome::Refused,
+            layers: LayerId::ALL
+                .iter()
+                .filter(|id| **id != LayerId::AgentKeyInjection)
+                .map(|id| LayerReceiptRow {
+                    id: *id,
+                    status: LayerAttestationStatus::Confirmed,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        let leaf = hash_receipt_event(&bytes);
+        let head = hash_receipt_chain(None, &leaf);
+        ReceiptRecord {
+            sequence: 0,
+            prev_head: None,
+            leaf_hash: leaf,
+            chain_head: head,
+            receipt,
+        }
+    }
+
+    fn schema1_fixture_text() -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(root.join(SCHEMA1_FIXTURE)).unwrap()
+    }
+
+    #[test]
+    fn schema1_fixture_matches_generator() {
+        let expected = format!(
+            "{}
+",
+            serde_json::to_string(&schema1_record()).unwrap()
+        );
+        assert_eq!(schema1_fixture_text(), expected);
+    }
+
+    #[test]
+    fn receipt_schema1_fixture_still_verifies() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("schema1-compat.jsonl");
+        std::fs::write(&path, schema1_fixture_text()).unwrap();
+        let records = read_segment(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].receipt.schema_version, 1);
+        assert_eq!(records[0].receipt.layers.len(), 13);
+        verify_records(&records).expect("schema-1 sink must still verify");
+        assert_eq!(verify_segment_file(&path).unwrap(), 1);
+        for json in [false, true] {
+            cmd_list_in_dir(&ReceiptListArgs { json, help: None }, dir.path()).unwrap();
+            cmd_show_in_dir(
+                &ReceiptShowArgs {
+                    session_id: "schema1-compat".to_string(),
+                    json,
+                    help: None,
+                },
+                dir.path(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn receipt_schema1_fixture_one_byte_flip_fails_verify() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("schema1-compat.jsonl");
+        let text = schema1_fixture_text();
+        let flipped = text.replacen("\"pid\":0", "\"pid\":1", 1);
+        assert_ne!(flipped, text, "tamper must change the fixture");
+        std::fs::write(&path, flipped).unwrap();
+        let result = read_segment(&path).and_then(|r| verify_records(&r));
+        assert!(result.is_err(), "a flipped byte must fail parse or verify");
     }
 }
