@@ -5,7 +5,9 @@
 
 // The deny/grant metacharacter predicates are shared with the daemon
 // resolver (`agent_daemon/deny_groups.rs`) through `deny_model` (R2 IN-04).
-use crate::deny_model::{body_has_glob_meta, deny_body_has_rejected_meta, DenySet, GlobDenyRoot};
+use crate::deny_model::{
+    body_has_glob_meta, deny_body_has_rejected_meta, DenySet, GlobDenyRoot, LinkProvenance,
+};
 use crate::package;
 use crate::profile;
 use nono::{
@@ -884,7 +886,7 @@ fn add_deny_entry_inner(
     );
 
     let entry_pattern = pattern.clone();
-    let (links, segments) = expand_glob_pattern(
+    let (links, segments, primary_root) = expand_glob_pattern(
         pattern,
         None,
         caps,
@@ -905,6 +907,7 @@ fn add_deny_entry_inner(
     // target exactly as the literal deny of the same path refuses.
     expand_glob_links(
         &entry_pattern,
+        &primary_root,
         links,
         segments,
         caps,
@@ -920,18 +923,20 @@ fn add_deny_entry_inner(
 /// literal prefix, canonicalize that prefix as the root, walk the root,
 /// deny each existing match literally and record the root rule. Returns the
 /// links met under the root (not followed) with their `/`-joined relative
-/// paths, and the remainder's segments, for [`expand_glob_links`].
+/// paths, the remainder's segments and the canonical root, for
+/// [`expand_glob_links`]. A rule derived through a link carries its
+/// `provenance` (R4 IN-03), recorded with the root and its literal matches.
 #[allow(clippy::too_many_arguments)]
 fn expand_glob_pattern(
     pattern: String,
-    via_link: Option<PathBuf>,
+    provenance: Option<LinkProvenance>,
     caps: &mut CapabilitySet,
     deny: &mut DenySet,
     max_entries: usize,
     max_depth: usize,
     windows: bool,
     read_dir: ReadDirFn<'_>,
-) -> Result<(GlobLinks, Vec<String>)> {
+) -> Result<(GlobLinks, Vec<String>, PathBuf)> {
     let Some((prefix, remainder)) = crate::deny_model::split_literal_prefix(&pattern, windows)
     else {
         return Err(NonoError::ConfigParse(format!(
@@ -1012,12 +1017,19 @@ fn expand_glob_pattern(
     let segments = remainder_segments(remainder, windows);
     let glob_root = GlobDenyRoot {
         pattern: pattern.clone(),
-        root: canonical_root,
-        via_link,
+        root: canonical_root.clone(),
+        via_link: provenance.as_ref().and_then(|p| p.links.last().cloned()),
     };
+    let before = deny.paths().len();
     deny_glob_matches(&glob_root, matches, caps, deny, windows)?;
-    deny.push_glob_root(glob_root);
-    Ok((links, segments))
+    match provenance {
+        Some(provenance) => {
+            deny.record_derived_literals(before, &provenance);
+            deny.push_derived_glob_root(glob_root, provenance);
+        }
+        None => deny.push_glob_root(glob_root),
+    }
+    Ok((links, segments, canonical_root))
 }
 
 /// The non-empty separator-delimited segments of a glob remainder.
@@ -1178,6 +1190,7 @@ fn derived_rule_is_subsumed(
 #[allow(clippy::too_many_arguments)]
 fn expand_glob_links(
     entry_pattern: &str,
+    primary_root: &Path,
     links: Vec<(PathBuf, String)>,
     segments: Vec<String>,
     caps: &mut CapabilitySet,
@@ -1187,12 +1200,13 @@ fn expand_glob_links(
     windows: bool,
     read_dir: ReadDirFn<'_>,
 ) -> Result<()> {
-    let mut queue: Vec<(PathBuf, String, Vec<String>)> = links
+    // Each queued link carries the links followed to reach it (R4 IN-03).
+    let mut queue: Vec<(PathBuf, String, Vec<String>, Vec<PathBuf>)> = links
         .into_iter()
-        .map(|(link, rel)| (link, rel, segments.clone()))
+        .map(|(link, rel)| (link, rel, segments.clone(), Vec::new()))
         .collect();
     let mut seen: Vec<(PathBuf, String)> = Vec::new();
-    while let Some((link, rel, segs)) = queue.pop() {
+    while let Some((link, rel, segs, chain)) = queue.pop() {
         let parts: Vec<&str> = rel.split('/').collect();
         let states = glob_states_after(&segs, &parts, windows)?;
         if states.is_empty() {
@@ -1256,15 +1270,24 @@ fn expand_glob_links(
             }
             let derived_pattern =
                 format!("{}/{rest_text}", target_text.trim_end_matches(['/', '\\']));
+            let mut links_followed = chain.clone();
+            links_followed.push(link.clone());
+            let provenance = LinkProvenance {
+                primary_root: primary_root.to_path_buf(),
+                links: links_followed,
+            };
             if !rest_text.contains('*') {
                 // The rest of the pattern is literal: it names one path under
                 // the target, denied like any literal entry.
+                let before = deny.paths().len();
                 add_deny_access_rules(&derived_pattern, caps, deny.paths_mut())?;
+                deny.record_derived_literals(before, &provenance);
                 continue;
             }
-            let (nested, nested_segments) = expand_glob_pattern(
+            let nested_chain = provenance.links.clone();
+            let (nested, nested_segments, _) = expand_glob_pattern(
                 derived_pattern,
-                Some(link.clone()),
+                Some(provenance),
                 caps,
                 deny,
                 max_entries,
@@ -1273,7 +1296,12 @@ fn expand_glob_links(
                 read_dir,
             )?;
             for (nested_link, nested_rel) in nested {
-                queue.push((nested_link, nested_rel, nested_segments.clone()));
+                queue.push((
+                    nested_link,
+                    nested_rel,
+                    nested_segments.clone(),
+                    nested_chain.clone(),
+                ));
             }
         }
     }
@@ -1935,6 +1963,26 @@ pub fn apply_deny_overrides(
             !nono::paths_start_with(&g.root, &canonical)
                 && !nono::paths_start_with(&g.root, &expanded)
         });
+        // R4 IN-03: and the denies derived through links (R3 CR-04) from a
+        // lifted root or through a link at or under the bypassed path, which
+        // lie elsewhere (at the link targets). On macOS the derived literals
+        // already carry Seatbelt deny rules that this does not retract, so
+        // they stay denied (fail closed) and are named.
+        let kept = deny.lift_link_derived(
+            &[canonical.as_path(), expanded.as_path()],
+            !cfg!(target_os = "macos"),
+        );
+        if !kept.is_empty() {
+            crate::output::print_warning(&format!(
+                "bypass_protection for '{}' does not lift {} deny rule(s) derived through                  links under it on this platform; they stay denied: {}",
+                canonical.display(),
+                kept.len(),
+                kept.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
 
     Ok(())
@@ -6645,6 +6693,63 @@ mod tests {
         let mut caps = CapabilitySet::new();
         caps.add_fs(nono::FsCapability::new_dir(grant, AccessMode::Read).expect("grant"));
         crate::deny_model::validate_deny_overlaps(deny, &caps).is_err()
+    }
+
+    /// R4 IN-03: `bypass_protection` of the glob's root (or of the link
+    /// under it) also lifts the CR-04 rule derived through that link and the
+    /// literal deny of its existing match at the link target. An unrelated
+    /// bypass lifts nothing, and the same path denied by an explicit entry
+    /// stays denied. On macOS the derived literal keeps its Seatbelt rule,
+    /// so it stays in the set (fail closed).
+    #[test]
+    fn bypass_lifts_link_derived_glob_denies() {
+        let (_tmp, root, proj, app) = cr04_fixture();
+        let pattern = format!("{}/*/secrets/*.key", proj.display());
+        let key = app.join("secrets").join("a.key");
+        let unrelated = root.join("unrelated");
+        std::fs::create_dir_all(&unrelated).expect("mkdir");
+        let lifts_literals = !cfg!(target_os = "macos");
+        let bypass = |deny: &mut DenySet, path: &Path| {
+            let mut caps = CapabilitySet::new();
+            caps.add_fs(nono::FsCapability::new_dir(path, AccessMode::Read).expect("grant"));
+            apply_deny_overrides(&[path.to_path_buf()], deny, &mut caps).expect("bypass");
+        };
+
+        for bypassed in [proj.clone(), proj.join("app")] {
+            let mut deny = glob_deny_default(&pattern).expect("expand");
+            assert!(glob_deny_has(&deny, &key), "{:?}", deny.paths());
+            bypass(&mut deny, &bypassed);
+            assert!(
+                deny.glob_roots().iter().all(|g| g.via_link.is_none()),
+                "{bypassed:?}: derived root not lifted: {:?}",
+                deny.glob_roots()
+            );
+            assert_eq!(
+                glob_deny_has(&deny, &key),
+                !lifts_literals,
+                "{bypassed:?}: derived literal: {:?}",
+                deny.paths()
+            );
+        }
+
+        let mut deny = glob_deny_default(&pattern).expect("expand");
+        bypass(&mut deny, &unrelated);
+        assert!(deny.glob_roots().iter().any(|g| g.via_link.is_some()));
+        assert!(glob_deny_has(&deny, &key));
+
+        let mut deny = glob_deny_default(&pattern).expect("expand");
+        add_deny_access_rules(
+            &key.to_string_lossy(),
+            &mut CapabilitySet::new(),
+            deny.paths_mut(),
+        )
+        .expect("explicit");
+        bypass(&mut deny, &proj);
+        assert!(
+            glob_deny_has(&deny, &key),
+            "an explicit deny of the same path must survive: {:?}",
+            deny.paths()
+        );
     }
 
     /// R3 CR-04 (the review's repro): `proj/app -> other/app` with the glob

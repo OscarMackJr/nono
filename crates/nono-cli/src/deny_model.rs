@@ -29,18 +29,46 @@ pub struct GlobDenyRoot {
     pub via_link: Option<PathBuf>,
 }
 
+/// Why a link-derived deny exists (R4 IN-03): the primary glob root it was
+/// derived from and every directory link followed to reach it, outermost
+/// first. A bypass of a path at or above any of them lifts the derived deny.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkProvenance {
+    /// Canonical root of the glob entry the derivation started from.
+    pub primary_root: PathBuf,
+    /// Link locations followed, outermost first (never empty).
+    pub links: Vec<PathBuf>,
+}
+
+impl LinkProvenance {
+    fn lifted_by(&self, bypassed: &[&Path]) -> bool {
+        bypassed.iter().any(|b| {
+            nono::paths_start_with(&self.primary_root, b)
+                || self.links.iter().any(|l| nono::paths_start_with(l, b))
+        })
+    }
+}
+
 /// Literal deny paths plus glob-root rules.
 #[derive(Debug, Clone, Default)]
 pub struct DenySet {
     paths: Vec<PathBuf>,
     glob_roots: Vec<GlobDenyRoot>,
+    /// Every push of a link-derived glob root, with its provenance.
+    derived_roots: Vec<(GlobDenyRoot, LinkProvenance)>,
+    /// Every literal path pushed by a link derivation (one entry per push).
+    derived_literals: Vec<(PathBuf, LinkProvenance)>,
 }
 
 impl DenySet {
     /// Build a set from its literal paths and glob roots.
     #[must_use]
     pub fn from_parts(paths: Vec<PathBuf>, glob_roots: Vec<GlobDenyRoot>) -> Self {
-        Self { paths, glob_roots }
+        Self {
+            paths,
+            glob_roots,
+            ..Self::default()
+        }
     }
 
     /// Literal deny paths (the view serialized to sandbox state and `why`).
@@ -87,6 +115,59 @@ impl DenySet {
     /// Keep only the glob roots for which `keep` returns true.
     pub fn retain_glob_roots<F: FnMut(&GlobDenyRoot) -> bool>(&mut self, keep: F) {
         self.glob_roots.retain(keep);
+    }
+
+    /// Record a glob root derived through a link (R3 CR-04) with its
+    /// provenance (R4 IN-03).
+    pub fn push_derived_glob_root(&mut self, root: GlobDenyRoot, provenance: LinkProvenance) {
+        self.push_glob_root(root.clone());
+        self.derived_roots.push((root, provenance));
+    }
+
+    /// Record every literal path pushed since `from_len` as link-derived
+    /// (R4 IN-03).
+    pub fn record_derived_literals(&mut self, from_len: usize, provenance: &LinkProvenance) {
+        for path in self.paths.iter().skip(from_len) {
+            self.derived_literals
+                .push((path.clone(), provenance.clone()));
+        }
+    }
+
+    /// R4 IN-03: lift the link-derived denies a bypass of `bypassed` covers,
+    /// i.e. those whose primary root or any followed link lies at or under
+    /// a bypassed path. A derived glob root is removed only when every push
+    /// of it is lifted; a derived literal loses only its own occurrence, so
+    /// the same path denied by another source (an explicit entry, a
+    /// derivation not lifted) stays denied.
+    ///
+    /// With `lift_literals` false (macOS: the derived literals already have
+    /// Seatbelt deny rules, which a bypass does not retract) literals are
+    /// kept; the lifted-but-kept paths are returned so the caller can say
+    /// so.
+    pub fn lift_link_derived(&mut self, bypassed: &[&Path], lift_literals: bool) -> Vec<PathBuf> {
+        let derived_roots = &self.derived_roots;
+        self.glob_roots.retain(|g| {
+            let mut sources = derived_roots.iter().filter(|(r, _)| r == g).peekable();
+            sources.peek().is_none() || !sources.all(|(_, p)| p.lifted_by(bypassed))
+        });
+        self.derived_roots.retain(|(_, p)| !p.lifted_by(bypassed));
+
+        let mut kept = Vec::new();
+        let mut remaining = Vec::new();
+        for (path, provenance) in std::mem::take(&mut self.derived_literals) {
+            if !provenance.lifted_by(bypassed) {
+                remaining.push((path, provenance));
+            } else if !lift_literals {
+                if self.paths.contains(&path) && !kept.contains(&path) {
+                    kept.push(path.clone());
+                }
+                remaining.push((path, provenance));
+            } else if let Some(i) = self.paths.iter().position(|p| *p == path) {
+                self.paths.remove(i);
+            }
+        }
+        self.derived_literals = remaining;
+        kept
     }
 }
 
