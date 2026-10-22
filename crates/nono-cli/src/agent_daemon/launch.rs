@@ -1996,7 +1996,7 @@ mod windows_impl {
                 }),
         );
         nono::EnforcementReceipt {
-            schema_version: 1,
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id,
             pid,
             entry_path: nono::EntryPath::Daemon,

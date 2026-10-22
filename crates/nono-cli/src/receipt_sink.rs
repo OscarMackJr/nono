@@ -911,7 +911,7 @@ mod tests {
 
     fn sample_receipt(session_id: &str, outcome: SessionOutcome) -> EnforcementReceipt {
         EnforcementReceipt {
-            schema_version: 1,
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id: session_id.to_string(),
             pid: 4242,
             entry_path: EntryPath::DirectCli,

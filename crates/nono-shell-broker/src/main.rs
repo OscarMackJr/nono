@@ -1074,7 +1074,7 @@ mod broker {
         receipt_sink_base: Option<&std::path::Path>,
     ) {
         let receipt = nono::EnforcementReceipt {
-            schema_version: 1,
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id: session_id.to_string(),
             pid,
             entry_path: nono::EntryPath::Broker,
@@ -2738,7 +2738,7 @@ mod broker {
 
         fn sample_receipt() -> nono::EnforcementReceipt {
             nono::EnforcementReceipt {
-                schema_version: 1,
+                schema_version: nono::RECEIPT_SCHEMA_VERSION,
                 session_id: "test-session".to_string(),
                 pid: 4242,
                 entry_path: nono::EntryPath::Broker,
@@ -3149,7 +3149,7 @@ mod broker {
                 &Ok(0x1000),
             );
             let receipt = nono::EnforcementReceipt {
-                schema_version: 1,
+                schema_version: nono::RECEIPT_SCHEMA_VERSION,
                 session_id: "sentinel-session".to_string(),
                 pid: 4242,
                 entry_path: nono::EntryPath::Broker,
