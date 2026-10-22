@@ -4,6 +4,7 @@
 //! claude-code, openclaw, and opencode. They can be built-in (compiled
 //! into the binary) or user-defined (in `$XDG_CONFIG_HOME/nono/profiles/`).
 
+pub(crate) mod agent;
 pub(crate) mod builtin;
 pub(crate) mod credential_provider;
 
@@ -2790,6 +2791,13 @@ pub struct Profile {
     /// built-in profile for v2.7.
     #[serde(default)]
     pub windows_low_il_broker: bool,
+    /// Phase 126.1: optional agent-key session contract (JSON translation of
+    /// the spec TOML `[agent]` / `[agent.services]`). Cross-platform so Unix
+    /// builds can detect and refuse agent profiles. Carries only a credential
+    /// URI for the user key (D-08), never key material. An `extends` base may
+    /// not carry this block (see `resolve_extends`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<agent::AgentConfig>,
     /// Windows-only. Bare exe names of the interpreter(s) this engine's launch
     /// program will spawn (e.g. `python.exe` for a console-script entry point).
     /// Resolved to absolute paths at launch (shebang-of-program ∪ PATH) and
@@ -2873,6 +2881,9 @@ struct ProfileDeserialize {
     platform_overrides: Option<PlatformOverrides>,
     #[serde(default)]
     windows_low_il_broker: bool,
+    /// Phase 126.1: see `Profile::agent`.
+    #[serde(default)]
+    agent: Option<agent::AgentConfig>,
     /// Windows-only. See `Profile::windows_interpreters` doc-comment.
     /// `deny_unknown_fields` on `ProfileDeserialize` requires this entry for
     /// round-tripping — omitting it would cause a deserialization error for
@@ -2927,6 +2938,7 @@ impl From<ProfileDeserialize> for Profile {
             // completeness check catches any future field additions.
             platform_overrides: raw.platform_overrides,
             windows_low_il_broker: raw.windows_low_il_broker,
+            agent: raw.agent,
             // Phase 71 Plan 01 (D-02): forward windows_interpreters verbatim.
             // Deserializes on all platforms; consumed by validate_launch_paths
             // on Windows only. Exhaustively enumerated here so rustc's
@@ -3686,6 +3698,7 @@ fn resolve_extends(
             next_context.as_deref(),
             next_source.as_deref(),
         )?;
+        reject_agent_in_base(base_name, &resolved_base)?;
         // Pop to restore the stack to the pre-base state. On the error path
         // above (? propagation), visited is abandoned so the missing pop is harmless.
         visited.pop();
@@ -3700,6 +3713,18 @@ fn resolve_extends(
         Some(base) => Ok(merge_profiles(base, child)),
         None => Ok(child),
     }
+}
+
+/// Phase 126.1: the `agent` block is not inheritable. A base profile that
+/// carries one is an error (RESEARCH Pitfall 8); only the extending profile
+/// may declare it.
+fn reject_agent_in_base(base_name: &str, base: &Profile) -> Result<()> {
+    if base.agent.is_some() {
+        return Err(NonoError::ProfileInheritance(format!(
+            "base profile '{base_name}' carries an `agent` block; the agent block may only be declared by the extending profile (the agent key contract is not inheritable)"
+        )));
+    }
+    Ok(())
 }
 
 /// Distinguishes where a base profile was resolved from so `resolve_extends`
@@ -4373,6 +4398,9 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         // profile without the field defaults to false and does not override
         // a base profile that has it set (T-51A-02 mitigation).
         windows_low_il_broker: base.windows_low_il_broker || child.windows_low_il_broker,
+        // Phase 126.1: the agent block is inherited whole from the child only.
+        // A base carrying an agent block is rejected in `resolve_extends`.
+        agent: child.agent,
         // Phase 71 Plan 01 (D-02): child's declared interpreters take precedence;
         // if child is empty, inherit base. This is append-union semantics (same as
         // skipdirs/packs/command_args) so a derived profile can extend the base
@@ -6976,6 +7004,7 @@ mod tests {
             unsafe_macos_seatbelt_rules: Vec::new(),
             platform_overrides: None,
             windows_low_il_broker: false,
+            agent: None,
             windows_interpreters: Vec::new(),
             session_hooks: SessionHooks::default(),
             packs: Vec::new(),
@@ -7073,6 +7102,7 @@ mod tests {
             unsafe_macos_seatbelt_rules: Vec::new(),
             platform_overrides: None,
             windows_low_il_broker: false,
+            agent: None,
             windows_interpreters: Vec::new(),
             session_hooks: SessionHooks::default(),
             packs: Vec::new(),

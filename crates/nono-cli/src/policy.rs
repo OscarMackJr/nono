@@ -238,6 +238,7 @@ impl ProfileDef {
             // Phase 51 D-03: forward windows_low_il_broker from policy.json.
             // Only the claude-code built-in profile sets this to true.
             windows_low_il_broker: self.windows_low_il_broker,
+            agent: None,
             // Phase 71 Plan 01 (D-02): forward windows_interpreters from policy.json.
             // Engine profiles (aider, langchain-python) declare interpreter coverage here.
             windows_interpreters: self.windows_interpreters.clone(),

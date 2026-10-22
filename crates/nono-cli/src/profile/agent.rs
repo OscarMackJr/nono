@@ -1,0 +1,622 @@
+//! Agent-key session contract: the profile `agent` block (Phase 126.1).
+//!
+//! JSON translation of the spec TOML `[agent]` / `[agent.services]`
+//! (NONO v0.4.1 section 3, v0.4.2 section 3). The field names are an
+//! assumed translation and must match the operator's profile.
+//!
+//! Everything decidable from the profile alone is decided here, fail-closed,
+//! before any key is minted:
+//!
+//! - the user key is a credential URI (D-08), never key material;
+//! - the exchange endpoint is derived from `services.gateway` (D-09), so the
+//!   gateway entry is required for every agent profile;
+//! - every injection FQDN is normalized with the shared proxy normalizer and
+//!   must be a plain domain (D-02), then checked against the final allowlist
+//!   with the proxy's own matching semantics.
+//!
+//! This module is cross-platform (no cfg gating) so Unix builds can detect and
+//! refuse agent profiles (D-13).
+#![cfg_attr(not(test), allow(dead_code))] // WIRING-TODO(126.1-10): remove when execution_runtime consumes this
+
+use nono::net_filter::{normalize_host, NormalizedHost};
+use nono::{AgentId, FilterResult, HostFilter, NonoError, PurposeId, Result, ServiceId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+/// Maximum accepted session key TTL (seconds). Assumed cap.
+pub(crate) const MAX_KEY_TTL_SECONDS: u64 = 86_400;
+
+/// The only supported purpose source.
+pub(crate) const PURPOSE_SOURCE_LAUNCH_ARG: &str = "launch_arg";
+
+/// Raw, as-deserialized `agent` profile block. Values stay as strings so the
+/// validator produces explicit, field-naming errors rather than serde errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Agent identity (must be a known `AgentId`).
+    pub agent_id: String,
+    /// Where the purpose comes from; only `launch_arg`.
+    pub purpose_source: String,
+    /// Session key time-to-live in seconds (1..=86400).
+    pub key_ttl_seconds: u64,
+    /// Services the session key is injected on.
+    pub inject_on: Vec<String>,
+    /// Service name to plain FQDN.
+    pub services: BTreeMap<String, String>,
+    /// Credential URI of the user key (never key material).
+    pub user_key: String,
+    /// Agent block contract version (distinct from `ProfileMeta.version`).
+    pub profile_version: u32,
+}
+
+/// A fully validated agent block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedAgent {
+    /// Agent identity.
+    pub agent_id: AgentId,
+    /// Injection services, de-duplicated, declaration order preserved.
+    pub inject_on: Vec<ServiceId>,
+    /// Service to canonical FQDN.
+    pub services: BTreeMap<ServiceId, String>,
+    /// Canonical gateway FQDN (the exchange endpoint host, D-09).
+    pub gateway_fqdn: String,
+    /// Session key time-to-live.
+    pub ttl: Duration,
+    /// Credential URI of the user key.
+    pub user_key: String,
+    /// Agent block contract version.
+    pub profile_version: u32,
+}
+
+/// A validated agent block plus the launch-time purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLaunchRequest {
+    /// The validated profile block.
+    pub agent: ValidatedAgent,
+    /// Declared session purpose.
+    pub purpose: PurposeId,
+}
+
+impl AgentLaunchRequest {
+    /// Build a launch request, refusing any purpose outside the vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// `NonoError::ConfigParse` when `purpose` is unknown, empty or not an
+    /// exact lowercase vocabulary entry.
+    pub fn new(agent: ValidatedAgent, purpose: &str) -> Result<Self> {
+        let purpose = PurposeId::parse(purpose).ok_or_else(|| {
+            NonoError::ConfigParse(
+                "agent purpose is not in the purpose vocabulary (exact lowercase entry required)"
+                    .to_string(),
+            )
+        })?;
+        Ok(Self { agent, purpose })
+    }
+}
+
+fn refuse(msg: impl Into<String>) -> NonoError {
+    NonoError::ConfigParse(format!("agent profile: {}", msg.into()))
+}
+
+/// Normalize a services FQDN to a single canonical lowercase, no-trailing-dot
+/// plain domain. IP literals, ports, schemes, paths and empties are refused.
+fn normalize_service_fqdn(service: &str, raw: &str) -> Result<String> {
+    if raw.contains('*') {
+        return Err(refuse(format!(
+            "agent.services.{service} must be a concrete domain, not a wildcard"
+        )));
+    }
+    match normalize_host(raw.trim()) {
+        Ok(NormalizedHost::Domain(d)) => Ok(d),
+        Ok(NormalizedHost::Ip(_)) => Err(refuse(format!(
+            "agent.services.{service} must be a plain domain name, not an IP literal"
+        ))),
+        Err(class) => Err(refuse(format!(
+            "agent.services.{service} is not a plain domain name ({})",
+            class.as_str()
+        ))),
+    }
+}
+
+/// Validate the raw `agent` block, fail-closed.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` naming the offending field for every refusal:
+/// unknown `agent_id`, `purpose_source` other than `launch_arg`,
+/// `key_ttl_seconds` outside 1..=86400, empty/unknown `inject_on`, a named
+/// service without a `services` entry, an unknown `services` key, a services
+/// value that is not a plain domain, a missing gateway entry, an empty
+/// `user_key`.
+pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
+    let agent_id = AgentId::parse(&cfg.agent_id)
+        .ok_or_else(|| refuse("agent.agent_id is not a known agent"))?;
+
+    if cfg.purpose_source != PURPOSE_SOURCE_LAUNCH_ARG {
+        return Err(refuse(
+            "agent.purpose_source must be \"launch_arg\" (no other source is supported)",
+        ));
+    }
+
+    if cfg.key_ttl_seconds == 0 || cfg.key_ttl_seconds > MAX_KEY_TTL_SECONDS {
+        return Err(refuse(format!(
+            "agent.key_ttl_seconds must be between 1 and {MAX_KEY_TTL_SECONDS}"
+        )));
+    }
+
+    if cfg.user_key.trim().is_empty() {
+        return Err(refuse("agent.user_key must be a non-empty credential URI"));
+    }
+
+    if cfg.inject_on.is_empty() {
+        return Err(refuse("agent.inject_on must name at least one service"));
+    }
+
+    let mut inject_on: Vec<ServiceId> = Vec::new();
+    for name in &cfg.inject_on {
+        let svc = ServiceId::parse(name).ok_or_else(|| {
+            refuse("agent.inject_on contains a service outside {gateway, hometown, olive}")
+        })?;
+        if !inject_on.contains(&svc) {
+            inject_on.push(svc);
+        }
+    }
+
+    let mut services: BTreeMap<ServiceId, String> = BTreeMap::new();
+    for (name, fqdn) in &cfg.services {
+        let svc = ServiceId::parse(name).ok_or_else(|| {
+            refuse("agent.services contains a key outside {gateway, hometown, olive}")
+        })?;
+        let canon = normalize_service_fqdn(name, fqdn)?;
+        // Distinct raw keys cannot collide (parse is exact), so insert is fresh.
+        services.insert(svc, canon);
+    }
+
+    let gateway_fqdn = services.get(&ServiceId::Gateway).cloned().ok_or_else(|| {
+        refuse("agent.services.gateway is required (the exchange endpoint is derived from it)")
+    })?;
+
+    for svc in &inject_on {
+        if !services.contains_key(svc) {
+            return Err(refuse(format!(
+                "agent.inject_on names '{}' but agent.services has no entry for it",
+                svc.as_str()
+            )));
+        }
+    }
+
+    Ok(ValidatedAgent {
+        agent_id,
+        inject_on,
+        services,
+        gateway_fqdn,
+        ttl: Duration::from_secs(cfg.key_ttl_seconds),
+        user_key: cfg.user_key.clone(),
+        profile_version: cfg.profile_version,
+    })
+}
+
+/// Check every injection FQDN against the FINAL expanded allowlist using the
+/// proxy filter's own name-matching semantics (exact, wildcard, spelling).
+/// The gateway is exempt: it is the exchange endpoint, not an injection route.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` when an allowlist entry is malformed or an
+/// injection FQDN is not allowed.
+pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String]) -> Result<()> {
+    let filter = HostFilter::try_new_strict(allowed_hosts)?;
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for svc in &agent.inject_on {
+        if *svc == ServiceId::Gateway {
+            continue;
+        }
+        let Some(fqdn) = agent.services.get(svc) else {
+            return Err(refuse(format!(
+                "no services entry for injection service '{}'",
+                svc.as_str()
+            )));
+        };
+        if !seen.insert(fqdn.as_str()) {
+            continue;
+        }
+        if let Some(verdict) = filter.check_name(fqdn, None) {
+            debug_assert!(!matches!(verdict, FilterResult::Allow));
+            return Err(refuse(format!(
+                "agent.services.{} ({fqdn}) is not on the network allowlist; refusing to inject a key",
+                svc.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> AgentConfig {
+        AgentConfig {
+            agent_id: "liam".into(),
+            purpose_source: "launch_arg".into(),
+            key_ttl_seconds: 3600,
+            inject_on: vec!["gateway".into(), "hometown".into()],
+            services: BTreeMap::from([
+                ("gateway".to_string(), "gateway.example.com".to_string()),
+                ("hometown".to_string(), "hometown.example.com".to_string()),
+            ]),
+            user_key: "keyring://nono/user-key".into(),
+            profile_version: 1,
+        }
+    }
+
+    fn err_text(r: Result<ValidatedAgent>) -> String {
+        match r {
+            Ok(_) => "UNEXPECTED OK".to_string(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn agent_profile_valid_block_validates() {
+        let v = validate_agent_config(&cfg()).expect("valid");
+        assert_eq!(v.agent_id, AgentId::Liam);
+        assert_eq!(v.inject_on, vec![ServiceId::Gateway, ServiceId::Hometown]);
+        assert_eq!(v.gateway_fqdn, "gateway.example.com");
+        assert_eq!(v.ttl, Duration::from_secs(3600));
+        assert_eq!(v.profile_version, 1);
+    }
+
+    #[test]
+    fn agent_profile_refuses_unknown_agent_id() {
+        let mut c = cfg();
+        c.agent_id = "mallory".into();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.agent_id"));
+        c.agent_id = "Liam".into();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.agent_id"));
+        c.agent_id = String::new();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.agent_id"));
+    }
+
+    #[test]
+    fn agent_profile_refuses_non_launch_arg_purpose_source() {
+        let mut c = cfg();
+        for s in ["env", "profile", "", "LAUNCH_ARG"] {
+            c.purpose_source = s.into();
+            assert!(
+                err_text(validate_agent_config(&c)).contains("agent.purpose_source"),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_profile_refuses_ttl_zero_and_above_cap() {
+        let mut c = cfg();
+        c.key_ttl_seconds = 0;
+        assert!(err_text(validate_agent_config(&c)).contains("agent.key_ttl_seconds"));
+        c.key_ttl_seconds = 86_401;
+        assert!(err_text(validate_agent_config(&c)).contains("agent.key_ttl_seconds"));
+        c.key_ttl_seconds = u64::MAX;
+        assert!(err_text(validate_agent_config(&c)).contains("agent.key_ttl_seconds"));
+        c.key_ttl_seconds = 1;
+        assert!(validate_agent_config(&c).is_ok());
+        c.key_ttl_seconds = 86_400;
+        assert!(validate_agent_config(&c).is_ok());
+    }
+
+    #[test]
+    fn agent_profile_refuses_empty_inject_on() {
+        let mut c = cfg();
+        c.inject_on.clear();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.inject_on"));
+    }
+
+    #[test]
+    fn agent_profile_refuses_unknown_inject_service() {
+        let mut c = cfg();
+        c.inject_on = vec!["gateway".into(), "evil".into()];
+        assert!(err_text(validate_agent_config(&c)).contains("agent.inject_on"));
+        c.inject_on = vec!["Gateway".into()];
+        assert!(err_text(validate_agent_config(&c)).contains("agent.inject_on"));
+    }
+
+    #[test]
+    fn agent_profile_refuses_named_service_without_entry() {
+        let mut c = cfg();
+        c.inject_on = vec!["gateway".into(), "olive".into()];
+        let e = err_text(validate_agent_config(&c));
+        assert!(e.contains("agent.inject_on") && e.contains("olive"), "{e}");
+    }
+
+    #[test]
+    fn agent_profile_refuses_missing_gateway_entry() {
+        let mut c = cfg();
+        c.services.remove("gateway");
+        c.inject_on = vec!["hometown".into()];
+        assert!(err_text(validate_agent_config(&c)).contains("agent.services.gateway"));
+    }
+
+    #[test]
+    fn agent_profile_gateway_required_even_when_not_injected() {
+        let mut c = cfg();
+        c.inject_on = vec!["hometown".into()];
+        assert!(validate_agent_config(&c).is_ok());
+        c.services.remove("gateway");
+        assert!(validate_agent_config(&c).is_err());
+    }
+
+    #[test]
+    fn agent_profile_refuses_unknown_services_key() {
+        let mut c = cfg();
+        c.services.insert("evil".into(), "evil.example.com".into());
+        assert!(err_text(validate_agent_config(&c)).contains("agent.services"));
+    }
+
+    #[test]
+    fn agent_profile_refuses_empty_user_key() {
+        let mut c = cfg();
+        c.user_key = String::new();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.user_key"));
+        c.user_key = "   ".into();
+        assert!(err_text(validate_agent_config(&c)).contains("agent.user_key"));
+    }
+
+    #[test]
+    fn agent_profile_fqdn_spelling_class_normalizes_to_one_form() {
+        for raw in [
+            " Hometown.Example.COM.",
+            "hometown.example.com",
+            "HOMETOWN.EXAMPLE.COM",
+            "hometown.example.com.",
+        ] {
+            let mut c = cfg();
+            c.services.insert("hometown".into(), raw.into());
+            let v = validate_agent_config(&c).expect(raw);
+            assert_eq!(
+                v.services.get(&ServiceId::Hometown).map(String::as_str),
+                Some("hometown.example.com"),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_profile_fqdn_refuses_non_plain_domains() {
+        for raw in [
+            "",
+            "   ",
+            "10.0.0.5",
+            "169.254.169.254",
+            "0xa9fea9fe",
+            "[::1]",
+            "hometown.example.com:443",
+            "https://hometown.example.com",
+            "hometown.example.com/path",
+            "hometown..example.com",
+            ".hometown.example.com",
+            "*.example.com",
+            "host name.example.com",
+        ] {
+            let mut c = cfg();
+            c.services.insert("hometown".into(), raw.into());
+            let e = err_text(validate_agent_config(&c));
+            assert!(e.contains("agent.services.hometown"), "{raw:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn agent_profile_inject_on_deduplicates_preserving_order() {
+        let mut c = cfg();
+        c.inject_on = vec![
+            "hometown".into(),
+            "gateway".into(),
+            "hometown".into(),
+            "gateway".into(),
+        ];
+        let v = validate_agent_config(&c).expect("valid");
+        assert_eq!(v.inject_on, vec![ServiceId::Hometown, ServiceId::Gateway]);
+    }
+
+    fn validated() -> ValidatedAgent {
+        validate_agent_config(&cfg()).expect("valid")
+    }
+
+    #[test]
+    fn agent_profile_allowlist_exact_entry_allows() {
+        let allowed = vec!["hometown.example.com".to_string()];
+        assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
+    }
+
+    #[test]
+    fn agent_profile_allowlist_wildcard_entry_allows() {
+        let allowed = vec!["*.example.com".to_string()];
+        assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
+    }
+
+    #[test]
+    fn agent_profile_allowlist_entry_spelling_class_allows() {
+        for entry in [
+            "Hometown.Example.COM",
+            "hometown.example.com.",
+            "HOMETOWN.EXAMPLE.COM.",
+        ] {
+            let allowed = vec![entry.to_string()];
+            assert!(
+                validate_inject_allowlist(&validated(), &allowed).is_ok(),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_profile_allowlist_missing_host_refused() {
+        let allowed = vec!["other.example.com".to_string()];
+        let e = validate_inject_allowlist(&validated(), &allowed)
+            .expect_err("must refuse")
+            .to_string();
+        assert!(e.contains("agent.services.hometown"), "{e}");
+    }
+
+    #[test]
+    fn agent_profile_allowlist_lookalike_and_empty_refused() {
+        // `contains`/suffix-string matching would accept these.
+        for entry in [
+            "evilhometown.example.com",
+            "hometown.example.com.evil.net",
+            "*.example.org",
+        ] {
+            let allowed = vec![entry.to_string()];
+            assert!(
+                validate_inject_allowlist(&validated(), &allowed).is_err(),
+                "{entry:?}"
+            );
+        }
+        assert!(validate_inject_allowlist(&validated(), &[]).is_err());
+    }
+
+    #[test]
+    fn agent_profile_allowlist_wildcard_does_not_match_apex() {
+        let mut c = cfg();
+        c.services.insert("hometown".into(), "example.com".into());
+        let v = validate_agent_config(&c).expect("valid");
+        let allowed = vec!["*.example.com".to_string()];
+        assert!(validate_inject_allowlist(&v, &allowed).is_err());
+    }
+
+    #[test]
+    fn agent_profile_allowlist_gateway_exempt() {
+        // Gateway is in inject_on but NOT on the allowlist; hometown is.
+        let allowed = vec!["hometown.example.com".to_string()];
+        assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
+    }
+
+    #[test]
+    fn agent_profile_allowlist_malformed_entry_refused() {
+        let allowed = vec!["hometown.example.com:443".to_string()];
+        assert!(validate_inject_allowlist(&validated(), &allowed).is_err());
+    }
+
+    #[test]
+    fn agent_profile_launch_request_accepts_vocabulary_purpose() {
+        for p in PurposeId::ALL {
+            let r = AgentLaunchRequest::new(validated(), p.as_str()).expect("ok");
+            assert_eq!(r.purpose, *p);
+        }
+    }
+
+    #[test]
+    fn agent_profile_launch_request_refuses_bad_purpose() {
+        for p in [
+            "",
+            "Servicing",
+            "SERVICING",
+            "unknown",
+            " servicing",
+            "servicing ",
+        ] {
+            assert!(AgentLaunchRequest::new(validated(), p).is_err(), "{p:?}");
+        }
+    }
+
+    // ---- profile loading / schema / merge ----
+
+    use crate::profile::Profile;
+
+    const VALID_JSON: &str = r#"{
+        "meta": {"name": "agent-test"},
+        "agent": {
+            "agent_id": "liam",
+            "purpose_source": "launch_arg",
+            "key_ttl_seconds": 3600,
+            "inject_on": ["gateway", "hometown"],
+            "services": {"gateway": "gateway.example.com", "hometown": "hometown.example.com"},
+            "user_key": "keyring://nono/user-key",
+            "profile_version": 1
+        }
+    }"#;
+
+    fn schema_validate(json: &str) -> bool {
+        let schema: serde_json::Value =
+            serde_json::from_str(crate::config::embedded::embedded_profile_schema())
+                .expect("schema parses");
+        let instance: serde_json::Value = serde_json::from_str(json).expect("instance parses");
+        jsonschema::validator_for(&schema)
+            .expect("schema compiles")
+            .is_valid(&instance)
+    }
+
+    #[test]
+    fn agent_profile_loads_and_round_trips() {
+        let p: Profile = serde_json::from_str(VALID_JSON).expect("loads");
+        let a = p.agent.as_ref().expect("agent present");
+        assert_eq!(a.agent_id, "liam");
+        assert_eq!(a.profile_version, 1);
+        assert_eq!(p.meta.name, "agent-test");
+        let again = serde_json::to_string(&p).expect("serializes");
+        let p2: Profile = serde_json::from_str(&again).expect("reloads");
+        assert_eq!(p.agent, p2.agent);
+    }
+
+    #[test]
+    fn agent_profile_absent_is_none() {
+        let p: Profile = serde_json::from_str(r#"{"meta": {"name": "plain"}}"#).expect("loads");
+        assert!(p.agent.is_none());
+        let s = serde_json::to_string(&p).expect("serializes");
+        assert!(!s.contains("\"agent\""));
+    }
+
+    #[test]
+    fn agent_profile_unknown_key_rejected_by_deserialize() {
+        let json = VALID_JSON.replace(
+            "\"profile_version\": 1",
+            "\"profile_version\": 1, \"extra\": true",
+        );
+        assert!(serde_json::from_str::<Profile>(&json).is_err());
+    }
+
+    #[test]
+    fn agent_profile_unknown_key_rejected_by_schema() {
+        assert!(schema_validate(VALID_JSON), "valid block must pass schema");
+        let json = VALID_JSON.replace(
+            "\"profile_version\": 1",
+            "\"profile_version\": 1, \"extra\": true",
+        );
+        assert!(!schema_validate(&json));
+    }
+
+    #[test]
+    fn agent_profile_schema_rejects_bad_enum_and_ttl() {
+        assert!(!schema_validate(&VALID_JSON.replace("launch_arg", "env")));
+        assert!(!schema_validate(
+            &VALID_JSON.replace("\"hometown\"]", "\"evil\"]")
+        ));
+        assert!(!schema_validate(&VALID_JSON.replace("3600", "0")));
+        assert!(!schema_validate(&VALID_JSON.replace("3600", "86401")));
+    }
+
+    #[test]
+    fn agent_profile_child_agent_block_wins_whole() {
+        // merge_profiles is exercised through resolve_extends with no bases:
+        // use the platform-override merge path via direct struct merge instead.
+        let child: Profile = serde_json::from_str(VALID_JSON).expect("loads");
+        let merged = crate::profile::merge_profiles(Profile::default(), child.clone());
+        assert_eq!(merged.agent, child.agent);
+        let merged = crate::profile::merge_profiles(Profile::default(), Profile::default());
+        assert!(merged.agent.is_none());
+    }
+
+    #[test]
+    fn agent_profile_base_with_agent_block_is_error() {
+        let base: Profile = serde_json::from_str(VALID_JSON).expect("loads");
+        let e = crate::profile::reject_agent_in_base("base-with-agent", &base)
+            .expect_err("must refuse")
+            .to_string();
+        assert!(e.contains("agent"), "{e}");
+        let plain = Profile::default();
+        assert!(crate::profile::reject_agent_in_base("plain", &plain).is_ok());
+    }
+}

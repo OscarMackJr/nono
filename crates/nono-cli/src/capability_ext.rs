@@ -2378,6 +2378,10 @@ mod tests {
     /// table and `profile_deny_sources` fails the guard.
     const PROFILE_ARRAY_KEYS_NOT_PATH_DENIES: &[(&str, &[&str])] = &[
         (
+            "agent key injection services (not a path deny)",
+            &["agent.inject_on"],
+        ),
+        (
             "grants (allow lists)",
             &[
                 "filesystem.allow",

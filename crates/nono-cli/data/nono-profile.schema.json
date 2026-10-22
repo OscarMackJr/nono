@@ -88,6 +88,13 @@
       ],
       "description": "Supervisor-delegated URL opening configuration for OAuth2 login flows and similar operations. When present, replaces the base profile's config entirely. When absent or null, inherits from the base profile. To clear inherited permissions, provide an explicit empty object with allow_origins: [] and allow_localhost: false."
     },
+    "agent": {
+      "oneOf": [
+        { "$ref": "#/$defs/AgentConfig" },
+        { "type": "null" }
+      ],
+      "description": "Agent-key session contract (JSON translation of the spec TOML [agent] / [agent.services]). The user key is referenced by a credential URI, never embedded. A profile that is extended by another may not carry this block."
+    },
     "allow_launch_services": {
       "oneOf": [
         { "type": "boolean" },
@@ -1155,6 +1162,30 @@
           "description": "Allow opening http://localhost and http://127.0.0.1 URLs, typically for OAuth2 callback handlers."
         }
       }
+    },
+    "AgentConfig": {
+      "type": "object",
+      "description": "Agent-key session contract. Validated fail-closed at launch.",
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": { "type": "string", "description": "Agent identity (e.g. \"liam\")." },
+        "purpose_source": { "type": "string", "enum": ["launch_arg"], "description": "Where the session purpose comes from. Only launch_arg is supported." },
+        "key_ttl_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Session key time-to-live in seconds (1..=86400)." },
+        "inject_on": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["gateway", "hometown", "olive"] },
+          "minItems": 1,
+          "description": "Services the session key is injected on. Each must have a services entry."
+        },
+        "services": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Service name to plain FQDN. The gateway entry is required (the exchange endpoint is derived from it)."
+        },
+        "user_key": { "type": "string", "description": "Credential URI of the user key (resolved via the keystore). Never key material." },
+        "profile_version": { "type": "integer", "minimum": 0, "description": "Agent block contract version." }
+      },
+      "required": ["agent_id", "purpose_source", "key_ttl_seconds", "inject_on", "services", "user_key", "profile_version"]
     }
   }
 }
