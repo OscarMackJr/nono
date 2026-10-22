@@ -879,7 +879,8 @@ fn add_deny_entry_inner(
     }
     #[cfg(target_os = "linux")]
     warn!(
-        "glob deny entry {pattern:?} is a launch-time assertion only: files created after          launch that match it are not blocked by Landlock"
+        "glob deny entry {pattern:?} is a launch-time assertion only: files created after \
+         launch that match it are not blocked by Landlock"
     );
 
     let entry_pattern = pattern.clone();
