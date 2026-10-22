@@ -486,6 +486,9 @@ pub(crate) struct AgentSessionContext {
     pub(crate) profile_version: u32,
     pub(crate) proxy_port: u16,
     pub(crate) paths: SessionPaths,
+    /// The per-session directory handle the attestation gate writes the
+    /// child-readable projections through (plan 126.1-11).
+    pub(crate) dir: SessionDir,
     /// Env var names the child must not inherit (`env://` user-key source).
     pub(crate) denied_env: Vec<String>,
 }
@@ -496,7 +499,7 @@ impl AgentSessionContext {
         req: &AgentLaunchRequest,
         session_id: &str,
         proxy_port: u16,
-        paths: SessionPaths,
+        dir: SessionDir,
         denied_env: Vec<String>,
     ) -> Self {
         Self {
@@ -509,7 +512,30 @@ impl AgentSessionContext {
             direct_gateway: req.agent.inject_on.contains(&ServiceId::Gateway),
             profile_version: req.agent.profile_version,
             proxy_port,
-            paths,
+            paths: dir.paths().clone(),
+            dir,
+            denied_env,
+        }
+    }
+}
+
+#[cfg(test)]
+impl AgentSessionContext {
+    /// Deterministic context for gate and env-scrub tests (plan 126.1-11).
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn for_test(dir: SessionDir, session_id: &str, denied_env: Vec<String>) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            agent_id: AgentId::Liam,
+            purpose: PurposeId::Servicing,
+            key_id: KeyId::parse("0190f3a0-1b2c-7d4e-8f50-0000000000aa").unwrap(),
+            key_expires_at_unix: 1_900_000_000,
+            injected_on: vec![ServiceId::Gateway],
+            direct_gateway: true,
+            profile_version: 3,
+            proxy_port: 49152,
+            paths: dir.paths().clone(),
+            dir,
             denied_env,
         }
     }
@@ -638,6 +664,7 @@ pub(crate) fn prepare_agent_launch(
         profile_version: req.agent.profile_version,
         proxy_port: port,
         paths,
+        dir,
         denied_env,
     };
     Ok(PreparedAgentLaunch {

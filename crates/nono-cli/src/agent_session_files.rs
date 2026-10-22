@@ -28,9 +28,6 @@
 //!
 //! Record contents are never logged.
 
-// WIRING-TODO(126.1-10/11): remove when wired; plan 126.1-12 asserts none remain.
-#![allow(dead_code)]
-
 use crate::receipt_sink::{resolve_sink_dir, validate_session_id_for_filename};
 use nono::{
     apply_protected_dacl, current_user_sid_string, AgentSessionRecord, NonoError, ProtectedAce,
@@ -88,18 +85,6 @@ pub struct SessionPaths {
 }
 
 impl SessionPaths {
-    /// Value for `NONO_RECEIPT_PATH`.
-    #[must_use]
-    pub fn receipt_env_value(&self) -> &Path {
-        &self.receipt
-    }
-
-    /// Value for `NONO_AGENT_RECORD_PATH`.
-    #[must_use]
-    pub fn agent_env_value(&self) -> &Path {
-        &self.agent
-    }
-
     /// `(name, value)` env pairs handed to the child.
     #[must_use]
     pub fn env_pairs(&self) -> [(&'static str, PathBuf); 2] {
@@ -124,15 +109,6 @@ pub fn session_paths_in(sink_dir: &Path, session_id: &str) -> Result<SessionPath
         end: dir.join(format!("{session_id}.end.json")),
         dir,
     })
-}
-
-/// [`session_paths_in`] over the validated production sink directory.
-///
-/// # Errors
-///
-/// `Err` if the sink cannot be resolved/validated or the id is unsafe.
-pub fn session_paths(session_id: &str) -> Result<SessionPaths> {
-    session_paths_in(&resolve_sink_dir()?, session_id)
 }
 
 /// A freshly created, ACL-protected per-session directory.
