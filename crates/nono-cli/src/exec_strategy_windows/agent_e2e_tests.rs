@@ -595,6 +595,58 @@ mod e2e {
         assert!(shutdown_and_finish(run));
     }
 
+    /// Contract facts (a) and (b) for plan 126.1-13, pinned on the env block the
+    /// REAL builder produces for an agent session: the ordinary proxy variables
+    /// are still set (session token in the userinfo, loopback port), and
+    /// `NO_PROXY` is not empty but starts with the loopback seed
+    /// `localhost,127.0.0.1`. Prints the variable names and `NO_PROXY` (never the
+    /// token) so the contract doc can quote a run.
+    #[test]
+    fn agent_record_e2e_child_env_keeps_proxy_vars_and_loopback_no_proxy() {
+        let run = ok_run(StubMode::Normal, "e2e-19-proxyenv");
+        let p = prepared(&run);
+        let h = p.proxy.handle.as_ref().unwrap();
+        let env = child_env_for(p, true);
+
+        let expected_proxy = format!("http://nono:{}@127.0.0.1:{}", *h.token, h.port);
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert_eq!(
+                env_get(&env, name),
+                Some(expected_proxy.as_str()),
+                "{name} must be the loopback proxy URL with the session token"
+            );
+        }
+        assert_eq!(env_get(&env, "NONO_PROXY_TOKEN"), Some(h.token.as_str()));
+        assert_eq!(env_get(&env, "NODE_USE_ENV_PROXY"), Some("1"));
+
+        let no_proxy = env_get(&env, "NO_PROXY").expect("NO_PROXY is set");
+        assert_eq!(env_get(&env, "no_proxy"), Some(no_proxy));
+        assert!(
+            no_proxy == "localhost,127.0.0.1" || no_proxy.starts_with("localhost,127.0.0.1,"),
+            "NO_PROXY must start with the loopback seed: {no_proxy:?}"
+        );
+        assert!(
+            !no_proxy
+                .split(',')
+                .any(|e| e.eq_ignore_ascii_case(HOMETOWN_FQDN)),
+            "an injected FQDN must never be a NO_PROXY bypass: {no_proxy:?}"
+        );
+
+        let mut names: Vec<&str> = env
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| {
+                k.to_ascii_uppercase().contains("PROXY")
+                    || k.starts_with("NONO_")
+                    || *k == "NODE_USE_ENV_PROXY"
+            })
+            .collect();
+        names.sort_unstable();
+        println!("agent child env proxy/contract names: {names:?}");
+        println!("agent child env NO_PROXY={no_proxy:?}");
+        assert!(shutdown_and_finish(run));
+    }
+
     // ===========================================================================
     // REQ-END-20: every refusal leaves a Refused receipt and no .agent.json
     // ===========================================================================
