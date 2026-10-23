@@ -3268,24 +3268,6 @@ pub fn load_profile_for_inspection(name_or_path: &str) -> Result<Profile> {
     )
 }
 
-/// D-14: does the named/pathed profile declare an agent block?
-///
-/// ONE shared predicate for the client (`nono agent launch`) and the daemon.
-/// The embedded `policy.json` is checked on the raw JSON (fail-closed: an
-/// unparseable policy counts as declaring an agent) through the same
-/// path-included helper the daemon binary uses; user/pack/registry profiles
-/// are resolved with `allow_agent = true`.
-///
-/// Phase 126.1 plan 18 (B-IN-09): this is the fail-closed `bool` form of
-/// [`profile_agent_status`]. A profile that cannot be resolved (missing,
-/// unreadable, invalid, or an uninstalled registry pack, which is never
-/// auto-pulled here) counts as declaring an agent, so a caller that refuses
-/// agent profiles refuses it too. It used to be `unwrap_or(false)`, which
-/// treated every load error as "not an agent profile" (fail-open).
-pub fn profile_declares_agent(name_or_path: &str) -> bool {
-    profile_agent_status(name_or_path).unwrap_or(true)
-}
-
 /// D-14 / B-IN-09: does the named/pathed profile declare an agent block,
 /// with load errors propagated instead of folded into an answer.
 ///
@@ -5782,13 +5764,40 @@ mod tests {
         .expect("nono run context allows agent");
         assert!(ok.agent.is_some());
         assert!(load_profile_for_inspection(p).is_ok());
-        assert!(profile_declares_agent(p));
+        assert!(profile_agent_status(p).unwrap_or(true));
+    }
+
+    /// A-IN-01 / B-IN-02: neither agent-block refusal embeds a run of spaces.
+    #[test]
+    fn agent_msg_profile_refusals_have_no_space_run() {
+        let dir = tempdir().expect("tmpdir");
+        let path = write_agent_profile(dir.path());
+        let p = path.to_str().expect("utf8");
+        // Default context: allow_agent is false.
+        let e = load_profile(p).unwrap_err().to_string();
+        assert!(e.contains("are only supported by `nono run`"), "{e}");
+        assert!(!e.contains("  "), "embedded space run in: {e}");
+        // Origin refusal (check_agent_block called directly on a pack origin).
+        let profile = load_profile_for_inspection(p).expect("inspection loads");
+        let e = check_agent_block(
+            p,
+            &profile,
+            ProfileOrigin::PackStore,
+            &ResolveContext {
+                allow_agent: true,
+                ..ResolveContext::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("honoured only from a local user profile"), "{e}");
+        assert!(!e.contains("  "), "embedded space run in: {e}");
     }
 
     #[test]
     fn agent_profile_non_agent_profile_unaffected_by_allow_agent() {
         assert!(load_profile("claude-code").is_ok());
-        assert!(!profile_declares_agent("claude-code"));
+        assert!(!profile_agent_status("claude-code").unwrap_or(true));
     }
 
     /// Phase 126.1 plan 18 (B-IN-09): the agent predicate propagates load
@@ -5811,9 +5820,8 @@ mod tests {
         assert!(ctx.no_auto_pull, "the agent predicate must never auto-pull");
         assert!(ctx.allow_agent);
 
-        // Unknown profile: Err from the Result form, true from the bool form.
+        // Unknown profile: an Err (callers fail closed on it).
         assert!(profile_agent_status("does-not-exist").is_err());
-        assert!(profile_declares_agent("does-not-exist"));
 
         // An uninstalled registry pack is NOT fetched: the verbatim
         // ProfileNotFound of the no-auto-pull path comes back.
@@ -5823,7 +5831,6 @@ mod tests {
             }
             other => panic!("expected ProfileNotFound without an auto-pull, got {other:?}"),
         }
-        assert!(profile_declares_agent("phase126-test/absent-pack"));
 
         // Known answers are unchanged.
         assert!(!profile_agent_status("claude-code").expect("built-in resolves"));

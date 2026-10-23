@@ -64,7 +64,8 @@ fn agent_profile_refusal(profile_name: &str, declares_agent: fn(&str) -> bool) -
         "handle_launch: agent profile refused (D-14 — agent sessions start only via `nono run`)"
     );
     Some(format!(
-        "error: profile '{profile_name}' declares an agent block; agent sessions are only          supported by `nono run` (D-14) (fail-secure: agent not launched)"
+        "error: profile '{profile_name}' declares an agent block; agent sessions are only \
+         supported by `nono run` (D-14) (fail-secure: agent not launched)"
     ))
 }
 
@@ -1075,6 +1076,17 @@ mod windows_impl {
 mod tests {
     use super::super::DaemonState;
     use std::sync::Arc;
+
+    /// A-IN-01 / B-IN-02: the daemon refusal embeds no run of spaces.
+    #[test]
+    fn agent_msg_daemon_refusal_has_no_space_run() {
+        let refusal = super::agent_profile_refusal("liam", |_| true).unwrap();
+        assert!(
+            refusal.contains("are only supported by `nono run`"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("  "), "embedded space run in: {refusal}");
+    }
 
     #[test]
     fn agent_launch_refuses_agent_profile_before_launch() {

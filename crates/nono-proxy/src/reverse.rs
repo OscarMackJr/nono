@@ -490,7 +490,7 @@ pub(crate) async fn handle_reverse_proxy(
     let Some((upstream_scheme, upstream_host, upstream_port, upstream_path_full)) =
         resolve_upstream_target(&route.upstream, &transformed_path, &upstream_url)?
     else {
-        deny_forward_path_mismatch(stream, ctx, &service, &method, &upstream_path).await?;
+        deny_forward_path_mismatch(stream, ctx, &service, &method).await?;
         return Ok(());
     };
 
@@ -1893,7 +1893,7 @@ async fn spiffe_route_forward_gate(
     match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
         Some(target) => Ok(Some(target)),
         None => {
-            deny_forward_path_mismatch(stream, ctx, service, method, upstream_path).await?;
+            deny_forward_path_mismatch(stream, ctx, service, method).await?;
             Ok(None)
         }
     }
@@ -1917,7 +1917,7 @@ async fn spiffe_assertion_forward_gate(
     match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
         Some(target) => Ok(Some(target)),
         None => {
-            deny_forward_path_mismatch(stream, ctx, service, method, upstream_path).await?;
+            deny_forward_path_mismatch(stream, ctx, service, method).await?;
             Ok(None)
         }
     }
@@ -1987,15 +1987,15 @@ async fn enforce_route_rate_limit(
 
 /// Deny a request whose forwarded path differs from the evaluated path.
 ///
-/// The reason carries only the pre-transform matched path: in `url_path`
-/// inject mode the transformed/wire path embeds the real credential, so it is
-/// never logged.
+/// The reason carries only the method and the service name. No request path is
+/// logged, transformed or not: in `url_path` inject mode the wire path embeds
+/// the real credential, and the pre-transform path adds nothing the denial
+/// needs.
 async fn deny_forward_path_mismatch(
     stream: &mut TcpStream,
     ctx: &ReverseProxyCtx<'_>,
     service: &str,
     method: &str,
-    _matched_path: &str,
 ) -> Result<()> {
     let reason = format!(
         "endpoint_policy.forward_path_mismatch: {} on service '{}'",

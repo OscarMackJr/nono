@@ -705,7 +705,8 @@ pub(crate) fn resolve_allowed_hosts(intent: &NetworkIntent) -> Result<Vec<String
             Ok(build_proxy_config_from_flags(opts)?.allowed_hosts)
         }
         _ => Err(NonoError::ConfigParse(
-            "agent sessions require an active network proxy with an allowlist covering the              injected services"
+            "agent sessions require an active network proxy with an allowlist covering the \
+             injected services"
                 .to_string(),
         )),
     }
@@ -2248,6 +2249,19 @@ mod agent_proxy_tests {
             ..ProxyLaunchOptions::default()
         }));
         assert!(resolve_allowed_hosts(&inactive).is_err());
+    }
+
+    /// A-IN-01 / B-IN-02: the refusal message embeds no run of spaces.
+    #[test]
+    fn agent_msg_no_active_proxy_has_no_space_run() {
+        let e = resolve_allowed_hosts(&NetworkIntent::Unrestricted)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("allowlist covering the injected services"),
+            "{e}"
+        );
+        assert!(!e.contains("  "), "embedded space run in: {e}");
     }
 
     /// The session env carries the usual proxy vars plus exactly one

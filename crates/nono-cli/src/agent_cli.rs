@@ -602,7 +602,7 @@ pub(crate) fn run_agent(args: AgentArgs) -> Result<()> {
 fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
     // D-21: refuse arguments the UTF-8 daemon protocol cannot carry BEFORE any
     // platform handling or I/O. Nothing is substituted; no request is sent.
-    refuse_agent_profile(&launch_args.profile, crate::profile::profile_declares_agent)?;
+    refuse_agent_profile(&launch_args.profile, crate::profile::profile_agent_status)?;
     let payload_str = build_launch_payload(&launch_args.profile, launch_args.cmd)?;
 
     #[cfg(target_os = "windows")]
@@ -632,13 +632,24 @@ fn agent_launch(launch_args: crate::cli::AgentLaunchArgs) -> Result<()> {
 
 /// Phase 126.1 D-14 (client side): `nono agent launch` never starts an agent
 /// profile; the daemon enforces the same rule server-side. Nothing is sent.
-fn refuse_agent_profile(profile: &str, declares_agent: fn(&str) -> bool) -> Result<()> {
-    if declares_agent(profile) {
-        return Err(NonoError::SandboxInit(format!(
-            "nono agent launch: profile '{profile}' declares an agent block; agent sessions are              only supported by `nono run` (D-14) (fail-secure: no request was sent)"
-        )));
+///
+/// `agent_status` answers "does the profile declare an agent block?" and
+/// reports a profile that cannot be resolved as an error. That case is still
+/// refused (fail closed: nothing proves the profile is not an agent profile),
+/// but the message says the profile could not be resolved instead of claiming
+/// it declares an agent block.
+fn refuse_agent_profile(profile: &str, agent_status: fn(&str) -> Result<bool>) -> Result<()> {
+    match agent_status(profile) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(NonoError::SandboxInit(format!(
+            "nono agent launch: profile '{profile}' declares an agent block; agent sessions are \
+             only supported by `nono run` (D-14) (fail-secure: no request was sent)"
+        ))),
+        Err(e) => Err(NonoError::SandboxInit(format!(
+            "nono agent launch: profile '{profile}' could not be resolved ({e}); it cannot be \
+             shown to declare no agent block (fail-secure: no request was sent)"
+        ))),
     }
-    Ok(())
 }
 
 /// Build the JSON `launch` request, failing closed (D-21) when any argument is
@@ -1106,16 +1117,53 @@ mod tests {
 
     #[test]
     fn agent_launch_refuses_agent_profile_client_side() {
-        let e = refuse_agent_profile("liam", |_| true)
+        let e = refuse_agent_profile("liam", |_| Ok(true))
             .unwrap_err()
             .to_string();
         assert!(
             e.contains("D-14") && e.contains("no request was sent"),
             "{e}"
         );
-        assert!(refuse_agent_profile("default", |_| false).is_ok());
+        assert!(refuse_agent_profile("default", |_| Ok(false)).is_ok());
         // Real predicate: a shipped built-in does not declare an agent.
-        assert!(!crate::profile::profile_declares_agent("default"));
+        assert!(!crate::profile::profile_agent_status("default").unwrap_or(true));
+    }
+
+    /// A profile that cannot be resolved (a typo) is still refused, fail
+    /// closed, but the message must not claim it "declares an agent block".
+    #[test]
+    fn agent_msg_unresolved_profile_is_not_called_an_agent_profile() {
+        // Behavioral, through the real resolver: no such profile exists.
+        let e = refuse_agent_profile(
+            "no-such-profile-typo-zz9",
+            crate::profile::profile_agent_status,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("no-such-profile-typo-zz9"), "{e}");
+        assert!(e.contains("could not be resolved"), "{e}");
+        assert!(!e.contains("declares an agent block"), "{e}");
+        assert!(e.contains("no request was sent"), "{e}");
+        // The genuine agent-profile refusal keeps its wording.
+        let agent = refuse_agent_profile("liam", |_| Ok(true))
+            .unwrap_err()
+            .to_string();
+        assert!(agent.contains("declares an agent block"), "{agent}");
+        assert!(!agent.contains("could not be resolved"), "{agent}");
+    }
+
+    /// A-IN-01 / B-IN-02: no refusal message embeds a run of spaces.
+    #[test]
+    fn agent_msg_launch_refusals_have_no_space_runs() {
+        for msg in [
+            refuse_agent_profile("liam", |_| Ok(true)),
+            refuse_agent_profile("liam", |_| {
+                Err(nono::NonoError::ProfileNotFound("liam".to_string()))
+            }),
+        ] {
+            let e = msg.unwrap_err().to_string();
+            assert!(!e.contains("  "), "embedded space run in: {e}");
+        }
     }
 
     use crate::cli::{AgentArgs, AgentCommands, Cli, Commands, DaemonArgs, DaemonCommands};

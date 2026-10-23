@@ -1899,7 +1899,7 @@ mod windows_impl {
     /// `layer_registry.rs::REGISTRY_ENTRIES` — verified by direct read of
     /// every one of the 9 rows before writing this table (see this plan's
     /// SUMMARY.md for the row-by-row citation), not assumed to be
-    /// uniformly `NotApplicable`. All 8 happen to classify `NotApplicable`
+    /// uniformly `NotApplicable`. All 9 happen to classify `NotApplicable`
     /// today: seven have NO `(EntryPath::Daemon, expected: true)` cell at
     /// all (so `classify_row`'s own `unwrap_or(false)` default applies), and
     /// `MinifilterAbsence` DOES have such a cell but its

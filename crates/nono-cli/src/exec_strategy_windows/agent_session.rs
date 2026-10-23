@@ -65,8 +65,9 @@ use nono_proxy::session_route::SessionRouteSpec;
 /// Layer name carried in refusal errors.
 const LAYER: &str = "AgentKeyInjection";
 
-/// Short timeout for the revoke on teardown paths (T-126.1-44).
-const REVOKE_TIMEOUT: Duration = Duration::from_secs(4);
+// The revoke timeout on teardown paths (T-126.1-44) is the nono-proxy client
+// default (4 s, `nono_proxy::agent_key`); this module has no timeout constant
+// of its own.
 
 /// [ASSUMED A10] Slack allowed between the requested lifetime and the expiry
 /// popeye reports (clock skew and rounding), in seconds.
@@ -465,7 +466,8 @@ fn write_end_record(dir: &SessionDir, record: &SessionEndRecord) {
             Err(e) => {
                 tracing::error!(
                     target: "nono_security",
-                    "agent end record pre-existed and could not be moved aside; the genuine                      record was not written: {e}"
+                    "agent end record pre-existed and could not be moved aside; the genuine \
+                     record was not written: {e}"
                 );
             }
         },
