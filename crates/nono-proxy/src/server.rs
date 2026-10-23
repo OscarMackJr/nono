@@ -4505,4 +4505,441 @@ mod tests {
         assert!(seen[2].contains("Content-Length: 5\r\n"), "{:?}", seen[2]);
         handle.shutdown();
     }
+
+    // ------------------------------------------------------------------
+    // Phase 126.1 A-CR-01 Task 3: entry-path matrix
+    // ------------------------------------------------------------------
+
+    /// TLS upstream for the reverse routes: certificate names `127.0.0.1`
+    /// only; counts TCP accepts and decrypted request bytes, records every
+    /// request header block, answers 200 and closes.
+    struct TlsRecorder {
+        port: u16,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        accepted: Arc<AtomicUsize>,
+        bytes: Arc<AtomicUsize>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TlsRecorder {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_tls_recorder() -> TlsRecorder {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (acc, byt, reqs) = (
+            Arc::clone(&accepted),
+            Arc::clone(&bytes),
+            Arc::clone(&requests),
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let (byt, reqs) = (Arc::clone(&byt), Arc::clone(&reqs));
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                byt.fetch_add(n, Ordering::SeqCst);
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                    }
+                    reqs.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = tls.flush().await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        TlsRecorder {
+            port,
+            cert: cert_der,
+            accepted,
+            bytes,
+            requests,
+            task,
+        }
+    }
+
+    const MATRIX_AGENT_KEY: &str = "agentkey-MATRIX-1111-secret";
+
+    /// A live proxy (the real `handle_connection` accept path) with a session
+    /// injecting route `/svc/hometown`, a no-credential route `/plain`, and an
+    /// upstream TLS trust that accepts the recorders' self-signed certs.
+    struct MatrixProxy {
+        port: u16,
+        token: String,
+        audit_log: audit::SharedAuditLog,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MatrixProxy {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_matrix_proxy(session_up: &TlsRecorder, plain_up: &TlsRecorder) -> MatrixProxy {
+        let route = |prefix: &str, port: u16| crate::config::RouteConfig {
+            spiffe: None,
+            prefix: prefix.to_string(),
+            upstream: format!("https://127.0.0.1:{port}"),
+            credential_key: None,
+            inject_mode: crate::config::InjectMode::Header,
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules: vec![],
+            capture: None,
+            endpoint_policy: None,
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+        };
+        let mut route_store = RouteStore::load(&[route("plain", plain_up.port)])
+            .await
+            .unwrap();
+        let session_routes = RouteStore::load(&[route("svc/hometown", session_up.port)])
+            .await
+            .unwrap();
+        route_store
+            .merge_session_routes(
+                session_routes,
+                ["hometown.example.com".to_string()].into_iter().collect(),
+            )
+            .unwrap();
+        let mut credential_store = CredentialStore::empty();
+        let key = crate::agent_key::KeyMaterial::new(Zeroizing::new(MATRIX_AGENT_KEY.to_string()))
+            .unwrap();
+        credential_store
+            .insert_session("svc/hometown", &key, "Authorization", 4_000_000_000)
+            .unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(session_up.cert.clone()).unwrap();
+        roots.add(plain_up.cert.clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "matrix-session-token-7777".to_string();
+        let audit_log = audit::new_audit_log();
+        let state = Arc::new(ProxyState {
+            filter: ProxyFilter::allow_all(),
+            session_token: Zeroizing::new(token.clone()),
+            route_store,
+            credential_store,
+            config: ProxyConfig::default(),
+            tls_connector: tokio_rustls::TlsConnector::from(Arc::clone(&client_cfg)),
+            default_tls_config: Arc::clone(&client_cfg),
+            upstream_pool: crate::pool::UpstreamPool::new(Arc::clone(&client_cfg), false),
+            active_connections: AtomicUsize::new(0),
+            audit_log: Some(audit_log.clone()),
+            capture_store: crate::capture::CapturePhantomStore::new(),
+            rate_limiter: crate::rate_limit::RouteRateLimiter::default(),
+            bypass_matcher: external::BypassMatcher::new(&[]),
+            bound_port: port,
+        });
+        assert!(state.config.require_auth, "matrix runs with auth on");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, &state).await;
+                });
+            }
+        });
+        MatrixProxy {
+            port,
+            token,
+            audit_log,
+            task,
+        }
+    }
+
+    /// What one (variant, entry path) cell observed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Cell {
+        status: String,
+        upstream_accepts: usize,
+        upstream_bytes: usize,
+        malformed_audit: bool,
+    }
+
+    /// The four entry paths, as a well-formed request head WITHOUT the final
+    /// empty line, plus which recorder the path would reach.
+    fn matrix_paths(proxy: &MatrixProxy, tcp_port: u16) -> Vec<(&'static str, String, usize)> {
+        let tok = &proxy.token;
+        let basic = basic_creds(tok);
+        vec![
+            (
+                "reverse-session /svc/hometown (injected credential)",
+                format!("GET /svc/hometown/v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n"),
+                0,
+            ),
+            (
+                "reverse no-credential /plain",
+                format!("GET /plain/v1/x HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {basic}\r\n"),
+                1,
+            ),
+            (
+                "forward http://",
+                format!("GET http://127.0.0.1:{tcp_port}/x HTTP/1.1\r\nHost: 127.0.0.1:{tcp_port}\r\nProxy-Authorization: Basic {basic}\r\n"),
+                2,
+            ),
+            (
+                "CONNECT",
+                format!("CONNECT 127.0.0.1:{tcp_port} HTTP/1.1\r\nHost: 127.0.0.1:{tcp_port}\r\nProxy-Authorization: Basic {basic}\r\n"),
+                2,
+            ),
+        ]
+    }
+
+    /// Every malformed variant through every entry path: the SAME 400
+    /// classification in all four cells, and nothing reaches any upstream.
+    #[tokio::test]
+    async fn header_strict_matrix_every_entry_path() {
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let tcp_up = spawn_tcp_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let tok = proxy.token.clone();
+
+        let variants: Vec<(&str, String)> = vec![
+            (
+                "obs-fold Authorization",
+                " Authorization: Bearer smuggled-user-cred\r\n".to_string(),
+            ),
+            (
+                "Authorization : x",
+                "Authorization : Bearer smuggled-user-cred\r\n".to_string(),
+            ),
+            (
+                "duplicate Authorization",
+                "Authorization: Bearer a\r\nAuthorization: Bearer smuggled-user-cred\r\n"
+                    .to_string(),
+            ),
+            (
+                "obs-fold Proxy-Authorization",
+                format!(" Proxy-Authorization: Bearer {tok}\r\n"),
+            ),
+            (
+                "duplicate Host",
+                "Host: other-vhost.example\r\n".to_string(),
+            ),
+            (
+                "duplicate Content-Length",
+                "Content-Length: 0\r\nContent-Length: 0\r\n".to_string(),
+            ),
+            (
+                "CL+TE",
+                "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n".to_string(),
+            ),
+            ("TE alone", "Transfer-Encoding: chunked\r\n".to_string()),
+            ("Content-Length: +5", "Content-Length: +5\r\n".to_string()),
+        ];
+        let expected = Cell {
+            status: "HTTP/1.1 400".to_string(),
+            upstream_accepts: 0,
+            upstream_bytes: 0,
+            malformed_audit: true,
+        };
+        let recorders: [(&Arc<AtomicUsize>, &Arc<AtomicUsize>); 3] = [
+            (&session_up.accepted, &session_up.bytes),
+            (&plain_up.accepted, &plain_up.bytes),
+            (&tcp_up.accepted, &tcp_up.bytes),
+        ];
+
+        let mut failures = Vec::new();
+        for (variant, extra) in &variants {
+            let mut row = Vec::new();
+            for (path, head, rec) in matrix_paths(&proxy, tcp_up.port) {
+                let (acc, byt) = recorders[rec];
+                let (acc0, byt0) = (acc.load(Ordering::SeqCst), byt.load(Ordering::SeqCst));
+                let _ = audit::drain_audit_events(&proxy.audit_log);
+                let resp = send_raw(proxy.port, format!("{head}{extra}\r\n").as_bytes()).await;
+                // Let any (wrongly) dispatched upstream leg land before
+                // sampling the recorder.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let events = audit::drain_audit_events(&proxy.audit_log);
+                let cell = Cell {
+                    status: resp.chars().take(12).collect(),
+                    upstream_accepts: acc.load(Ordering::SeqCst) - acc0,
+                    upstream_bytes: byt.load(Ordering::SeqCst) - byt0,
+                    malformed_audit: events.iter().any(|e| {
+                        e.denial_category
+                            == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)
+                    }),
+                };
+                row.push((path, cell));
+            }
+            let first = row[0].1.clone();
+            if row.iter().any(|(_, c)| *c != first) || first != expected {
+                failures.push(format!("{variant}: {row:?}"));
+            }
+        }
+        // Nothing reached any upstream across the whole matrix.
+        let totals = (
+            session_up.accepted.load(Ordering::SeqCst),
+            plain_up.accepted.load(Ordering::SeqCst),
+            tcp_up.accepted.load(Ordering::SeqCst),
+        );
+        assert!(
+            failures.is_empty(),
+            "classification must be the same 400 on every entry path:\n{}",
+            failures.join("\n")
+        );
+        assert_eq!(
+            totals,
+            (0, 0, 0),
+            "no malformed request may reach an upstream"
+        );
+    }
+
+    /// Control rows: the same four paths with a well-formed block succeed,
+    /// so the matrix's 400s come from the header rule, not from a broken
+    /// harness.
+    #[tokio::test]
+    async fn header_strict_matrix_control_rows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let tcp_up = spawn_tcp_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let paths = matrix_paths(&proxy, tcp_up.port);
+
+        // Reverse session route: exactly one Authorization, the injected key.
+        let resp = send_raw(proxy.port, format!("{}\r\n", paths[0].1).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = session_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let auth_lines: Vec<&str> = seen[0]
+            .split("\r\n")
+            .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            .collect();
+        assert_eq!(
+            auth_lines,
+            [format!("Authorization: Bearer {MATRIX_AGENT_KEY}")]
+        );
+        assert!(
+            !seen[0].contains(&proxy.token),
+            "session token leaked upstream"
+        );
+
+        // Reverse no-credential route: the client's own Authorization passes
+        // exactly once; the Proxy-Authorization does not.
+        let resp = send_raw(
+            proxy.port,
+            format!("{}Authorization: Bearer client-real\r\n\r\n", paths[1].1).as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = plain_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let auth_lines: Vec<&str> = seen[0]
+            .split("\r\n")
+            .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            .collect();
+        assert_eq!(auth_lines, ["Authorization: Bearer client-real"]);
+        assert!(!seen[0].to_ascii_lowercase().contains("proxy-authorization"));
+        assert!(
+            !seen[0].contains(&proxy.token),
+            "session token leaked upstream"
+        );
+
+        // Forward: reaches the upstream with exactly one Host.
+        let resp = send_raw(proxy.port, format!("{}\r\n", paths[2].1).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = tcp_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            seen[0]
+                .split("\r\n")
+                .filter(|l| l.to_ascii_lowercase().starts_with("host:"))
+                .count(),
+            1,
+            "{seen:?}"
+        );
+
+        // CONNECT: tunnel established and bytes reach the upstream.
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port))
+            .await
+            .unwrap();
+        s.write_all(format!("{}\r\n", paths[3].1).as_bytes())
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(
+            &head,
+            b"HTTP/1.1 200",
+            "{:?}",
+            String::from_utf8_lossy(&head)
+        );
+        let mut rest = [0u8; 256];
+        let _ = s.read(&mut rest).await.unwrap();
+        s.write_all(b"GET /tunnelled HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        assert_eq!(tcp_up.accepted.load(Ordering::SeqCst), 2);
+        let seen = tcp_up.requests.lock().unwrap().clone();
+        assert!(seen[1].starts_with("GET /tunnelled"), "{seen:?}");
+    }
 }
