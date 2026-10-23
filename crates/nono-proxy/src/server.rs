@@ -14,6 +14,7 @@ use crate::credential::CredentialStore;
 use crate::error::{ProxyError, Result};
 use crate::external;
 use crate::filter::ProxyFilter;
+use crate::http_headers;
 use crate::reverse;
 use crate::route::{self, RouteStore};
 use crate::token;
@@ -1390,11 +1391,16 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     }
 
     // Read remaining headers (up to empty line), with size limit to prevent OOM.
+    //
+    // Phase 126.1 A-CR-01: only a truly empty line (`\r\n` or `\n`) ends the
+    // block. A whitespace-only line is NOT a terminator: it is kept and
+    // refused below as obs-fold, so the proxy never disagrees with an
+    // upstream about where the header block ends.
     let mut header_bytes = Vec::new();
     loop {
         let mut line = String::new();
         let n = buf_reader.read_line(&mut line).await?;
-        if n == 0 || line.trim().is_empty() {
+        if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         header_bytes.extend_from_slice(line.as_bytes());
@@ -1414,6 +1420,37 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     drop(buf_reader);
 
     let first_line = first_line.trim_end();
+
+    // A-CR-01 (126.1-REVIEW-part-A.md): the ONE strict parse of the client's
+    // header block, before method dispatch, so every entry path (CONNECT,
+    // external chain, forward HTTP, reverse) sees the same fields and every
+    // ambiguous shape is refused with 400 before anything goes upstream.
+    // Callees receive only the parsed `RequestHeaders`, never raw lines.
+    let headers = match http_headers::parse_request_headers(&header_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("Refused malformed request headers: {}", e);
+            let mode = if first_line.starts_with("CONNECT ") {
+                audit::ProxyMode::Connect
+            } else {
+                audit::ProxyMode::Reverse
+            };
+            audit::log_denied(
+                state.audit_log.as_ref(),
+                mode,
+                nono::undo::NetworkAuditDenialCategory::MalformedRequest,
+                &audit::EventContext::default(),
+                "unknown",
+                0,
+                &e.to_string(),
+            );
+            let response =
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+    let _parsed_headers = headers;
 
     // Dispatch by method
     if first_line.starts_with("CONNECT ") {
@@ -4147,5 +4184,141 @@ mod tests {
         }
         handle.shutdown();
         crate::reverse::wr02_capture::assert_clean(&events, &["SECRET"]);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 126.1 A-CR-01: strict request-header entry gate
+    // ------------------------------------------------------------------
+
+    /// A plain-TCP upstream that counts accepted connections and received
+    /// bytes, so "nothing reached the upstream" is an observation.
+    struct TcpRecorder {
+        port: u16,
+        accepted: Arc<AtomicUsize>,
+        bytes: Arc<AtomicUsize>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TcpRecorder {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Accept loop: record each request header block, answer 200 with
+    /// `Connection: close`. For a CONNECT tunnel the recorder sees the
+    /// tunnelled bytes instead and answers the same way.
+    async fn spawn_tcp_recorder() -> TcpRecorder {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (acc, byt, reqs) = (
+            Arc::clone(&accepted),
+            Arc::clone(&bytes),
+            Arc::clone(&requests),
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::SeqCst);
+                let (byt, reqs) = (Arc::clone(&byt), Arc::clone(&reqs));
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                byt.fetch_add(n, Ordering::SeqCst);
+                                buf.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                    }
+                    reqs.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        TcpRecorder {
+            port,
+            accepted,
+            bytes,
+            requests,
+            task,
+        }
+    }
+
+    async fn send_raw(port: u16, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(request).await.unwrap();
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn basic_creds(token: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(format!("nono:{token}"))
+    }
+
+    /// The gate in `handle_connection` answers 400 to an obs-fold line and
+    /// nothing reaches the upstream; the same well-formed request does.
+    #[tokio::test]
+    async fn header_strict_entry_gate_returns_400() {
+        let up = spawn_tcp_recorder().await;
+        let handle = start(ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            enable_network_audit: true,
+            ..ProxyConfig::default()
+        })
+        .await
+        .unwrap();
+        let creds = basic_creds(&handle.token);
+        let base = format!(
+            "GET http://127.0.0.1:{p}/x HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nProxy-Authorization: Basic {creds}\r\n",
+            p = up.port
+        );
+        let bad = format!("{base} Authorization: Bearer smuggled\r\n\r\n");
+        let resp = send_raw(handle.port, bad.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp:?}");
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(up.bytes.load(Ordering::SeqCst), 0);
+        let events = handle.drain_audit_events();
+        assert!(
+            events.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)),
+            "{events:?}"
+        );
+        assert!(
+            !format!("{events:?}").contains("smuggled"),
+            "audit must not carry header values"
+        );
+
+        // Control: the same request without the fold reaches the upstream.
+        let good = format!("{base}\r\n");
+        let resp = send_raw(handle.port, good.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
+        let seen = up.requests.lock().unwrap().clone();
+        assert!(seen[0].starts_with("GET /x HTTP/1.1"), "{seen:?}");
+        handle.shutdown();
     }
 }

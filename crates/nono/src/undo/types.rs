@@ -292,6 +292,13 @@ pub enum NetworkAuditDenialCategory {
     /// tunnel / forward is refused whatever the port, case, trailing dot or
     /// IDNA spelling.
     SessionInjectedHostBypass,
+    /// The child's request header block was refused by the proxy's strict
+    /// request-header parser before any dispatch (Phase 126.1 A-CR-01):
+    /// obs-fold, whitespace before a colon, an invalid field name, a control
+    /// byte, a duplicated Host / Content-Length / Authorization /
+    /// Proxy-Authorization, a non-digit Content-Length, or any
+    /// Transfer-Encoding. Nothing is sent upstream.
+    MalformedRequest,
 }
 
 impl NetworkAuditDenialCategory {
@@ -348,6 +355,7 @@ impl NetworkAuditDenialCategory {
         NetworkAuditDenialCategory::CaptureUnsupportedPath,
         NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed,
         NetworkAuditDenialCategory::SessionInjectedHostBypass,
+        NetworkAuditDenialCategory::MalformedRequest,
     ];
 }
 
@@ -380,7 +388,8 @@ fn assert_all_variants_covered(category: &NetworkAuditDenialCategory) {
         | NetworkAuditDenialCategory::SpiffeUnsupportedPath
         | NetworkAuditDenialCategory::CaptureUnsupportedPath
         | NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed
-        | NetworkAuditDenialCategory::SessionInjectedHostBypass => {}
+        | NetworkAuditDenialCategory::SessionInjectedHostBypass
+        | NetworkAuditDenialCategory::MalformedRequest => {}
     }
 }
 
@@ -695,8 +704,9 @@ mod tests {
     use super::*;
 
     /// D-09/D-11 (Phase 115-02, DRAIN-02/DRAIN-03): `ALL` must list exactly
-    /// the 11 variants (10 remaining after `InterceptHandshakeFailed`'s
-    /// removal, plus Phase 126.1's `SessionInjectedHostBypass`),
+    /// the 12 variants (10 remaining after `InterceptHandshakeFailed`'s
+    /// removal, plus Phase 126.1's `SessionInjectedHostBypass` and
+    /// `MalformedRequest`),
     /// and every entry must pass the exhaustive-match guard (which itself
     /// fails to compile, not just fails this assertion, if it has drifted
     /// from the enum — see `assert_all_variants_covered`'s own doc comment).
@@ -704,10 +714,10 @@ mod tests {
     fn all_denial_categories_present_and_guard_covers_every_entry() {
         assert_eq!(
             NetworkAuditDenialCategory::ALL.len(),
-            11,
+            12,
             "NetworkAuditDenialCategory::ALL must list every variant \
-             (11: post-D-09 removal of InterceptHandshakeFailed, plus \
-             SessionInjectedHostBypass) — update \
+             (12: post-D-09 removal of InterceptHandshakeFailed, plus \
+             SessionInjectedHostBypass and MalformedRequest) — update \
              both ALL and assert_all_variants_covered together when a \
              variant is added or removed"
         );

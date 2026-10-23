@@ -28,6 +28,7 @@ pub mod diagnostic;
 pub mod error;
 pub mod external;
 pub mod filter;
+mod http_headers;
 pub mod oauth2;
 pub mod pool;
 #[cfg(any(test, feature = "test-support"))]
