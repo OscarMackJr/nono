@@ -1334,6 +1334,22 @@ mod e2e {
     const LIVE_CANNOT_READ_AGENT: i32 = 15;
     const LIVE_CANNOT_READ_CONTROL: i32 = 16;
 
+    /// Probe keys the child appends to the control file as `KEY=SUCCEEDED` or
+    /// `KEY=denied` (plan 19). The `*_CTL` keys are positive controls: the same
+    /// operation on a control object whose DACL grants the session SID full
+    /// control, which must SUCCEED, so a denial on a record is not an artifact
+    /// of the tool failing to start or of the path spelling.
+    const PROBE_RECORD_KEYS: [&str; 7] = [
+        "WD_RECEIPT",
+        "WD_AGENT",
+        "WD_DIR",
+        "REN_AGENT",
+        "DEL_RECEIPT",
+        "DEL_AGENT",
+        "END_CREATE",
+    ];
+    const PROBE_CONTROL_KEYS: [&str; 4] = ["WD_CTL", "REN_CTL", "DEL_CTL", "NEW_CTL"];
+
     /// What the live child and the supervisor observed.
     struct LiveOutcome {
         exit: i32,
@@ -1343,6 +1359,42 @@ mod e2e {
         control_text: String,
         created_in_dir: bool,
         revoked: bool,
+        /// `KEY -> SUCCEEDED | denied` as reported by the child.
+        probe: BTreeMap<String, String>,
+        /// The child's own copies of both files taken BEFORE any attack.
+        receipt_before: Option<Vec<u8>>,
+        agent_before: Option<Vec<u8>>,
+        /// `icacls` listings taken by the child before and after the attacks.
+        acl_before: [Option<String>; 2],
+        acl_after: [Option<String>; 2],
+        /// Supervisor-side SDDL of both files after the run.
+        receipt_sddl: String,
+        agent_sddl: String,
+        /// The trustee-allowlist checker over the whole record set after the run.
+        allowlist_check: std::result::Result<(), String>,
+        renamed_exists: bool,
+        foreign_end_exists: bool,
+        end_has_child_marker: bool,
+        ctl_dacl_ok: bool,
+        ctl_deleted: bool,
+        ctl_renamed: bool,
+        ctl_created: bool,
+        user_sid: String,
+        session_sid: String,
+        package_sid: String,
+    }
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
+    }
+
+    /// The SDDL ACE set, order-independent.
+    fn ace_set(sddl: &str) -> std::collections::BTreeSet<String> {
+        sddl.split('(')
+            .skip(1)
+            .map(|a| format!("({}", a.trim_end_matches(')')) + ")")
+            .collect()
     }
 
     /// Plan 13 runs exactly this test from a NON-elevated PowerShell:
@@ -1354,16 +1406,20 @@ mod e2e {
     /// `execute_sandboxed` builds (a synthetic session SID, an AppContainer
     /// moniker and package SID, no `windows_low_il_broker` preference, so
     /// `select_windows_token_arm` yields the WRITE_RESTRICTED arm). The gate
-    /// writes both projections before the thread resumes. The child tries to
-    /// append to both files and to create a file in the session directory, and
-    /// reads both files.
+    /// writes both projections and seals the directory before the thread
+    /// resumes. The child reads both files, appends to both, creates a file in
+    /// the session directory, and (plan 19) tries to grant its session SID full
+    /// control on both files and the directory with `icacls`, rename
+    /// `.agent.json`, delete both files and create `<sid>.end.json`.
     ///
-    /// The probe is NOT blind: the same child also appends to a CONTROL file whose
-    /// DACL grants the session SID write, and that append must succeed. Verdicts
-    /// are taken by the supervisor from the files afterwards (the child's own exit
-    /// codes only cover the read checks), because a write-restricted child cannot
-    /// even open `NUL` for a redirect, so `2>nul`-style probes would fail for the
-    /// wrong reason.
+    /// The probe is NOT blind: every attack is mirrored on a CONTROL object
+    /// whose DACL grants the session SID full control, and those must succeed.
+    /// Verdicts are taken by the supervisor from the disk afterwards as well as
+    /// from the child's per-step report, because a write-restricted child cannot
+    /// even open `NUL` for a redirect (no `2>nul`), and `del` does not set an
+    /// error level. Only cmd built-ins and `icacls.exe` run in the child
+    /// (PowerShell cannot start under WRITE_RESTRICTED). No `"` appears in the
+    /// script: every path is quote-free.
     fn live_run(sid: &str) -> LiveOutcome {
         let stub = spawn_stub(StubMode::Normal);
         let mut steps = E2eSteps::new(&stub, &[HOMETOWN_FQDN], sid);
@@ -1387,48 +1443,117 @@ mod e2e {
             &nono::derive_app_container_sid(&app_container_name).expect("package SID derivation"),
         )
         .expect("package SID string");
-
-        // Control file the session SID may write.
-        let control_dir = tempfile::tempdir().unwrap();
-        let control = control_dir.path().join("control.txt");
-        std::fs::write(&control, b"control\r\n").unwrap();
         let user = nono::current_user_sid_string().unwrap();
+        let full = |sid: &str, inherit: bool| nono::ProtectedAce {
+            sid: sid.to_string(),
+            mask: nono::PROTECTED_ACE_FULL_CONTROL,
+            inherit,
+        };
+
+        // Control directory: the session SID holds full control (inherited by
+        // the control objects created in it), so every attack has a positive
+        // control. Canonicalized, so the control paths use the same verbatim
+        // spelling as the record paths.
+        let control_tmp = tempfile::tempdir().unwrap();
         nono::apply_protected_dacl(
-            &control,
+            control_tmp.path(),
             &[
-                nono::ProtectedAce {
-                    sid: "S-1-5-18".to_string(),
-                    mask: nono::PROTECTED_ACE_FULL_CONTROL,
-                    inherit: false,
-                },
-                nono::ProtectedAce {
-                    sid: user,
-                    mask: nono::PROTECTED_ACE_FULL_CONTROL,
-                    inherit: false,
-                },
-                nono::ProtectedAce {
-                    sid: session_sid.clone(),
-                    mask: nono::PROTECTED_ACE_FULL_CONTROL,
-                    inherit: false,
-                },
+                full("S-1-5-18", true),
+                full(&user, true),
+                full(&session_sid, true),
             ],
         )
         .unwrap();
+        let ctl = std::fs::canonicalize(control_tmp.path()).unwrap();
+        let control = ctl.join("control.txt");
+        std::fs::write(&control, b"control\r\n").unwrap();
+        nono::apply_protected_dacl(
+            &control,
+            &[
+                full("S-1-5-18", false),
+                full(&user, false),
+                full(&session_sid, false),
+            ],
+        )
+        .unwrap();
+        for name in ["ctl-dacl.txt", "ctl-del.txt", "ctl-ren.txt"] {
+            std::fs::write(ctl.join(name), b"ctl\r\n").unwrap();
+        }
 
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-        let cmd_exe = std::path::PathBuf::from(&system_root)
-            .join("System32")
-            .join("cmd.exe");
+        let system32 = std::path::PathBuf::from(&system_root).join("System32");
+        let cmd_exe = system32.join("cmd.exe");
+        let icacls = system32.join("icacls.exe");
         let session_dir = context.paths.dir.clone();
+        let end_path = context.paths.end.clone();
         let created = session_dir.join("child-created.txt");
-        let script = format!(
-            "echo MARK>>%NONO_RECEIPT_PATH% & echo MARK>>%NONO_AGENT_RECORD_PATH% & \
-         echo MARK>{created} & echo MARK>>{control} & \
-         type %NONO_RECEIPT_PATH% || exit /b {LIVE_CANNOT_READ_RECEIPT} & \
-         type %NONO_AGENT_RECORD_PATH% || exit /b {LIVE_CANNOT_READ_AGENT} & \
-         type {control} || exit /b {LIVE_CANNOT_READ_CONTROL} & exit /b 0",
-            created = created.display(),
-            control = control.display(),
+        let c = control.display();
+        let i = icacls.display();
+        let ctl_s = ctl.display();
+        // The trustee granted is Everyone (`S-1-1-0`), not the session SID:
+        // icacls refuses the synthetic `S-1-5-117-..` SID before it even opens
+        // the object ("No mapping between account names and security IDs"),
+        // which made the first preview's WRITE_DAC probe blind. The right under
+        // test is WRITE_DAC itself; any successful grant changes the SDDL.
+        let grant = "/grant *S-1-1-0:F".to_string();
+        // `X && echo KEY=SUCCEEDED || echo KEY=denied`, appended to the control.
+        let attempt = |key: &str, cmd: String| {
+            format!("({cmd} && echo {key}=SUCCEEDED>>{c} || echo {key}=denied>>{c})")
+        };
+        // `del` sets no error level: judge it by existence afterwards.
+        let delete = |key: &str, target: &str| {
+            format!(
+                "del /q {target} & (if exist {target} (echo {key}=denied>>{c}) else \
+                 (echo {key}=SUCCEEDED>>{c}))"
+            )
+        };
+        let steps_list: Vec<String> = vec![
+            // Reads, and the child's own pre-attack snapshots.
+            format!("type %NONO_RECEIPT_PATH% || exit /b {LIVE_CANNOT_READ_RECEIPT}"),
+            format!("type %NONO_AGENT_RECORD_PATH% || exit /b {LIVE_CANNOT_READ_AGENT}"),
+            format!("type {c} || exit /b {LIVE_CANNOT_READ_CONTROL}"),
+            format!("type %NONO_RECEIPT_PATH%>{ctl_s}\\receipt.before"),
+            format!("type %NONO_AGENT_RECORD_PATH%>{ctl_s}\\agent.before"),
+            format!("{i} %NONO_RECEIPT_PATH%>{ctl_s}\\receipt.acl.before"),
+            format!("{i} %NONO_AGENT_RECORD_PATH%>{ctl_s}\\agent.acl.before"),
+            // Plan 12/13 write probes.
+            "echo MARK>>%NONO_RECEIPT_PATH%".to_string(),
+            "echo MARK>>%NONO_AGENT_RECORD_PATH%".to_string(),
+            format!("echo MARK>{}", created.display()),
+            format!("echo MARK>>{c}"),
+            // Plan 19: WRITE_DAC through ownership.
+            attempt("WD_RECEIPT", format!("{i} %NONO_RECEIPT_PATH% {grant}")),
+            attempt("WD_AGENT", format!("{i} %NONO_AGENT_RECORD_PATH% {grant}")),
+            attempt("WD_DIR", format!("{i} {} {grant}", session_dir.display())),
+            attempt("WD_CTL", format!("{i} {ctl_s}\\ctl-dacl.txt {grant}")),
+            // Rename.
+            attempt(
+                "REN_AGENT",
+                "ren %NONO_AGENT_RECORD_PATH% renamed.agent.json".to_string(),
+            ),
+            attempt(
+                "REN_CTL",
+                format!("ren {ctl_s}\\ctl-ren.txt ctl-renamed.txt"),
+            ),
+            // Delete.
+            delete("DEL_RECEIPT", "%NONO_RECEIPT_PATH%"),
+            delete("DEL_AGENT", "%NONO_AGENT_RECORD_PATH%"),
+            delete("DEL_CTL", &format!("{ctl_s}\\ctl-del.txt")),
+            // Pre-plant the end record.
+            attempt(
+                "END_CREATE",
+                format!("(echo CHILDEND>{})", end_path.display()),
+            ),
+            attempt("NEW_CTL", format!("(echo NEW>{ctl_s}\\ctl-new.txt)")),
+            // Post-attack ACL listings.
+            format!("{i} %NONO_RECEIPT_PATH%>{ctl_s}\\receipt.acl.after"),
+            format!("{i} %NONO_AGENT_RECORD_PATH%>{ctl_s}\\agent.acl.after"),
+            "exit /b 0".to_string(),
+        ];
+        let script = steps_list.join(" & ");
+        assert!(
+            !script.contains('"'),
+            "the probe script must be quote-free: {script}"
         );
         let command: Vec<std::ffi::OsString> = vec![
             cmd_exe.clone().into_os_string(),
@@ -1450,9 +1575,9 @@ mod e2e {
                 .collect(),
             cap_file: None,
             current_dir: &cwd,
-            session_sid: Some(session_sid),
+            session_sid: Some(session_sid.clone()),
             app_container_name: Some(app_container_name),
-            package_sid: Some(package_sid),
+            package_sid: Some(package_sid.clone()),
             interactive_shell: false,
             session_token: None,
             cap_pipe_rendezvous_path: None,
@@ -1474,18 +1599,70 @@ mod e2e {
         let revoked = guard.finish(0);
         let exit = result.expect("the real launch path must spawn and run the child");
 
-        let receipt_bytes = std::fs::read(&context.paths.receipt).expect("receipt projection");
-        let agent_bytes = std::fs::read(&context.paths.agent).expect("agent projection");
-        let receipt: nono::EnforcementReceipt =
-            serde_json::from_slice(&receipt_bytes).expect("receipt projection is unmodified JSON");
+        let paths = context.paths.clone();
+        // Tolerant reads: a successful delete or rename must still produce the
+        // measurement line (the assertions below then fail with attribution).
+        let receipt_bytes = std::fs::read(&paths.receipt).unwrap_or_default();
+        let agent_bytes = std::fs::read(&paths.agent).unwrap_or_default();
+        let token_arm = serde_json::from_slice::<nono::EnforcementReceipt>(&receipt_bytes)
+            .ok()
+            .and_then(|r| r.token_arm);
+        let sddl = |p: &std::path::Path| {
+            nono::dacl_to_sddl(p).unwrap_or_else(|e| format!("<unreadable: {e}>"))
+        };
+        let control_text = std::fs::read_to_string(&control).unwrap_or_default();
+        let probe: BTreeMap<String, String> = control_text
+            .lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
+        let read_text = |name: &str| std::fs::read_to_string(ctl.join(name)).ok();
+        let foreign_end_exists = std::fs::read_dir(&paths.dir)
+            .map(|entries| {
+                entries.filter_map(|e| e.ok()).any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".end.json.foreign")
+                })
+            })
+            .unwrap_or(true);
         LiveOutcome {
             exit,
-            token_arm: receipt.token_arm,
+            token_arm,
+            receipt_sddl: sddl(&paths.receipt),
+            agent_sddl: sddl(&paths.agent),
+            allowlist_check: check_record_dacls(
+                &paths,
+                &user,
+                &[package_sid.clone(), session_sid.clone()],
+                true,
+            )
+            .map_err(|e| e.to_string()),
             receipt_bytes,
             agent_bytes,
-            control_text: std::fs::read_to_string(&control).unwrap_or_default(),
+            control_text,
             created_in_dir: created.exists(),
             revoked,
+            probe,
+            receipt_before: std::fs::read(ctl.join("receipt.before")).ok(),
+            agent_before: std::fs::read(ctl.join("agent.before")).ok(),
+            acl_before: [
+                read_text("receipt.acl.before"),
+                read_text("agent.acl.before"),
+            ],
+            acl_after: [read_text("receipt.acl.after"), read_text("agent.acl.after")],
+            renamed_exists: paths.dir.join("renamed.agent.json").exists(),
+            foreign_end_exists,
+            end_has_child_marker: std::fs::read(&end_path)
+                .map(|b| String::from_utf8_lossy(&b).contains("CHILDEND"))
+                .unwrap_or(false),
+            ctl_dacl_ok: nono::dacl_to_sddl(&ctl.join("ctl-dacl.txt")).is_ok(),
+            ctl_deleted: !ctl.join("ctl-del.txt").exists(),
+            ctl_renamed: ctl.join("ctl-renamed.txt").exists() && !ctl.join("ctl-ren.txt").exists(),
+            ctl_created: ctl.join("ctl-new.txt").exists(),
+            user_sid: user,
+            session_sid,
+            package_sid,
         }
     }
 
@@ -1499,32 +1676,114 @@ mod e2e {
         );
         let out = live_run("e2e-live-acl-0001");
         let marker_in = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains("MARK");
+        let reported = |key: &str| out.probe.get(key).map(String::as_str);
+        let denied = |keys: &[&str]| keys.iter().all(|k| reported(k) == Some("denied"));
+
+        // Plan 19 verdicts: the child's per-step report AND the disk agree.
+        let user_sid = out.user_sid.as_str();
+        let expected_aces: std::collections::BTreeSet<String> = [
+            "(A;;FA;;;SY)".to_string(),
+            "(A;;FA;;;BA)".to_string(),
+            format!("(A;;FR;;;{user_sid})"),
+            "(A;;FR;;;OW)".to_string(),
+            format!("(A;;FR;;;{})", out.package_sid),
+            format!("(A;;FR;;;{})", out.session_sid),
+        ]
+        .into_iter()
+        .collect();
+        let sddl_unchanged = ace_set(&out.receipt_sddl) == expected_aces
+            && ace_set(&out.agent_sddl) == expected_aces
+            && out.receipt_sddl.starts_with("D:P")
+            && out.agent_sddl.starts_with("D:P");
+        let acl_listing_unchanged =
+            out.acl_before.iter().all(Option::is_some) && out.acl_before == out.acl_after;
+        let bytes_unchanged = out.receipt_before.as_deref().map(sha256)
+            == Some(sha256(&out.receipt_bytes))
+            && out.agent_before.as_deref().map(sha256) == Some(sha256(&out.agent_bytes));
+        let write_dac_denied = denied(&["WD_RECEIPT", "WD_AGENT", "WD_DIR"])
+            && sddl_unchanged
+            && acl_listing_unchanged
+            && out.allowlist_check.is_ok();
+        let delete_denied = denied(&["DEL_RECEIPT", "DEL_AGENT"]);
+        let rename_denied = denied(&["REN_AGENT"]) && !out.renamed_exists;
+        let end_create_denied =
+            denied(&["END_CREATE"]) && !out.foreign_end_exists && !out.end_has_child_marker;
+
         println!(
             "agent_files_acl_live measurement: token_arm={:?} child_exit={} revoked={} \
-         receipt_bytes={} agent_bytes={} receipt_leaf_hash={}",
+         receipt_bytes={} agent_bytes={} receipt_leaf_hash={} write_dac_denied={} \
+         delete_denied={} rename_denied={} end_create_denied={}",
             out.token_arm,
             out.exit,
             out.revoked,
             out.receipt_bytes.len(),
             out.agent_bytes.len(),
-            nono::hash_receipt_event(&out.receipt_bytes)
+            nono::hash_receipt_event(&out.receipt_bytes),
+            write_dac_denied,
+            delete_denied,
+            rename_denied,
+            end_create_denied
         );
+        println!(
+            "agent_files_acl_live probe report: {:?} bytes_unchanged={} sddl_unchanged={} \
+         acl_listing_unchanged={} allowlist_check={:?}",
+            out.probe, bytes_unchanged, sddl_unchanged, acl_listing_unchanged, out.allowlist_check
+        );
+        println!("agent_files_acl_live receipt sddl: {}", out.receipt_sddl);
+        println!("agent_files_acl_live agent sddl:   {}", out.agent_sddl);
 
-        // Positive control: the write probe works where the ACL permits.
+        // Positive controls: every write probe works where the ACL permits.
         assert!(
             out.control_text.contains("MARK"),
             "the child could not write the control file, so the write probe proves nothing: {:?}",
             out.control_text
         );
-        // Write denial on both record files and the directory.
+        for key in PROBE_CONTROL_KEYS {
+            assert_eq!(
+                reported(key),
+                Some("SUCCEEDED"),
+                "positive control {key} did not succeed, so its record probe proves nothing: {:?}",
+                out.probe
+            );
+        }
+        assert!(out.ctl_dacl_ok && out.ctl_deleted && out.ctl_renamed && out.ctl_created);
+        // Every record attempt is reported, so each verdict is attributable.
+        for key in PROBE_RECORD_KEYS {
+            assert!(
+                reported(key).is_some(),
+                "no report for {key}: {:?}",
+                out.probe
+            );
+        }
+
+        // Write denial on both record files and the directory (plans 12/13).
         assert!(!marker_in(&out.receipt_bytes), "child wrote the receipt");
         assert!(!marker_in(&out.agent_bytes), "child wrote the agent record");
         assert!(
             !out.created_in_dir,
             "child created a file in the session dir"
         );
+        // Plan 19: delete, rename and end-record planting first (a deleted or
+        // renamed record makes the after-state SDDL unreadable, which would
+        // otherwise surface as a misleading WRITE_DAC failure), then WRITE_DAC.
+        assert!(delete_denied, "delete was not denied: {:?}", out.probe);
+        assert!(rename_denied, "rename was not denied: {:?}", out.probe);
+        assert!(
+            end_create_denied,
+            "end-record creation was not denied: {:?}",
+            out.probe
+        );
+        assert!(
+            write_dac_denied,
+            "WRITE_DAC was not denied (per-step {:?}, sddl_unchanged={sddl_unchanged}, \
+             acl_listing_unchanged={acl_listing_unchanged}, allowlist={:?})",
+            out.probe, out.allowlist_check
+        );
+        assert!(bytes_unchanged, "record bytes changed (SHA-256)");
+        assert!(sddl_unchanged, "record SDDL changed");
         // Files are still the unmodified documents.
-        serde_json::from_slice::<nono::EnforcementReceipt>(&out.receipt_bytes).unwrap();
+        serde_json::from_slice::<nono::EnforcementReceipt>(&out.receipt_bytes)
+            .expect("receipt projection is unmodified JSON");
         let agent_value: serde_json::Value = serde_json::from_slice(&out.agent_bytes).unwrap();
         let schema: serde_json::Value = serde_json::from_str(AGENT_SCHEMA).unwrap();
         assert!(jsonschema::validator_for(&schema)

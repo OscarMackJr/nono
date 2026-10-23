@@ -162,6 +162,20 @@ if ($measure) {
 }
 $allOk = (Write-Check 'Hashes unchanged' $hashOk $hashDetail) -and $allOk
 
+# Plan 126.1-19: WRITE_DAC (icacls grant on both files and the directory),
+# delete of both files, rename of .agent.json and creation of <sid>.end.json by
+# the real child. Each field must be exactly 'true'; a missing field FAILS.
+$plan19Fields = @('write_dac_denied', 'delete_denied', 'rename_denied', 'end_create_denied')
+$measureLine = ($output | Where-Object { $_ -match 'agent_files_acl_live measurement:' } | Select-Object -First 1)
+foreach ($field in $plan19Fields) {
+    $value = $null
+    if ($measureLine -and ("$measureLine" -match ("\b{0}=(\w+)" -f $field))) { $value = $Matches[1] }
+    $fieldOk = ($value -eq 'true')
+    $fieldDetail = if ($null -eq $value) { 'field missing from the measurement line' } else { "{0}={1}" -f $field, $value }
+    Write-Host ("{0}: {1}" -f $field, $(if ($null -eq $value) { '<missing>' } else { $value }))
+    $allOk = (Write-Check ("Child {0}" -f $field) $fieldOk $fieldDetail) -and $allOk
+}
+
 # token_arm: printed by the test from the receipt it read back. The test pins the
 # ExecConfig shape `nono run` builds without windows_low_il_broker, for which
 # select_windows_token_arm returns WriteRestricted.
