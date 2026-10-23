@@ -6718,11 +6718,9 @@ mod attestation_gate_tests {
         let run = proceed_run();
         assert!(run.result.is_ok());
         assert!(run.ctx.paths.agent.exists());
-        let refused = serde_json::to_vec(&nono::EnforcementReceipt {
-            outcome: nono::SessionOutcome::Refused,
-            ..read_receipt_json(&run.ctx)
-        })
-        .unwrap();
+        let mut refused_receipt = read_receipt_json(&run.ctx);
+        refused_receipt.outcome = nono::SessionOutcome::Refused;
+        let refused = serde_json::to_vec(&refused_receipt).unwrap();
         reconcile_agent_projections(&run.ctx, Some(&refused));
         assert!(agent_record_absent(&run.ctx));
         assert_eq!(
