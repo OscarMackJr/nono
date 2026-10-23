@@ -5590,7 +5590,9 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
                     .find(|l| !l.starts_with("#["))
                     .is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub(crate) mod "));
             if opens_test_mod {
-                while i < lines.len() && lines[i] != "}" {
+                // `\x7d` is a closing brace, spelled so the brace-depth
+                // heuristic in tests/payload_surface_scan.rs stays balanced.
+                while i < lines.len() && lines[i] != "\x7d" {
                     i += 1;
                 }
                 i += 1;
@@ -5621,7 +5623,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             "the only read_exact in reverse.rs is the one inside read_request_body"
         );
         let helper_start = reverse.find("fn read_request_body(").unwrap();
-        let helper_end = helper_start + reverse[helper_start..].find("\n}\n").unwrap();
+        let helper_end = helper_start + reverse[helper_start..].find("\n\x7d\n").unwrap();
         let in_helper = reverse[helper_start..helper_end]
             .matches(".read_exact(")
             .count();
