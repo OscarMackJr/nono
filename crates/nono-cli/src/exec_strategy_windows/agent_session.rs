@@ -21,10 +21,26 @@
 //! three triggers and leaves only the popeye-side TTL expiry. That is
 //! documented, not mitigated.
 //!
+//! Panics (Phase 126.1 plan 20, B-WR-07): release builds use
+//! `panic = "abort"`, so `Drop` never runs on a panic. A chained panic hook,
+//! installed together with the console handler, revokes the registered
+//! session best-effort. Panic hooks run BEFORE the abort, so the revoke (and
+//! the end record) happen first and then the previous hook prints the panic.
+//! The hook never blocks: it uses `try_lock` on the session slot and on the
+//! revoke serializer and returns at once when the panicking thread (or any
+//! other) holds either. A double panic, a stack overflow (which does not run
+//! hooks) or a hard kill still leaves only the TTL expiry.
+//!
+//! Every refusal after the mint is recorded (plan 20, B-WR-05): when the
+//! guard revokes and the session directory holds no `.receipt.json` yet, it
+//! first writes the post-mint `Refused` receipt (chained record and
+//! projection) through the refusal emitter the launch steps supplied.
+//!
 //! Nothing in this module logs key material, user-key URIs or response bodies.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nono::{
@@ -286,11 +302,20 @@ struct EndTarget {
     dir: SessionDir,
 }
 
-/// State shared by `finish`, `Drop` and the console control handler.
+/// Writes the post-mint `Refused` receipt (chained record and
+/// `<sid>.receipt.json` projection) for a session that is ending without one
+/// (plan 20, B-WR-05). Supplied by the launch steps so production writes to
+/// the machine sink and the tests to their own sink.
+pub(crate) type RefusalEmitter = Box<dyn Fn(&str, &SessionDir) + Send + Sync>;
+
+/// State shared by `finish`, `Drop`, the console control handler and the
+/// panic hook.
 struct RevokeCtx {
     client: Arc<AgentKeyClient>,
     key_id: KeyId,
     target: Mutex<Option<EndTarget>>,
+    /// Set together with `target` by [`AgentKeySession::attach_session`].
+    refusal_emitter: Mutex<Option<RefusalEmitter>>,
     /// Serialises concurrent triggers so a late caller observes the outcome.
     run_lock: Mutex<()>,
     /// Set by the first trigger; later triggers never revoke again.
@@ -300,19 +325,51 @@ struct RevokeCtx {
 
 static REVOKE_CTX: OnceLock<Mutex<Option<Arc<RevokeCtx>>>> = OnceLock::new();
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK: Once = Once::new();
 
 fn slot() -> &'static Mutex<Option<Arc<RevokeCtx>>> {
     REVOKE_CTX.get_or_init(|| Mutex::new(None))
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Non-blocking acquire for the panic path: `None` when another thread (for
+/// example the panicking one) holds the lock. A poisoned lock is still taken.
+fn try_lock_now<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// How the revoke body acquires the per-session locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acquire {
+    /// Normal triggers: wait.
+    Wait,
+    /// The panic hook: never wait; skip the step when the lock is held.
+    NoWait,
+}
+
+fn acquire<T>(m: &Mutex<T>, how: Acquire) -> Option<MutexGuard<'_, T>> {
+    match how {
+        Acquire::Wait => Some(lock(m)),
+        Acquire::NoWait => try_lock_now(m),
+    }
 }
 
 /// Revoke at most once and record the outcome. Returns whether the key is
 /// revoked (by this or an earlier trigger).
 fn run_revoke_once(ctx: &RevokeCtx) -> bool {
     let _serial = lock(&ctx.run_lock);
+    revoke_once_serialized(ctx, Acquire::Wait)
+}
+
+/// The body of [`run_revoke_once`]; the caller holds `ctx.run_lock`.
+fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
     if ctx
         .done
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -327,8 +384,24 @@ fn run_revoke_once(ctx: &RevokeCtx) -> bool {
     } else {
         tracing::warn!("agent key revoke failed; the key stays valid until its TTL expires");
     }
-    match lock(&ctx.target).as_ref() {
+    let Some(target_guard) = acquire(&ctx.target, how) else {
+        return revoked;
+    };
+    match target_guard.as_ref() {
         Some(target) => {
+            // Plan 20 (B-WR-05): a session that ends without a receipt was
+            // refused after the mint and before (or without) the gate. Write
+            // its `Refused` receipt first. Existence is supervisor-authored:
+            // the child cannot create files in the directory (measured, plan
+            // 19). No record hold exists here: the hold opens the receipt, so
+            // an absent receipt means nothing is held.
+            if receipt_absent(&target.dir.paths().receipt) {
+                if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {
+                    if let Some(emit) = emitter.as_ref() {
+                        emit(&target.session_id, &target.dir);
+                    }
+                }
+            }
             let record = SessionEndRecord {
                 schema_version: END_RECORD_SCHEMA_VERSION,
                 session_id: target.session_id.clone(),
@@ -379,6 +452,15 @@ fn write_end_record(dir: &SessionDir, record: &SessionEndRecord) {
     }
 }
 
+/// `true` only when the receipt projection definitely does not exist. Any
+/// other answer (it exists, or its state cannot be read) leaves it alone.
+fn receipt_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn system_now_unix_or_zero() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -411,6 +493,7 @@ impl AgentKeySession {
             client,
             key_id,
             target: Mutex::new(None),
+            refusal_emitter: Mutex::new(None),
             run_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -422,10 +505,17 @@ impl AgentKeySession {
         }
     }
 
-    /// Tell the guard where to write `.end.json`. Until this is called (a
-    /// failure before the session directory exists) the revoke still runs and
-    /// the end record is skipped with a warning.
-    pub(crate) fn attach_session(&self, session_id: &str, dir: SessionDir) {
+    /// Tell the guard where to write `.end.json`, and how to record a
+    /// `Refused` receipt when the session ends without one (plan 20). Until
+    /// this is called (a failure before the session directory exists) the
+    /// revoke still runs and the end record is skipped with a warning.
+    pub(crate) fn attach_session(
+        &self,
+        session_id: &str,
+        dir: SessionDir,
+        emitter: RefusalEmitter,
+    ) {
+        *lock(&self.ctx.refusal_emitter) = Some(emitter);
         *lock(&self.ctx.target) = Some(EndTarget {
             session_id: session_id.to_string(),
             dir,
@@ -485,8 +575,39 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
     0
 }
 
-/// Register [`ctrl_handler`] once per process.
+/// What the panic hook runs (plan 20, B-WR-07): revoke the session
+/// registered in `registered` at most once, WITHOUT ever blocking. When the
+/// slot or the session's revoke serializer is held (possibly by the panicking
+/// thread itself) it returns at once, without printing.
+fn panic_revoke(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
+    let ctx = match try_lock_now(registered) {
+        Some(slot_guard) => slot_guard.clone(),
+        None => return,
+    };
+    let Some(ctx) = ctx else {
+        return;
+    };
+    let Some(_serial) = try_lock_now(&ctx.run_lock) else {
+        return;
+    };
+    revoke_once_serialized(&ctx, Acquire::NoWait);
+}
+
+/// Chain the panic hook once per process: revoke first, then the previous
+/// hook (which prints the panic). Hooks run before a `panic = "abort"` abort.
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            panic_revoke(slot());
+            prev(info);
+        }));
+    });
+}
+
+/// Register [`ctrl_handler`] and the panic hook once per process.
 fn install_ctrl_handler() {
+    install_panic_hook();
     if HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -627,6 +748,9 @@ pub(crate) trait AgentLaunchSteps {
     ) -> Result<ActiveProxyRuntime>;
     /// Write the pre-spawn `Refused` receipt after a refused mint (best effort).
     fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>);
+    /// The emitter the revoke guard uses for a session refused after the
+    /// mint and before any receipt existed (plan 20, B-WR-05).
+    fn refusal_emitter(&self) -> RefusalEmitter;
 }
 
 /// Everything `execute_sandboxed` needs once the agent steps succeeded.
@@ -666,7 +790,8 @@ fn session_routes(agent: &ValidatedAgent) -> Result<Vec<SessionRouteSpec>> {
 /// 3. mint (the proxy needs the key at construction, so this precedes it);
 ///    a refusal writes the `Refused` receipt and returns, no proxy ever binds;
 /// 4. arm the guard with the session directory (a failure from here on drops
-///    the guard, which revokes the key and writes `.end.json`);
+///    the guard, which writes the `Refused` receipt when none exists yet,
+///    revokes the key and writes `.end.json`);
 /// 5. start the proxy with the session routes;
 /// 6. derive the child env and the context from the proxy's ACTUAL port.
 ///
@@ -694,8 +819,11 @@ pub(crate) fn prepare_agent_launch(
             return Err(e);
         }
     };
-    // From here on `guard` revokes on any early return.
-    minted.guard.attach_session(session_id, dir.clone());
+    // From here on `guard` revokes on any early return, and records the
+    // post-mint `Refused` receipt when no receipt exists by then (B-WR-05).
+    minted
+        .guard
+        .attach_session(session_id, dir.clone(), steps.refusal_emitter());
 
     let paths = dir.paths().clone();
     let denied_env = denied_env_for(&req.agent.user_key);
@@ -774,9 +902,33 @@ pub(crate) fn start_session_proxy(
     })
 }
 
+/// Provision the receipt sink, then create the session directory inside it
+/// (plan 20, B-WR-03). On a fresh host the sink does not exist yet and
+/// `SessionDir::create_in` would fail to canonicalize it; the guarded sink
+/// setup is the only code that creates it. An `ensure` error aborts before
+/// `create` runs.
+///
+/// # Errors
+///
+/// The `ensure` or the `create` error.
+pub(crate) fn provision_then_create<T>(
+    sink_dir: &Path,
+    session_id: &str,
+    ensure: impl FnOnce(&Path) -> Result<()>,
+    create: impl FnOnce(&Path, &str) -> Result<T>,
+) -> Result<T> {
+    ensure(sink_dir)?;
+    create(sink_dir, session_id)
+}
+
 impl AgentLaunchSteps for ProductionSteps<'_> {
     fn create_session_dir(&mut self, session_id: &str) -> Result<SessionDir> {
-        SessionDir::create(session_id)
+        provision_then_create(
+            &crate::receipt_sink::resolve_sink_dir()?,
+            session_id,
+            |d| crate::receipt_sink::ensure_sink_guarded(d, None, None),
+            SessionDir::create_in,
+        )
     }
 
     fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession> {
@@ -798,6 +950,12 @@ impl AgentLaunchSteps for ProductionSteps<'_> {
 
     fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>) {
         super::emit_unspawned_refusal_receipt(session_id, dir);
+    }
+
+    fn refusal_emitter(&self) -> RefusalEmitter {
+        Box::new(|session_id, dir| {
+            super::emit_unspawned_refusal_receipt_after_mint(session_id, Some(dir));
+        })
     }
 }
 
@@ -1162,6 +1320,20 @@ mod tests {
         AgentKeySession::register(client_for(stub), KeyId::parse(KID).unwrap())
     }
 
+    fn noop_emitter() -> RefusalEmitter {
+        Box::new(|_, _| {})
+    }
+
+    /// An emitter that counts its calls and writes a marker receipt, so the
+    /// tests can see both "was it called" and "what did it write".
+    fn counting_emitter(calls: &Arc<std::sync::atomic::AtomicUsize>) -> RefusalEmitter {
+        let calls = Arc::clone(calls);
+        Box::new(move |_, dir| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            dir.write_receipt_json(b"{\"refused\":true}").unwrap();
+        })
+    }
+
     fn read_end(dir: &SessionDir) -> serde_json::Value {
         let bytes = std::fs::read(&dir.paths().end).unwrap();
         serde_json::from_slice(&bytes).unwrap()
@@ -1173,7 +1345,7 @@ mod tests {
         let sink = tempfile::tempdir().unwrap();
         let dir = SessionDir::create_in(sink.path(), "sess-end-1").unwrap();
         let guard = guard_for(&stub);
-        guard.attach_session("sess-end-1", dir.clone());
+        guard.attach_session("sess-end-1", dir.clone(), noop_emitter());
         assert!(guard.finish(7));
         assert_eq!(stub.revoke_calls(), 1);
         let v = read_end(&dir);
@@ -1192,7 +1364,7 @@ mod tests {
         let dir = SessionDir::create_in(sink.path(), "sess-end-3").unwrap();
         std::fs::write(&dir.paths().end, b"{\"key_revoked\":true,\"forged\":1}").unwrap();
         let guard = guard_for(&stub);
-        guard.attach_session("sess-end-3", dir.clone());
+        guard.attach_session("sess-end-3", dir.clone(), noop_emitter());
         let mut revoked = false;
         let logs = crate::test_links::capture_logs(|| revoked = guard.finish(0));
         assert!(revoked);
@@ -1251,7 +1423,7 @@ mod tests {
         let sink = tempfile::tempdir().unwrap();
         let dir = SessionDir::create_in(sink.path(), "sess-end-2").unwrap();
         let guard = guard_for(&stub);
-        guard.attach_session("sess-end-2", dir.clone());
+        guard.attach_session("sess-end-2", dir.clone(), noop_emitter());
         assert!(!guard.finish(1), "finish reports the failure, never panics");
         assert_eq!(stub.revoke_calls(), 1);
         assert_eq!(read_end(&dir)["key_revoked"], false);
@@ -1344,6 +1516,163 @@ mod tests {
         }
     }
 
+    // -- Plan 126.1-20: guard refusal emission, panic revoke, sink provisioning --
+
+    /// The guard writes the post-mint refusal exactly when no receipt exists,
+    /// and never a second one over an existing receipt.
+    #[test]
+    fn agent_end_record_guard_emits_refusal_only_without_receipt() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let dir = SessionDir::create_in(sink.path(), "sess-emit-1").unwrap();
+        let guard = guard_for(&stub);
+        guard.attach_session("sess-emit-1", dir.clone(), counting_emitter(&calls));
+        assert!(guard.finish(0));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no receipt: emitted");
+        assert!(dir.paths().receipt.exists());
+        assert!(dir.paths().end.exists());
+
+        let dir2 = SessionDir::create_in(sink.path(), "sess-emit-2").unwrap();
+        dir2.write_receipt_json(b"{\"ran\":true}").unwrap();
+        let guard2 = guard_for(&stub);
+        guard2.attach_session("sess-emit-2", dir2.clone(), counting_emitter(&calls));
+        assert!(guard2.finish(0));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a receipt exists: not emitted"
+        );
+        assert_eq!(
+            std::fs::read(&dir2.paths().receipt).unwrap(),
+            b"{\"ran\":true}"
+        );
+    }
+
+    /// Run `f` on a worker and wait at most 5 s: a blocking lock in the panic
+    /// path would hang the hook (and so the abort) forever.
+    fn within_5s(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "panic_revoke blocked on a held lock"
+        );
+    }
+
+    #[test]
+    fn agent_panic_hook_revokes_registered_session() {
+        let stub = spawn_stub(StubMode::Normal);
+        let guard = guard_for(&stub);
+        let private_slot = Arc::new(Mutex::new(Some(Arc::clone(&guard.ctx))));
+
+        // The slot is held (e.g. by the panicking thread): return, no revoke.
+        {
+            let held = lock(&private_slot);
+            let s = Arc::clone(&private_slot);
+            within_5s(move || panic_revoke(&s));
+            drop(held);
+        }
+        assert_eq!(stub.revoke_calls(), 0, "held slot: nothing revoked");
+
+        // The session's revoke serializer is held: return, no revoke.
+        {
+            let held = lock(&guard.ctx.run_lock);
+            let s = Arc::clone(&private_slot);
+            within_5s(move || panic_revoke(&s));
+            drop(held);
+        }
+        assert_eq!(stub.revoke_calls(), 0, "held run_lock: nothing revoked");
+
+        // Free locks: the hook body revokes exactly once.
+        panic_revoke(&private_slot);
+        assert_eq!(stub.revoke_calls(), 1);
+        panic_revoke(&private_slot);
+        assert_eq!(
+            stub.revoke_calls(),
+            1,
+            "a second invocation does not revoke"
+        );
+        assert!(guard.finish(0), "later triggers observe the outcome");
+        assert_eq!(stub.revoke_calls(), 1);
+
+        // An empty slot is a no-op.
+        panic_revoke(&Mutex::new(None));
+    }
+
+    #[test]
+    fn agent_sink_provisioned_before_session_dir() {
+        let root = tempfile::tempdir().unwrap();
+        // A fresh host: the sink does not exist yet.
+        let sink = root.path().join("nono").join("receipts");
+        let order = std::cell::RefCell::new(Vec::new());
+        let dir = provision_then_create(
+            &sink,
+            "sess-prov-1",
+            |d| {
+                order.borrow_mut().push("ensure");
+                std::fs::create_dir_all(d).map_err(|e| refuse(e.to_string()))
+            },
+            |d, sid| {
+                order.borrow_mut().push("create");
+                SessionDir::create_in(d, sid)
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["ensure", "create"]);
+        assert!(dir.paths().dir.is_dir());
+
+        // Without provisioning, the same fresh-host shape fails at the
+        // directory step (the B-WR-03 symptom this ordering removes).
+        let fresh = root.path().join("other").join("receipts");
+        let err = SessionDir::create_in(&fresh, "sess-prov-2").unwrap_err();
+        assert!(
+            err.to_string().contains("cannot canonicalize sink dir"),
+            "{err}"
+        );
+
+        // An ensure error aborts before create.
+        order.borrow_mut().clear();
+        let r = provision_then_create(
+            &sink,
+            "sess-prov-3",
+            |_| {
+                order.borrow_mut().push("ensure");
+                Err(refuse("sink refused"))
+            },
+            |d, sid| {
+                order.borrow_mut().push("create");
+                SessionDir::create_in(d, sid)
+            },
+        );
+        assert!(r.is_err());
+        assert_eq!(*order.borrow(), vec!["ensure"]);
+        assert!(!sink.join("sess-prov-3").exists());
+    }
+
+    /// The production steps provision through the guarded sink setup.
+    #[test]
+    fn agent_sink_production_steps_provision_first() {
+        // The first occurrence of each needle is the production code; this
+        // test module comes after it.
+        let src = include_str!("agent_session.rs");
+        let start = src
+            .find("impl AgentLaunchSteps for ProductionSteps")
+            .unwrap();
+        let tail = &src[start..];
+        let create = tail.find("fn create_session_dir").unwrap();
+        let f = &tail[create..];
+        let ensure_at = f.find("ensure_sink_guarded").unwrap();
+        let create_at = f.find("SessionDir::create_in").unwrap();
+        let mint_at = f.find("fn mint").unwrap();
+        assert!(ensure_at < create_at && create_at < mint_at, "{f}");
+        assert!(f[..mint_at].contains("provision_then_create("));
+    }
+
     // -- Plan 126.1-10: launch orchestration (agent_wiring_*) ----------------
 
     use crate::launch_runtime::{NetworkIntent, ProxyLaunchOptions};
@@ -1358,6 +1687,7 @@ mod tests {
         fail_dir: bool,
         fail_proxy: bool,
         refusal_had_dir: Option<bool>,
+        after_mint_refusals: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl TestSteps {
@@ -1378,6 +1708,7 @@ mod tests {
                 fail_dir: false,
                 fail_proxy: false,
                 refusal_had_dir: None,
+                after_mint_refusals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
 
@@ -1416,6 +1747,10 @@ mod tests {
         fn emit_refusal(&mut self, _session_id: &str, dir: Option<&SessionDir>) {
             self.log.push("refusal");
             self.refusal_had_dir = Some(dir.is_some());
+        }
+
+        fn refusal_emitter(&self) -> RefusalEmitter {
+            counting_emitter(&self.after_mint_refusals)
         }
     }
 
@@ -1518,6 +1853,11 @@ mod tests {
         .is_err());
         assert_eq!(steps.log, vec!["dir", "mint", "proxy"]);
         assert_eq!(stub.revoke_calls(), 1, "the guard's Drop revoked the key");
+        assert_eq!(
+            steps.after_mint_refusals.load(Ordering::SeqCst),
+            1,
+            "plan 20: the post-mint refusal is recorded from the guard"
+        );
         let end = steps
             .sink
             .path()

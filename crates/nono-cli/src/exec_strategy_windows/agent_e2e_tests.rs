@@ -27,7 +27,7 @@ mod e2e {
     use crate::agent_session_files::{check_record_dacls, SessionDir};
     use crate::exec_strategy::agent_session::{
         mint_with_client, prepare_agent_launch, start_session_proxy, AgentLaunchSteps,
-        MintedSession, PreparedAgentLaunch,
+        MintedSession, PreparedAgentLaunch, RefusalEmitter,
     };
     use crate::launch_runtime::{NetworkIntent, ProxyLaunchOptions};
     use crate::profile::agent::{validate_agent_config, AgentConfig, AgentLaunchRequest};
@@ -139,6 +139,8 @@ mod e2e {
         network: NetworkIntent,
         clock_skew_secs: u64,
         session_id: String,
+        /// Plan 20: make `start_proxy` fail after a good mint (B-WR-05).
+        fail_proxy: bool,
     }
 
     impl E2eSteps {
@@ -158,6 +160,7 @@ mod e2e {
                 })),
                 clock_skew_secs: 0,
                 session_id: session_id.to_string(),
+                fail_proxy: false,
             }
         }
 
@@ -189,6 +192,11 @@ mod e2e {
             routes: Vec<SessionRouteSpec>,
         ) -> nono::Result<ActiveProxyRuntime> {
             self.log.push("proxy");
+            if self.fail_proxy {
+                return Err(nono::NonoError::SandboxInit(
+                    "e2e: session proxy start refused".to_string(),
+                ));
+            }
             start_session_proxy(&mut self.caps, &self.network, key, expires_at_unix, routes)
         }
 
@@ -197,6 +205,14 @@ mod e2e {
             // The real producer, pointed at the test sink instead of the machine
             // sink (the only substitution).
             emit_unspawned_refusal_receipt_in(self.sink.path(), session_id, dir);
+        }
+
+        fn refusal_emitter(&self) -> RefusalEmitter {
+            // The real post-mint producer, pointed at the test sink.
+            let sink = self.sink.path().to_path_buf();
+            Box::new(move |session_id, dir| {
+                emit_unspawned_refusal_receipt_after_mint_in(&sink, session_id, Some(dir));
+            })
         }
     }
 
@@ -808,6 +824,30 @@ mod e2e {
         assert_eq!(v["key_revoked"], true);
     }
 
+    /// Plan 20 (B-WR-05): the post-mint `Refused` receipt the guard writes
+    /// when a session ends without one: projection and chained record are the
+    /// same bytes, pid 0, the agent row Unconfirmed, and no agent record.
+    fn assert_post_mint_refusal_recorded(sink: &Path, sid: &str) {
+        let dir = sink.join(sid);
+        let receipt_path = dir.join(format!("{sid}.receipt.json"));
+        let bytes = std::fs::read(&receipt_path).unwrap();
+        let r: nono::EnforcementReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(r.outcome, nono::SessionOutcome::Refused);
+        assert_eq!(r.pid, 0, "never spawned");
+        assert_eq!(agent_row(&r), nono::LayerAttestationStatus::Unconfirmed);
+        let last = chain_last(sink, sid);
+        assert_eq!(last["receipt"]["outcome"], "Refused");
+        assert_eq!(
+            last["leaf_hash"],
+            serde_json::to_value(nono::hash_receipt_event(&bytes)).unwrap(),
+            "the projection is exactly the chained bytes"
+        );
+        assert!(
+            !dir.join(format!("{sid}.agent.json")).exists(),
+            "REQ-END-20: no agent record"
+        );
+    }
+
     #[test]
     fn agent_end_record_e2e_session_abandoned_before_the_gate_still_revokes() {
         let run = ok_run(StubMode::Normal, "e2e-21-abandon");
@@ -816,6 +856,59 @@ mod e2e {
         assert!(done.revoked);
         assert!(end_path.exists());
         assert_eq!(done.stub.revoke_calls(), 1);
+        assert_post_mint_refusal_recorded(&done.steps.sink_path(), "e2e-21-abandon");
+    }
+
+    /// Plan 20: a session that reached the gate (a `Ran` receipt exists) gets
+    /// no second receipt from the guard when it finishes.
+    #[test]
+    fn agent_end_record_no_double_receipt_after_gate() {
+        let sid = "e2e-21-nodouble";
+        let run = ok_run(StubMode::Normal, sid);
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
+        let receipt_path = prepared(&run).context.paths.receipt.clone();
+        let before = std::fs::read(&receipt_path).unwrap();
+        let done = finish_run(run);
+        assert!(done.revoked);
+        let sink = done.steps.sink_path();
+        let text = std::fs::read_to_string(sink.join(format!("{sid}.jsonl"))).unwrap();
+        assert_eq!(text.lines().count(), 1, "exactly the gate's Ran record");
+        assert_eq!(chain_last(&sink, sid)["receipt"]["outcome"], "Ran");
+        assert_eq!(
+            std::fs::read(&receipt_path).unwrap(),
+            before,
+            "projection unchanged"
+        );
+        assert_eq!(
+            read_receipt(&receipt_path).outcome,
+            nono::SessionOutcome::Ran
+        );
+    }
+
+    /// Plan 20 (B-WR-05, the contract's "minted, then a later step refused"
+    /// row, observed): a session proxy that fails to start after a good mint
+    /// yields the revoke, the `.end.json`, a `Refused` projection and a
+    /// chained `Refused` record.
+    #[test]
+    fn agent_refusal_e2e_proxy_start_failure_records_refused() {
+        let sid = "e2e-20-proxyfail";
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = E2eSteps::new(&stub, &[HOMETOWN_FQDN], sid);
+        steps.fail_proxy = true;
+        let allowed = steps.allowed();
+        let outcome =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed);
+        assert!(outcome.is_err(), "the launch must be refused");
+        drop(outcome); // nothing to drop: the guard already ran inside
+        assert_eq!(steps.log, vec!["dir", "mint", "proxy"]);
+        assert_eq!(stub.revoke_calls(), 1, "the minted key is revoked");
+        let sink = steps.sink_path();
+        let end: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(sink.join(sid).join(format!("{sid}.end.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(end["key_revoked"], true);
+        assert_post_mint_refusal_recorded(&sink, sid);
     }
 
     // ===========================================================================
@@ -1906,6 +1999,9 @@ mod e2e {
         let revoked = guard.finish(1);
         // Give a (wrongly) spawned child time to have written the marker.
         std::thread::sleep(Duration::from_millis(300));
+        // Plan 20 (B-WR-05): the arm refusal happens before any receipt, so
+        // the guard records the post-mint refusal.
+        assert_post_mint_refusal_recorded(&steps.sink_path(), sid);
         RefusedOutcome {
             result,
             marker_created: marker.exists(),

@@ -2905,18 +2905,69 @@ fn emit_unspawned_refusal_receipt_in(
     session_id: &str,
     session_dir: Option<&SessionDir>,
 ) {
-    let receipt = build_unspawned_refusal_receipt(session_id);
+    write_unspawned_receipt(
+        sink_dir,
+        session_id,
+        session_dir,
+        &build_unspawned_refusal_receipt(session_id),
+    );
+}
+
+/// Phase 126.1 plan 20 (B-WR-05): write the `Refused` receipt for an agent
+/// session whose key was minted but that ends with no receipt at all (the
+/// revoke guard calls this through its refusal emitter before `.end.json`).
+/// Best effort, like [`emit_unspawned_refusal_receipt`]; never writes an
+/// agent record.
+pub(super) fn emit_unspawned_refusal_receipt_after_mint(
+    session_id: &str,
+    session_dir: Option<&SessionDir>,
+) {
+    let Ok(sink_dir) = crate::receipt_sink::resolve_sink_dir() else {
+        tracing::warn!(
+            "receipt_sink: could not resolve a trustworthy sink directory — skipping the \
+             post-mint agent refusal receipt"
+        );
+        return;
+    };
+    emit_unspawned_refusal_receipt_after_mint_in(&sink_dir, session_id, session_dir);
+}
+
+fn emit_unspawned_refusal_receipt_after_mint_in(
+    sink_dir: &Path,
+    session_id: &str,
+    session_dir: Option<&SessionDir>,
+) {
+    write_unspawned_receipt(
+        sink_dir,
+        session_id,
+        session_dir,
+        &build_unspawned_refusal_receipt_after_mint(session_id),
+    );
+}
+
+/// Chain `receipt`, then (only when the chain record was written) write the
+/// same serialized bytes as the `<sid>.receipt.json` projection. Plan 20
+/// (B-CR-02 class): a projection is defined as the bytes hashed into the
+/// chain, so none is written for a chain record that does not exist.
+fn write_unspawned_receipt(
+    sink_dir: &Path,
+    session_id: &str,
+    session_dir: Option<&SessionDir>,
+    receipt: &nono::EnforcementReceipt,
+) {
     let chained = crate::receipt_sink::ensure_sink_guarded(sink_dir, None, None)
         .and_then(|()| crate::receipt_sink::ReceiptWriter::new(session_id.to_string(), sink_dir))
-        .and_then(|writer| writer.write_receipt(&receipt));
+        .and_then(|writer| writer.write_receipt(receipt));
     if let Err(e) = chained {
         tracing::warn!(
             target: "nono_security::telemetry_degraded",
-            "pre-spawn agent refusal receipt was not durably recorded: {e}"
+            "pre-spawn agent refusal receipt was not durably recorded (no projection \
+             written): {e}"
         );
+        return;
     }
     if let Some(dir) = session_dir {
-        match serde_json::to_vec(&receipt) {
+        match serde_json::to_vec(receipt) {
             Ok(bytes) => {
                 if let Err(e) = dir.write_receipt_json(&bytes) {
                     tracing::warn!("pre-spawn agent refusal receipt projection not written: {e}");
@@ -7388,7 +7439,8 @@ mod attestation_gate_tests {
     #[test]
     fn agent_census_confirmed_needs_enforcing_facts() {
         type Ctx = super::super::agent_session::AgentSessionContext;
-        let cases: [(&str, fn(&mut Ctx)); 3] = [
+        type Mutate = fn(&mut Ctx);
+        let cases: [(&str, Mutate); 3] = [
             ("proxy port 0", |c| c.proxy_port = 0),
             ("fewer routes", |c| c.routes_registered = 0),
             ("more routes", |c| c.routes_registered = 2),

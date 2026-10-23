@@ -43,7 +43,7 @@
 //!
 //! Record contents are never logged.
 
-use crate::receipt_sink::{resolve_sink_dir, validate_session_id_for_filename};
+use crate::receipt_sink::validate_session_id_for_filename;
 use nono::{
     apply_protected_dacl, create_dir_with_protected_dacl, current_user_sid_string,
     AgentSessionRecord, NonoError, ProtectedAce, Result, SessionEndRecord, OWNER_RIGHTS_SID,
@@ -158,19 +158,10 @@ pub struct SessionDir {
 }
 
 impl SessionDir {
-    /// Production constructor over `resolve_sink_dir()`. The sink directory
-    /// itself must already exist (it is established by the receipt sink's
-    /// guarded setup); it is never created here.
-    ///
-    /// # Errors
-    ///
-    /// See [`SessionDir::create_in`].
-    pub fn create(session_id: &str) -> Result<Self> {
-        Self::create_in(&resolve_sink_dir()?, session_id)
-    }
-
     /// Create `<sink_dir>\<session_id>` (D-06) with its protected DACL from the
-    /// first instant.
+    /// first instant. The sink directory itself must already exist; the
+    /// production launch step provisions it through the receipt sink's guarded
+    /// setup first (`agent_session::provision_then_create`, plan 20, B-WR-03).
     ///
     /// # Errors
     ///
