@@ -160,6 +160,12 @@ impl ProxyHandle {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Test-only: a weak reference to the server state (A-WR-03 drop proof).
+    #[cfg(test)]
+    fn state_weak(&self) -> std::sync::Weak<ProxyState> {
+        self.state_weak.clone()
+    }
+
     /// Test-only: shorten the header-read deadline for connections accepted
     /// after this call (A-WR-04), so tests never sleep the production value.
     #[cfg(test)]
@@ -5082,6 +5088,21 @@ mod tests {
         .unwrap()
     }
 
+    /// Poll `weak` until the state is gone or `within` elapses.
+    async fn state_gone_within(
+        weak: &std::sync::Weak<ProxyState>,
+        within: std::time::Duration,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < within {
+            if weak.upgrade().is_none() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        weak.upgrade().is_none()
+    }
+
     /// A-WR-04: a client that connects and sends nothing is answered 408 and
     /// closed once the (test-shortened) header-read deadline fires.
     #[tokio::test]
@@ -5119,5 +5140,49 @@ mod tests {
             "closed long after the deadline: {elapsed:?}"
         );
         handle.shutdown();
+    }
+
+    /// A-WR-03: with no client connection, shutdown drops the `ProxyState`
+    /// (and every session `LoadedCredential` it owns, whose `Zeroizing`
+    /// destructors then run). Disproves "the state is never dropped".
+    #[tokio::test]
+    async fn proxy_state_dropped_after_shutdown() {
+        let handle = plan16_session_proxy().await;
+        let weak = handle.state_weak();
+        assert!(weak.upgrade().is_some(), "state is alive while serving");
+        handle.shutdown();
+        assert!(
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "ProxyState must be dropped after shutdown"
+        );
+    }
+
+    /// A-WR-03 / A-WR-04: an idle client connection pins the state after
+    /// shutdown only until the header-read deadline fires, then the state is
+    /// dropped.
+    #[tokio::test]
+    async fn proxy_state_dropped_after_idle_connection_deadline() {
+        let handle = plan16_session_proxy().await;
+        let timeout = std::time::Duration::from_millis(600);
+        handle.set_header_read_timeout_for_test(timeout);
+        let weak = handle.state_weak();
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let connected = std::time::Instant::now();
+        // Let the accept loop hand the connection to its task.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        handle.shutdown();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            weak.upgrade().is_some(),
+            "non-vacuity: the idle connection still pins the state before its deadline"
+        );
+        let remaining = timeout.saturating_sub(connected.elapsed());
+        assert!(
+            state_gone_within(&weak, remaining + std::time::Duration::from_secs(2)).await,
+            "ProxyState must be dropped once the idle connection's header-read deadline fires"
+        );
+        drop(client);
     }
 }
