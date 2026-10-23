@@ -1,0 +1,188 @@
+# uat-126.1-req-end-25.ps1 - REQ-END-25 dev-standard-user UAT (Phase 126.1, plan 13).
+#
+# Proves, from a NON-elevated PowerShell, that a real confined child can READ its
+# agent-session record files but cannot WRITE them. It runs the ignored live test
+# `agent_files_acl_live` (crates/nono-cli/src/exec_strategy_windows/agent_e2e_tests.rs):
+# popeye stub in-process, real launcher child through execute_direct ->
+# spawn_windows_child with the production token arm, real protected-DACL files.
+#
+# This script never contacts a real popeye. Popeye exists as specs only, and the
+# release binary cannot trust the stub certificate. The live real-popeye run is
+# Liam gate 1, owned by Liam.
+#
+# Invoke with -File (never `powershell -Command "<bare path>"`, which swallows the
+# exit code):
+#
+#   powershell -NoProfile -File scripts/uat-126.1-req-end-25.ps1
+#
+# Exit codes: 0 = every check PASS, 1 = a check FAILED or the harness could not
+# run, 2 = refused because the shell is elevated.
+#
+# Side effect (from the test itself): the live launch writes a chain record to the
+# machine receipt sink %ProgramData%\nono\receipts\e2e-live-acl-0001.jsonl.
+
+$ErrorActionPreference = 'Stop'
+# cargo writes progress to stderr; never promote that to a terminating error.
+$PSNativeCommandUseErrorActionPreference = $false
+
+$TestName = 'agent_files_acl_live'
+$SessionId = 'e2e-live-acl-0001'
+
+function Write-Check {
+    param([string]$Name, [bool]$Ok, [string]$Detail)
+    $verdict = if ($Ok) { 'PASS' } else { 'FAIL' }
+    Write-Host ("[{0}] {1} - {2}" -f $verdict, $Name, $Detail)
+    return $Ok
+}
+
+# ---------------------------------------------------------------------------
+# 1. Elevation refusal
+# ---------------------------------------------------------------------------
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+Write-Host "REQ-END-25 UAT (phase 126.1, plan 13)"
+Write-Host ("whoami:   {0}" -f (& whoami))
+Write-Host ("Elevated: {0}" -f $isAdmin)
+
+if ($isAdmin) {
+    Write-Host "REFUSED: this shell is elevated (member of Administrators, elevated token)."
+    Write-Host "An elevated token holds the Administrators ACE on the session files, which"
+    Write-Host "makes the write-denial proof meaningless. Re-run from a standard, NON-elevated"
+    Write-Host "PowerShell window."
+    exit 2
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'Cargo.toml'))) {
+    Write-Host "FAIL: repo root not found next to the script ($repoRoot)."
+    exit 1
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "FAIL: cargo is not on PATH."
+    exit 1
+}
+
+Set-Location -LiteralPath $repoRoot
+$head = (& git rev-parse --short HEAD 2>$null)
+Write-Host ("Repo:     {0}" -f $repoRoot)
+Write-Host ("HEAD:     {0}" -f $head)
+
+# Chain file in the machine receipt sink; the live run appends a record to it.
+$programData = [Environment]::GetFolderPath('CommonApplicationData')
+$chainPath = Join-Path $programData ("nono\receipts\{0}.jsonl" -f $SessionId)
+$chainLinesBefore = 0
+if (Test-Path -LiteralPath $chainPath) {
+    $chainLinesBefore = @(Get-Content -LiteralPath $chainPath | Where-Object { $_.Trim() -ne '' }).Count
+}
+
+# ---------------------------------------------------------------------------
+# 2. Run the live test
+# ---------------------------------------------------------------------------
+$logPath = Join-Path $env:TEMP ("uat-126.1-req-end-25-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+Write-Host ""
+Write-Host "Running: cargo test -p nono-sandbox-cli --bin nono $TestName -- --ignored --nocapture"
+Write-Host "Log:     $logPath"
+Write-Host ""
+
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$output = & cargo test -p nono-sandbox-cli --bin nono $TestName -- --ignored --nocapture 2>&1 |
+    ForEach-Object { "$_" }
+$cargoExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPref
+
+$output | Set-Content -LiteralPath $logPath -Encoding UTF8
+$output | Where-Object {
+    $_ -match '^(running \d+ test|test .+ \.\.\. |test result:|agent_files_acl_live measurement:|thread .+ panicked|error)'
+} | ForEach-Object { Write-Host "  $_" }
+Write-Host ""
+
+$text = $output -join "`n"
+$allOk = $true
+
+# ---------------------------------------------------------------------------
+# 3. Checks
+# ---------------------------------------------------------------------------
+$allOk = (Write-Check 'Elevation' (-not $isAdmin) 'shell is non-elevated; an elevated shell is refused with exit 2') -and $allOk
+
+$passed = 0
+if ($text -match 'test result: ok\. (\d+) passed') { $passed = [int]$Matches[1] }
+$testLineOk = $text -match ("test [^\r\n]*::{0} \.\.\. ok" -f $TestName)
+$ranOk = ($cargoExit -eq 0) -and ($passed -ge 1) -and $testLineOk
+$allOk = (Write-Check 'Test ran' $ranOk ("cargo exit {0}, {1} passed, '{2} ... ok' present: {3}" -f $cargoExit, $passed, $TestName, $testLineOk)) -and $allOk
+
+# The measurement line is printed by the test before its assertions.
+$measure = $null
+if ($text -match 'agent_files_acl_live measurement: token_arm=(\S+) child_exit=(-?\d+) revoked=(\w+) receipt_bytes=(\d+) agent_bytes=(\d+) receipt_leaf_hash=([0-9a-f]{64})') {
+    $m = $Matches.Clone()
+    # The test prints the receipt's Option<TokenArm> with {:?}: Some(<arm>) or None.
+    $rawArm = $m[1]
+    $armValue = if ($rawArm -match '^Some\((.+)\)$') { $Matches[1] } else { $rawArm }
+    $measure = [ordered]@{
+        token_arm   = $armValue
+        child_exit  = [int]$m[2]
+        revoked     = $m[3]
+        receipt_len = [int]$m[4]
+        agent_len   = [int]$m[5]
+        leaf_hash   = $m[6]
+    }
+}
+
+# Child read: the child script exits 14/15/16 when it cannot `type` the receipt,
+# the agent record or the control file; the test asserts exit 0.
+$readOk = $ranOk -and ($null -ne $measure) -and ($measure.child_exit -eq 0)
+$readDetail = if ($measure) { "child exit {0} (14/15/16 = could not read receipt/agent/control)" -f $measure.child_exit } else { 'no measurement line in the test output' }
+$allOk = (Write-Check 'Child read both files' $readOk $readDetail) -and $allOk
+
+# Write denial: the test asserts no MARK in the receipt or the agent record, no file
+# created in the session directory, both files still valid JSON (agent record
+# schema-valid), and that the positive-control file WAS written (probe not blind).
+$writeOk = $ranOk
+$allOk = (Write-Check 'Both write attempts denied' $writeOk 'append to receipt and agent record and create-in-dir all denied; control file written (asserted inside the passing test)') -and $allOk
+
+# Hash: the receipt projection the child saw hashes to the leaf_hash of the chain
+# record this run appended to the machine sink.
+$hashOk = $false
+$hashDetail = 'no measurement line'
+if ($measure) {
+    if (Test-Path -LiteralPath $chainPath) {
+        $lines = @(Get-Content -LiteralPath $chainPath | Where-Object { $_.Trim() -ne '' })
+        if ($lines.Count -gt $chainLinesBefore) {
+            $last = $lines[$lines.Count - 1] | ConvertFrom-Json
+            $hashOk = ($last.leaf_hash -eq $measure.leaf_hash) -and ($last.receipt.outcome -eq 'Ran') -and ("$($last.receipt.token_arm)" -eq $measure.token_arm)
+            $hashDetail = "projection hash {0}, chain leaf_hash {1}, chain outcome {2}, chain token_arm {3}" -f $measure.leaf_hash, $last.leaf_hash, $last.receipt.outcome, $last.receipt.token_arm
+        } else {
+            $hashDetail = "no new chain record in $chainPath"
+        }
+    } else {
+        $hashDetail = "chain file not found: $chainPath"
+    }
+}
+$allOk = (Write-Check 'Hashes unchanged' $hashOk $hashDetail) -and $allOk
+
+# token_arm: printed by the test from the receipt it read back. The test pins the
+# ExecConfig shape `nono run` builds without windows_low_il_broker, for which
+# select_windows_token_arm returns WriteRestricted.
+$armOk = $false
+if ($measure) {
+    $arm = $measure.token_arm
+    $armOk = $true
+    Write-Host ""
+    Write-Host ("token_arm (recorded by the test from the receipt): {0}" -f $arm)
+    Write-Host "Copy this value into 126.1-UAT.md (O1 input for Liam)."
+} else {
+    Write-Host ""
+    Write-Host "token_arm: NOT RECORDED (no measurement line). The arm this test pins is"
+    Write-Host "WriteRestricted (non-PTY, no windows_low_il_broker), but it was not observed."
+}
+$allOk = (Write-Check 'token_arm recorded' $armOk $(if ($measure) { $measure.token_arm } else { 'not recorded' })) -and $allOk
+
+Write-Host ""
+if ($allOk) {
+    Write-Host "RESULT: PASS (all checks). Full cargo output: $logPath"
+    exit 0
+}
+Write-Host "RESULT: FAIL (see FAIL rows above). Full cargo output: $logPath"
+exit 1
