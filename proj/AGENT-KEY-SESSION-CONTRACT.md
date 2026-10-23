@@ -255,7 +255,7 @@ suspended child before it runs. `ConfigParse` errors print as `Configuration par
 `PolicyLoadFailed` as `Machine policy load failed: <reason>` (`crates/nono/src/error.rs:77`, `:140`,
 `:158`, `:275`, `:411`). Agent-profile messages carry the prefix `agent profile: ` (`profile/agent.rs:173-175`).
 
-Three messages contain a run of literal spaces in the middle, marked `[spaces]` below (string
+Four messages contain a run of literal spaces in the middle, marked `[spaces]` below (string
 continuation without a trailing backslash in the source). Match on a substring that does not span the
 run, for example `declares an agent block`.
 
