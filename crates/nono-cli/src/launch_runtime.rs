@@ -379,6 +379,8 @@ pub(crate) fn prepare_run_launch_plan(
     let resolve_ctx = crate::profile::ResolveContext {
         no_auto_pull: run_args.profile_resolver.no_auto_pull,
         allow_agent: true,
+        // Plan 21 (B-WR-10): a launcher, so the profile-origin rule applies.
+        inspection: false,
     };
     // Phase 126.1 D-13: refuse --purpose off Windows before any other work.
     crate::profile::agent::agent_platform_check(cfg!(windows), run_args.purpose.is_some())?;

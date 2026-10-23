@@ -172,6 +172,14 @@ pub struct ProfileDef {
     /// verbatim via `to_raw_profile()`.
     #[serde(default)]
     pub session_hooks: profile::SessionHooks,
+    /// Phase 126.1 plan 21 (B-WR-09): a built-in agent block is deserialized
+    /// and forwarded by `to_raw_profile`, never silently dropped. The
+    /// profile-origin rule in `profile::load_profile_with_context` then
+    /// refuses it for `nono run` (agent blocks are honoured only from a local
+    /// user profile), so every consumer sees the same block. A malformed agent
+    /// object fails the policy load, which is fatal by design.
+    #[serde(default)]
+    pub agent: Option<profile::agent::AgentConfig>,
 }
 
 impl ProfileDef {
@@ -238,7 +246,9 @@ impl ProfileDef {
             // Phase 51 D-03: forward windows_low_il_broker from policy.json.
             // Only the claude-code built-in profile sets this to true.
             windows_low_il_broker: self.windows_low_il_broker,
-            agent: None,
+            // Phase 126.1 plan 21 (B-WR-09): forwarded, then refused for
+            // `nono run` by the profile-origin rule (built-in origin).
+            agent: self.agent.clone(),
             // Phase 71 Plan 01 (D-02): forward windows_interpreters from policy.json.
             // Engine profiles (aider, langchain-python) declare interpreter coverage here.
             windows_interpreters: self.windows_interpreters.clone(),

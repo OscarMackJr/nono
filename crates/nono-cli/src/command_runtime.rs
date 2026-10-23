@@ -88,6 +88,8 @@ pub(crate) fn run_sandbox(
         // Phase 126.1: `nono run` is the only launcher that may carry an
         // agent profile; launch-time rules are enforced after resolution.
         allow_agent: true,
+        // Plan 21 (B-WR-10): a launcher, so the profile-origin rule applies.
+        inspection: false,
     };
 
     // D-30 (Phase 117-04): wire the --dangerous-force-wfp-ready flag to the
@@ -352,6 +354,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
     let resolve_ctx = crate::profile::ResolveContext {
         no_auto_pull: wrap_args.profile_resolver.no_auto_pull,
         allow_agent: false,
+        inspection: false,
     };
     let args: SandboxArgs = wrap_args.sandbox.into();
     let command = wrap_args.command;

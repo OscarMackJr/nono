@@ -3143,6 +3143,86 @@ pub struct ResolveContext {
     /// `learn`, and `nono agent launch` keep the default so an agent profile
     /// can never run without the key-mint gate.
     pub allow_agent: bool,
+    /// Phase 126.1 plan 21 (B-WR-10): `true` only for tooling that displays a
+    /// profile and never launches it ([`load_profile_for_inspection`],
+    /// [`profile_agent_status`]). When `false` (the default, and every
+    /// launcher), an agent block is honoured only from a local user profile
+    /// ([`ProfileOrigin::may_carry_agent`]).
+    pub inspection: bool,
+}
+
+/// Phase 126.1 plan 21 (B-WR-10 / B-WR-09): where a resolved profile came
+/// from. Each branch of the resolver knows its origin; the registry branch is
+/// `Registry` even when it reads the locally installed pack cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileOrigin {
+    /// The user profile directory (`<config>/nono/profiles/<name>.json`).
+    UserProfileDir,
+    /// An explicit file path given on the command line.
+    ExplicitFile,
+    /// An installed pack resolved by its `install_as` name.
+    PackStore,
+    /// A `namespace/name` registry reference.
+    Registry,
+    /// A built-in profile from the embedded `policy.json`.
+    BuiltIn,
+}
+
+impl ProfileOrigin {
+    /// May a profile from this origin carry an agent block that `nono run`
+    /// honours? The agent block chooses where the user key is sent (the
+    /// gateway) and where it is read from (`user_key`), so only a profile the
+    /// local user authored may decide either. No wildcard arm: a new origin
+    /// fails compilation until it is classified.
+    pub(crate) fn may_carry_agent(self) -> bool {
+        match self {
+            ProfileOrigin::UserProfileDir | ProfileOrigin::ExplicitFile => true,
+            ProfileOrigin::PackStore | ProfileOrigin::Registry | ProfileOrigin::BuiltIn => false,
+        }
+    }
+
+    /// Human-readable origin for refusal messages.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            ProfileOrigin::UserProfileDir => "the user profile directory",
+            ProfileOrigin::ExplicitFile => "an explicit file path",
+            ProfileOrigin::PackStore => "the pack store",
+            ProfileOrigin::Registry => "a registry pack",
+            ProfileOrigin::BuiltIn => "the built-in policy",
+        }
+    }
+}
+
+/// Phase 126.1 D-14 / plan 21 (B-WR-10): the agent-block rule for one
+/// resolved profile. With no agent block every origin is accepted. With one:
+/// refused unless `ctx.allow_agent` (only `nono run` and inspection); then,
+/// unless `ctx.inspection`, refused when the origin is not a local user
+/// profile.
+fn check_agent_block(
+    name_or_path: &str,
+    profile: &Profile,
+    origin: ProfileOrigin,
+    ctx: &ResolveContext,
+) -> Result<()> {
+    if profile.agent.is_none() {
+        return Ok(());
+    }
+    if !ctx.allow_agent {
+        return Err(NonoError::ProfileParse(format!(
+            "profile '{name_or_path}' declares an agent block; agent sessions are only \
+             supported by `nono run` (fail-secure: not started)"
+        )));
+    }
+    if !ctx.inspection && !origin.may_carry_agent() {
+        return Err(NonoError::ProfileParse(format!(
+            "profile '{name_or_path}' declares an agent block but was resolved from {}; \
+             agent blocks are honoured only from a local user profile (the user profile \
+             directory or an explicit file path), because the agent block chooses where the \
+             user key is sent (fail-secure: not started)",
+            origin.describe()
+        )));
+    }
+    Ok(())
 }
 
 /// Load a profile by name or file path
@@ -3170,12 +3250,8 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 /// locally, returns [`NonoError::ProfileNotFound`] verbatim (D-11) instead
 /// of triggering auto-pull.
 pub fn load_profile_with_context(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
-    let profile = load_profile_unchecked(name_or_path, ctx)?;
-    if profile.agent.is_some() && !ctx.allow_agent {
-        return Err(NonoError::ProfileParse(format!(
-            "profile '{name_or_path}' declares an agent block; agent sessions are only              supported by `nono run` (fail-secure: not started)"
-        )));
-    }
+    let (profile, origin) = load_profile_unchecked(name_or_path, ctx)?;
+    check_agent_block(name_or_path, &profile, origin, ctx)?;
     Ok(profile)
 }
 
@@ -3186,6 +3262,7 @@ pub fn load_profile_for_inspection(name_or_path: &str) -> Result<Profile> {
         name_or_path,
         &ResolveContext {
             allow_agent: true,
+            inspection: true,
             ..ResolveContext::default()
         },
     )
@@ -3239,19 +3316,28 @@ fn agent_status_resolve_context() -> ResolveContext {
     ResolveContext {
         allow_agent: true,
         no_auto_pull: true,
+        // Answering the question never launches: report the block from any
+        // origin (the callers refuse agent profiles anyway).
+        inspection: true,
     }
 }
 
-fn load_profile_unchecked(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
+/// Resolve a profile and report where it came from (plan 21, B-WR-10).
+fn load_profile_unchecked(
+    name_or_path: &str,
+    ctx: &ResolveContext,
+) -> Result<(Profile, ProfileOrigin)> {
     // Registry reference (namespace/name) — detect before the file path check
     // since the `/` would otherwise be treated as a path separator.
     if is_registry_ref(name_or_path) {
-        return load_registry_profile_with_context(name_or_path, ctx);
+        return load_registry_profile_with_context(name_or_path, ctx)
+            .map(|p| (p, ProfileOrigin::Registry));
     }
 
     // Direct file path: contains separator or has a recognized profile extension
     if is_file_path_ref(name_or_path) {
-        return load_profile_from_path(Path::new(name_or_path));
+        return load_profile_from_path(Path::new(name_or_path))
+            .map(|p| (p, ProfileOrigin::ExplicitFile));
     }
 
     // Validate profile name (alphanumeric + hyphen only)
@@ -3266,7 +3352,8 @@ fn load_profile_unchecked(name_or_path: &str, ctx: &ResolveContext) -> Result<Pr
     let profile_path = resolve_user_profile_path(name_or_path)?;
     if profile_path.exists() {
         tracing::info!("Loading user profile from: {}", profile_path.display());
-        return finalize_profile(load_from_file(&profile_path)?);
+        return finalize_profile(load_from_file(&profile_path)?)
+            .map(|p| (p, ProfileOrigin::UserProfileDir));
     }
 
     // 2. Pack-store: any installed pack that declares a profile artifact with
@@ -3285,13 +3372,13 @@ fn load_profile_unchecked(name_or_path: &str, ctx: &ResolveContext) -> Result<Pr
         if !profile.packs.contains(&pack_key) {
             profile.packs.push(pack_key);
         }
-        return Ok(profile);
+        return Ok((profile, ProfileOrigin::PackStore));
     }
 
     // 3. Fall back to built-in profiles
     if let Some(profile) = builtin::get_builtin(name_or_path) {
         tracing::info!("Using built-in profile: {}", name_or_path);
-        return Ok(profile);
+        return Ok((profile, ProfileOrigin::BuiltIn));
     }
 
     Err(NonoError::ProfileNotFound(name_or_path.to_string()))
@@ -5744,6 +5831,284 @@ mod tests {
         let path = write_agent_profile(dir.path());
         let p = path.to_str().expect("utf8");
         assert!(profile_agent_status(p).expect("agent profile resolves"));
+    }
+
+    // ---- Phase 126.1 plan 21 (B-WR-10 / B-WR-09): profile-origin rule ----
+
+    /// Every origin. The match in `origin_index` has no wildcard, so a new
+    /// variant fails compilation here until this list is extended.
+    const ALL_ORIGINS: [ProfileOrigin; 5] = [
+        ProfileOrigin::UserProfileDir,
+        ProfileOrigin::ExplicitFile,
+        ProfileOrigin::PackStore,
+        ProfileOrigin::Registry,
+        ProfileOrigin::BuiltIn,
+    ];
+
+    fn origin_index(o: ProfileOrigin) -> usize {
+        match o {
+            ProfileOrigin::UserProfileDir => 0,
+            ProfileOrigin::ExplicitFile => 1,
+            ProfileOrigin::PackStore => 2,
+            ProfileOrigin::Registry => 3,
+            ProfileOrigin::BuiltIn => 4,
+        }
+    }
+
+    /// The `nono run` resolution context (allow agent, not inspection).
+    fn run_ctx() -> ResolveContext {
+        ResolveContext {
+            no_auto_pull: true,
+            allow_agent: true,
+            inspection: false,
+        }
+    }
+
+    /// The agent block used by the origin tests.
+    const ORIGIN_AGENT_BLOCK: &str = r#"{
+        "agent_id": "liam",
+        "purpose_source": "launch_arg",
+        "key_ttl_seconds": 3600,
+        "inject_on": ["gateway"],
+        "services": { "gateway": "gateway.example.com" },
+        "user_key": "env://NONO_USER_KEY",
+        "profile_version": 1
+    }"#;
+
+    fn origin_profile_json(name: &str, with_agent: bool) -> String {
+        if with_agent {
+            format!(r#"{{"meta":{{"name":"{name}"}},"agent":{ORIGIN_AGENT_BLOCK}}}"#)
+        } else {
+            format!(r#"{{"meta":{{"name":"{name}"}}}}"#)
+        }
+    }
+
+    fn origin_profile(with_agent: bool) -> Profile {
+        serde_json::from_str(&origin_profile_json("origin", with_agent)).expect("profile parses")
+    }
+
+    /// Install a policy pack `acme/<pack>` whose profile `<install_as>` is
+    /// `profile_json`, reachable both by its install name (pack store) and
+    /// by its registry ref.
+    fn write_policy_pack(pack: &str, install_as: &str, profile_json: &str) {
+        let dir = crate::test_links::write_test_pack("acme", pack, Some(install_as), false);
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "name": pack,
+            "pack_type": "policy",
+            "artifacts": [{
+                "type": "profile",
+                "path": format!("profiles/{install_as}.json"),
+                "install_as": install_as,
+            }],
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).expect("write manifest");
+        std::fs::write(
+            dir.join("profiles").join(format!("{install_as}.json")),
+            profile_json,
+        )
+        .expect("write pack profile");
+    }
+
+    /// The rule itself, over every origin: with an agent block `nono run`
+    /// accepts exactly the two local-user origins and names the refused
+    /// origin; with no agent block every origin is accepted.
+    #[test]
+    fn agent_profile_origin_matrix() {
+        for (i, o) in ALL_ORIGINS.iter().enumerate() {
+            assert_eq!(origin_index(*o), i, "ALL_ORIGINS lists every variant once");
+        }
+        let agent = origin_profile(true);
+        let plain = origin_profile(false);
+        let mut accepted = Vec::new();
+        for origin in ALL_ORIGINS {
+            match check_agent_block("p", &agent, origin, &run_ctx()) {
+                Ok(()) => accepted.push(origin),
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains(origin.describe())
+                            && msg.contains("honoured only from a local user profile")
+                            && !msg.contains("  "),
+                        "{origin:?}: {msg}"
+                    );
+                }
+            }
+            assert!(
+                check_agent_block("p", &plain, origin, &run_ctx()).is_ok(),
+                "{origin:?}: a profile without an agent block is accepted from every origin"
+            );
+        }
+        assert_eq!(
+            accepted,
+            vec![ProfileOrigin::UserProfileDir, ProfileOrigin::ExplicitFile],
+            "agent blocks are honoured only from a local user profile"
+        );
+
+        // The real resolver tags every branch with its origin.
+        crate::test_links::with_pack_env(|root| {
+            let user_dir = user_profile_dir().expect("user profile dir");
+            std::fs::create_dir_all(&user_dir).expect("mkdir user profiles");
+            std::fs::write(
+                user_dir.join("origin-user.json"),
+                origin_profile_json("origin-user", true),
+            )
+            .expect("write user profile");
+            let explicit = root.join("origin-explicit.json");
+            std::fs::write(&explicit, origin_profile_json("origin-explicit", true))
+                .expect("write explicit profile");
+            write_policy_pack(
+                "agentpack",
+                "origin-pack",
+                &origin_profile_json("origin-pack", true),
+            );
+            write_policy_pack(
+                "plainpack",
+                "origin-plain",
+                &origin_profile_json("origin-plain", false),
+            );
+            let explicit_s = explicit.to_str().expect("utf8");
+
+            for (name, origin) in [
+                ("origin-user", ProfileOrigin::UserProfileDir),
+                (explicit_s, ProfileOrigin::ExplicitFile),
+                ("origin-pack", ProfileOrigin::PackStore),
+                ("acme/agentpack", ProfileOrigin::Registry),
+            ] {
+                let (p, got) = load_profile_unchecked(name, &run_ctx())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(got, origin, "{name}");
+                assert!(p.agent.is_some(), "{name}: the agent block is kept");
+                let run = load_profile_with_context(name, &run_ctx());
+                if origin.may_carry_agent() {
+                    assert!(run.is_ok(), "{name}: {:?}", run.map(|_| ()));
+                } else {
+                    let e = run.map(|_| ()).unwrap_err().to_string();
+                    assert!(e.contains(origin.describe()), "{name}: {e}");
+                }
+            }
+            for name in ["origin-plain", "acme/plainpack", "claude-code"] {
+                assert!(
+                    load_profile_with_context(name, &run_ctx()).is_ok(),
+                    "{name}: no agent block is accepted from every origin"
+                );
+            }
+            let (_, builtin) = load_profile_unchecked("claude-code", &run_ctx()).expect("built-in");
+            assert_eq!(builtin, ProfileOrigin::BuiltIn);
+        });
+    }
+
+    /// Inspection tooling displays an agent block from every origin.
+    #[test]
+    fn agent_profile_origin_inspection_allowed() {
+        let agent = origin_profile(true);
+        let inspect = ResolveContext {
+            allow_agent: true,
+            inspection: true,
+            ..ResolveContext::default()
+        };
+        for origin in ALL_ORIGINS {
+            assert!(
+                check_agent_block("p", &agent, origin, &inspect).is_ok(),
+                "{origin:?}"
+            );
+            // Inspection never overrides the launcher refusal of `allow_agent`.
+            let launcher = ResolveContext {
+                inspection: true,
+                ..ResolveContext::default()
+            };
+            assert!(check_agent_block("p", &agent, origin, &launcher).is_err());
+        }
+        assert!(agent_status_resolve_context().inspection);
+        crate::test_links::with_pack_env(|_| {
+            write_policy_pack(
+                "agentpack",
+                "origin-pack",
+                &origin_profile_json("origin-pack", true),
+            );
+            for name in ["origin-pack", "acme/agentpack"] {
+                let p = load_profile_for_inspection(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(p.agent.is_some(), "{name}");
+                assert!(profile_agent_status(name).expect("status resolves"));
+            }
+        });
+    }
+
+    /// A synthetic policy carrying a built-in agent profile.
+    fn synthetic_policy_json() -> String {
+        format!(
+            r#"{{"meta":{{"version":1,"schema_version":"1"}},"groups":{{}},
+                "profiles":{{"agent-builtin":{{"meta":{{"name":"agent-builtin"}},
+                "agent":{ORIGIN_AGENT_BLOCK}}}}}}}"#
+        )
+    }
+
+    fn synthetic_builtin_def() -> crate::policy::ProfileDef {
+        let policy: crate::policy::Policy =
+            serde_json::from_str(&synthetic_policy_json()).expect("synthetic policy parses");
+        policy
+            .profiles
+            .get("agent-builtin")
+            .cloned()
+            .expect("agent-builtin defined")
+    }
+
+    /// B-WR-09: the built-in agent block reaches the Profile (no silent drop).
+    #[test]
+    fn agent_profile_builtin_block_forwarded() {
+        let def = synthetic_builtin_def();
+        let agent = def
+            .agent
+            .clone()
+            .expect("ProfileDef deserializes the agent block");
+        assert_eq!(agent.agent_id, "liam");
+        let raw = def.to_raw_profile();
+        assert_eq!(raw.agent.as_ref(), Some(&agent));
+        let finalized = resolve_and_finalize_profile(raw).expect("finalizes");
+        assert_eq!(finalized.agent, Some(agent));
+    }
+
+    /// B-WR-09: the raw-JSON predicate (client and daemon), the forwarded
+    /// ProfileDef and the `nono run` origin rule agree on one fixture.
+    #[test]
+    fn agent_profile_builtin_three_consumers_agree() {
+        let json = synthetic_policy_json();
+        let raw_says_agent =
+            crate::agent_profile_gate::policy_profile_declares_agent(&json, "agent-builtin");
+        let profile = synthetic_builtin_def().to_raw_profile();
+        let forwarded = profile.agent.is_some();
+        let run = check_agent_block(
+            "agent-builtin",
+            &profile,
+            ProfileOrigin::BuiltIn,
+            &run_ctx(),
+        );
+        assert!(raw_says_agent, "(a) the raw-JSON gate sees an agent block");
+        assert!(
+            forwarded,
+            "(b) to_raw_profile forwards the agent block (a dropped block runs as an ordinary session)"
+        );
+        let e = run
+            .expect_err("(c) nono run refuses a built-in agent block")
+            .to_string();
+        assert!(e.contains("the built-in policy"), "{e}");
+    }
+
+    /// B-WR-09 `extends` half: a built-in base with an agent block is
+    /// rejected now that the block survives conversion.
+    #[test]
+    fn agent_profile_builtin_base_rejected() {
+        let base = resolve_and_finalize_profile(synthetic_builtin_def().to_raw_profile())
+            .expect("finalizes");
+        let e = reject_agent_in_base("agent-builtin", &base)
+            .expect_err("a base carrying an agent block is refused")
+            .to_string();
+        assert!(e.contains("base profile 'agent-builtin'"), "{e}");
+        // The same base without the block is accepted (non-vacuity).
+        let mut def = synthetic_builtin_def();
+        def.agent = None;
+        let plain = resolve_and_finalize_profile(def.to_raw_profile()).expect("finalizes");
+        assert!(reject_agent_in_base("agent-builtin", &plain).is_ok());
     }
 
     #[test]
