@@ -42,6 +42,110 @@ const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
 /// Timeout for upstream TCP connect.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on reading one client request: the header block in
+/// `server::handle_connection` and every request body read through
+/// [`read_request_body`] (A-WR-04). The ONE timeout value; on a session route
+/// the body deadline is further capped at the key's remaining TTL. Tests
+/// shorten the header-read deadline through a test-only field on the
+/// server state, never by sleeping this value.
+pub(crate) const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Outcome of [`read_request_body`].
+#[derive(Debug)]
+pub(crate) enum BodyRead {
+    /// The full declared body (empty when no Content-Length was sent).
+    Complete(Vec<u8>),
+    /// The declared Content-Length exceeds the caller's limit; nothing was read.
+    TooLarge,
+    /// The client did not deliver the declared body within the deadline.
+    TimedOut,
+}
+
+/// Read a request body of `content_length` bytes: the ONLY request-body read
+/// in the proxy (A-WR-04).
+///
+/// `buffered` holds bytes the header reader already pulled past the header
+/// block; they are used first. The rest is read from `stream` under
+/// `deadline`, so a client that declares a large body and trickles it can no
+/// longer hold the request (and, on a session route, the looked-up key) open
+/// indefinitely.
+pub(crate) async fn read_request_body(
+    stream: &mut TcpStream,
+    buffered: &[u8],
+    content_length: Option<usize>,
+    max: usize,
+    deadline: Duration,
+) -> Result<BodyRead> {
+    let Some(len) = content_length else {
+        return Ok(BodyRead::Complete(Vec::new()));
+    };
+    if len > max {
+        return Ok(BodyRead::TooLarge);
+    }
+    let mut buf = Vec::with_capacity(len);
+    let pre = buffered.len().min(len);
+    buf.extend_from_slice(&buffered[..pre]);
+    let remaining = len.saturating_sub(pre);
+    if remaining > 0 {
+        let mut rest = vec![0u8; remaining];
+        match tokio::time::timeout(deadline, stream.read_exact(&mut rest)).await {
+            Err(_elapsed) => return Ok(BodyRead::TimedOut),
+            Ok(read) => {
+                read?;
+            }
+        }
+        buf.extend_from_slice(&rest);
+    }
+    Ok(BodyRead::Complete(buf))
+}
+
+/// Answer a body read that did not complete: 413 for an oversized declared
+/// length, 408 for a missed deadline. Returns the body when it completed.
+async fn body_or_refuse(stream: &mut TcpStream, read: BodyRead) -> Result<Option<Vec<u8>>> {
+    match read {
+        BodyRead::Complete(body) => Ok(Some(body)),
+        BodyRead::TooLarge => {
+            send_error(stream, 413, "Payload Too Large").await?;
+            Ok(None)
+        }
+        BodyRead::TimedOut => {
+            warn!("Request body not received within the read deadline");
+            send_error(stream, 408, "Request Timeout").await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Refuse a request whose session credential has expired (D-12): 401 with an
+/// empty body and a `ManagedCredentialUnavailable` audit denial. The single
+/// refusal used both at lookup time and at the injection-time re-check
+/// (A-WR-04), so the two are indistinguishable to the client and the audit.
+async fn deny_session_expired(
+    stream: &mut TcpStream,
+    ctx: &ReverseProxyCtx<'_>,
+    service: &str,
+) -> Result<()> {
+    warn!("Session credential for service '{}' has expired", service);
+    audit::log_denied(
+        ctx.audit_log,
+        audit::ProxyMode::Reverse,
+        nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable,
+        &audit::EventContext {
+            route_id: Some(service),
+            managed_credential_active: Some(false),
+            ..Default::default()
+        },
+        service,
+        0,
+        "session credential expired",
+    );
+    stream
+        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+        .await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 /// Handle a non-CONNECT HTTP request (reverse proxy mode).
 ///
 /// Reads the full HTTP request from the client, matches path prefix to
@@ -256,28 +360,14 @@ pub(crate) async fn handle_reverse_proxy(
     // Look up credential for service (optional — not all routes inject credentials).
     // Tri-state (D-12): an Expired session credential is DENIED here and never
     // falls through to the no-credential passthrough below.
-    let cred = match ctx.credential_store.lookup(&service) {
-        crate::credential::CredentialLookup::None => None,
-        crate::credential::CredentialLookup::Active(c) => Some(c),
+    let (cred, session_deadline) = match ctx.credential_store.lookup(&service) {
+        crate::credential::CredentialLookup::None => (None, None),
+        crate::credential::CredentialLookup::Active {
+            cred,
+            deadline_unix,
+        } => (Some(cred), deadline_unix),
         crate::credential::CredentialLookup::Expired => {
-            warn!("Session credential for service '{}' has expired", service);
-            audit::log_denied(
-                ctx.audit_log,
-                audit::ProxyMode::Reverse,
-                nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable,
-                &audit::EventContext {
-                    route_id: Some(&service),
-                    managed_credential_active: Some(false),
-                    ..Default::default()
-                },
-                &service,
-                0,
-                "session credential expired",
-            );
-            stream
-                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            stream.flush().await?;
+            deny_session_expired(stream, ctx, &service).await?;
             return Ok(());
         }
     };
@@ -439,26 +529,31 @@ pub(crate) async fn handle_reverse_proxy(
     let filtered_headers = filter_headers(headers, strip_header);
     let content_length = headers.content_length();
 
-    // Read request body if present, with size limit.
-    // `buffered_body` may contain bytes the BufReader read ahead beyond
-    // headers; we prepend those to avoid data loss.
-    let body = if let Some(len) = content_length {
-        if len > MAX_REQUEST_BODY {
-            send_error(stream, 413, "Payload Too Large").await?;
-            return Ok(());
-        }
-        let mut buf = Vec::with_capacity(len);
-        let pre = buffered_body.len().min(len);
-        buf.extend_from_slice(&buffered_body[..pre]);
-        let remaining = len - pre;
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await?;
-            buf.extend_from_slice(&rest);
-        }
-        buf
-    } else {
-        Vec::new()
+    // Read request body if present, with size limit and a deadline
+    // (A-WR-04). `buffered_body` may contain bytes the BufReader read ahead
+    // beyond headers; `read_request_body` uses those first. On a session
+    // route the deadline is capped at the key's remaining TTL, and a TTL
+    // already at zero is refused as expired before anything is read.
+    let read_deadline = match session_deadline {
+        Some(deadline) => match ctx.credential_store.seconds_until(deadline) {
+            0 => {
+                deny_session_expired(stream, ctx, &service).await?;
+                return Ok(());
+            }
+            remaining => REQUEST_READ_TIMEOUT.min(Duration::from_secs(remaining)),
+        },
+        None => REQUEST_READ_TIMEOUT,
+    };
+    let read = read_request_body(
+        stream,
+        buffered_body,
+        content_length,
+        MAX_REQUEST_BODY,
+        read_deadline,
+    )
+    .await?;
+    let Some(body) = body_or_refuse(stream, read).await? else {
+        return Ok(());
     };
 
     // OAuth capture egress resolution (SEC-02, D-02r, T-114-19b): closes
@@ -522,6 +617,19 @@ pub(crate) async fn handle_reverse_proxy(
         version,
         format_host_header(upstream_scheme, &upstream_host, upstream_port)
     ));
+
+    // A-WR-04: re-check the session deadline immediately before the key is
+    // written. The lookup above ran before the body read, the DNS check and
+    // the upstream connect, any of which can outlast the key; an expired key
+    // must never be injected (D-12). Same 401 + audit denial as the
+    // lookup-time Expired branch, and no request bytes go upstream.
+    if let Some(deadline) = session_deadline {
+        if ctx.credential_store.deadline_passed(deadline) {
+            drop(tls_stream);
+            deny_session_expired(stream, ctx, &service).await?;
+            return Ok(());
+        }
+    }
 
     // Inject credential based on mode (only if credential is configured)
     if let Some(cred) = cred {
@@ -814,25 +922,18 @@ async fn handle_spiffe_route(
     let filtered_headers = filter_headers(headers, header);
     let content_length = headers.content_length();
 
-    // Read request body if present, with size limit — identical to the
-    // static_cred path's body-read sequence.
-    let body = if let Some(len) = content_length {
-        if len > MAX_REQUEST_BODY {
-            send_error(stream, 413, "Payload Too Large").await?;
-            return Ok(());
-        }
-        let mut buf = Vec::with_capacity(len);
-        let pre = buffered_body.len().min(len);
-        buf.extend_from_slice(&buffered_body[..pre]);
-        let remaining = len - pre;
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await?;
-            buf.extend_from_slice(&rest);
-        }
-        buf
-    } else {
-        Vec::new()
+    // Read request body if present, with size limit and deadline: the same
+    // `read_request_body` the static_cred path uses (A-WR-04).
+    let read = read_request_body(
+        stream,
+        buffered_body,
+        content_length,
+        MAX_REQUEST_BODY,
+        REQUEST_READ_TIMEOUT,
+    )
+    .await?;
+    let Some(body) = body_or_refuse(stream, read).await? else {
+        return Ok(());
     };
 
     // Connect to upstream over TLS — reuses the per-route TLS connector
@@ -1163,23 +1264,16 @@ async fn handle_spiffe_assertion_credential(
     let filtered_headers = filter_headers(headers, &spiffe_assertion.inject_header);
     let content_length = headers.content_length();
 
-    let body = if let Some(len) = content_length {
-        if len > MAX_REQUEST_BODY {
-            send_error(stream, 413, "Payload Too Large").await?;
-            return Ok(());
-        }
-        let mut buf = Vec::with_capacity(len);
-        let pre = buffered_body.len().min(len);
-        buf.extend_from_slice(&buffered_body[..pre]);
-        let remaining = len - pre;
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await?;
-            buf.extend_from_slice(&rest);
-        }
-        buf
-    } else {
-        Vec::new()
+    let read = read_request_body(
+        stream,
+        buffered_body,
+        content_length,
+        MAX_REQUEST_BODY,
+        REQUEST_READ_TIMEOUT,
+    )
+    .await?;
+    let Some(body) = body_or_refuse(stream, read).await? else {
+        return Ok(());
     };
 
     // SpiffeAssertionRoute carries no per-route TLS connector (no `tls_ca`
@@ -5480,6 +5574,103 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
                 "{name} parses URLs but is not on the WR-01 allowlist; gate it or review"
             );
         }
+    }
+
+    /// Production source of a file: every top-level `#[cfg(test)]` module is
+    /// removed (they are interleaved with production code in reverse.rs).
+    fn production_source(src: &str) -> String {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let opens_test_mod = lines[i] == "#[cfg(test)]"
+                && lines[i + 1..]
+                    .iter()
+                    .take(3)
+                    .find(|l| !l.starts_with("#["))
+                    .is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub(crate) mod "));
+            if opens_test_mod {
+                while i < lines.len() && lines[i] != "}" {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        out
+    }
+
+    /// A-WR-04: every request-body read goes through `read_request_body`
+    /// (three reverse handlers + the forward path) and no other
+    /// `read_exact` remains in production code of either file.
+    #[test]
+    fn body_read_helper_used_everywhere() {
+        let reverse = production_source(include_str!("reverse.rs"));
+        let server = production_source(include_str!("server.rs"));
+        let calls = |s: &str| {
+            s.matches("read_request_body(").count() - s.matches("fn read_request_body(").count()
+        };
+        assert_eq!(calls(&reverse), 3, "reverse.rs body-read call sites");
+        assert_eq!(calls(&server), 1, "server.rs body-read call sites");
+        assert_eq!(
+            reverse.matches(".read_exact(").count(),
+            1,
+            "the only read_exact in reverse.rs is the one inside read_request_body"
+        );
+        let helper_start = reverse.find("fn read_request_body(").unwrap();
+        let helper_end = helper_start + reverse[helper_start..].find("\n}\n").unwrap();
+        let in_helper = reverse[helper_start..helper_end]
+            .matches(".read_exact(")
+            .count();
+        assert_eq!(in_helper, 1, "read_exact must sit inside read_request_body");
+        assert_eq!(server.matches(".read_exact(").count(), 0, "server.rs");
+        // Non-vacuity: the stripper keeps production code and drops tests.
+        assert!(reverse.contains("async fn handle_reverse_proxy("));
+        assert!(!reverse.contains("fn body_read_helper_used_everywhere("));
+        assert!(server.contains("async fn handle_forward_http("));
+        assert!(!server.contains("fn header_read_deadline_idle_connection("));
+    }
+
+    /// A-WR-04: `read_request_body` returns `TimedOut` (not an error, not a
+    /// short body) when the declared body does not arrive in time, uses the
+    /// pre-buffered bytes first, and refuses an oversized declared length
+    /// without reading.
+    #[tokio::test]
+    async fn body_read_helper_deadline_and_limits() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut server = a.unwrap().0;
+        let mut client = c.unwrap();
+
+        let r = read_request_body(&mut server, b"abc", None, 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(r, BodyRead::Complete(ref b) if b.is_empty()));
+
+        let r = read_request_body(&mut server, b"", Some(11), 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(r, BodyRead::TooLarge));
+
+        client.write_all(b"de").await.unwrap();
+        let r = read_request_body(&mut server, b"abc", Some(5), 10, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, BodyRead::Complete(ref b) if b == b"abcde"),
+            "{r:?}"
+        );
+
+        let start = std::time::Instant::now();
+        let r = read_request_body(&mut server, b"", Some(4), 10, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert!(matches!(r, BodyRead::TimedOut), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
 

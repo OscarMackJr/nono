@@ -429,13 +429,13 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.lookup("svc/hometown"),
-            CredentialLookup::Active(_)
+            CredentialLookup::Active { .. }
         ));
         assert!(matches!(store.lookup("svc/olive"), CredentialLookup::None));
         clock.store(1_004, Ordering::SeqCst);
         assert!(matches!(
             store.lookup("svc/hometown"),
-            CredentialLookup::Active(_)
+            CredentialLookup::Active { .. }
         ));
         clock.store(1_005, Ordering::SeqCst);
         assert!(
@@ -1534,5 +1534,236 @@ Content-Length: {}
             Vec::<&str>::new(),
             "tracing output leaked traffic content:\n{log}"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 16 (A-WR-04): expiry re-check at injection, TTL-capped body read
+    // ------------------------------------------------------------------
+
+    struct Streamed {
+        response: String,
+        elapsed: std::time::Duration,
+    }
+
+    /// Drive one POST through `handle_reverse_proxy` whose declared body is
+    /// NOT pre-buffered: `client` receives the client's write half and
+    /// delivers (or withholds) the body while the handler is reading it.
+    async fn drive_streamed<F, Fut>(
+        route_store: &RouteStore,
+        credential_store: &CredentialStore,
+        upstream_cert: &rustls::pki_types::CertificateDer<'static>,
+        audit_log: Option<&crate::audit::SharedAuditLog>,
+        content_length: usize,
+        client: F,
+    ) -> Streamed
+    where
+        F: FnOnce(tokio::net::tcp::OwnedWriteHalf) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(upstream_cert.clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&client_cfg));
+        let pool = crate::pool::UpstreamPool::new(Arc::clone(&client_cfg), false);
+        let token = Zeroizing::new(SESSION_TOKEN.to_string());
+        let filter = crate::filter::ProxyFilter::allow_all();
+        let capture = crate::capture::CapturePhantomStore::new();
+        let limiter = crate::rate_limit::RouteRateLimiter::default();
+        let ctx = crate::reverse::ReverseProxyCtx {
+            route_store,
+            credential_store,
+            session_token: &token,
+            filter: &filter,
+            tls_connector: &connector,
+            default_tls_config: &client_cfg,
+            upstream_pool: &pool,
+            audit_log,
+            capture_store: &capture,
+            require_auth: true,
+            rate_limiter: &limiter,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut server_stream = a.unwrap().0;
+        let (mut client_read, client_write) = c.unwrap().into_split();
+        let sender = tokio::spawn(client(client_write));
+        let headers = format!(
+            "Host: 127.0.0.1\r\nAuthorization: Bearer {SESSION_TOKEN}\r\nContent-Length: {content_length}\r\n\r\n"
+        );
+        let start = std::time::Instant::now();
+        let result = crate::reverse::handle_reverse_proxy(
+            "POST /svc/hometown/v1/x HTTP/1.1",
+            &mut server_stream,
+            &crate::http_headers::parse_request_headers(headers.as_bytes()).unwrap(),
+            &ctx,
+            b"",
+        )
+        .await;
+        let elapsed = start.elapsed();
+        result.unwrap();
+        drop(server_stream);
+        sender.abort();
+        let mut buf = Vec::new();
+        let _ = client_read.read_to_end(&mut buf).await;
+        Streamed {
+            response: String::from_utf8_lossy(&buf).into_owned(),
+            elapsed,
+        }
+    }
+
+    /// A-WR-04: the key is looked up while live (T-1 s), the clock passes
+    /// the deadline while the body is still being read, and the
+    /// injection-time re-check refuses: 401 + audit, the agent key never
+    /// reaches the upstream and no request is written to it.
+    #[tokio::test]
+    async fn session_route_expiry_recheck_at_injection() {
+        let up = spawn_upstream().await;
+        let clock = Arc::new(AtomicU64::new(104));
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            105,
+            Some(Arc::clone(&clock)),
+        )
+        .await;
+        let log = crate::audit::new_audit_log();
+        let body = b"{\"q\":1}";
+        let advance = Arc::clone(&clock);
+        let d = drive_streamed(
+            &routes,
+            &creds,
+            &up.cert,
+            Some(&log),
+            body.len(),
+            move |mut w| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                // The deadline passes between lookup and injection.
+                advance.store(106, Ordering::SeqCst);
+                let _ = w.write_all(body).await;
+                let _ = w.flush().await;
+                // Keep the write half open until the handler has answered.
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            },
+        )
+        .await;
+        assert!(d.response.starts_with("HTTP/1.1 401"), "{}", d.response);
+        // The upstream connection may be opened (the connect precedes the
+        // re-check), but no request bytes - and so no key - are written.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let reqs = up.requests.lock().unwrap().clone();
+        assert!(
+            reqs.iter().all(|r| r.is_empty()),
+            "no request may reach the upstream after expiry: {reqs:?}"
+        );
+        assert!(
+            !reqs.iter().any(|r| r.contains(AGENT_KEY)),
+            "the expired agent key must never be injected"
+        );
+        let events = crate::audit::drain_audit_events(&log);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Deny
+                    && e.denial_category
+                        == Some(
+                            nono::undo::NetworkAuditDenialCategory::ManagedCredentialUnavailable
+                        )),
+            "the re-check refusal must be audited like the lookup-time one: {events:?}"
+        );
+    }
+
+    /// Control for the re-check test: the same streamed body delivered while
+    /// the key is still live is forwarded with the key injected, so the
+    /// harness can observe an injection when one happens.
+    #[tokio::test]
+    async fn session_route_expiry_recheck_control_live_key_is_injected() {
+        let up = spawn_upstream().await;
+        let clock = Arc::new(AtomicU64::new(104));
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            105,
+            Some(Arc::clone(&clock)),
+        )
+        .await;
+        let body = b"{\"q\":1}";
+        let d = drive_streamed(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            body.len(),
+            move |mut w| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let _ = w.write_all(body).await;
+                let _ = w.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            },
+        )
+        .await;
+        assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+        let reqs = up.requests.lock().unwrap().clone();
+        assert!(
+            reqs.iter()
+                .any(|r| r.contains(&format!("Bearer {AGENT_KEY}"))),
+            "{reqs:?}"
+        );
+    }
+
+    /// A-WR-04: with 1 s of TTL left, a client that declares a 1 MB body and
+    /// trickles it is cut off at the TTL (not the 30 s request timeout) with
+    /// 408, and nothing reaches the upstream.
+    #[tokio::test]
+    async fn session_route_expiry_read_deadline_caps_ttl() {
+        let up = spawn_upstream().await;
+        let clock = Arc::new(AtomicU64::new(104));
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            105,
+            Some(Arc::clone(&clock)),
+        )
+        .await;
+        let d = drive_streamed(
+            &routes,
+            &creds,
+            &up.cert,
+            None,
+            1_000_000,
+            |mut w| async move {
+                for _ in 0..200 {
+                    if w.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            },
+        )
+        .await;
+        assert!(d.response.starts_with("HTTP/1.1 408"), "{}", d.response);
+        assert!(
+            d.elapsed <= std::time::Duration::from_secs(3),
+            "the body deadline must be capped at the remaining TTL: {:?}",
+            d.elapsed
+        );
+        assert!(
+            d.elapsed >= std::time::Duration::from_millis(900),
+            "the deadline must be the remaining TTL, not immediate: {:?}",
+            d.elapsed
+        );
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+        assert!(up.requests.lock().unwrap().is_empty());
     }
 }

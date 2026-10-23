@@ -242,7 +242,16 @@ pub enum CredentialLookup<'a> {
     /// No credential is configured for this prefix.
     None,
     /// A usable credential.
-    Active(&'a LoadedCredential),
+    Active {
+        /// The credential to inject.
+        cred: &'a LoadedCredential,
+        /// The session deadline (seconds since the Unix epoch) for a session
+        /// credential; `None` for a static keystore credential. Callers MUST
+        /// re-check it with [`CredentialStore::deadline_passed`] immediately
+        /// before injecting (A-WR-04): the lookup happens before the request
+        /// body is read, so the key can expire in between.
+        deadline_unix: Option<u64>,
+    },
     /// A session credential exists but its deadline has passed.
     Expired,
 }
@@ -544,16 +553,36 @@ impl CredentialStore {
     #[must_use]
     pub fn lookup(&self, prefix: &str) -> CredentialLookup<'_> {
         if let Some(entry) = self.session_credentials.get(prefix) {
-            return if self.now_unix() >= entry.expires_at_unix {
+            return if self.deadline_passed(entry.expires_at_unix) {
                 CredentialLookup::Expired
             } else {
-                CredentialLookup::Active(&entry.cred)
+                CredentialLookup::Active {
+                    cred: &entry.cred,
+                    deadline_unix: Some(entry.expires_at_unix),
+                }
             };
         }
         match self.credentials.get(prefix) {
-            Some(cred) => CredentialLookup::Active(cred),
+            Some(cred) => CredentialLookup::Active {
+                cred,
+                deadline_unix: None,
+            },
             None => CredentialLookup::None,
         }
+    }
+
+    /// Whether a session deadline has passed (`now >= deadline_unix`), on the
+    /// same clock [`CredentialStore::lookup`] uses (the test clock when set).
+    #[must_use]
+    pub(crate) fn deadline_passed(&self, deadline_unix: u64) -> bool {
+        self.now_unix() >= deadline_unix
+    }
+
+    /// Whole seconds left before `deadline_unix` (saturating at 0), on the
+    /// same clock as [`CredentialStore::deadline_passed`].
+    #[must_use]
+    pub(crate) fn seconds_until(&self, deadline_unix: u64) -> u64 {
+        deadline_unix.saturating_sub(self.now_unix())
     }
 
     /// Test-only: pin the store's clock.

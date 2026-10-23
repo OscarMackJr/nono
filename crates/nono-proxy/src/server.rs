@@ -94,6 +94,11 @@ pub struct ProxyHandle {
     /// Services with an injecting session route (empty for non-agent
     /// sessions). Drives [`ProxyHandle::session_env_vars`].
     session_services: Vec<nono::ServiceId>,
+    /// Test-only observer of the server state's lifetime (A-WR-03): proves
+    /// the state, and every session `LoadedCredential` in it, is dropped
+    /// once the accept loop and the last connection task have ended.
+    #[cfg(test)]
+    state_weak: std::sync::Weak<ProxyState>,
 }
 
 impl ProxyHandle {
@@ -153,6 +158,16 @@ impl ProxyHandle {
     /// Signal the proxy to shut down gracefully.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Test-only: shorten the header-read deadline for connections accepted
+    /// after this call (A-WR-04), so tests never sleep the production value.
+    #[cfg(test)]
+    fn set_header_read_timeout_for_test(&self, timeout: std::time::Duration) {
+        if let Some(state) = self.state_weak.upgrade() {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            state.header_read_timeout_ms.store(ms, Ordering::SeqCst);
+        }
     }
 
     /// Drain and return collected network audit events.
@@ -573,6 +588,24 @@ struct ProxyState {
     /// `ReverseProxyCtx.approval_backends`/`credential_capture_backend`
     /// fields for that call shape to build against.
     bound_port: u16,
+    /// Test-only override of the header-read deadline in milliseconds
+    /// (A-WR-04). Production always uses `reverse::REQUEST_READ_TIMEOUT`.
+    #[cfg(test)]
+    header_read_timeout_ms: std::sync::atomic::AtomicU64,
+}
+
+impl ProxyState {
+    /// Deadline for reading one request's line and header block (A-WR-04).
+    fn header_read_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            std::time::Duration::from_millis(self.header_read_timeout_ms.load(Ordering::SeqCst))
+        }
+        #[cfg(not(test))]
+        {
+            reverse::REQUEST_READ_TIMEOUT
+        }
+    }
 }
 
 /// Start the proxy server.
@@ -795,7 +828,13 @@ pub(crate) async fn start_inner(
         capture_store: crate::capture::CapturePhantomStore::new(),
         bypass_matcher,
         bound_port: port,
+        #[cfg(test)]
+        header_read_timeout_ms: std::sync::atomic::AtomicU64::new(
+            u64::try_from(reverse::REQUEST_READ_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+        ),
     });
+    #[cfg(test)]
+    let state_weak = Arc::downgrade(&state);
 
     // Spawn accept loop as a task within the current runtime.
     // The caller MUST ensure this runtime is being driven (e.g., via
@@ -814,6 +853,8 @@ pub(crate) async fn start_inner(
         canonical_no_proxy_hosts,
         diagnostics: vec![],
         session_services,
+        #[cfg(test)]
+        state_weak,
     })
 }
 
@@ -1336,24 +1377,29 @@ async fn handle_forward_http(
     let filtered_headers = forward_headers(headers, &authority);
 
     let content_length = headers.content_length();
-    let body = if let Some(len) = content_length {
-        if len > MAX_FORWARD_BODY {
+    // A-WR-04: the shared bounded body read (no unbounded read_exact).
+    let body = match reverse::read_request_body(
+        stream,
+        buffered,
+        content_length,
+        MAX_FORWARD_BODY,
+        reverse::REQUEST_READ_TIMEOUT,
+    )
+    .await?
+    {
+        reverse::BodyRead::Complete(body) => body,
+        reverse::BodyRead::TooLarge => {
             let response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n";
             stream.write_all(response.as_bytes()).await?;
             return Ok(());
         }
-        let mut buf = Vec::with_capacity(len);
-        let pre = buffered.len().min(len);
-        buf.extend_from_slice(&buffered[..pre]);
-        let remaining = len - pre;
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await?;
-            buf.extend_from_slice(&rest);
+        reverse::BodyRead::TimedOut => {
+            warn!("forward-http request body not received within the read deadline");
+            stream
+                .write_all(REQUEST_TIMEOUT_RESPONSE.as_bytes())
+                .await?;
+            return Ok(());
         }
-        buf
-    } else {
-        Vec::new()
     };
 
     let mut request_bytes =
@@ -1456,6 +1502,57 @@ async fn handle_forward_http(
     Ok(())
 }
 
+/// Response for a request whose line, headers or body missed the read
+/// deadline (A-WR-04).
+const REQUEST_TIMEOUT_RESPONSE: &str =
+    "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Outcome of reading a request line and header block.
+enum RequestHead {
+    /// The client closed the connection before sending a request line.
+    Disconnected,
+    /// The header block exceeded `MAX_HEADER_SIZE`.
+    TooLarge,
+    /// The request line and the raw header block (without the terminator).
+    Complete {
+        first_line: String,
+        header_bytes: Vec<u8>,
+    },
+}
+
+/// Read the request line and the header block up to the empty line, with a
+/// size limit to prevent OOM. The caller bounds this with the read deadline.
+///
+/// Phase 126.1 A-CR-01: only a truly empty line (`\r\n` or `\n`) ends the
+/// block. A whitespace-only line is NOT a terminator: it is kept and refused
+/// by the strict parser as obs-fold, so the proxy never disagrees with an
+/// upstream about where the header block ends.
+async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<RequestHead> {
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).await?;
+    if first_line.is_empty() {
+        return Ok(RequestHead::Disconnected);
+    }
+    let mut header_bytes = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes.extend_from_slice(line.as_bytes());
+        if header_bytes.len() > MAX_HEADER_SIZE {
+            return Ok(RequestHead::TooLarge);
+        }
+    }
+    Ok(RequestHead::Complete {
+        first_line,
+        header_bytes,
+    })
+}
+
 /// Handle a single client connection.
 ///
 /// Reads the first HTTP line to determine the proxy mode:
@@ -1466,34 +1563,38 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     // We keep the BufReader alive until we've consumed the full header
     // to prevent data loss (BufReader may read ahead into the body).
     let mut buf_reader = BufReader::new(&mut stream);
-    let mut first_line = String::new();
-    buf_reader.read_line(&mut first_line).await?;
-
-    if first_line.is_empty() {
-        return Ok(()); // Client disconnected
-    }
-
-    // Read remaining headers (up to empty line), with size limit to prevent OOM.
-    //
-    // Phase 126.1 A-CR-01: only a truly empty line (`\r\n` or `\n`) ends the
-    // block. A whitespace-only line is NOT a terminator: it is kept and
-    // refused below as obs-fold, so the proxy never disagrees with an
-    // upstream about where the header block ends.
-    let mut header_bytes = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = buf_reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        header_bytes.extend_from_slice(line.as_bytes());
-        if header_bytes.len() > MAX_HEADER_SIZE {
+    // A-WR-04: the request line and header block are read under one
+    // deadline, so an idle or trickling client cannot hold this task (and
+    // the `ProxyState` with every session credential it owns) open
+    // indefinitely. On expiry: 408 and close.
+    let head = tokio::time::timeout(
+        state.header_read_timeout(),
+        read_request_head(&mut buf_reader),
+    )
+    .await;
+    let (first_line, header_bytes) = match head {
+        Err(_elapsed) => {
             drop(buf_reader);
-            let response = "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n";
-            stream.write_all(response.as_bytes()).await?;
+            debug!("Request head not received within the read deadline");
+            stream
+                .write_all(REQUEST_TIMEOUT_RESPONSE.as_bytes())
+                .await?;
             return Ok(());
         }
-    }
+        Ok(read) => match read? {
+            RequestHead::Disconnected => return Ok(()),
+            RequestHead::TooLarge => {
+                drop(buf_reader);
+                let response = "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n";
+                stream.write_all(response.as_bytes()).await?;
+                return Ok(());
+            }
+            RequestHead::Complete {
+                first_line,
+                header_bytes,
+            } => (first_line, header_bytes),
+        },
+    };
 
     // Extract any data buffered beyond headers before dropping BufReader.
     // BufReader may have read ahead into the request body. We capture
@@ -2499,6 +2600,7 @@ mod tests {
         // backward-compatible path for keyring-backed credentials.
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2559,6 +2661,7 @@ mod tests {
         // without starting a real proxy (which would try to load credentials).
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2636,6 +2739,7 @@ mod tests {
     fn test_route_spiffe_visible_in_env_vars_and_diagnostics() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2722,6 +2826,7 @@ mod tests {
         // like the system keyring. See: #234
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2809,6 +2914,7 @@ mod tests {
         // "/ANTHROPIC_BASE_URL=http://127.0.0.1:PORT//anthropic".
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 58406,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2906,6 +3012,7 @@ mod tests {
         // => ANTHROPIC_API_KEY must NOT appear (demonstrates the bug).
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle_no_env_var = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2952,6 +3059,7 @@ mod tests {
         // => ANTHROPIC_API_KEY must be set to the phantom token.
         let (shutdown_tx2, _) = tokio::sync::watch::channel(false);
         let handle_fixed = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -2999,6 +3107,7 @@ mod tests {
     fn test_no_proxy_excludes_credential_upstreams() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -3035,6 +3144,7 @@ mod tests {
     fn test_no_proxy_empty_when_no_non_credential_hosts() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -3071,6 +3181,7 @@ mod tests {
     fn no_proxy_pipeline_preserves_localhost_and_loopback_bypass() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -3111,6 +3222,7 @@ mod tests {
     fn no_proxy_pipeline_clears_loopback_when_managed_loopback_upstream() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -3140,6 +3252,7 @@ mod tests {
     fn no_proxy_pipeline_appends_validated_entry_and_emits_canonical_var() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            state_weak: std::sync::Weak::new(),
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
             audit_log: Some(audit::new_audit_log()),
@@ -3629,6 +3742,7 @@ mod tests {
         let audit_log = audit::new_audit_log();
 
         let state = Arc::new(ProxyState {
+            header_read_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
             filter,
             session_token,
             route_store,
@@ -4676,6 +4790,7 @@ mod tests {
         let token = "matrix-session-token-7777".to_string();
         let audit_log = audit::new_audit_log();
         let state = Arc::new(ProxyState {
+            header_read_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
             filter: ProxyFilter::allow_all(),
             session_token: Zeroizing::new(token.clone()),
             route_store,
@@ -4941,5 +5056,68 @@ mod tests {
         assert_eq!(tcp_up.accepted.load(Ordering::SeqCst), 2);
         let seen = tcp_up.requests.lock().unwrap().clone();
         assert!(seen[1].starts_with("GET /tunnelled"), "{seen:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 126.1 plan 16: read deadlines (A-WR-04) and the state drop
+    // proof (A-WR-03 runtime-leak sub-item)
+    // ------------------------------------------------------------------
+
+    /// A session proxy for the A-WR-03 / A-WR-04 lifetime tests. The key is
+    /// never used: these tests only open idle connections.
+    async fn plan16_session_proxy() -> ProxyHandle {
+        crate::session_route::start_with_session_routes(
+            ProxyConfig::default(),
+            crate::agent_key::KeyMaterial::new(Zeroizing::new(
+                "agentkey-PLAN16-secret".to_string(),
+            ))
+            .unwrap(),
+            4_000_000_000,
+            vec![crate::session_route::SessionRouteSpec {
+                service: nono::ServiceId::Hometown,
+                fqdn: "hometown.example.com".to_string(),
+            }],
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A-WR-04: a client that connects and sends nothing is answered 408 and
+    /// closed once the (test-shortened) header-read deadline fires.
+    #[tokio::test]
+    async fn header_read_deadline_idle_connection() {
+        use tokio::io::AsyncReadExt;
+        let handle = plan16_session_proxy().await;
+        let timeout = std::time::Duration::from_millis(300);
+        handle.set_header_read_timeout_for_test(timeout);
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut buf),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            read.is_ok(),
+            "an idle connection must be closed by the proxy, not left open"
+        );
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 408"),
+            "idle connection must get 408 at the deadline: {resp:?}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "closed before the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "closed long after the deadline: {elapsed:?}"
+        );
+        handle.shutdown();
     }
 }
