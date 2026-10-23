@@ -1100,6 +1100,50 @@ mod tests {
         assert!(!super::super::embedded_profile_declares_agent("default"));
     }
 
+    /// Body of `handle_launch` in `src`: from its signature to the next
+    /// sibling `async fn`/`fn` at the same indentation.
+    fn handle_launch_body(src: &str) -> Option<&str> {
+        let start = src.find("    async fn handle_launch(")?;
+        let rest = &src[start + 1..];
+        let end = ["\n    async fn ", "\n    fn "]
+            .iter()
+            .filter_map(|m| rest.find(m))
+            .min()
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    /// True when the agent-profile refusal runs after the known-profile check
+    /// and before anything that resolves or launches (D-14 placement).
+    fn refusal_precedes_launch(body: &str) -> bool {
+        let known = body.find("is_known_profile(");
+        let refusal = body.find("agent_profile_refusal(");
+        let resolve = body.find("resolve_exe_path(");
+        let launch = body.find("launch_agent(");
+        match (known, refusal, resolve, launch) {
+            (Some(k), Some(r), Some(x), Some(l)) => k < r && r < x && r < l,
+            _ => false,
+        }
+    }
+
+    /// Plan 126.1-07 gap closed by plan 12: removing the refusal call (or
+    /// moving it after the launch) from `handle_launch` must fail a test.
+    #[test]
+    fn agent_launch_refusal_is_placed_before_launch_in_handle_launch() {
+        let src = include_str!("control_loop.rs");
+        let body = handle_launch_body(src).expect("handle_launch exists");
+        assert!(refusal_precedes_launch(body), "refusal misplaced or absent");
+
+        // Perturbation: the call removed.
+        let removed = body.replace("agent_profile_refusal(", "other_check(");
+        assert!(!refusal_precedes_launch(&removed));
+        // Perturbation: the call moved after the launch.
+        let moved = body
+            .replace("agent_profile_refusal(", "other_check(")
+            .replace("launch_agent(", "agent_profile_refusal(launch_agent(");
+        assert!(!refusal_precedes_launch(&moved));
+    }
+
     fn empty_state() -> Arc<DaemonState> {
         Arc::new(DaemonState::new())
     }
