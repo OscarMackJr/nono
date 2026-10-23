@@ -37,6 +37,9 @@
 //! projection) through the refusal emitter the launch steps supplied.
 //!
 //! Nothing in this module logs key material, user-key URIs or response bodies.
+//! A user-key load failure is reported by scheme only ("agent.user_key could
+//! not be loaded from its env:// source", plan 21, B-IN-10): the keystore
+//! error, which names the variable, account or path, is dropped.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -219,6 +222,26 @@ fn validate_minted(
     Ok((key_id, expires))
 }
 
+/// Load the user key (D-08) from an allowed source, reporting failure by
+/// scheme only (plan 21, B-IN-10).
+///
+/// A URI outside [`crate::profile::agent::AGENT_USER_KEY_SCHEMES`] is never
+/// loaded at all. A load failure is the fixed text "agent.user_key could not
+/// be loaded from its <scheme> source": the keystore error (which names the
+/// variable, account or path) is dropped, never propagated or logged.
+fn load_user_key(user_key_uri: &str) -> Result<zeroize::Zeroizing<String>> {
+    let scheme = crate::profile::agent::user_key_scheme(user_key_uri).ok_or_else(|| {
+        refuse("agent.user_key does not use an allowed credential scheme (the value is not shown)")
+    })?;
+    nono::keystore::load_secret_by_ref(nono::keystore::DEFAULT_SERVICE, user_key_uri).map_err(
+        |_| {
+            refuse(format!(
+                "agent.user_key could not be loaded from its {scheme} source"
+            ))
+        },
+    )
+}
+
 /// Production entry: load the user key (D-08), derive the exchange URL (D-09),
 /// mint, validate, and install the console control handler.
 ///
@@ -227,7 +250,8 @@ fn validate_minted(
 ///
 /// # Errors
 ///
-/// The keystore error when the user key cannot be loaded, a
+/// A scheme-only `NonoError::LayerAttestationFailed` when the user key cannot
+/// be loaded (never the keystore error, which names the source), a
 /// `NonoError::PolicyLoadFailed` for a malformed override, otherwise a
 /// `NonoError::LayerAttestationFailed` for every mint-time refusal. In all
 /// cases no process exists yet and the launch must abort (D-07).
@@ -236,8 +260,7 @@ pub(crate) fn mint_agent_session(
     user_key_uri: &str,
     base_url_override: Option<String>,
 ) -> Result<MintedSession> {
-    let user_key =
-        nono::keystore::load_secret_by_ref(nono::keystore::DEFAULT_SERVICE, user_key_uri)?;
+    let user_key = load_user_key(user_key_uri)?;
     let base = exchange_base_url(&req.agent, base_url_override.as_deref())?;
     let client = AgentKeyClient::new(base, user_key).map_err(|e| mint_failed(&e))?;
     let minted = mint_with_client(&Arc::new(client), req, system_now_unix)?;
@@ -1257,6 +1280,50 @@ mod tests {
         assert!(!err.to_string().is_empty());
         assert_eq!(stub.exchange_calls(), 0);
         assert!(stub.recorded_requests().is_empty());
+    }
+
+    /// Plan 21 (B-IN-10): a user-key load failure names the scheme only.
+    #[test]
+    fn agent_refusal_user_key_message_is_scheme_only() {
+        let stub = spawn_stub(StubMode::Normal);
+        let var = "NONO_TEST_ABSENT_7f3a";
+        assert!(std::env::var_os(var).is_none());
+        let mut req = launch_req(3600, &["hometown"]);
+        req.agent.user_key = format!("env://{var}");
+        let err = mint_agent_session(
+            &req,
+            &req.agent.user_key.clone(),
+            Some(stub.base_url.clone()),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        match &err {
+            NonoError::LayerAttestationFailed { layer, reason } => {
+                assert_eq!(layer, "AgentKeyInjection");
+                assert_eq!(
+                    reason,
+                    "agent.user_key could not be loaded from its env:// source"
+                );
+            }
+            other => panic!("expected the scheme-only refusal, got {other:?}"),
+        }
+        assert!(!err.to_string().contains(var), "{err}");
+        assert!(!format!("{err:?}").contains(var), "{err:?}");
+
+        // A scheme outside AGENT_USER_KEY_SCHEMES is never loaded and its
+        // body is never shown (keyring:// is excluded by measurement).
+        for uri in [
+            "keyring://nono-test-126.1/absent-account-7f3a",
+            "sk-live-PASTED-KEY-7f3a",
+        ] {
+            let err = mint_agent_session(&req, uri, Some(stub.base_url.clone()))
+                .map(|_| ())
+                .unwrap_err();
+            let shown = format!("{err} {err:?}");
+            assert!(shown.contains("agent.user_key"), "{shown}");
+            assert!(!shown.contains("7f3a"), "{uri:?}: {shown}");
+        }
+        assert_eq!(stub.exchange_calls(), 0);
     }
 
     #[test]

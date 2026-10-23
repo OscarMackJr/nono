@@ -203,14 +203,19 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
         "the control run must be refused: {}",
         text(&live)
     );
-    // Step-specific: the refusal is the user-key load (current keystore
-    // text; plan 126.1-21 replaces it with a fixed message), and NOT the
+    // Step-specific: the refusal is the user-key load, and NOT the
     // session-directory step that failed first on a host with no sink before
-    // plan 20 provisioned the sink ahead of the directory (B-WR-03).
+    // plan 20 provisioned the sink ahead of the directory (B-WR-03). Plan 21
+    // (B-IN-10): the message names the scheme only; the variable name (the
+    // source) never appears.
     let lt = text(&live);
     assert!(
-        lt.contains("Secret not found in keystore") && lt.contains(USER_KEY_VAR),
+        lt.contains("agent.user_key could not be loaded from its env:// source"),
         "the control run must fail at the user-key load: {lt}"
+    );
+    assert!(
+        !lt.contains(USER_KEY_VAR),
+        "the user-key source must not be shown: {lt}"
     );
     for wrong_step in [
         "cannot canonicalize sink dir",
