@@ -2515,7 +2515,14 @@ fn write_agent_projections(
     dir.seal()?;
     // REQ-END-25 / T-126.1-52 / T-126.1-88: trustee-allowlist structural
     // proof over the directory and every record file.
-    dir.verify_record_dacls()
+    dir.verify_record_dacls()?;
+    // Plan 19 (operator decision at the checkpoint): the live probe measured
+    // that a WriteRestricted child CAN delete both records through the
+    // directory's FILE_DELETE_CHILD (DELETE is outside the restricted pass).
+    // Hold both files open without FILE_SHARE_DELETE for the child's whole
+    // lifetime. A failure to hold is a refusal (fail closed).
+    ctx.set_record_hold(dir.hold_records()?);
+    Ok(())
 }
 
 /// Undo or correct the projections: delete `<sid>.agent.json` and replace
@@ -2525,6 +2532,8 @@ fn reconcile_agent_projections(
     ctx: &super::agent_session::AgentSessionContext,
     refused_bytes: Option<&[u8]>,
 ) {
+    // The delete and the rename-replace below need the records unheld.
+    ctx.release_record_hold();
     if let Err(e) = ctx.dir.delete_agent_json() {
         tracing::warn!("agent record could not be removed after a refused launch: {e}");
     }
@@ -3874,7 +3883,37 @@ pub(super) fn spawn_windows_child(
     // `resumed == u32::MAX` branch) and the daemon's own established
     // pattern — a governance consumer reading receipts for this session_id
     // takes the LAST record as authoritative.
+    // Phase 126.1 plan 19: move the gate's record hold into the supervised
+    // child BEFORE resume, so the records are held for the child's entire
+    // run and released only when the child value drops after the wait. An
+    // agent session without a hold is refused (fail closed).
+    let record_hold = match config.agent_session.as_ref() {
+        Some(ctx) => match ctx.take_record_hold() {
+            Some(hold) => Some(hold),
+            None => {
+                terminate_suspended_process(process.raw(), "agent record hold missing");
+                emit_pre_gate_refusal_receipt(
+                    process.raw(),
+                    containment.job,
+                    layer_registry::EntryPath::DirectCli,
+                    Some(arm),
+                    wfp_preconfirmed,
+                    applied_layers,
+                    config.session_sid.as_deref(),
+                    session_id,
+                    config.agent_session.as_ref(),
+                );
+                return Err(agent_gate_error(
+                    "the supervisor does not hold the agent session records",
+                ));
+            }
+        },
+        None => None,
+    };
+
     if let Err(err) = resume_contained_process(process.raw(), thread.raw()) {
+        // Release before the corrective reconcile deletes and rewrites.
+        drop(record_hold);
         emit_pre_gate_refusal_receipt(
             process.raw(),
             containment.job,
@@ -3898,6 +3937,7 @@ pub(super) fn spawn_windows_child(
             // the confined child's session ends (this value's Drop), not
             // when this function returns.
             _sink_sid_guard: sink_sid_guard,
+            _record_hold: record_hold,
         },
         detached_stdio,
     ))
@@ -6733,9 +6773,11 @@ mod attestation_gate_tests {
     const AGENT_RESTRICTING_SID: &str = "S-1-5-117-126-18-11-1";
     const NOW: u64 = 1_700_000_123;
 
+    // Field order is drop order: the context (and the record hold it may
+    // carry, plan 19) drops before the sink tempdir is removed.
     struct AgentRun {
-        sink: tempfile::TempDir,
         ctx: super::super::agent_session::AgentSessionContext,
+        sink: tempfile::TempDir,
         result: Result<()>,
     }
 

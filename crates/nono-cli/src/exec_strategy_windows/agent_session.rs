@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Console::{
     CTRL_SHUTDOWN_EVENT,
 };
 
-use crate::agent_session_files::{EndWriteError, SessionDir, SessionPaths};
+use crate::agent_session_files::{EndWriteError, RecordHold, SessionDir, SessionPaths};
 use crate::profile::agent::{AgentLaunchRequest, ValidatedAgent};
 use crate::proxy_runtime::ActiveProxyRuntime;
 use nono_proxy::session_route::SessionRouteSpec;
@@ -523,6 +523,12 @@ pub(crate) struct AgentSessionContext {
     pub(crate) dir: SessionDir,
     /// Env var names the child must not inherit (`env://` user-key source).
     pub(crate) denied_env: Vec<String>,
+    /// Phase 126.1 plan 19 (operator decision): the supervisor's
+    /// delete-excluding handles on the two child-readable records. Set by the
+    /// gate after the seal, moved into the supervised child for the child's
+    /// lifetime, and released before any reconcile or rewrite. Shared by
+    /// clones so every copy of the context sees one hold.
+    pub(crate) record_hold: Arc<Mutex<Option<RecordHold>>>,
 }
 
 impl AgentSessionContext {
@@ -547,7 +553,24 @@ impl AgentSessionContext {
             paths: dir.paths().clone(),
             dir,
             denied_env,
+            record_hold: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Store the gate's record hold (replacing, and so releasing, any earlier one).
+    pub(crate) fn set_record_hold(&self, hold: RecordHold) {
+        *lock(&self.record_hold) = Some(hold);
+    }
+
+    /// Move the record hold out (the supervised child takes ownership).
+    pub(crate) fn take_record_hold(&self) -> Option<RecordHold> {
+        lock(&self.record_hold).take()
+    }
+
+    /// Drop the record hold so the supervisor may delete or replace a record.
+    /// Dropping only closes the handles; nothing is deleted.
+    pub(crate) fn release_record_hold(&self) {
+        drop(self.take_record_hold());
     }
 }
 
@@ -569,6 +592,7 @@ impl AgentSessionContext {
             paths: dir.paths().clone(),
             dir,
             denied_env,
+            record_hold: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -698,6 +722,7 @@ pub(crate) fn prepare_agent_launch(
         paths,
         dir,
         denied_env,
+        record_hold: Arc::new(Mutex::new(None)),
     };
     Ok(PreparedAgentLaunch {
         context,

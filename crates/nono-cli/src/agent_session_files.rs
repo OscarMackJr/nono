@@ -499,6 +499,29 @@ impl SessionDir {
         Ok(())
     }
 
+    /// Open `.receipt.json` and `.agent.json` for read with a share mode of
+    /// `FILE_SHARE_READ` only and return the handles (operator decision at the
+    /// plan 19 checkpoint). While the [`RecordHold`] lives, any open that asks
+    /// for DELETE or write access fails with a sharing violation, so the
+    /// child cannot delete (or rename) its records even though the user-SID
+    /// directory ACE grants FILE_DELETE_CHILD and the WRITE_RESTRICTED token's
+    /// restricted pass does not cover DELETE (live probe, plan 19). The child
+    /// can still open the files for read.
+    ///
+    /// # Errors
+    ///
+    /// `Err` if either file cannot be opened (the caller refuses the launch).
+    pub fn hold_records(&self) -> Result<RecordHold> {
+        let open = |path: &Path| {
+            open_record_for_hold(path)
+                .map_err(|e| err(format!("cannot hold {}: {e}", file_label(path))))
+        };
+        Ok(RecordHold {
+            _receipt: open(&self.paths.receipt)?,
+            _agent: open(&self.paths.agent)?,
+        })
+    }
+
     /// Structural check (REQ-END-25) over the directory and every existing
     /// record file, using this directory's declared child SIDs and seal state.
     /// See [`check_record_dacls`].
@@ -509,6 +532,31 @@ impl SessionDir {
     pub fn verify_record_dacls(&self) -> Result<()> {
         check_record_dacls(&self.paths, &self.user_sid, &self.child_sids, self.sealed)
     }
+}
+
+/// Supervisor-held read handles on `<sid>.receipt.json` and `<sid>.agent.json`
+/// whose share mode omits `FILE_SHARE_DELETE` and `FILE_SHARE_WRITE`. RAII:
+/// dropping it only closes the two handles (no delete-on-close flag is ever
+/// set), which re-enables deletion and replacement of the records by the
+/// supervisor's own reconcile and rewrite paths.
+///
+/// Residual: a hard kill of the supervisor (TerminateProcess, power loss)
+/// closes these handles with the process; the confined child is then killed
+/// by its job object (kill-on-close), which is the only remaining guard.
+#[derive(Debug)]
+pub struct RecordHold {
+    _receipt: std::fs::File,
+    _agent: std::fs::File,
+}
+
+/// The single place the hold's share mode is chosen.
+fn open_record_for_hold(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
 }
 
 /// Which record object an SDDL belongs to (it decides the per-trustee maxima).
@@ -1224,6 +1272,38 @@ mod tests {
         );
         assert!(!dir.paths().dir.join("sess11.receipt.json.tmp").exists());
         dir.verify_record_dacls().unwrap();
+    }
+
+    /// Plan 19 (operator decision): while the supervisor holds the records,
+    /// neither can be deleted, renamed or opened for write by anyone sharing
+    /// the user SID; reads still work; dropping the hold deletes nothing.
+    #[test]
+    fn agent_files_acl_record_hold_blocks_delete() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let s = sink();
+        let dir = sealed_dir(&s, "sess13", CHILD_SID);
+        let hold = dir.hold_records().unwrap();
+        for file in [&dir.paths().receipt, &dir.paths().agent] {
+            let del = std::fs::remove_file(file).unwrap_err();
+            assert_eq!(
+                del.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION),
+                "delete must hit the hold: {del}"
+            );
+            let ren = std::fs::rename(file, dir.paths().dir.join("renamed.json")).unwrap_err();
+            assert_eq!(ren.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "{ren}");
+            assert!(std::fs::read(file).is_ok(), "reads stay possible");
+        }
+        assert!(
+            dir.rewrite_receipt_json(b"{}").is_err(),
+            "replace is blocked too"
+        );
+        drop(hold);
+        assert!(dir.paths().receipt.exists() && dir.paths().agent.exists());
+        dir.delete_agent_json().unwrap();
+        dir.rewrite_receipt_json(b"{\"v\":3}").unwrap();
+        // A hold on a missing record is an error (the gate refuses).
+        assert!(dir.hold_records().is_err());
     }
 
     #[test]

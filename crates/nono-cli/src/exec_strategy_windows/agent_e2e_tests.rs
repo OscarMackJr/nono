@@ -200,10 +200,12 @@ mod e2e {
         }
     }
 
+    // Field order is drop order: the prepared launch (and the record hold its
+    // context may carry, plan 19) drops before the sink tempdir in `steps`.
     struct Run {
+        outcome: nono::Result<PreparedAgentLaunch>,
         stub: StubGuard,
         steps: E2eSteps,
-        outcome: nono::Result<PreparedAgentLaunch>,
     }
 
     fn start_run(mode: StubMode, sid: &str, ttl: u64, inject: &[&str], skew: u64) -> Run {
@@ -965,9 +967,11 @@ mod e2e {
         let sids = [CHILD_SID.to_string()];
         check_record_dacls(&paths, &user, &sids, true).unwrap();
         // The sealed receipt cannot be re-ACLed by its owner (OWNER RIGHTS),
-        // so perturb by REPLACING it: delete through the directory's
-        // delete-child right, recreate, and give the new file a DACL that
-        // also grants the child WRITE.
+        // so perturb by REPLACING it: release the supervisor's record hold
+        // (plan 19), delete through the directory's delete-child right,
+        // recreate, and give the new file a DACL that also grants the child
+        // WRITE.
+        prepared(&run).context.release_record_hold();
         std::fs::remove_file(&paths.receipt).unwrap();
         std::fs::write(&paths.receipt, b"{}").unwrap();
         let entries = vec![
