@@ -151,8 +151,8 @@ pub struct RouteStore {
     routes: HashMap<String, LoadedRoute>,
     /// Normalised (punycode, lowercase, no trailing dot) FQDNs of the
     /// session's injected services (Phase 126.1 D-02). Empty for non-agent
-    /// sessions, in which case [`RouteStore::session_injected_host`] is always
-    /// `false` and behaviour is unchanged.
+    /// sessions, in which case [`RouteStore::session_host_match`] is always
+    /// [`SessionHostMatch::NotInjected`] and behaviour is unchanged.
     session_hosts: std::collections::HashSet<String>,
     /// Route keys (normalised prefixes) installed by
     /// [`RouteStore::merge_session_routes`]. Used to keep agent request paths
@@ -428,13 +428,6 @@ impl RouteStore {
                 }
             }
         }
-    }
-
-    /// Two-state view of [`RouteStore::session_host_match`]: `true` when the
-    /// session gate must deny `raw_host`.
-    #[must_use]
-    pub fn session_injected_host(&self, raw_host: &str) -> bool {
-        self.session_host_match(raw_host).denies()
     }
 
     /// Test-only constructor: build a `RouteStore` directly from pre-loaded

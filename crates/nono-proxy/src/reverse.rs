@@ -691,11 +691,18 @@ pub(crate) async fn handle_reverse_proxy(
     // This handles SSE (text/event-stream), chunked transfer, and regular responses.
     let status_code = relay_response_streaming(&mut tls_stream, stream).await?;
 
+    // A-WR-07: an agent-session route records no path (the path and query
+    // are agent traffic content). Other routes keep the redacted path.
+    let audit_path = if ctx.route_store.is_session_route(&service) {
+        None
+    } else {
+        Some(path_target(&upstream_path, phantom).to_string())
+    };
     audit::log_reverse_proxy(
         ctx.audit_log,
         &service,
         &method,
-        &path_target(&upstream_path, phantom).to_string(),
+        audit_path.as_deref(),
         status_code,
     );
     Ok(())
@@ -1059,6 +1066,9 @@ async fn handle_spiffe_route(
     // The raw token never appears in this record (T-113-16) — only identity
     // metadata (`spiffe_audit_context()` reads workload_spiffe_id/trust_domain,
     // never the token field).
+    // A-WR-07: an agent-session route never reaches this handler (session
+    // routes are synthesised with `spiffe: None`), so the path kept in this
+    // record is never agent traffic.
     audit::log_l7_request(
         ctx.audit_log,
         audit::ProxyMode::Reverse,
@@ -1404,7 +1414,8 @@ async fn handle_spiffe_assertion_credential(
     // via UpstreamAuthMaterial::spiffe_audit_context(), which is specific to
     // the BearerToken variant handle_spiffe_route's chain produces. The
     // exchanged access token never appears in this record (T-113-16); nor
-    // does the raw JWT-SVID the exchange consumed.
+    // does the raw JWT-SVID the exchange consumed. A-WR-07: an agent-session
+    // route never reaches this handler (no `oauth2`/SPIFFE source).
     let workload_spiffe_id = spiffe_assertion.cache.workload_spiffe_id.clone();
     let trust_domain = crate::auth::extract_trust_domain(&workload_spiffe_id);
 

@@ -912,6 +912,25 @@ async fn accept_loop(
     }
 }
 
+/// Audit category and reason for a session-gate denial (Phase 126.1 D-02,
+/// A-IN-03). Only called when `m.denies()`: `Injected` is a session bypass
+/// attempt; `Unparseable` is a malformed host that names no injected service,
+/// so it is recorded as a plain host denial. Neither carries the raw host.
+fn session_gate_denial(
+    m: route::SessionHostMatch,
+) -> (nono::undo::NetworkAuditDenialCategory, &'static str) {
+    match m {
+        route::SessionHostMatch::Injected => (
+            nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass,
+            "session-injected service host: reachable only through its injecting route",
+        ),
+        route::SessionHostMatch::Unparseable | route::SessionHostMatch::NotInjected => (
+            nono::undo::NetworkAuditDenialCategory::HostDenied,
+            "malformed host in an agent session: cannot be proven not to be an injected service",
+        ),
+    }
+}
+
 /// Host part of a CONNECT authority (`host`, `host:port`, `[v6]`, `[v6]:port`),
 /// split the same way `connect::parse_connect_target` does (last `:`), with
 /// bracketed IPv6 kept whole. Anything odd is returned as-is so the caller's
@@ -1227,16 +1246,20 @@ async fn handle_forward_http(
     // reachable ONLY through their injecting reverse route. Host-only
     // predicate (any port/case/trailing dot/IDNA spelling), applied here and
     // at the CONNECT gate. Unconditional - not gated on `require_auth`.
-    if state.route_store.session_injected_host(&host) {
+    // A-IN-03: three-state; an un-normalisable host is denied too (fail
+    // closed) but audited as a generic host denial, not a session bypass.
+    let session_match = state.route_store.session_host_match(&host);
+    if session_match.denies() {
         warn!("Blocked forward-HTTP request to a session-injected service host");
+        let (category, reason) = session_gate_denial(session_match);
         audit::log_denied(
             state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
-            nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass,
+            category,
             &audit::EventContext::default(),
             &host,
             port,
-            "session-injected service host: reachable only through its injecting route",
+            reason,
         );
         let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
         stream.write_all(response.as_bytes()).await?;
@@ -1718,9 +1741,13 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 // host (any port, case, trailing dot, IDNA spelling). Placed
                 // in the OR so it can actually deny; it is NOT nested inside
                 // the exact `host:port` `is_route_upstream` match.
-                let is_session_injected = state
+                // A-IN-03: three-state. `Unparseable` is denied as well (it
+                // cannot be proven not to be an injected host) but audited as
+                // HostDenied, not as a session bypass.
+                let session_match = state
                     .route_store
-                    .session_injected_host(connect_authority_host(authority));
+                    .session_host_match(connect_authority_host(authority));
+                let is_session_injected = session_match.denies();
                 if is_session_injected
                     || state.route_store.is_route_upstream(&host_port)
                     || is_spiffe_route
@@ -1731,7 +1758,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                         .map(|(h, p)| (h, p.parse::<u16>().unwrap_or(443)))
                         .unwrap_or((&host_port, 443));
                     let denial_category = if is_session_injected {
-                        nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass
+                        session_gate_denial(session_match).0
                     } else if is_spiffe_route {
                         nono::undo::NetworkAuditDenialCategory::SpiffeUnsupportedPath
                     } else if is_capture_route {
@@ -1740,7 +1767,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                         nono::undo::NetworkAuditDenialCategory::ConnectBypassesL7
                     };
                     let denial_reason = if is_session_injected {
-                        "session-injected service host: reachable only through its injecting route"
+                        session_gate_denial(session_match).1
                     } else if is_spiffe_route {
                         "SPIFFE-declared route upstream: CONNECT path has no SPIFFE implementation"
                     } else if is_capture_route {

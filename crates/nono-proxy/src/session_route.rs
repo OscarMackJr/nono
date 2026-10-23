@@ -1316,22 +1316,27 @@ Content-Length: {}
         let mut store = RouteStore::empty();
         // Empty session: never refuses, whatever the input.
         for h in ["hometown.example.com", "", "[::1]", "a b"] {
-            assert!(!store.session_injected_host(h));
+            assert!(!store.session_host_match(h).denies());
         }
         let hosts: HashSet<String> = ["hometown.example.com".to_string()].into_iter().collect();
         store
             .merge_session_routes(RouteStore::empty(), hosts)
             .unwrap();
         for ip in ["127.0.0.1", "10.0.0.1", "[::1]", "[2001:db8::1]", "0x7f.1"] {
-            assert!(!store.session_injected_host(ip), "{ip} is an IP literal");
+            assert!(
+                !store.session_host_match(ip).denies(),
+                "{ip} is an IP literal"
+            );
         }
-        assert!(store.session_injected_host("hometown.example.com"));
-        assert!(store.session_injected_host("HOMETOWN.example.com."));
-        assert!(!store.session_injected_host("other.example.com"));
-        assert!(!store.session_injected_host("hometown.example.com.evil.example"));
-        assert!(!store.session_injected_host("xhometown.example.com"));
+        assert!(store.session_host_match("hometown.example.com").denies());
+        assert!(store.session_host_match("HOMETOWN.example.com.").denies());
+        assert!(!store.session_host_match("other.example.com").denies());
+        assert!(!store
+            .session_host_match("hometown.example.com.evil.example")
+            .denies());
+        assert!(!store.session_host_match("xhometown.example.com").denies());
         // Un-normalisable input cannot be proven safe => refused.
-        assert!(store.session_injected_host("a b"));
+        assert!(store.session_host_match("a b").denies());
     }
 
     // ------------------------------------------------------------------
@@ -1969,5 +1974,229 @@ Content-Length: {}
             String::from_utf8_lossy(&head)
         );
         handle.shutdown();
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 17 (A-IN-03): three-state session-host predicate
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn session_reach_three_state_predicate() {
+        use crate::route::SessionHostMatch::{Injected, NotInjected, Unparseable};
+        let mut store = RouteStore::empty();
+        for h in ["hometown.example.com", "a b", "", "a%00b", "[::1]"] {
+            assert_eq!(store.session_host_match(h), NotInjected, "{h:?}");
+        }
+        let hosts: HashSet<String> = ["hometown.example.com".to_string()].into_iter().collect();
+        store
+            .merge_session_routes(RouteStore::empty(), hosts)
+            .unwrap();
+        for h in [
+            "hometown.example.com",
+            "HOMETOWN.Example.com.",
+            "hometown.example.com%00",
+            "evil.example@hometown.example.com",
+            "hometown.example.com\\",
+        ] {
+            assert_eq!(store.session_host_match(h), Injected, "{h:?}");
+        }
+        for h in ["a b", "a%00b", "bad..host", "", "x\u{1}y"] {
+            assert_eq!(store.session_host_match(h), Unparseable, "{h:?}");
+        }
+        for h in [
+            "other.example.com",
+            "127.0.0.1",
+            "[::1]",
+            "[2001:db8::1]",
+            "xhometown.example.com",
+        ] {
+            assert_eq!(store.session_host_match(h), NotInjected, "{h:?}");
+        }
+    }
+
+    /// Send `request` and return the response plus the drained audit events.
+    async fn verdict_events(
+        handle: &ProxyHandle,
+        request: &str,
+    ) -> (String, Vec<nono::undo::NetworkAuditEvent>) {
+        let _ = handle.drain_audit_events();
+        let resp = raw(handle.port, request).await;
+        (resp, handle.drain_audit_events())
+    }
+
+    /// A-IN-03: a malformed CONNECT authority that names no injected service
+    /// is still refused by the session gate, but audited as HostDenied; an
+    /// injected host keeps the SessionInjectedHostBypass category.
+    #[tokio::test]
+    async fn session_reach_unparseable_audited_as_host_denied() {
+        let handle = session_proxy("hometown.example.com").await;
+        let b = base64_basic(&handle.token);
+        for authority in ["a%00b:443", "bad..host:443"] {
+            let (resp, events) = verdict_events(
+                &handle,
+                &format!(
+                    "CONNECT {authority} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 403"), "{authority}: {resp:?}");
+            assert!(
+                events.iter().any(|e| e.denial_category
+                    == Some(nono::undo::NetworkAuditDenialCategory::HostDenied)
+                    && e.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("agent session"))),
+                "{authority}: denied by the session gate as HostDenied: {events:?}"
+            );
+            assert!(
+                !events.iter().any(|e| e.denial_category
+                    == Some(nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass)),
+                "{authority}: must not be audited as a session bypass: {events:?}"
+            );
+        }
+        let (resp, events) = verdict_events(
+            &handle,
+            &format!(
+                "CONNECT hometown.example.com:8443 HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp:?}");
+        assert!(
+            events.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::SessionInjectedHostBypass)),
+            "{events:?}"
+        );
+        handle.shutdown();
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 17 (A-WR-07): C4 extended to the structured audit events
+    // ------------------------------------------------------------------
+
+    fn audit_leaks(events: &[nono::undo::NetworkAuditEvent]) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in events {
+            for field in [
+                e.path.as_deref(),
+                e.reason.as_deref(),
+                Some(e.target.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for s in [S_PATH, S_QUERY] {
+                    if field.contains(s) {
+                        out.push(format!("{s} in {field:?}"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn session_route_c4_audit_events_path_free() {
+        // Session route: a forwarded request whose path and query carry
+        // sentinels pushes a response event with path == None.
+        let up = spawn_upstream_with_body("ok").await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let log = crate::audit::new_audit_log();
+        let d = drive(
+            &routes,
+            &creds,
+            &up.cert,
+            Some(&log),
+            &format!("/svc/hometown/v1/{S_PATH}?q={S_QUERY}"),
+            SESSION_TOKEN,
+        )
+        .await;
+        assert!(d.result.is_ok(), "{}", d.response);
+        assert!(
+            up.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(S_PATH) && r.contains(S_QUERY)),
+            "sentinels must reach the upstream"
+        );
+        let events = crate::audit::drain_audit_events(&log);
+        let session_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.route_id.as_deref() == Some("svc/hometown"))
+            .collect();
+        assert!(
+            session_events.iter().any(|e| e.status == Some(200)),
+            "the session-route response event must exist: {events:?}"
+        );
+        assert!(
+            session_events.iter().all(|e| e.path.is_none()),
+            "session-route events must carry no path: {events:?}"
+        );
+        assert_eq!(audit_leaks(&events), Vec::<String>::new(), "{events:?}");
+
+        // Live server: forward / CONNECT refusals and an expired-free reverse
+        // request carrying sentinels; every drained event is clean.
+        let handle = session_proxy("hometown.example.com").await;
+        let b = base64_basic(&handle.token);
+        let _ = handle.drain_audit_events();
+        let _ = raw(
+            handle.port,
+            &format!(
+                "GET http://hometown.example.com/{S_PATH}?q={S_QUERY} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+            ),
+        )
+        .await;
+        let _ = raw(
+            handle.port,
+            &format!(
+                "GET /svc/hometown/{S_PATH}?q={S_QUERY} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+                *handle.token
+            ),
+        )
+        .await;
+        let live = handle.drain_audit_events();
+        assert!(!live.is_empty(), "the live run audited nothing");
+        assert_eq!(audit_leaks(&live), Vec::<String>::new(), "{live:?}");
+        handle.shutdown();
+
+        // Scanner non-vacuity: a NON-session route still records its
+        // redacted path, and the same scan reports the sentinels in it.
+        let plain_up = spawn_upstream_with_body("ok").await;
+        let plain_routes = RouteStore::load(&[plain_route(
+            "plain",
+            &format!("https://127.0.0.1:{}", plain_up.port),
+        )])
+        .await
+        .unwrap();
+        let plain_log = crate::audit::new_audit_log();
+        let d = drive_full(
+            &plain_routes,
+            &CredentialStore::empty(),
+            &plain_up.cert,
+            Some(&plain_log),
+            &format!("/plain/v1/{S_PATH}?q={S_QUERY}"),
+            SESSION_TOKEN,
+            SESSION_TOKEN,
+            &format!("Proxy-Authorization: Bearer {SESSION_TOKEN}\r\n"),
+            b"",
+        )
+        .await;
+        assert!(d.result.is_ok(), "{}", d.response);
+        let plain_events = crate::audit::drain_audit_events(&plain_log);
+        assert!(
+            plain_events
+                .iter()
+                .any(|e| e.path.as_deref().is_some_and(|p| p.contains(S_PATH))),
+            "non-session routes keep today's path field: {plain_events:?}"
+        );
+        assert!(!audit_leaks(&plain_events).is_empty());
     }
 }

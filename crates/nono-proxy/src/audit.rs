@@ -319,11 +319,15 @@ pub fn log_l7_request(
 }
 
 /// Log a reverse proxy request with service info.
+///
+/// `path` is `None` for agent-session routes (A-WR-07): the request path and
+/// query of agent traffic never enter the persisted audit trail. Other
+/// routes pass the phantom-redacted upstream path as before.
 pub fn log_reverse_proxy(
     audit_log: Option<&SharedAuditLog>,
     service: &str,
     method: &str,
-    path: &str,
+    path: Option<&str>,
     status: u16,
 ) {
     info!(
@@ -352,7 +356,7 @@ pub fn log_reverse_proxy(
             target: service.to_string(),
             port: None,
             method: Some(method.to_string()),
-            path: Some(path.to_string()),
+            path: path.map(str::to_string),
             status: Some(status),
             reason: None,
         },
