@@ -4613,8 +4613,8 @@ mod attestation_gate_tests {
 
     /// RAII helper: a suspended `cmd.exe /c exit 0` this test never resumes,
     /// only probes then tears down.
-    struct SuspendedTestProcess {
-        process: HANDLE,
+    pub(super) struct SuspendedTestProcess {
+        pub(super) process: HANDLE,
         thread: HANDLE,
     }
 
@@ -4634,7 +4634,7 @@ mod attestation_gate_tests {
     /// Phase 117 review CR-09: what `prepare_live_windows_launch` reports on
     /// a real `(DirectCli, Null)` launch — every guard constructed, no
     /// network backend selected, non-broker arm.
-    fn fully_applied_layers() -> layer_registry::AppliedLayers {
+    pub(super) fn fully_applied_layers() -> layer_registry::AppliedLayers {
         use layer_registry::LayerApplication::Applied;
         layer_registry::AppliedLayers {
             mandatory_integrity_label: Applied,
@@ -4648,7 +4648,7 @@ mod attestation_gate_tests {
         }
     }
 
-    fn spawn_suspended_cmd() -> SuspendedTestProcess {
+    pub(super) fn spawn_suspended_cmd() -> SuspendedTestProcess {
         let mut cmd_buf: Vec<u16> = std::ffi::OsStr::new("cmd.exe /c exit 0")
             .encode_wide()
             .chain(Some(0))
@@ -8921,6 +8921,12 @@ mod assign_failure_tests {
         }
     }
 }
+
+// Phase 126.1 plan 12: end-to-end agent-session proofs. Declared here (not in
+// mod.rs) so the module is a child of `launch` and can drive its private gate.
+#[cfg(all(test, target_os = "windows"))]
+#[path = "agent_e2e_tests.rs"]
+mod agent_e2e_tests;
 
 // Phase 126.1 plan 09 (D-07 / REQ-END-20): the pre-spawn Refused receipt for a
 // refused agent-key mint.
