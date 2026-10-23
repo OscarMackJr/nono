@@ -24,7 +24,7 @@ mod e2e {
         fully_applied_layers, spawn_suspended_cmd, spawn_suspended_cmd_write_restricted,
     };
     use super::super::*;
-    use crate::agent_session_files::{sddl_grants_write_to, SessionDir};
+    use crate::agent_session_files::{check_record_dacls, SessionDir};
     use crate::exec_strategy::agent_session::{
         mint_with_client, prepare_agent_launch, start_session_proxy, AgentLaunchSteps,
         MintedSession, PreparedAgentLaunch,
@@ -412,7 +412,7 @@ mod e2e {
     #[test]
     fn agent_key_injection_e2e_confirmed_schema2_with_14_rows() {
         let run = ok_run(StubMode::Normal, "e2e-18-confirmed");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         let r = read_receipt(&prepared(&run).context.paths.receipt);
         assert_eq!(r.schema_version, 2);
         assert_eq!(r.layers.len(), 14);
@@ -485,7 +485,7 @@ mod e2e {
     #[test]
     fn agent_record_e2e_values_equal_exchange_response_and_profile() {
         let run = ok_run(StubMode::Normal, "e2e-19-values");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         let p = prepared(&run);
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&p.context.paths.agent).unwrap()).unwrap();
@@ -522,7 +522,7 @@ mod e2e {
     #[test]
     fn agent_record_e2e_c2_env_url_port_equals_record_proxy_port_and_c1_form() {
         let run = ok_run(StubMode::Normal, "e2e-19-c2");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         let p = prepared(&run);
         let rec: nono::AgentSessionRecord =
             serde_json::from_slice(&std::fs::read(&p.context.paths.agent).unwrap()).unwrap();
@@ -743,7 +743,7 @@ mod e2e {
     #[test]
     fn agent_end_record_e2e_normal_end_records_revoked_true_and_stub_saw_revoke() {
         let run = ok_run(StubMode::Normal, "e2e-21-normal");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         let end_path = prepared(&run).context.paths.end.clone();
         let key_id = prepared(&run).context.key_id.to_string();
         assert!(!end_path.exists(), "no end record before the session ends");
@@ -773,7 +773,7 @@ mod e2e {
     #[test]
     fn agent_end_record_e2e_forced_revoke_failure_records_false() {
         let run = ok_run(StubMode::Normal, "e2e-21-revokefail");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         // Exchange succeeded; from now on the revoke answers HTTP 500.
         run.stub.set_mode(StubMode::RevokeFails);
         let end_path = prepared(&run).context.paths.end.clone();
@@ -788,7 +788,7 @@ mod e2e {
     #[test]
     fn agent_end_record_e2e_drop_path_revokes_once_and_records() {
         let run = ok_run(StubMode::Normal, "e2e-21-drop");
-        run_gate(&run, Vec::new()).unwrap();
+        run_gate(&run, vec![E2E_RESTRICTING_SID.to_string()]).unwrap();
         let end_path = prepared(&run).context.paths.end.clone();
         let Run {
             outcome,
@@ -939,15 +939,16 @@ mod e2e {
         let run = ok_run(StubMode::Normal, "e2e-25-acl");
         run_gate(&run, vec![CHILD_SID.to_string()]).unwrap();
         let paths = prepared(&run).context.paths.clone();
-        let dir = prepared(&run).context.dir.clone();
         let _done = finish_run(run); // creates .end.json
         for object in [&paths.dir, &paths.receipt, &paths.agent, &paths.end] {
             assert!(object.exists(), "{}", object.display());
             let sddl = sddl_of(object);
             assert!(sddl.starts_with("D:P"), "protected DACL: {sddl}");
-            assert!(!sddl_grants_write_to(&sddl, CHILD_SID), "{sddl}");
+            assert!(sddl.contains(";;;OW)"), "OWNER RIGHTS ACE (sealed): {sddl}");
         }
-        dir.verify_no_child_write(&[CHILD_SID]).unwrap();
+        // Plan 19: the trustee-allowlist checker over the sealed set.
+        let user = nono::current_user_sid_string().unwrap();
+        check_record_dacls(&paths, &user, &[CHILD_SID.to_string()], true).unwrap();
         // Non-vacuity: the child DOES hold a (read) ACE on the two projections.
         assert!(sddl_of(&paths.receipt).contains(CHILD_SID));
         assert!(sddl_of(&paths.agent).contains(CHILD_SID));
@@ -959,11 +960,16 @@ mod e2e {
     fn agent_files_acl_e2e_perturbation_granting_write_is_flagged() {
         let run = ok_run(StubMode::Normal, "e2e-25-acl-perturb");
         run_gate(&run, vec![CHILD_SID.to_string()]).unwrap();
-        let ctx_dir = prepared(&run).context.dir.clone();
-        let receipt = prepared(&run).context.paths.receipt.clone();
-        ctx_dir.verify_no_child_write(&[CHILD_SID]).unwrap();
-        // Replace the receipt DACL with one that also grants the child WRITE.
+        let paths = prepared(&run).context.paths.clone();
         let user = nono::current_user_sid_string().unwrap();
+        let sids = [CHILD_SID.to_string()];
+        check_record_dacls(&paths, &user, &sids, true).unwrap();
+        // The sealed receipt cannot be re-ACLed by its owner (OWNER RIGHTS),
+        // so perturb by REPLACING it: delete through the directory's
+        // delete-child right, recreate, and give the new file a DACL that
+        // also grants the child WRITE.
+        std::fs::remove_file(&paths.receipt).unwrap();
+        std::fs::write(&paths.receipt, b"{}").unwrap();
         let entries = vec![
             nono::ProtectedAce {
                 sid: "S-1-5-18".to_string(),
@@ -971,8 +977,13 @@ mod e2e {
                 inherit: false,
             },
             nono::ProtectedAce {
-                sid: user,
+                sid: user.clone(),
                 mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            nono::ProtectedAce {
+                sid: nono::OWNER_RIGHTS_SID.to_string(),
+                mask: nono::PROTECTED_ACE_READ,
                 inherit: false,
             },
             nono::ProtectedAce {
@@ -981,10 +992,9 @@ mod e2e {
                 inherit: false,
             },
         ];
-        nono::apply_protected_dacl(&receipt, &entries).unwrap();
-        assert!(sddl_grants_write_to(&sddl_of(&receipt), CHILD_SID));
+        nono::apply_protected_dacl(&paths.receipt, &entries).unwrap();
         assert!(
-            ctx_dir.verify_no_child_write(&[CHILD_SID]).is_err(),
+            check_record_dacls(&paths, &user, &sids, true).is_err(),
             "the structural checker must flag a granted write ACE"
         );
         let _ = finish_run(run);

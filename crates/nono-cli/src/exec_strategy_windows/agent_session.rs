@@ -38,7 +38,7 @@ use windows_sys::Win32::System::Console::{
     CTRL_SHUTDOWN_EVENT,
 };
 
-use crate::agent_session_files::{SessionDir, SessionPaths};
+use crate::agent_session_files::{EndWriteError, SessionDir, SessionPaths};
 use crate::profile::agent::{AgentLaunchRequest, ValidatedAgent};
 use crate::proxy_runtime::ActiveProxyRuntime;
 use nono_proxy::session_route::SessionRouteSpec;
@@ -336,15 +336,47 @@ fn run_revoke_once(ctx: &RevokeCtx) -> bool {
                 key_revoked: revoked,
                 ended_at_unix: system_now_unix_or_zero(),
             };
-            if let Err(e) = target.dir.write_end_json(&record) {
-                tracing::warn!("agent end record not written: {e}");
-            }
+            write_end_record(&target.dir, &record);
         }
         None => {
             tracing::warn!("agent end record skipped: no session directory");
         }
     }
     revoked
+}
+
+/// Write `<sid>.end.json`. A file of that name that already exists is tamper
+/// evidence (the supervisor writes the record exactly once, after the child
+/// exits): it is logged on the `nono_security` target, moved aside to
+/// `<sid>.end.json.foreign` (never replacing anything), and the genuine
+/// record is written (Phase 126.1 plan 19, B-WR-02). Contents are never logged.
+fn write_end_record(dir: &SessionDir, record: &SessionEndRecord) {
+    match dir.write_end_json(record) {
+        Ok(()) => {}
+        Err(EndWriteError::AlreadyExists) => match dir.quarantine_foreign_end() {
+            Ok(_) => {
+                tracing::error!(
+                    target: "nono_security",
+                    "agent end record pre-existed: moved aside as tamper evidence"
+                );
+                if let Err(e) = dir.write_end_json(record) {
+                    tracing::error!(
+                        target: "nono_security",
+                        "genuine agent end record not written after moving a foreign one aside: {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: "nono_security",
+                    "agent end record pre-existed and could not be moved aside; the genuine                      record was not written: {e}"
+                );
+            }
+        },
+        Err(EndWriteError::Failed(e)) => {
+            tracing::warn!("agent end record not written: {e}");
+        }
+    }
 }
 
 fn system_now_unix_or_zero() -> u64 {
@@ -1114,6 +1146,57 @@ mod tests {
         assert_eq!(v["key_id"], KID);
         assert_eq!(v["session_id"], "sess-end-1");
         assert!(v["ended_at_unix"].as_u64().unwrap() > 0);
+    }
+
+    /// Plan 19 (B-WR-02): a pre-planted `.end.json` is moved aside as tamper
+    /// evidence, logged on `nono_security`, and the genuine record is written.
+    #[test]
+    fn agent_end_record_foreign_end_json_moved_aside() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), "sess-end-3").unwrap();
+        std::fs::write(&dir.paths().end, b"{\"key_revoked\":true,\"forged\":1}").unwrap();
+        let guard = guard_for(&stub);
+        guard.attach_session("sess-end-3", dir.clone());
+        let mut revoked = false;
+        let logs = crate::test_links::capture_logs(|| revoked = guard.finish(0));
+        assert!(revoked);
+        assert!(
+            logs.contains("nono_security") && logs.contains("pre-existed"),
+            "tamper evidence must be logged on nono_security: {logs}"
+        );
+        let foreign = dir.paths().dir.join("sess-end-3.end.json.foreign");
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"{\"key_revoked\":true,\"forged\":1}",
+            "the foreign file is kept as evidence"
+        );
+        let v = read_end(&dir);
+        assert_eq!(v["session_id"], "sess-end-3");
+        assert_eq!(v["key_id"], KID);
+        assert!(v.get("forged").is_none(), "the genuine record replaced it");
+        assert!(nono::dacl_to_sddl(&dir.paths().end)
+            .unwrap()
+            .starts_with("D:P"));
+
+        // A second foreign file never overwrites the first piece of evidence.
+        std::fs::remove_file(&dir.paths().end).unwrap();
+        std::fs::write(&dir.paths().end, b"second").unwrap();
+        let rec = SessionEndRecord {
+            schema_version: END_RECORD_SCHEMA_VERSION,
+            session_id: "sess-end-3".to_string(),
+            key_id: KeyId::parse(KID).unwrap(),
+            key_revoked: false,
+            ended_at_unix: 9,
+        };
+        let logs = crate::test_links::capture_logs(|| write_end_record(&dir, &rec));
+        assert!(logs.contains("nono_security"), "{logs}");
+        assert_eq!(
+            std::fs::read(dir.paths().dir.join("sess-end-3.end.json.foreign.1")).unwrap(),
+            b"second"
+        );
+        assert!(std::fs::read(&foreign).unwrap().starts_with(b"{"));
+        assert_eq!(read_end(&dir)["ended_at_unix"], 9);
     }
 
     #[test]

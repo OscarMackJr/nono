@@ -2468,8 +2468,9 @@ fn agent_gate_error(reason: impl Into<String>) -> NonoError {
 }
 
 /// Write the child-visible projections for a session that is about to resume:
-/// `<sid>.receipt.json` (the chained bytes), `<sid>.agent.json`, then the
-/// read-only child grants. Any failure is an `Err` (fail closed).
+/// the read-only child grants on the directory, `<sid>.receipt.json` (the
+/// chained bytes), `<sid>.agent.json`, then the seal and the structural check.
+/// Any failure is an `Err` (fail closed).
 fn write_agent_projections(
     agent: &AgentGate<'_>,
     session_id: Option<&str>,
@@ -2496,16 +2497,25 @@ fn write_agent_projections(
         proxy_port: ctx.proxy_port,
         written_at_unix: agent.now_unix,
     };
+    if agent.child_read_sids.is_empty() {
+        return Err(agent_gate_error(
+            "no child SID to grant read on the session records",
+        ));
+    }
+    // Phase 126.1 plan 19 (B-WR-01, A-WR-06): grants first, then each record
+    // file is created once with its final DACL (OWNER RIGHTS read-only), then
+    // the directory is sealed with an OWNER RIGHTS ACE as the last DACL
+    // operation before resume. No re-ACL happens after the seal (spike A14).
     let mut dir = ctx.dir.clone();
-    dir.write_receipt_json(bytes)?;
-    dir.write_agent_json(&record)?;
     for sid in &agent.child_read_sids {
         dir.grant_child_read(sid)?;
     }
-    // REQ-END-25 / T-126.1-52: structural fail-closed proof that no child SID
-    // holds a write-class right on the directory or any record file.
-    let sids: Vec<&str> = agent.child_read_sids.iter().map(String::as_str).collect();
-    dir.verify_no_child_write(&sids)
+    dir.write_receipt_json(bytes)?;
+    dir.write_agent_json(&record)?;
+    dir.seal()?;
+    // REQ-END-25 / T-126.1-52 / T-126.1-88: trustee-allowlist structural
+    // proof over the directory and every record file.
+    dir.verify_record_dacls()
 }
 
 /// Undo or correct the projections: delete `<sid>.agent.json` and replace
@@ -6802,14 +6812,20 @@ mod attestation_gate_tests {
         AgentRun { sink, ctx, result }
     }
 
+    /// The production child read SID set for the WriteRestricted arm: the
+    /// launch's own restricting SID (plan 19: an empty set is refused).
+    fn gate_sids() -> Vec<String> {
+        vec![AGENT_RESTRICTING_SID.to_string()]
+    }
+
     fn proceed_run() -> AgentRun {
-        run_agent_gate(fully_applied_layers(), Vec::new(), AGENT_SID, |_| {})
+        run_agent_gate(fully_applied_layers(), gate_sids(), AGENT_SID, |_| {})
     }
 
     fn abort_run() -> AgentRun {
         let mut applied = fully_applied_layers();
         applied.mandatory_integrity_label = layer_registry::LayerApplication::NotApplied;
-        run_agent_gate(applied, Vec::new(), AGENT_SID, |_| {})
+        run_agent_gate(applied, gate_sids(), AGENT_SID, |_| {})
     }
 
     /// REQ-END-20 predicate: no agent record is visible for the session.
@@ -6967,7 +6983,7 @@ mod attestation_gate_tests {
     #[test]
     fn agent_record_write_failure_refuses_and_reconciles() {
         // A pre-existing agent record makes the create_new write fail.
-        let run = run_agent_gate(fully_applied_layers(), Vec::new(), AGENT_SID, |ctx| {
+        let run = run_agent_gate(fully_applied_layers(), gate_sids(), AGENT_SID, |ctx| {
             std::fs::write(&ctx.paths.agent, b"planted").unwrap();
         });
         assert!(
@@ -7003,7 +7019,7 @@ mod attestation_gate_tests {
     #[test]
     fn agent_record_receipt_write_failure_refuses() {
         // A pre-existing receipt projection makes the first create_new fail.
-        let run = run_agent_gate(fully_applied_layers(), Vec::new(), AGENT_SID, |ctx| {
+        let run = run_agent_gate(fully_applied_layers(), gate_sids(), AGENT_SID, |ctx| {
             std::fs::write(&ctx.paths.receipt, b"planted").unwrap();
         });
         assert!(run.result.is_err());
@@ -7014,7 +7030,7 @@ mod attestation_gate_tests {
     fn agent_record_session_id_mismatch_refuses() {
         let run = run_agent_gate(
             fully_applied_layers(),
-            Vec::new(),
+            gate_sids(),
             "126-11-some-other-session",
             |_| {},
         );
@@ -7055,17 +7071,43 @@ mod attestation_gate_tests {
                 "child read ACE missing: {sddl}"
             );
         }
-        run.ctx
-            .dir
-            .verify_no_child_write(&[package_sid.as_str()])
-            .unwrap();
+        crate::agent_session_files::check_record_dacls(
+            &run.ctx.paths,
+            &nono::current_user_sid_string().unwrap(),
+            &[package_sid],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// Phase 126.1 plan 19: the gate seals the directory (OWNER RIGHTS ACE)
+    /// and an empty child SID set is refused rather than checked vacuously.
+    #[test]
+    fn agent_record_gate_seals_dir_and_refuses_empty_child_sids() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let dir_sddl = nono::dacl_to_sddl(&run.ctx.paths.dir).unwrap();
+        assert!(dir_sddl.contains(";;;OW)"), "sealed: {dir_sddl}");
+        for file in [&run.ctx.paths.receipt, &run.ctx.paths.agent] {
+            let sddl = nono::dacl_to_sddl(file).unwrap();
+            assert!(sddl.contains("(A;;FR;;;OW)"), "{sddl}");
+            assert!(sddl.contains(AGENT_RESTRICTING_SID), "{sddl}");
+        }
+
+        let empty = run_agent_gate(fully_applied_layers(), Vec::new(), AGENT_SID, |_| {});
+        assert!(
+            matches!(&empty.result, Err(NonoError::LayerAttestationFailed { layer, .. }) if layer == "AgentSessionFiles"),
+            "{:?}",
+            empty.result
+        );
+        assert!(agent_record_absent(&empty.ctx));
     }
 
     #[test]
     fn agent_record_downgraded_proceed_also_publishes() {
         let mut applied = fully_applied_layers();
         applied.mandatory_integrity_label = layer_registry::LayerApplication::PartiallyApplied;
-        let run = run_agent_gate(applied, Vec::new(), AGENT_SID, |_| {});
+        let run = run_agent_gate(applied, gate_sids(), AGENT_SID, |_| {});
         assert!(run.result.is_ok(), "{:?}", run.result);
         assert!(run.ctx.paths.agent.exists());
         assert_eq!(

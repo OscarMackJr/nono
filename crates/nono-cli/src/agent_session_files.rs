@@ -1,5 +1,5 @@
 //! Per-session agent record directory and three-file writer (Phase 126.1 plan 08,
-//! REQ-END-25, D-06).
+//! REQ-END-25, D-06; record-file child-write class closed in plan 19).
 //!
 //! Layout (NONO v0.4.3 section 8), under `%PROGRAMDATA%\nono\receipts\<sid>\`:
 //!
@@ -10,28 +10,44 @@
 //!
 //! # Security model
 //!
-//! * The directory is created with `create_dir` (never `create_dir_all`), is
-//!   refused if it pre-exists, and is canonicalized and confirmed to be a direct
-//!   child of the (canonicalized) sink directory.
+//! * The directory is created ATOMICALLY with its protected DACL
+//!   (`CreateDirectoryW` with a security descriptor), is refused if it
+//!   pre-exists, is canonicalized and confirmed to be a direct child of the
+//!   (canonicalized) sink directory, and is refused unless it is empty right
+//!   after creation. No inherited principal (such as the ProgramData `BU`
+//!   add-file ACE) exists on it at any instant.
 //! * Every object gets a PROTECTED DACL built from scratch: SYSTEM and
 //!   Administrators full control, the supervisor user read (plus
 //!   create/delete-child on the directory only). No SID the child runs as ever
 //!   receives write, append, delete or WRITE_DAC anywhere.
-//! * Writer ordering (spike A4, `126.1-SPIKE-ACL.md`): `create_new`, write the
-//!   bytes through the creating handle, THEN apply the protected DACL.
-//! * OWNER RIGHTS is deliberately not used (spike A14: it strips the owner's
-//!   implicit WRITE_DAC, which `grant_child_read` needs).
+//! * Ordering (plan 19): child read grants go on the directory BEFORE any
+//!   record file exists; each record file is created once with its final DACL,
+//!   which carries an OWNER RIGHTS (`OW`) read-only ACE; the directory is then
+//!   SEALED with an `OW` ACE (supervisor directory mask, no WRITE_DAC or
+//!   WRITE_OWNER) as the last DACL operation before the child resumes. Any DACL
+//!   change after the seal is refused. Spike A14 (126.1-SPIKE-ACL.md) measured
+//!   that an `OW` ACE removes the owner's implicit WRITE_DAC; that only broke a
+//!   LATER re-grant, and no re-grant exists after the seal, so the side effect
+//!   is now the desired property: a child sharing the supervisor's user SID
+//!   cannot re-ACL its own records through ownership.
+//! * Writer ordering per file (spike A4): `create_new`, write the bytes through
+//!   the creating handle, THEN apply the protected DACL (once, final).
+//! * The structural checker ([`SessionDir::verify_record_dacls`]) is a trustee
+//!   ALLOWLIST: any trustee other than SYSTEM, Administrators, the supervisor
+//!   user SID, OWNER RIGHTS and the declared child SIDs is an error, and each
+//!   allowed trustee is bounded by a maximum mask.
 //!
 //! Recorded deviation from the literal D-06 "owner read" wording [ASSUMED A7]:
-//! the directory DACL lets the supervisor user create files so `.end.json` can
-//! be written after the child has exited.
+//! the directory DACL lets the supervisor user create and delete files so
+//! `.end.json` can be written after the child has exited.
 //!
 //! Record contents are never logged.
 
 use crate::receipt_sink::{resolve_sink_dir, validate_session_id_for_filename};
 use nono::{
-    apply_protected_dacl, current_user_sid_string, AgentSessionRecord, NonoError, ProtectedAce,
-    Result, SessionEndRecord, PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
+    apply_protected_dacl, create_dir_with_protected_dacl, current_user_sid_string,
+    AgentSessionRecord, NonoError, ProtectedAce, Result, SessionEndRecord, OWNER_RIGHTS_SID,
+    PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,22 +66,8 @@ const DIR_SUPERVISOR_EXTRA: u32 = 0x2 | 0x40 | 0x20;
 /// `FILE_TRAVERSE` | `FILE_READ_ATTRIBUTES` | `SYNCHRONIZE`: the only right the
 /// child gets on the directory (no listing, no write).
 const DIR_CHILD_TRAVERSE: u32 = 0x20 | 0x80 | 0x0010_0000;
-
-/// Rights that count as "write" for the structural checker: `FILE_WRITE_DATA`,
-/// `FILE_APPEND_DATA`, `FILE_WRITE_EA`, `FILE_DELETE_CHILD`,
-/// `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`, `WRITE_OWNER`, plus the
-/// generic write/all and `MAXIMUM_ALLOWED` bits.
-const WRITE_RIGHTS_MASK: u32 = 0x2
-    | 0x4
-    | 0x10
-    | 0x40
-    | 0x100
-    | 0x0001_0000
-    | 0x0004_0000
-    | 0x0008_0000
-    | 0x4000_0000
-    | 0x1000_0000
-    | 0x0200_0000;
+/// The supervisor user's (and, after the seal, OWNER RIGHTS') directory mask.
+const DIR_SUPERVISOR_MASK: u32 = PROTECTED_ACE_READ | DIR_SUPERVISOR_EXTRA;
 
 fn err(msg: impl AsRef<str>) -> NonoError {
     NonoError::Snapshot(format!("agent_session_files: {}", msg.as_ref()))
@@ -111,12 +113,48 @@ pub fn session_paths_in(sink_dir: &Path, session_id: &str) -> Result<SessionPath
     })
 }
 
+/// Why `<sid>.end.json` could not be written.
+#[derive(Debug)]
+pub enum EndWriteError {
+    /// A file with that name already existed. The supervisor is the only
+    /// legitimate writer and writes it exactly once, so this is tamper
+    /// evidence (plan 19, B-WR-02).
+    AlreadyExists,
+    /// Any other failure (serialization, I/O, ACL).
+    Failed(NonoError),
+}
+
+impl std::fmt::Display for EndWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyExists => f.write_str("agent end record already exists"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Internal outcome of [`SessionDir::write_new`].
+enum WriteNewFailure {
+    AlreadyExists(NonoError),
+    Other(NonoError),
+}
+
+impl WriteNewFailure {
+    fn into_error(self) -> NonoError {
+        match self {
+            Self::AlreadyExists(e) | Self::Other(e) => e,
+        }
+    }
+}
+
 /// A freshly created, ACL-protected per-session directory.
 #[derive(Debug, Clone)]
 pub struct SessionDir {
     paths: SessionPaths,
     user_sid: String,
     child_sids: Vec<String>,
+    /// Set by [`SessionDir::seal`]; afterwards no DACL change is made.
+    sealed: bool,
 }
 
 impl SessionDir {
@@ -131,46 +169,74 @@ impl SessionDir {
         Self::create_in(&resolve_sink_dir()?, session_id)
     }
 
-    /// Create `<sink_dir>\<session_id>` (D-06).
+    /// Create `<sink_dir>\<session_id>` (D-06) with its protected DACL from the
+    /// first instant.
     ///
     /// # Errors
     ///
     /// `Err` if the id is unsafe, the directory already exists, the sink is
     /// missing, the canonical result is not a direct child of the canonical
-    /// sink, or the protected DACL cannot be applied (the directory is removed
-    /// best-effort in the last case).
+    /// sink, or the new directory is not empty right after creation (the
+    /// directory is removed best-effort in the last two cases).
     pub fn create_in(sink_dir: &Path, session_id: &str) -> Result<Self> {
+        Self::create_in_with_hook(sink_dir, session_id, |_| {})
+    }
+
+    /// [`SessionDir::create_in`] with a hook that runs between the directory
+    /// creation and the emptiness check (production passes a no-op; the test
+    /// seam plants a file there).
+    fn create_in_with_hook(
+        sink_dir: &Path,
+        session_id: &str,
+        after_create: impl FnOnce(&Path),
+    ) -> Result<Self> {
         validate_session_id_for_filename(session_id)?;
         let canonical_sink = std::fs::canonicalize(sink_dir)
             .map_err(|e| err(format!("cannot canonicalize sink dir: {e}")))?;
         let paths = session_paths_in(&canonical_sink, session_id)?;
+        let user_sid = current_user_sid_string()?;
+        let mut this = Self {
+            paths,
+            user_sid,
+            child_sids: Vec::new(),
+            sealed: false,
+        };
 
-        // create_dir, NOT create_dir_all: a pre-existing (possibly pre-planted
-        // or junctioned) directory must be refused, never adopted.
-        std::fs::create_dir(&paths.dir).map_err(|e| {
+        // Atomic create with the protected DACL. A pre-existing (possibly
+        // pre-planted or junctioned) directory is refused, never adopted.
+        create_dir_with_protected_dacl(&this.paths.dir, &this.dir_entries()).map_err(|e| {
             err(format!(
                 "cannot create session directory (refusing pre-existing): {e}"
             ))
         })?;
+        let created = this.paths.dir.clone();
 
-        let result = (|| -> Result<Self> {
-            let canonical_dir = std::fs::canonicalize(&paths.dir)
+        let result = (|| -> Result<()> {
+            after_create(&created);
+            let canonical_dir = std::fs::canonicalize(&created)
                 .map_err(|e| err(format!("cannot canonicalize session dir: {e}")))?;
             ensure_direct_child(&canonical_sink, &canonical_dir)?;
-            let paths = session_paths_in(&canonical_sink, session_id)?;
-            let user_sid = current_user_sid_string()?;
-            let this = Self {
-                paths,
-                user_sid,
-                child_sids: Vec::new(),
-            };
-            this.apply_dir_dacl()?;
-            Ok(this)
+            this.paths = session_paths_in(&canonical_sink, session_id)?;
+            let mut entries = std::fs::read_dir(&this.paths.dir)
+                .map_err(|e| err(format!("cannot list the new session directory: {e}")))?;
+            if entries.next().is_some() {
+                tracing::error!(
+                    target: "nono_security",
+                    "agent session directory was not empty right after creation: refusing"
+                );
+                return Err(err(
+                    "session directory was not empty right after creation (pre-planted entry)",
+                ));
+            }
+            Ok(())
         })();
-        if result.is_err() {
-            let _ = std::fs::remove_dir(&paths.dir);
+        match result {
+            Ok(()) => Ok(this),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&created);
+                Err(e)
+            }
         }
-        result
     }
 
     /// The computed record paths.
@@ -179,7 +245,7 @@ impl SessionDir {
         &self.paths
     }
 
-    fn base_file_entries(&self) -> Vec<ProtectedAce> {
+    fn system_and_admin_entries() -> Vec<ProtectedAce> {
         vec![
             ProtectedAce {
                 sid: SYSTEM_SID.to_string(),
@@ -191,12 +257,24 @@ impl SessionDir {
                 mask: PROTECTED_ACE_FULL_CONTROL,
                 inherit: false,
             },
-            ProtectedAce {
-                sid: self.user_sid.clone(),
-                mask: PROTECTED_ACE_READ,
-                inherit: false,
-            },
         ]
+    }
+
+    /// File DACL without child ACEs: SY, BA, user read, OWNER RIGHTS read. The
+    /// `OW` entry strips the owner's implicit WRITE_DAC (spike A14).
+    fn base_file_entries(&self) -> Vec<ProtectedAce> {
+        let mut entries = Self::system_and_admin_entries();
+        entries.push(ProtectedAce {
+            sid: self.user_sid.clone(),
+            mask: PROTECTED_ACE_READ,
+            inherit: false,
+        });
+        entries.push(ProtectedAce {
+            sid: OWNER_RIGHTS_SID.to_string(),
+            mask: PROTECTED_ACE_READ,
+            inherit: false,
+        });
+        entries
     }
 
     fn child_readable_entries(&self) -> Vec<ProtectedAce> {
@@ -211,12 +289,16 @@ impl SessionDir {
         entries
     }
 
-    fn apply_dir_dacl(&self) -> Result<()> {
-        let mut entries = self.base_file_entries();
-        // Supervisor user: read + create/delete child (recorded deviation A7).
-        if let Some(user) = entries.iter_mut().find(|a| a.sid == self.user_sid) {
-            user.mask |= DIR_SUPERVISOR_EXTRA;
-        }
+    /// Directory DACL before the seal: SY, BA, user (read + add/delete
+    /// child, recorded deviation A7), child traverse. No `OW` yet, so the
+    /// supervisor keeps implicit WRITE_DAC for the grants.
+    fn dir_entries(&self) -> Vec<ProtectedAce> {
+        let mut entries = Self::system_and_admin_entries();
+        entries.push(ProtectedAce {
+            sid: self.user_sid.clone(),
+            mask: DIR_SUPERVISOR_MASK,
+            inherit: false,
+        });
         for sid in &self.child_sids {
             entries.push(ProtectedAce {
                 sid: sid.clone(),
@@ -224,16 +306,27 @@ impl SessionDir {
                 inherit: false,
             });
         }
-        apply_protected_dacl(&self.paths.dir, &entries)
+        entries
     }
 
     /// Write `bytes` to `path` with `create_new`, then apply the protected DACL.
-    fn write_new(path: &Path, bytes: &[u8], entries: &[ProtectedAce]) -> Result<()> {
+    fn write_new(
+        path: &Path,
+        bytes: &[u8],
+        entries: &[ProtectedAce],
+    ) -> std::result::Result<(), WriteNewFailure> {
         let mut handle = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .map_err(|e| err(format!("cannot create {}: {e}", file_label(path))))?;
+            .map_err(|e| {
+                let wrapped = err(format!("cannot create {}: {e}", file_label(path)));
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    WriteNewFailure::AlreadyExists(wrapped)
+                } else {
+                    WriteNewFailure::Other(wrapped)
+                }
+            })?;
         let outcome = handle
             .write_all(bytes)
             .and_then(|()| handle.sync_all())
@@ -243,19 +336,20 @@ impl SessionDir {
         if outcome.is_err() {
             let _ = std::fs::remove_file(path);
         }
-        outcome
+        outcome.map_err(WriteNewFailure::Other)
     }
 
-    /// Write `<sid>.receipt.json` (child-readable once granted).
+    /// Write `<sid>.receipt.json` (child-readable when granted beforehand).
     ///
     /// # Errors
     ///
     /// `Err` if the file already exists or the write/ACL step fails.
     pub fn write_receipt_json(&self, bytes: &[u8]) -> Result<()> {
         Self::write_new(&self.paths.receipt, bytes, &self.child_readable_entries())
+            .map_err(WriteNewFailure::into_error)
     }
 
-    /// Write `<sid>.agent.json` (child-readable once granted).
+    /// Write `<sid>.agent.json` (child-readable when granted beforehand).
     ///
     /// # Errors
     ///
@@ -263,16 +357,50 @@ impl SessionDir {
     pub fn write_agent_json(&self, record: &AgentSessionRecord) -> Result<()> {
         let bytes = serde_json::to_vec(record).map_err(|e| err(format!("serialize: {e}")))?;
         Self::write_new(&self.paths.agent, &bytes, &self.child_readable_entries())
+            .map_err(WriteNewFailure::into_error)
     }
 
     /// Write `<sid>.end.json`. Never carries a child ACE.
     ///
     /// # Errors
     ///
-    /// `Err` if the file already exists or serialization/write/ACL fails.
-    pub fn write_end_json(&self, record: &SessionEndRecord) -> Result<()> {
-        let bytes = serde_json::to_vec(record).map_err(|e| err(format!("serialize: {e}")))?;
-        Self::write_new(&self.paths.end, &bytes, &self.base_file_entries())
+    /// [`EndWriteError::AlreadyExists`] if a file of that name is already
+    /// there (tamper evidence), [`EndWriteError::Failed`] otherwise.
+    pub fn write_end_json(
+        &self,
+        record: &SessionEndRecord,
+    ) -> std::result::Result<(), EndWriteError> {
+        let bytes = serde_json::to_vec(record)
+            .map_err(|e| EndWriteError::Failed(err(format!("serialize: {e}"))))?;
+        Self::write_new(&self.paths.end, &bytes, &self.base_file_entries()).map_err(|f| match f {
+            WriteNewFailure::AlreadyExists(_) => EndWriteError::AlreadyExists,
+            WriteNewFailure::Other(e) => EndWriteError::Failed(e),
+        })
+    }
+
+    /// Move a pre-existing `<sid>.end.json` aside to
+    /// `<sid>.end.json.foreign` (or `.foreign.<n>` when that name is taken),
+    /// never replacing an existing file. Returns the new path.
+    ///
+    /// # Errors
+    ///
+    /// `Err` if no free name is found or the move fails.
+    pub fn quarantine_foreign_end(&self) -> Result<PathBuf> {
+        let base = format!("{}.foreign", file_label(&self.paths.end));
+        for n in 0u32..100 {
+            let name = if n == 0 {
+                base.clone()
+            } else {
+                format!("{base}.{n}")
+            };
+            let target = self.paths.dir.join(name);
+            match move_no_replace(&self.paths.end, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(err(format!("cannot move the foreign end record: {e}"))),
+            }
+        }
+        Err(err("no free name to move the foreign end record aside"))
     }
 
     /// Remove only `<sid>.agent.json` (resume-failure reconciliation).
@@ -290,7 +418,9 @@ impl SessionDir {
     }
 
     /// Replace `<sid>.receipt.json` atomically: write a temp file inside the
-    /// directory, protect it, then rename over the target.
+    /// directory, protect it, then rename over the target. Works after the
+    /// seal (it needs add-file and delete-child, not WRITE_DAC on the
+    /// directory).
     ///
     /// # Errors
     ///
@@ -305,69 +435,299 @@ impl SessionDir {
                 .map(|n| n.trim_end_matches(".receipt.json"))
                 .unwrap_or("session")
         ));
-        Self::write_new(&tmp, bytes, &self.child_readable_entries())?;
+        Self::write_new(&tmp, bytes, &self.child_readable_entries())
+            .map_err(WriteNewFailure::into_error)?;
         std::fs::rename(&tmp, &self.paths.receipt).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             err(format!("cannot replace receipt: {e}"))
         })
     }
 
-    /// Grant `sid` (package SID for AppContainer, restricted/Low-IL SID for
-    /// other arms) READ on `.receipt.json` and `.agent.json` (those that
-    /// already exist) plus traverse on the directory. Files written later are
-    /// created with the grant already in place. `.end.json` is never touched.
+    /// Grant `sid` (package SID for AppContainer, restricting SID for the
+    /// WriteRestricted arm) traverse on the directory. Record files written
+    /// AFTERWARDS carry its read ACE from creation; there is no re-ACL of an
+    /// existing file. `.end.json` is never granted.
     ///
     /// # Errors
     ///
-    /// `Err` if the SID does not parse or an ACL application fails.
+    /// `Err` if the directory is sealed, if `.receipt.json` or `.agent.json`
+    /// already exists (grants must precede every record file), if the SID does
+    /// not parse, or if the directory ACL cannot be applied.
     pub fn grant_child_read(&mut self, sid: &str) -> Result<()> {
+        if self.sealed {
+            return Err(err(
+                "session directory is sealed: no DACL change after the seal",
+            ));
+        }
+        if self.paths.receipt.exists() || self.paths.agent.exists() {
+            return Err(err(
+                "child read grants must precede every record file (a record already exists)",
+            ));
+        }
         if self.child_sids.iter().any(|s| s == sid) {
             return Ok(());
         }
         self.child_sids.push(sid.to_string());
-        let outcome = (|| -> Result<()> {
-            self.apply_dir_dacl()?;
-            let entries = self.child_readable_entries();
-            for file in [&self.paths.receipt, &self.paths.agent] {
-                if file.exists() {
-                    apply_protected_dacl(file, &entries)?;
-                }
-            }
-            Ok(())
-        })();
+        let outcome = apply_protected_dacl(&self.paths.dir, &self.dir_entries());
         if outcome.is_err() {
             self.child_sids.pop();
         }
         outcome
     }
 
-    /// Structural check (REQ-END-25): no ALLOW ACE grants any write-class right
-    /// to any of `child_sids` on the directory or any existing record file.
+    /// Seal the directory: re-apply its DACL plus an OWNER RIGHTS ACE with the
+    /// supervisor directory mask (no WRITE_DAC, no WRITE_OWNER). This is the
+    /// LAST DACL operation of a session; afterwards neither the supervisor nor
+    /// a child sharing its user SID can change the directory DACL through
+    /// ownership (spike A14).
     ///
     /// # Errors
     ///
-    /// `Err` naming the offending object if a write ACE is found or an ACL
-    /// cannot be read.
-    pub fn verify_no_child_write(&self, child_sids: &[&str]) -> Result<()> {
-        let mut objects = vec![self.paths.dir.clone()];
-        for file in [&self.paths.receipt, &self.paths.agent, &self.paths.end] {
-            if file.exists() {
-                objects.push(file.clone());
-            }
+    /// `Err` if already sealed or the ACL cannot be applied.
+    pub fn seal(&mut self) -> Result<()> {
+        if self.sealed {
+            return Err(err("session directory is already sealed"));
         }
-        for object in objects {
-            let sddl = nono::dacl_to_sddl(&object)?;
-            for sid in child_sids {
-                if sddl_grants_write_to(&sddl, sid) {
-                    return Err(err(format!(
-                        "write-class ACE for a child SID on {}",
-                        file_label(&object)
-                    )));
-                }
-            }
-        }
+        let mut entries = self.dir_entries();
+        entries.push(ProtectedAce {
+            sid: OWNER_RIGHTS_SID.to_string(),
+            mask: DIR_SUPERVISOR_MASK,
+            inherit: false,
+        });
+        apply_protected_dacl(&self.paths.dir, &entries)?;
+        self.sealed = true;
         Ok(())
     }
+
+    /// Structural check (REQ-END-25) over the directory and every existing
+    /// record file, using this directory's declared child SIDs and seal state.
+    /// See [`check_record_dacls`].
+    ///
+    /// # Errors
+    ///
+    /// `Err` naming the offending object and rule.
+    pub fn verify_record_dacls(&self) -> Result<()> {
+        check_record_dacls(&self.paths, &self.user_sid, &self.child_sids, self.sealed)
+    }
+}
+
+/// Which record object an SDDL belongs to (it decides the per-trustee maxima).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordObject {
+    Dir,
+    ChildReadable,
+    End,
+}
+
+/// Trustee-allowlist structural check (plan 19, B-WR-01) over `paths.dir`
+/// and every existing record file:
+///
+/// * the DACL must be protected (`D:P`);
+/// * only `A` (allow) and `D` (deny) ACE types, with no ACE flags;
+/// * on an allow ACE only SYSTEM, Administrators, `user_sid`, OWNER RIGHTS and
+///   `child_sids` may appear, each within its maximum mask (child SIDs:
+///   traverse on the directory, read on receipt/agent, nothing on the end
+///   record; user and `OW`: read on files, read + add/delete-child on the
+///   directory); ANY other trustee is an error;
+/// * `OW` must be present on every record file, and on the directory once
+///   `sealed`;
+/// * the directory holds nothing but the three record names;
+/// * an empty `child_sids` list is refused.
+///
+/// # Errors
+///
+/// `Err` naming the object and the violated rule, or if an ACL cannot be read.
+pub fn check_record_dacls(
+    paths: &SessionPaths,
+    user_sid: &str,
+    child_sids: &[String],
+    sealed: bool,
+) -> Result<()> {
+    if child_sids.is_empty() {
+        return Err(err(
+            "record DACL check refused: no child SID declared (the check would be vacuous)",
+        ));
+    }
+    let allowed_names = [&paths.receipt, &paths.agent, &paths.end]
+        .map(|p| p.file_name().map(std::ffi::OsStr::to_os_string));
+    let listing = std::fs::read_dir(&paths.dir)
+        .map_err(|e| err(format!("cannot list the session directory: {e}")))?;
+    for entry in listing {
+        let entry = entry.map_err(|e| err(format!("cannot list the session directory: {e}")))?;
+        let name = entry.file_name();
+        if !allowed_names.iter().any(|n| n.as_deref() == Some(&*name)) {
+            return Err(err(format!(
+                "unexpected entry in the session directory: {}",
+                name.to_string_lossy()
+            )));
+        }
+    }
+
+    let mut objects = vec![(paths.dir.clone(), RecordObject::Dir)];
+    for (file, kind) in [
+        (&paths.receipt, RecordObject::ChildReadable),
+        (&paths.agent, RecordObject::ChildReadable),
+        (&paths.end, RecordObject::End),
+    ] {
+        if file.exists() {
+            objects.push((file.clone(), kind));
+        }
+    }
+    for (object, kind) in objects {
+        let sddl = nono::dacl_to_sddl(&object)?;
+        let require_ow = kind != RecordObject::Dir || sealed;
+        check_sddl(&sddl, kind, user_sid, child_sids, require_ow)
+            .map_err(|rule| err(format!("{}: {rule}", file_label(&object))))?;
+    }
+    Ok(())
+}
+
+/// Maximum allow mask for `trustee` on `kind`, or `None` when the trustee is
+/// not on the allowlist at all.
+fn trustee_max_mask(
+    trustee: &str,
+    kind: RecordObject,
+    user_sid: &str,
+    child_sids: &[String],
+) -> Option<u32> {
+    let sid = match trustee {
+        "SY" => SYSTEM_SID,
+        "BA" => ADMINISTRATORS_SID,
+        "OW" => OWNER_RIGHTS_SID,
+        other => other,
+    };
+    if sid == SYSTEM_SID || sid == ADMINISTRATORS_SID {
+        return Some(PROTECTED_ACE_FULL_CONTROL);
+    }
+    if sid == user_sid || sid == OWNER_RIGHTS_SID {
+        return Some(match kind {
+            RecordObject::Dir => DIR_SUPERVISOR_MASK,
+            RecordObject::ChildReadable | RecordObject::End => PROTECTED_ACE_READ,
+        });
+    }
+    if child_sids.iter().any(|c| c == sid) {
+        return Some(match kind {
+            RecordObject::Dir => DIR_CHILD_TRAVERSE,
+            RecordObject::ChildReadable => PROTECTED_ACE_READ,
+            RecordObject::End => 0,
+        });
+    }
+    None
+}
+
+/// One parsed ACE string `type;flags;rights;object;inherit_object;trustee`.
+struct SddlAce<'a> {
+    ace_type: &'a str,
+    flags: &'a str,
+    rights: &'a str,
+    trustee: &'a str,
+}
+
+/// Parse a DACL-only SDDL string into its control flags and ACEs. Anything
+/// that is not the plain `D:<flags>(..)(..)` shape is an error (fail closed).
+fn parse_dacl_sddl(sddl: &str) -> std::result::Result<(&str, Vec<SddlAce<'_>>), String> {
+    let body = sddl
+        .strip_prefix("D:")
+        .ok_or_else(|| format!("not a DACL SDDL: {sddl}"))?;
+    let (flags, mut rest) = match body.find('(') {
+        Some(i) => (&body[..i], &body[i..]),
+        None => (body, ""),
+    };
+    let mut aces = Vec::new();
+    while !rest.is_empty() {
+        let inner = rest
+            .strip_prefix('(')
+            .ok_or_else(|| "malformed ACE list".to_string())?;
+        let close = inner
+            .find(')')
+            .ok_or_else(|| "unterminated ACE".to_string())?;
+        let ace = &inner[..close];
+        if ace.contains('(') {
+            return Err("nested parenthesis in an ACE (conditional ACE)".to_string());
+        }
+        let fields: Vec<&str> = ace.split(';').collect();
+        if fields.len() != 6 {
+            return Err(format!("ACE with {} fields: ({ace})", fields.len()));
+        }
+        aces.push(SddlAce {
+            ace_type: fields[0],
+            flags: fields[1],
+            rights: fields[2],
+            trustee: fields[5],
+        });
+        rest = &inner[close + 1..];
+    }
+    Ok((flags, aces))
+}
+
+/// Apply every allowlist rule to one object's SDDL. Returns the violated rule.
+fn check_sddl(
+    sddl: &str,
+    kind: RecordObject,
+    user_sid: &str,
+    child_sids: &[String],
+    require_ow: bool,
+) -> std::result::Result<(), String> {
+    let (flags, aces) = parse_dacl_sddl(sddl)?;
+    if !flags.contains('P') {
+        return Err(format!("DACL is not protected: {sddl}"));
+    }
+    let mut has_ow = false;
+    for ace in &aces {
+        if !ace.flags.is_empty() {
+            return Err(format!(
+                "ACE flags {:?} (inherited or inheritable ACE)",
+                ace.flags
+            ));
+        }
+        match ace.ace_type {
+            // A deny ACE only subtracts rights.
+            "D" => continue,
+            "A" => {}
+            other => return Err(format!("unsupported ACE type {other:?}")),
+        }
+        let max = match trustee_max_mask(ace.trustee, kind, user_sid, child_sids) {
+            Some(max) => max,
+            None => return Err(format!("trustee {} is not on the allowlist", ace.trustee)),
+        };
+        let mask = sddl_rights_to_mask(ace.rights);
+        if mask & !max != 0 {
+            return Err(format!(
+                "trustee {} holds 0x{mask:08X}, above its maximum 0x{max:08X}",
+                ace.trustee
+            ));
+        }
+        if ace.trustee == "OW" || ace.trustee == OWNER_RIGHTS_SID {
+            has_ow = true;
+        }
+    }
+    if require_ow && !has_ow {
+        return Err("no OWNER RIGHTS ACE: the owner keeps implicit WRITE_DAC".to_string());
+    }
+    Ok(())
+}
+
+/// Rename `from` to `to` without ever replacing an existing `to`
+/// (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`).
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (src, dst) = (wide(from), wide(to));
+    let ok = unsafe {
+        // SAFETY: both buffers are valid nul-terminated UTF-16 strings that
+        // outlive the call; flags 0 means "fail if the target exists".
+        MoveFileExW(src.as_ptr(), dst.as_ptr(), 0)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn file_label(path: &Path) -> String {
@@ -387,8 +747,8 @@ fn ensure_direct_child(sink: &Path, candidate: &Path) -> Result<()> {
     }
 }
 
-/// Map one SDDL rights token string (`FA`, `0x1301bf`, `FRFX`, ...) to a mask.
-/// Unknown symbols are treated as full write (fail closed).
+/// Map one SDDL rights token string (`FA`, `0x1301bf`, `FRFX`, `DCLCRPCR`,
+/// ...) to a mask. Unknown symbols are treated as every right (fail closed).
 fn sddl_rights_to_mask(rights: &str) -> u32 {
     if let Some(hex) = rights
         .strip_prefix("0x")
@@ -397,7 +757,7 @@ fn sddl_rights_to_mask(rights: &str) -> u32 {
         return u32::from_str_radix(hex, 16).unwrap_or(u32::MAX);
     }
     let bytes = rights.as_bytes();
-    if bytes.len() & 1 == 1 {
+    if bytes.is_empty() || bytes.len() & 1 == 1 {
         return u32::MAX;
     }
     let mut mask = 0u32;
@@ -415,34 +775,20 @@ fn sddl_rights_to_mask(rights: &str) -> u32 {
             b"SD" => 0x0001_0000,
             b"WD" => 0x0004_0000,
             b"WO" => 0x0008_0000,
+            // Object-specific bits rendered with the directory-service names.
+            b"CC" => 0x0000_0001,
+            b"DC" => 0x0000_0002,
+            b"LC" => 0x0000_0004,
+            b"SW" => 0x0000_0008,
+            b"RP" => 0x0000_0010,
+            b"WP" => 0x0000_0020,
+            b"DT" => 0x0000_0040,
+            b"LO" => 0x0000_0080,
+            b"CR" => 0x0000_0100,
             _ => u32::MAX,
         };
     }
     mask
-}
-
-/// True iff `sddl` contains an ALLOW ACE for the literal `sid` whose rights
-/// include any write-class bit. Deny ACEs are ignored (they only subtract).
-#[must_use]
-pub fn sddl_grants_write_to(sddl: &str, sid: &str) -> bool {
-    for ace in sddl.split('(').skip(1) {
-        let body = ace.trim_end_matches(')');
-        let fields: Vec<&str> = body.split(';').collect();
-        if fields.len() < 6 {
-            continue;
-        }
-        let ace_type = fields[0];
-        if ace_type != "A" && ace_type != "OA" {
-            continue;
-        }
-        if fields[5] != sid {
-            continue;
-        }
-        if sddl_rights_to_mask(fields[2]) & WRITE_RIGHTS_MASK != 0 {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -454,6 +800,7 @@ mod tests {
 
     const CHILD_SID: &str = "S-1-5-117-11-22-33-44";
     const PACKAGE_SID: &str = "S-1-15-2-111-222-333-444-555-666-777";
+    const FAKE_USER: &str = "S-1-5-21-1-2-3-1001";
 
     fn sink() -> tempfile::TempDir {
         tempdir().unwrap()
@@ -485,6 +832,23 @@ mod tests {
         }
     }
 
+    /// The production order: grant, write both, seal.
+    fn sealed_dir(s: &tempfile::TempDir, sid: &str, child: &str) -> SessionDir {
+        let mut dir = SessionDir::create_in(s.path(), sid).unwrap();
+        dir.grant_child_read(child).unwrap();
+        dir.write_receipt_json(b"{}").unwrap();
+        dir.write_agent_json(&agent_record(sid)).unwrap();
+        dir.seal().unwrap();
+        dir
+    }
+
+    fn ow_mask_in(sddl: &str) -> Option<u32> {
+        let (_, aces) = parse_dacl_sddl(sddl).unwrap();
+        aces.iter()
+            .find(|a| a.ace_type == "A" && a.trustee == "OW")
+            .map(|a| sddl_rights_to_mask(a.rights))
+    }
+
     #[test]
     fn agent_files_acl_session_paths_pin_spec_names() {
         let p = session_paths_in(Path::new("C:\\sink"), "abc-123").unwrap();
@@ -511,9 +875,13 @@ mod tests {
     fn agent_files_acl_create_refuses_preexisting_directory() {
         let s = sink();
         std::fs::create_dir(s.path().join("sess1")).unwrap();
+        std::fs::write(s.path().join("sess1").join("x"), b"x").unwrap();
         assert!(SessionDir::create_in(s.path(), "sess1").is_err());
         // The pre-planted directory must be left untouched, not adopted.
-        assert!(s.path().join("sess1").is_dir());
+        assert!(s.path().join("sess1").join("x").is_file());
+        assert!(!nono::dacl_to_sddl(&s.path().join("sess1"))
+            .unwrap()
+            .starts_with("D:P"));
     }
 
     #[test]
@@ -549,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_files_acl_dir_dacl_is_protected_and_has_no_child_ace() {
+    fn agent_files_acl_dir_created_protected_and_empty() {
         let s = sink();
         let dir = SessionDir::create_in(s.path(), "sess3").unwrap();
         let sddl = nono::dacl_to_sddl(&dir.paths().dir).unwrap();
@@ -558,8 +926,26 @@ mod tests {
             sddl.contains(";FA;;;SY)") && sddl.contains(";FA;;;BA)"),
             "{sddl}"
         );
-        dir.verify_no_child_write(&[CHILD_SID, PACKAGE_SID])
-            .unwrap();
+        for alias in [";BU)", ";AU)", ";WD)", ";CO)", ";ID;"] {
+            assert!(!sddl.contains(alias), "{alias} must not appear: {sddl}");
+        }
+        assert!(std::fs::read_dir(&dir.paths().dir)
+            .unwrap()
+            .next()
+            .is_none());
+        // The unsealed directory passes the checker (no OW required yet).
+        check_record_dacls(dir.paths(), &dir.user_sid, &[CHILD_SID.to_string()], false).unwrap();
+
+        // Test seam: an entry planted between the create and the check is
+        // refused, and the directory is removed.
+        let planted = SessionDir::create_in_with_hook(s.path(), "sess3b", |d| {
+            std::fs::write(d.join("sess3b.end.json"), b"{\"key_revoked\":true}").unwrap();
+        });
+        assert!(
+            planted.is_err(),
+            "a non-empty new directory must be refused"
+        );
+        assert!(!s.path().join("sess3b").exists(), "and removed");
     }
 
     #[test]
@@ -571,104 +957,251 @@ mod tests {
         dir.write_agent_json(&agent_record("sess4")).unwrap();
         assert!(dir.write_agent_json(&agent_record("sess4")).is_err());
         dir.write_end_json(&end_record("sess4")).unwrap();
-        assert!(dir.write_end_json(&end_record("sess4")).is_err());
+        assert!(matches!(
+            dir.write_end_json(&end_record("sess4")),
+            Err(EndWriteError::AlreadyExists)
+        ));
         assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{}");
     }
 
     #[test]
-    fn agent_files_acl_child_gets_read_only_on_receipt_and_agent() {
+    fn agent_files_acl_grant_before_files() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess5").unwrap();
-        dir.write_receipt_json(b"{}").unwrap();
-        dir.write_agent_json(&agent_record("sess5")).unwrap();
+        // A grant after a record file exists is refused (no re-ACL window).
+        let mut late = SessionDir::create_in(s.path(), "sess5").unwrap();
+        late.write_receipt_json(b"{}").unwrap();
+        let e = late.grant_child_read(PACKAGE_SID).unwrap_err();
+        assert!(e.to_string().contains("precede"), "{e}");
+        let mut late_agent = SessionDir::create_in(s.path(), "sess5b").unwrap();
+        late_agent
+            .write_agent_json(&agent_record("sess5b"))
+            .unwrap();
+        assert!(late_agent.grant_child_read(PACKAGE_SID).is_err());
+
+        // Grant first, then write: the files carry the child read ACE and the
+        // OW read-only ACE from creation.
+        let mut dir = SessionDir::create_in(s.path(), "sess5c").unwrap();
         dir.grant_child_read(PACKAGE_SID).unwrap();
+        dir.grant_child_read(CHILD_SID).unwrap();
+        dir.write_receipt_json(b"{}").unwrap();
+        dir.write_agent_json(&agent_record("sess5c")).unwrap();
         for file in [&dir.paths().receipt, &dir.paths().agent] {
             let sddl = nono::dacl_to_sddl(file).unwrap();
             assert!(sddl.starts_with("D:P"), "stays protected: {sddl}");
-            assert!(sddl.contains(PACKAGE_SID), "child read ACE present: {sddl}");
-            assert!(!sddl_grants_write_to(&sddl, PACKAGE_SID), "{sddl}");
+            assert!(
+                sddl.contains(&format!("(A;;FR;;;{PACKAGE_SID})")),
+                "child read ACE present: {sddl}"
+            );
+            assert!(sddl.contains(&format!("(A;;FR;;;{CHILD_SID})")), "{sddl}");
+            assert!(sddl.contains("(A;;FR;;;OW)"), "OW read-only ACE: {sddl}");
         }
-        dir.verify_no_child_write(&[PACKAGE_SID]).unwrap();
         let dir_sddl = nono::dacl_to_sddl(&dir.paths().dir).unwrap();
         assert!(dir_sddl.contains(PACKAGE_SID), "traverse ACE: {dir_sddl}");
+        dir.verify_record_dacls().unwrap();
     }
 
     #[test]
-    fn agent_files_acl_grant_before_write_applies_at_creation() {
+    fn agent_files_acl_seal_last() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess6").unwrap();
-        dir.grant_child_read(CHILD_SID).unwrap();
-        dir.write_receipt_json(b"{}").unwrap();
-        let sddl = nono::dacl_to_sddl(&dir.paths().receipt).unwrap();
-        assert!(sddl.contains(CHILD_SID), "{sddl}");
-        dir.verify_no_child_write(&[CHILD_SID]).unwrap();
+        let mut dir = sealed_dir(&s, "sess6", CHILD_SID);
+        let dir_sddl = nono::dacl_to_sddl(&dir.paths().dir).unwrap();
+        let ow = ow_mask_in(&dir_sddl).expect("sealed directory carries an OW ACE");
+        assert_eq!(
+            ow & 0x0004_0000,
+            0,
+            "no WRITE_DAC in the OW mask: {dir_sddl}"
+        );
+        assert_eq!(
+            ow & 0x0008_0000,
+            0,
+            "no WRITE_OWNER in the OW mask: {dir_sddl}"
+        );
+        assert_eq!(ow, DIR_SUPERVISOR_MASK, "{dir_sddl}");
+
+        // Any DACL change after the seal is refused by the API ...
+        let e = dir.grant_child_read(PACKAGE_SID).unwrap_err();
+        assert!(e.to_string().contains("sealed"), "{e}");
+        assert!(dir.seal().unwrap_err().to_string().contains("sealed"));
+        // ... and, for a non-elevated owner, by the OS (spike A14).
+        if !crate::exec_strategy::is_admin_process() {
+            let raw = apply_protected_dacl(&dir.paths().dir, &dir.dir_entries()).unwrap_err();
+            assert!(
+                matches!(raw, NonoError::DaclApplyFailed { hresult: 5, .. }),
+                "{raw:?}"
+            );
+        }
+
+        // The supervisor's post-seal operations need add-file and
+        // delete-child only, which the seal keeps.
+        dir.rewrite_receipt_json(b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{\"v\":2}");
+        dir.delete_agent_json().unwrap();
+        assert!(!dir.paths().agent.exists());
+        dir.write_end_json(&end_record("sess6")).unwrap();
+        dir.verify_record_dacls().unwrap();
+    }
+
+    #[test]
+    fn agent_files_acl_checker_trustee_allowlist() {
+        let child = vec![CHILD_SID.to_string()];
+        let good_file = format!(
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{FAKE_USER})(A;;FR;;;OW)(A;;FR;;;{CHILD_SID})"
+        );
+        let file = |extra: &str| format!("{good_file}{extra}");
+        let check_file =
+            |sddl: &str| check_sddl(sddl, RecordObject::ChildReadable, FAKE_USER, &child, true);
+        check_file(&good_file).unwrap();
+
+        let user_read = format!("(A;;FR;;;{FAKE_USER})");
+        let child_read = format!("(A;;FR;;;{CHILD_SID})");
+        let rejected = [
+            ("extra BU read+write", file("(A;;0x1301bf;;;BU)")),
+            ("Everyone read", file("(A;;FR;;;WD)")),
+            ("ALL APPLICATION PACKAGES", file("(A;;FR;;;AC)")),
+            ("unknown SID", file("(A;;FR;;;S-1-5-21-9-9-9-500)")),
+            (
+                "user write on a file",
+                good_file.replace(&user_read, &format!("(A;;FA;;;{FAKE_USER})")),
+            ),
+            (
+                "OW with WRITE_DAC",
+                good_file.replace("(A;;FR;;;OW)", "(A;;0x160089;;;OW)"),
+            ),
+            (
+                "child write on a file",
+                good_file.replace(&child_read, &format!("(A;;FRFW;;;{CHILD_SID})")),
+            ),
+            ("missing OW", good_file.replace("(A;;FR;;;OW)", "")),
+            ("unprotected DACL", good_file.replacen("D:P", "D:AI", 1)),
+            (
+                "inherited ACE flag",
+                good_file.replace("(A;;FA;;;SY)", "(A;ID;FA;;;SY)"),
+            ),
+            ("unknown ACE type", file("(XA;;FR;;;SY)")),
+            (
+                "unknown rights token",
+                good_file.replace("(A;;FA;;;SY)", "(A;;ZZ;;;SY)"),
+            ),
+        ];
+        for (name, sddl) in &rejected {
+            assert!(check_file(sddl).is_err(), "{name} must be flagged: {sddl}");
+        }
+
+        // A deny ACE only subtracts and is accepted.
+        check_file(&file("(D;;FA;;;WD)")).unwrap();
+
+        // Directory: child traverse ok, child write flagged; OW required only
+        // once sealed.
+        let child_trav = format!("(A;;0x1000a0;;;{CHILD_SID})");
+        let good_dir =
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200eb;;;{FAKE_USER}){child_trav}");
+        check_sddl(&good_dir, RecordObject::Dir, FAKE_USER, &child, false).unwrap();
+        assert!(
+            check_sddl(&good_dir, RecordObject::Dir, FAKE_USER, &child, true).is_err(),
+            "a missing OW after the seal must be flagged"
+        );
+        let sealed = format!("{good_dir}(A;;0x1200eb;;;OW)");
+        check_sddl(&sealed, RecordObject::Dir, FAKE_USER, &child, true).unwrap();
+        let child_dir_write = sealed.replace(&child_trav, &format!("(A;;0x1000a2;;;{CHILD_SID})"));
+        assert!(
+            check_sddl(&child_dir_write, RecordObject::Dir, FAKE_USER, &child, true).is_err(),
+            "a child SID with write on the directory must be flagged"
+        );
+
+        // The end record: no child ACE of any kind.
+        assert!(check_sddl(&good_file, RecordObject::End, FAKE_USER, &child, true).is_err());
+
+        // Real objects: a correctly built set passes; an empty child list is
+        // refused.
+        let s = sink();
+        let dir = sealed_dir(&s, "sess7", CHILD_SID);
+        dir.write_end_json(&end_record("sess7")).unwrap();
+        dir.verify_record_dacls().unwrap();
+        assert!(check_record_dacls(dir.paths(), &dir.user_sid, &[], true).is_err());
+        // An unexpected entry in the directory is flagged.
+        std::fs::write(dir.paths().dir.join("sess7.receipt.json.tmp"), b"x").unwrap();
+        assert!(dir.verify_record_dacls().is_err());
     }
 
     #[test]
     fn agent_files_acl_end_record_has_no_child_ace() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess7").unwrap();
-        dir.grant_child_read(PACKAGE_SID).unwrap();
-        dir.write_end_json(&end_record("sess7")).unwrap();
+        let dir = sealed_dir(&s, "sess8", PACKAGE_SID);
+        dir.write_end_json(&end_record("sess8")).unwrap();
         let sddl = nono::dacl_to_sddl(&dir.paths().end).unwrap();
         assert!(!sddl.contains(PACKAGE_SID), "no child ACE on end: {sddl}");
         assert!(sddl.starts_with("D:P"), "{sddl}");
+        assert!(sddl.contains("(A;;FR;;;OW)"), "{sddl}");
     }
 
     #[test]
     fn agent_files_acl_checker_perturbation_flags_synthetic_write_ace() {
         let s = sink();
-        let dir = SessionDir::create_in(s.path(), "sess8").unwrap();
-        dir.write_receipt_json(b"{}").unwrap();
-        dir.verify_no_child_write(&[CHILD_SID]).unwrap();
-        // Perturb: hand-grant write to the synthetic SID on the receipt.
+        let mut dir = SessionDir::create_in(s.path(), "sess9").unwrap();
+        dir.grant_child_read(CHILD_SID).unwrap();
+        dir.verify_record_dacls().unwrap();
+        // Perturb: a receipt created with a write ACE for the child SID.
         let mut entries = dir.base_file_entries();
         entries.push(ProtectedAce {
             sid: CHILD_SID.to_string(),
             mask: 0x0013_01BF,
             inherit: false,
         });
-        apply_protected_dacl(&dir.paths().receipt, &entries).unwrap();
+        assert!(SessionDir::write_new(&dir.paths().receipt, b"{}", &entries).is_ok());
         assert!(
-            dir.verify_no_child_write(&[CHILD_SID]).is_err(),
+            dir.verify_record_dacls().is_err(),
             "checker must flag a granted write ACE"
         );
-        // And a directory-level perturbation.
-        let mut dentries = dir.base_file_entries();
+        std::fs::remove_file(&dir.paths().receipt).unwrap();
+        dir.verify_record_dacls().unwrap();
+        // And a directory-level perturbation (before the seal the owner can
+        // still change the directory DACL).
+        let mut dentries = dir.dir_entries();
         dentries.push(ProtectedAce {
             sid: PACKAGE_SID.to_string(),
             mask: 0x2,
             inherit: false,
         });
         apply_protected_dacl(&dir.paths().dir, &dentries).unwrap();
-        assert!(dir.verify_no_child_write(&[PACKAGE_SID]).is_err());
+        assert!(check_record_dacls(
+            dir.paths(),
+            &dir.user_sid,
+            &[CHILD_SID.to_string(), PACKAGE_SID.to_string()],
+            false
+        )
+        .is_err());
     }
 
     #[test]
     fn agent_files_acl_checker_rights_parsing_is_fail_closed() {
-        let ace = |r: &str| format!("D:P(A;;{r};;;{CHILD_SID})");
-        assert!(!sddl_grants_write_to(&ace("FR"), CHILD_SID));
-        assert!(!sddl_grants_write_to(&ace("0x120089"), CHILD_SID));
-        assert!(sddl_grants_write_to(&ace("FA"), CHILD_SID));
-        assert!(sddl_grants_write_to(&ace("FW"), CHILD_SID));
-        assert!(sddl_grants_write_to(&ace("0x1301bf"), CHILD_SID));
-        assert!(sddl_grants_write_to(&ace("WD"), CHILD_SID));
-        assert!(
-            sddl_grants_write_to(&ace("ZZ"), CHILD_SID),
-            "unknown -> write"
+        assert_eq!(sddl_rights_to_mask("FR"), 0x0012_0089);
+        assert_eq!(sddl_rights_to_mask("0x120089"), 0x0012_0089);
+        assert_eq!(sddl_rights_to_mask("DCLCRPCR"), 0x116);
+        assert_eq!(sddl_rights_to_mask("FRFX"), 0x0012_00A9);
+        assert_eq!(
+            sddl_rights_to_mask("ZZ"),
+            u32::MAX,
+            "unknown -> every right"
         );
-        assert!(!sddl_grants_write_to(
-            &format!("D:P(D;;FA;;;{CHILD_SID})"),
-            CHILD_SID
-        ));
+        assert_eq!(
+            sddl_rights_to_mask("F"),
+            u32::MAX,
+            "odd length -> every right"
+        );
+        assert_eq!(sddl_rights_to_mask(""), u32::MAX, "empty -> every right");
+        assert_eq!(sddl_rights_to_mask("0xZZ"), u32::MAX);
+        assert!(parse_dacl_sddl("O:SYD:P(A;;FA;;;SY)").is_err());
+        assert!(parse_dacl_sddl("D:P(A;;FA;;;SY").is_err());
+        assert!(parse_dacl_sddl("D:P(A;;FA;;SY)").is_err());
+        assert!(parse_dacl_sddl("D:P(XA;;FA;;;WD;(x))").is_err());
     }
 
     #[test]
     fn agent_files_acl_delete_agent_json_removes_only_agent() {
         let s = sink();
-        let dir = SessionDir::create_in(s.path(), "sess9").unwrap();
+        let dir = SessionDir::create_in(s.path(), "sess10").unwrap();
         dir.write_receipt_json(b"{}").unwrap();
-        dir.write_agent_json(&agent_record("sess9")).unwrap();
+        dir.write_agent_json(&agent_record("sess10")).unwrap();
         dir.delete_agent_json().unwrap();
         assert!(!dir.paths().agent.exists());
         assert!(dir.paths().receipt.exists());
@@ -678,17 +1211,33 @@ mod tests {
     #[test]
     fn agent_files_acl_rewrite_receipt_replaces_and_keeps_dacl() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess10").unwrap();
+        let mut dir = SessionDir::create_in(s.path(), "sess11").unwrap();
         dir.grant_child_read(PACKAGE_SID).unwrap();
         dir.write_receipt_json(b"{\"v\":1}").unwrap();
+        dir.seal().unwrap();
         dir.rewrite_receipt_json(b"{\"v\":2}").unwrap();
         assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{\"v\":2}");
         let sddl = nono::dacl_to_sddl(&dir.paths().receipt).unwrap();
         assert!(
-            sddl.starts_with("D:P") && sddl.contains(PACKAGE_SID),
+            sddl.starts_with("D:P") && sddl.contains(PACKAGE_SID) && sddl.contains(";;;OW)"),
             "{sddl}"
         );
-        assert!(!dir.paths().dir.join("sess10.receipt.json.tmp").exists());
-        dir.verify_no_child_write(&[PACKAGE_SID]).unwrap();
+        assert!(!dir.paths().dir.join("sess11.receipt.json.tmp").exists());
+        dir.verify_record_dacls().unwrap();
+    }
+
+    #[test]
+    fn agent_files_acl_quarantine_never_replaces() {
+        let s = sink();
+        let dir = SessionDir::create_in(s.path(), "sess12").unwrap();
+        std::fs::write(&dir.paths().end, b"forged-1").unwrap();
+        let first = dir.quarantine_foreign_end().unwrap();
+        assert_eq!(first.file_name().unwrap(), "sess12.end.json.foreign");
+        std::fs::write(&dir.paths().end, b"forged-2").unwrap();
+        let second = dir.quarantine_foreign_end().unwrap();
+        assert_eq!(second.file_name().unwrap(), "sess12.end.json.foreign.1");
+        assert_eq!(std::fs::read(&first).unwrap(), b"forged-1");
+        assert_eq!(std::fs::read(&second).unwrap(), b"forged-2");
+        assert!(!dir.paths().end.exists());
     }
 }
