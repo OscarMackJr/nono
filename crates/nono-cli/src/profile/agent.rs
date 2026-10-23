@@ -274,20 +274,34 @@ pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
 
 /// Check every injection FQDN against the FINAL expanded allowlist using the
 /// proxy filter's own name-matching semantics (exact, wildcard, spelling).
-/// The gateway is exempt: it is the exchange endpoint, not an injection route.
+///
+/// An empty allowlist is refused outright, whatever `inject_on` holds: an
+/// agent session never runs on an allow-all or deny-all-by-accident filter
+/// (A-WR-01). The proxy mirrors this rule in
+/// `nono_proxy::session_route::start_with_session_routes`, which also forces
+/// a strict filter.
+///
+/// The gateway is checked like every other service when it is in
+/// `inject_on`: `session_routes` then registers an injecting `/svc/gateway`
+/// route, whose upstream leg is subject to the same filter (B-IN-03). When
+/// the gateway is NOT in `inject_on` it is only the key-exchange endpoint,
+/// contacted by the supervisor's own client and never through the proxy, so
+/// it needs no allowlist entry.
 ///
 /// # Errors
 ///
-/// `NonoError::ConfigParse` when an allowlist entry is malformed or an
-/// injection FQDN is not allowed.
+/// `NonoError::ConfigParse` when the allowlist is empty, an allowlist entry
+/// is malformed, or an injection FQDN is not allowed.
 #[cfg(windows)]
 pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String]) -> Result<()> {
+    if allowed_hosts.is_empty() {
+        return Err(refuse(
+            "agent sessions require a non-empty network allowlist; refusing to inject a key",
+        ));
+    }
     let filter = HostFilter::try_new_strict(allowed_hosts)?;
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for svc in &agent.inject_on {
-        if *svc == ServiceId::Gateway {
-            continue;
-        }
         let Some(fqdn) = agent.services.get(svc) else {
             return Err(refuse(format!(
                 "no services entry for injection service '{}'",
@@ -597,7 +611,11 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn agent_profile_allowlist_exact_entry_allows() {
-        let allowed = vec!["hometown.example.com".to_string()];
+        // validated() injects on gateway AND hometown, so both are listed.
+        let allowed = vec![
+            "hometown.example.com".to_string(),
+            "gateway.example.com".to_string(),
+        ];
         assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
     }
 
@@ -616,7 +634,7 @@ mod tests {
             "hometown.example.com.",
             "HOMETOWN.EXAMPLE.COM.",
         ] {
-            let allowed = vec![entry.to_string()];
+            let allowed = vec![entry.to_string(), "gateway.example.com".to_string()];
             assert!(
                 validate_inject_allowlist(&validated(), &allowed).is_ok(),
                 "{entry:?}"
@@ -627,7 +645,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn agent_profile_allowlist_missing_host_refused() {
-        let allowed = vec!["other.example.com".to_string()];
+        let allowed = vec![
+            "other.example.com".to_string(),
+            "gateway.example.com".to_string(),
+        ];
         let e = validate_inject_allowlist(&validated(), &allowed)
             .expect_err("must refuse")
             .to_string();
@@ -643,11 +664,12 @@ mod tests {
             "hometown.example.com.evil.net",
             "*.example.org",
         ] {
-            let allowed = vec![entry.to_string()];
-            assert!(
-                validate_inject_allowlist(&validated(), &allowed).is_err(),
-                "{entry:?}"
-            );
+            // The gateway is listed, so the refusal can only be hometown's.
+            let allowed = vec![entry.to_string(), "gateway.example.com".to_string()];
+            let e = validate_inject_allowlist(&validated(), &allowed)
+                .expect_err(entry)
+                .to_string();
+            assert!(e.contains("agent.services.hometown"), "{entry:?}: {e}");
         }
         assert!(validate_inject_allowlist(&validated(), &[]).is_err());
     }
@@ -664,10 +686,47 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn agent_profile_allowlist_gateway_exempt() {
+    fn agent_profile_allowlist_gateway_in_inject_on_checked() {
         // Gateway is in inject_on but NOT on the allowlist; hometown is.
+        // B-IN-03: the gateway is an injection route here, so it is checked.
         let allowed = vec!["hometown.example.com".to_string()];
-        assert!(validate_inject_allowlist(&validated(), &allowed).is_ok());
+        let e = validate_inject_allowlist(&validated(), &allowed)
+            .expect_err("gateway in inject_on must be allowlisted")
+            .to_string();
+        assert!(e.contains("agent.services.gateway"), "{e}");
+        let both = vec![
+            "hometown.example.com".to_string(),
+            "gateway.example.com".to_string(),
+        ];
+        assert!(validate_inject_allowlist(&validated(), &both).is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn agent_profile_allowlist_gateway_only_empty_refused() {
+        let mut c = cfg();
+        c.inject_on = vec!["gateway".into()];
+        let v = validate_agent_config(&c).expect("valid");
+        let e = validate_inject_allowlist(&v, &[])
+            .expect_err("empty allowlist must refuse")
+            .to_string();
+        assert!(e.contains("non-empty network allowlist"), "{e}");
+        // Non-vacuity: the same profile with its gateway listed is accepted.
+        assert!(validate_inject_allowlist(&v, &["gateway.example.com".to_string()]).is_ok());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn agent_profile_allowlist_gateway_not_in_inject_on_unchecked() {
+        // Gateway is only the exchange endpoint here (supervisor's own
+        // client, never through the proxy): no allowlist entry needed.
+        let mut c = cfg();
+        c.inject_on = vec!["hometown".into()];
+        let v = validate_agent_config(&c).expect("valid");
+        let allowed = vec!["hometown.example.com".to_string()];
+        assert!(validate_inject_allowlist(&v, &allowed).is_ok());
+        // But an empty allowlist is still refused for this shape.
+        assert!(validate_inject_allowlist(&v, &[]).is_err());
     }
 
     #[test]

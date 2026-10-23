@@ -5073,7 +5073,10 @@ mod tests {
     /// never used: these tests only open idle connections.
     async fn plan16_session_proxy() -> ProxyHandle {
         crate::session_route::start_with_session_routes(
-            ProxyConfig::default(),
+            ProxyConfig {
+                allowed_hosts: vec!["hometown.example.com".to_string()],
+                ..ProxyConfig::default()
+            },
             crate::agent_key::KeyMaterial::new(Zeroizing::new(
                 "agentkey-PLAN16-secret".to_string(),
             ))

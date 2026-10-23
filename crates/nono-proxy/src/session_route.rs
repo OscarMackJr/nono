@@ -203,14 +203,26 @@ impl SessionSetup {
 ///
 /// # Errors
 ///
-/// Fails closed on an invalid or duplicate `fqdn`/service, and on any error
-/// the underlying proxy start reports.
+/// Fails closed on an empty `cfg.allowed_hosts`, on an invalid or duplicate
+/// `fqdn`/service, and on any error the underlying proxy start reports.
+///
+/// An agent session never runs on an allow-all filter (A-WR-01): the filter
+/// is always strict here, whatever `cfg.strict_filter` says, and an empty
+/// allowlist is refused rather than becoming deny-all silently. This mirrors
+/// the CLI rule in `nono-cli` `profile::agent::validate_inject_allowlist`
+/// (two mirrors of one rule; an embedder that bypasses the CLI still gets it).
 pub async fn start_with_session_routes(
-    cfg: ProxyConfig,
+    mut cfg: ProxyConfig,
     key: KeyMaterial,
     expires_at_unix: u64,
     routes: Vec<SessionRouteSpec>,
 ) -> Result<ProxyHandle> {
+    if cfg.allowed_hosts.is_empty() {
+        return Err(ProxyError::Config(
+            "agent sessions require a non-empty network allowlist".to_string(),
+        ));
+    }
+    cfg.strict_filter = true;
     let setup = SessionSetup::from_specs(key, expires_at_unix, &routes)?;
     crate::server::start_inner(cfg, Some(setup)).await
 }
@@ -326,6 +338,21 @@ mod tests {
     // start_with_session_routes: validation + handle env
     // ------------------------------------------------------------------
 
+    /// A session proxy config: agent sessions require a non-empty, strict
+    /// allowlist (A-WR-01). Covers the injected test FQDNs and the loopback
+    /// echo upstream the non-injected-host tunnel test dials.
+    fn session_cfg() -> ProxyConfig {
+        ProxyConfig {
+            enable_network_audit: true,
+            allowed_hosts: vec![
+                "hometown.example.com".to_string(),
+                "olive.example.com".to_string(),
+                "127.0.0.1".to_string(),
+            ],
+            ..ProxyConfig::default()
+        }
+    }
+
     fn spec(service: ServiceId, fqdn: &str) -> SessionRouteSpec {
         SessionRouteSpec {
             service,
@@ -347,7 +374,7 @@ mod tests {
             "host%2eexample.com",
         ] {
             let r = start_with_session_routes(
-                ProxyConfig::default(),
+                session_cfg(),
                 key(),
                 FAR_FUTURE,
                 vec![spec(ServiceId::Hometown, bad)],
@@ -360,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn session_route_start_rejects_duplicate_service() {
         let r = start_with_session_routes(
-            ProxyConfig::default(),
+            session_cfg(),
             key(),
             FAR_FUTURE,
             vec![
@@ -375,7 +402,7 @@ mod tests {
     #[tokio::test]
     async fn session_route_handle_env_has_only_d04_vars_no_base_url() {
         let handle = start_with_session_routes(
-            ProxyConfig::default(),
+            session_cfg(),
             key(),
             FAR_FUTURE,
             vec![
@@ -1069,10 +1096,7 @@ Content-Length: {}
     #[tokio::test]
     async fn session_route_live_server_expired_key_is_401() {
         let handle = start_with_session_routes(
-            ProxyConfig {
-                enable_network_audit: true,
-                ..ProxyConfig::default()
-            },
+            session_cfg(),
             key(),
             1, // long expired
             vec![spec(ServiceId::Hometown, "hometown.example.com")],
@@ -1126,10 +1150,7 @@ Content-Length: {}
 
     async fn session_proxy(fqdn: &str) -> ProxyHandle {
         start_with_session_routes(
-            ProxyConfig {
-                enable_network_audit: true,
-                ..ProxyConfig::default()
-            },
+            session_cfg(),
             key(),
             FAR_FUTURE,
             vec![spec(ServiceId::Hometown, fqdn)],
@@ -1765,5 +1786,188 @@ Content-Length: {}
         );
         assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
         assert!(up.requests.lock().unwrap().is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 17 (A-WR-02 / A-WR-01): the injecting route is the only way in
+    // ------------------------------------------------------------------
+
+    fn plain_route(prefix: &str, upstream: &str) -> RouteConfig {
+        RouteConfig {
+            prefix: prefix.to_string(),
+            ..session_route_config(ServiceId::Hometown, upstream.to_string())
+        }
+    }
+
+    async fn install_next_to(existing: &[RouteConfig], fqdn: &str) -> Result<RouteStore> {
+        let mut store = RouteStore::load(existing).await?;
+        let setup = SessionSetup::from_specs(key(), FAR_FUTURE, &[spec(ServiceId::Gateway, fqdn)])?;
+        setup.install_routes(&mut store).await?;
+        Ok(store)
+    }
+
+    /// A-WR-02: a profile route whose upstream is an injected FQDN, in any
+    /// spelling (case, trailing dot, explicit port, path, wildcard zone),
+    /// makes the session-route install fail closed, naming the route.
+    #[tokio::test]
+    async fn session_reach_profile_route_to_injected_host_refused() {
+        for upstream in [
+            "https://GATEWAY.example.com.:8443",
+            "https://gateway.example.com",
+            "https://Gateway.Example.Com:443/v1",
+            "http://gateway.example.com:8080",
+            "https://*.example.com",
+        ] {
+            let r = install_next_to(&[plain_route("gw", upstream)], "gateway.example.com").await;
+            match r {
+                Err(ProxyError::Config(msg)) => {
+                    assert!(
+                        msg.contains("'gw'") && msg.contains("session-injected"),
+                        "{upstream}: {msg}"
+                    );
+                }
+                other => panic!("{upstream}: expected Config refusal, got {:?}", other.err()),
+            }
+        }
+    }
+
+    /// A-WR-02 fail-closed half: an existing route whose upstream host cannot
+    /// be normalised cannot be proven safe, so the install refuses.
+    #[tokio::test]
+    async fn session_reach_unparseable_route_upstream_refused() {
+        for upstream in ["not a url", "https://a..example.com", "mailto:x"] {
+            let loaded = crate::route::LoadedRoute {
+                upstream: upstream.to_string(),
+                upstream_host_port: None,
+                endpoint_rules: crate::config::CompiledEndpointRules::compile(&[]).unwrap(),
+                endpoint_policy: crate::config::CompiledEndpointPolicy::compile(None, &[]).unwrap(),
+                tls_connector: None,
+                tls_client_config: None,
+                tls_config_key: None,
+                managed_auth: None,
+                declares_spiffe: false,
+                declares_capture: false,
+                capture: None,
+            };
+            let mut store =
+                RouteStore::from_loaded_routes([("odd".to_string(), loaded)].into_iter().collect());
+            let setup = SessionSetup::from_specs(
+                key(),
+                FAR_FUTURE,
+                &[spec(ServiceId::Hometown, "hometown.example.com")],
+            )
+            .unwrap();
+            let r = setup.install_routes(&mut store).await;
+            assert!(
+                matches!(r, Err(ProxyError::Config(_))),
+                "{upstream:?} must refuse: {r:?}"
+            );
+            assert!(store.get("svc/hometown").is_none(), "{upstream:?}");
+        }
+    }
+
+    /// Control: unrelated hosts, look-alikes, a wildcard zone that does not
+    /// cover the injected host, and IP literals all install fine.
+    #[tokio::test]
+    async fn session_reach_unrelated_route_kept() {
+        let existing = [
+            plain_route("other", "https://other.example.com"),
+            plain_route("look", "https://gateway.example.com.evil.example"),
+            plain_route("pre", "https://xgateway.example.com"),
+            plain_route("zone", "https://*.gateway.example.com"),
+            plain_route("ip", "https://127.0.0.1:9443"),
+            plain_route("ip6", "https://[::1]:9443"),
+        ];
+        let store = install_next_to(&existing, "gateway.example.com")
+            .await
+            .unwrap();
+        assert!(store.get("other").is_some());
+        assert!(store.get("svc/gateway").is_some());
+        assert!(store.is_session_route("svc/gateway"));
+        assert!(!store.is_session_route("other"));
+        assert!(!store.is_session_route("svc/hometown"));
+    }
+
+    /// A-WR-01 proxy mirror: an empty allowlist refuses the session start,
+    /// and a non-strict config still runs strict (a non-listed host is
+    /// denied by the filter, a listed one is not).
+    #[tokio::test]
+    async fn session_reach_session_proxy_forces_strict() {
+        let empty = start_with_session_routes(
+            ProxyConfig {
+                strict_filter: false,
+                ..ProxyConfig::default()
+            },
+            key(),
+            FAR_FUTURE,
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await;
+        match empty {
+            Err(ProxyError::Config(msg)) => assert!(msg.contains("allowlist"), "{msg}"),
+            other => panic!("empty allowlist must refuse, got {:?}", other.err()),
+        }
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut b = [0u8; 16];
+                if let Ok(n) = s.read(&mut b).await {
+                    let _ = s.write_all(&b[..n]).await;
+                }
+            }
+        });
+        let handle = start_with_session_routes(
+            ProxyConfig {
+                strict_filter: false,
+                enable_network_audit: true,
+                allowed_hosts: vec!["hometown.example.com".to_string(), "127.0.0.1".to_string()],
+                ..ProxyConfig::default()
+            },
+            key(),
+            FAR_FUTURE,
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await
+        .unwrap();
+        let b = base64_basic(&handle.token);
+        let _ = handle.drain_audit_events();
+        let resp = raw(
+            handle.port,
+            &format!(
+                "CONNECT other.example.com:443 HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp:?}");
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.denial_category
+                    == Some(nono::undo::NetworkAuditDenialCategory::HostDenied)),
+            "{events:?}"
+        );
+        // Control: a listed host is not denied by the filter.
+        let mut s = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        s.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "{:?}",
+            String::from_utf8_lossy(&head)
+        );
+        handle.shutdown();
     }
 }

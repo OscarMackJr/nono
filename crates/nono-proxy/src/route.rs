@@ -154,6 +154,33 @@ pub struct RouteStore {
     /// sessions, in which case [`RouteStore::session_injected_host`] is always
     /// `false` and behaviour is unchanged.
     session_hosts: std::collections::HashSet<String>,
+    /// Route keys (normalised prefixes) installed by
+    /// [`RouteStore::merge_session_routes`]. Used to keep agent request paths
+    /// out of the structured audit trail (A-WR-07).
+    session_prefixes: std::collections::HashSet<String>,
+}
+
+/// Three-state answer of [`RouteStore::session_host_match`] (Phase 126.1
+/// D-02, A-IN-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionHostMatch {
+    /// The host names one of the session's injected service FQDNs.
+    Injected,
+    /// The session has injected hosts and this host cannot be normalised,
+    /// so it cannot be proven NOT to be one of them. Denied, but audited as
+    /// a generic host denial rather than a session bypass.
+    Unparseable,
+    /// Not an injected host (always the answer outside an agent session).
+    NotInjected,
+}
+
+impl SessionHostMatch {
+    /// Whether the session gate must deny this host (fail closed on
+    /// `Unparseable`).
+    #[must_use]
+    pub fn denies(self) -> bool {
+        !matches!(self, SessionHostMatch::NotInjected)
+    }
 }
 
 impl RouteStore {
@@ -299,6 +326,7 @@ impl RouteStore {
         Ok(Self {
             routes: loaded,
             session_hosts: std::collections::HashSet::new(),
+            session_prefixes: std::collections::HashSet::new(),
         })
     }
 
@@ -308,27 +336,50 @@ impl RouteStore {
         Self {
             routes: HashMap::new(),
             session_hosts: std::collections::HashSet::new(),
+            session_prefixes: std::collections::HashSet::new(),
         }
     }
 
     /// Merge session routes (already loaded) and record their injected FQDNs.
     ///
-    /// Fails closed on any prefix collision with an existing route.
+    /// Fails closed on any prefix collision with an existing route, and on any
+    /// EXISTING (profile) route whose upstream host is one of `hosts` or
+    /// cannot be normalised (A-WR-02): such a route would reach the injected
+    /// service with no injection (the child's own `Authorization` passed
+    /// through) or with a static credential, outside the session. A wildcard
+    /// upstream that covers an injected host is refused too. IP-literal
+    /// upstreams are allowed: they never equal a domain (the alias/IP/SNI
+    /// residual is documented with the D-01 spec deviation).
     pub(crate) fn merge_session_routes(
         &mut self,
         session: RouteStore,
         hosts: std::collections::HashSet<String>,
     ) -> Result<()> {
+        for (prefix, existing) in &self.routes {
+            if route_upstream_targets_hosts(&existing.upstream, &hosts)? {
+                return Err(ProxyError::Config(format!(
+                    "route '{prefix}' targets a session-injected service host"
+                )));
+            }
+        }
         for (prefix, route) in session.routes {
             if self.routes.contains_key(&prefix) {
                 return Err(ProxyError::Config(format!(
                     "session route '{prefix}' collides with an existing route"
                 )));
             }
+            self.session_prefixes.insert(prefix.clone());
             self.routes.insert(prefix, route);
         }
         self.session_hosts.extend(hosts);
         Ok(())
+    }
+
+    /// Whether `prefix` (a normalised route key) is a session-injecting
+    /// route installed by [`RouteStore::merge_session_routes`].
+    #[must_use]
+    pub(crate) fn is_session_route(&self, prefix: &str) -> bool {
+        self.session_prefixes.contains(prefix)
     }
 
     /// Host-only predicate (D-02): does `raw_host` name an injected service
@@ -336,21 +387,54 @@ impl RouteStore {
     /// case, trailing dot, IDNA/punycode and percent-decoded forms all
     /// normalise through `nono::net_filter::normalize_host`)?
     ///
-    /// Fail closed: when the session has injected hosts, a host that cannot
-    /// be normalised at all (malformed delimiters, control chars, ...) also
-    /// reports `true`, because it cannot be proven NOT to be an injected
-    /// host and would be rejected by the allowlist anyway. IP literals
-    /// never match a domain. Without session hosts this is always `false`.
+    /// Three-state (A-IN-03). Without session hosts the answer is always
+    /// [`SessionHostMatch::NotInjected`]. IP literals never match a domain.
+    /// A host that cannot be normalised is [`SessionHostMatch::Injected`]
+    /// when one of its delimiter-separated pieces normalises to an injected
+    /// FQDN (for example `hometown.example.com%00` or `x@hometown.example.com`:
+    /// the attempt names the injected service), and
+    /// [`SessionHostMatch::Unparseable`] otherwise. Callers deny both.
     #[must_use]
-    pub fn session_injected_host(&self, raw_host: &str) -> bool {
+    pub fn session_host_match(&self, raw_host: &str) -> SessionHostMatch {
         if self.session_hosts.is_empty() {
-            return false;
+            return SessionHostMatch::NotInjected;
         }
         match nono::net_filter::normalize_host(raw_host) {
-            Ok(nono::net_filter::NormalizedHost::Domain(d)) => self.session_hosts.contains(&d),
-            Ok(nono::net_filter::NormalizedHost::Ip(_)) => false,
-            Err(_) => true,
+            Ok(nono::net_filter::NormalizedHost::Domain(d)) => {
+                if self.session_hosts.contains(&d) {
+                    SessionHostMatch::Injected
+                } else {
+                    SessionHostMatch::NotInjected
+                }
+            }
+            Ok(nono::net_filter::NormalizedHost::Ip(_)) => SessionHostMatch::NotInjected,
+            Err(_) => {
+                let names_injected = raw_host
+                    .split(|c: char| {
+                        c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    })
+                    .filter(|piece| !piece.is_empty())
+                    .any(|piece| {
+                        matches!(
+                            nono::net_filter::normalize_host(piece),
+                            Ok(nono::net_filter::NormalizedHost::Domain(d))
+                                if self.session_hosts.contains(&d)
+                        )
+                    });
+                if names_injected {
+                    SessionHostMatch::Injected
+                } else {
+                    SessionHostMatch::Unparseable
+                }
+            }
         }
+    }
+
+    /// Two-state view of [`RouteStore::session_host_match`]: `true` when the
+    /// session gate must deny `raw_host`.
+    #[must_use]
+    pub fn session_injected_host(&self, raw_host: &str) -> bool {
+        self.session_host_match(raw_host).denies()
     }
 
     /// Test-only constructor: build a `RouteStore` directly from pre-loaded
@@ -368,6 +452,7 @@ impl RouteStore {
         Self {
             routes,
             session_hosts: std::collections::HashSet::new(),
+            session_prefixes: std::collections::HashSet::new(),
         }
     }
 
@@ -492,6 +577,48 @@ pub(crate) fn extract_host_port(url: &str) -> std::result::Result<String, String
     };
     let port = parsed.port().unwrap_or(default_port);
     Ok(format!("{}:{}", host.to_lowercase(), port))
+}
+
+/// Does the route upstream URL `upstream` target one of the normalised
+/// session `hosts` (A-WR-02)? The host is taken with the same URL parser the
+/// reverse path uses and normalised with `nono::net_filter::normalize_host`,
+/// so case, trailing-dot, IDNA and port spellings all compare equal. A
+/// `*.zone` wildcard upstream counts when it covers an injected host.
+///
+/// # Errors
+///
+/// `ProxyError::Config` when the upstream has no parseable, normalisable
+/// host: it cannot be proven NOT to target an injected host (fail closed).
+fn route_upstream_targets_hosts(
+    upstream: &str,
+    hosts: &std::collections::HashSet<String>,
+) -> Result<bool> {
+    if hosts.is_empty() {
+        return Ok(false);
+    }
+    let unprovable = || {
+        ProxyError::Config(
+            "an existing route upstream host cannot be normalised; refusing to install \
+             session routes next to it"
+                .to_string(),
+        )
+    };
+    let parsed = url::Url::parse(upstream).map_err(|_| unprovable())?;
+    let raw = parsed.host_str().ok_or_else(unprovable)?;
+    if let Some(zone) = raw.strip_prefix("*.") {
+        return match nono::net_filter::normalize_host(zone) {
+            Ok(nono::net_filter::NormalizedHost::Domain(z)) => Ok(hosts.iter().any(|h| {
+                h.strip_suffix(z.as_str())
+                    .is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'))
+            })),
+            _ => Err(unprovable()),
+        };
+    }
+    match nono::net_filter::normalize_host(raw) {
+        Ok(nono::net_filter::NormalizedHost::Domain(d)) => Ok(hosts.contains(&d)),
+        Ok(nono::net_filter::NormalizedHost::Ip(_)) => Ok(false),
+        Err(_) => Err(unprovable()),
+    }
 }
 
 /// Load-time (advisory) check for plaintext upstreams: an `http://` upstream
