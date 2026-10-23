@@ -1414,6 +1414,20 @@ pub(super) fn open_windows_supervisor_path(
     path: &Path,
     access: &nono::AccessMode,
 ) -> Result<std::fs::File> {
+    // Phase 126.1 plan 19 (B-IN-08): never broker a Write or ReadWrite handle
+    // into the receipt sink. The flat chain files `<sink>\<sid>.jsonl` are
+    // supervisor-writable, so an approved request would otherwise hand a child
+    // a write handle to a receipt chain (any session, agent or not).
+    let write_sink = if matches!(access, nono::AccessMode::Read) {
+        None
+    } else {
+        let sink = canonical_receipt_sink()?;
+        if path_is_inside(&sink, path) {
+            return Err(sink_write_refusal());
+        }
+        Some(sink)
+    };
+
     // std::fs::OpenOptions on Windows wraps CreateFileW without
     // FILE_FLAG_BACKUP_SEMANTICS, so directory paths would fail with an
     // opaque ERROR_ACCESS_DENIED that looks like an ACL problem but is
@@ -1445,13 +1459,101 @@ pub(super) fn open_windows_supervisor_path(
         }
     }
 
-    options.open(path).map_err(|e| {
+    let file = options.open(path).map_err(|e| {
         NonoError::SandboxInit(format!(
             "Windows supervisor failed to open approved path {}: {}",
             path.display(),
             e
         ))
-    })
+    })?;
+
+    // Re-check against the path the OPENED handle actually names, so a link
+    // or junction swapped in between the canonicalization above and the open
+    // cannot redirect the handle into the sink (TOCTOU). Fail closed when the
+    // handle's path cannot be read.
+    if let Some(sink) = write_sink {
+        let inside = handle_final_path(&file)
+            .map(|final_path| nono::paths_start_with(&final_path, &sink))
+            .unwrap_or(true);
+        if inside {
+            return Err(sink_write_refusal());
+        }
+    }
+    Ok(file)
+}
+
+fn sink_write_refusal() -> NonoError {
+    NonoError::SandboxInit(
+        "Windows supervisor refused a write handle inside the receipt sink".to_string(),
+    )
+}
+
+/// The receipt sink directory, canonicalized. A sink that does not exist yet
+/// holds no file, so its validated lexical path is used instead (the
+/// comparison is no weaker: a canonical requested path can only be inside it
+/// once it exists). Any other failure is an error (fail closed).
+fn canonical_receipt_sink() -> Result<std::path::PathBuf> {
+    let sink = crate::receipt_sink::resolve_sink_dir()?;
+    match std::fs::canonicalize(&sink) {
+        Ok(canonical) => Ok(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(sink),
+        Err(e) => Err(NonoError::SandboxInit(format!(
+            "Windows supervisor could not canonicalize the receipt sink: {e}"
+        ))),
+    }
+}
+
+/// Phase 126.1 plan 19 (B-IN-08): true when `requested` canonicalizes to a
+/// path inside `canonical_sink`, compared by path components
+/// (`nono::paths_start_with`: case-insensitive, verbatim-prefix normalized),
+/// so `..`, trailing separators, case and 8.3 short-name spellings all
+/// resolve to the same answer. A path that cannot be canonicalized is treated
+/// as inside: it cannot be proven outside, and Write/ReadWrite brokering never
+/// creates files.
+fn path_is_inside(canonical_sink: &Path, requested: &Path) -> bool {
+    match std::fs::canonicalize(requested) {
+        Ok(canonical) => nono::paths_start_with(&canonical, canonical_sink),
+        Err(_) => true,
+    }
+}
+
+/// The normalized path the open handle `file` names (`GetFinalPathNameByHandleW`).
+fn handle_final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+
+    let mut buf: Vec<u16> = vec![0; 512];
+    for _ in 0..3 {
+        let capacity = u32::try_from(buf.len())
+            .map_err(|_| std::io::Error::other("final path buffer too large"))?;
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call, and `buf` is a writable buffer of exactly `capacity` u16s.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = usize::try_from(written)
+            .map_err(|_| std::io::Error::other("final path length overflow"))?;
+        if written < buf.len() {
+            buf.truncate(written);
+            return Ok(std::path::PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(written, 0);
+    }
+    Err(std::io::Error::other(
+        "final path kept growing while it was read",
+    ))
 }
 
 /// Constant-time byte-slice comparison used for session-token validation.
@@ -6650,5 +6752,105 @@ mod timeout_deadline_tests {
         // — the outer Option match short-circuits when None).
         let now = Instant::now();
         assert_eq!(compute_deadline(None, now).expect("None"), None);
+    }
+}
+
+/// Phase 126.1 plan 19 (B-IN-08): no Write/ReadWrite handle into the sink.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sink_brokering_tests {
+    use super::{open_windows_supervisor_path, path_is_inside};
+    use std::path::{Path, PathBuf};
+
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is nul-terminated and `buf` is a writable buffer of
+        // the stated length.
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
+        }
+        buf.truncate(n as usize);
+        let short = PathBuf::from(OsString::from_wide(&buf));
+        (short != path).then_some(short)
+    }
+
+    #[test]
+    fn supervisor_sink_write_brokering_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let sink_raw = root.path().join("ReceiptsSinkLongName");
+        let nested = sink_raw.join("SessionDirectoryLongName");
+        std::fs::create_dir_all(&nested).unwrap();
+        let chain = sink_raw.join("s1.jsonl");
+        let record = nested.join("s1.agent.json");
+        std::fs::write(&chain, b"{}").unwrap();
+        std::fs::write(&record, b"{}").unwrap();
+        let outside_dir = root.path().join("ReceiptsSinkLongNameEvil");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("f.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        let sink = std::fs::canonicalize(&sink_raw).unwrap();
+
+        // Plain and nested paths inside the sink.
+        assert!(path_is_inside(&sink, &chain));
+        assert!(path_is_inside(&sink, &record));
+        // `..` spelling that lands back inside.
+        let dotdot = nested.join("..").join("s1.jsonl");
+        assert!(path_is_inside(&sink, &dotdot), "{}", dotdot.display());
+        // Trailing separator on a directory inside.
+        let mut trailing = nested.as_os_str().to_os_string();
+        trailing.push("\\");
+        assert!(path_is_inside(&sink, Path::new(&trailing)));
+        // Different case.
+        let upper = PathBuf::from(chain.to_string_lossy().to_uppercase());
+        assert!(path_is_inside(&sink, &upper), "{}", upper.display());
+        // A path that cannot be canonicalized cannot be proven outside.
+        assert!(path_is_inside(&sink, &sink_raw.join("missing.jsonl")));
+        // 8.3 short name, when the volume provides one.
+        match short_name(&chain) {
+            Some(short) => assert!(path_is_inside(&sink, &short), "{}", short.display()),
+            None => println!(
+                "8.3 case skipped: GetShortPathNameW returned no short name on this volume"
+            ),
+        }
+        // A sibling whose name only shares a string prefix is outside, and a
+        // `..` spelling that leaves the sink is outside.
+        assert!(!path_is_inside(&sink, &outside));
+        assert!(!path_is_inside(
+            &sink,
+            &sink_raw
+                .join("..")
+                .join("ReceiptsSinkLongNameEvil")
+                .join("f.txt")
+        ));
+
+        // The production entry point against the real sink location: a write
+        // handle anywhere inside is refused (the name need not exist), Read is
+        // unaffected by the sink rule, and a path outside opens for write.
+        let real_sink = crate::receipt_sink::resolve_sink_dir().unwrap();
+        let inside = real_sink.join("plan19-never-created.jsonl");
+        for access in [nono::AccessMode::Write, nono::AccessMode::ReadWrite] {
+            let e = open_windows_supervisor_path(&inside, &access).unwrap_err();
+            assert!(
+                e.to_string().contains("inside the receipt sink"),
+                "{access:?}: {e}"
+            );
+            open_windows_supervisor_path(&outside, &access).unwrap();
+        }
+        let read = open_windows_supervisor_path(&inside, &nono::AccessMode::Read).unwrap_err();
+        assert!(
+            !read.to_string().contains("inside the receipt sink"),
+            "Read is not refused by the sink rule: {read}"
+        );
+        open_windows_supervisor_path(&outside, &nono::AccessMode::Read).unwrap();
+        assert!(!inside.exists(), "nothing was created in the sink");
     }
 }
