@@ -74,7 +74,11 @@ fn resolve_program_from_profile_or_cli(
     }
 }
 
-pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
+pub(crate) fn run_sandbox(
+    run_args: RunArgs,
+    silent: bool,
+    internal_supervisor: bool,
+) -> Result<()> {
     let command = run_args.command.clone();
     // Phase 37 D-12: capture --no-auto-pull for the dry-run path so the
     // dry-run preview behaves identically to a real run with respect to
@@ -182,14 +186,16 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
         validate_external_proxy_bypass(&args, &prepared)?;
         // Phase 126.1: dry-run validates the agent profile and purpose with the
         // same pure rules as a real run, and NEVER mints (no client is built).
-        crate::profile::agent::resolve_agent_launch(
-            cfg!(windows),
+        // Plan 18: the same `resolve_run_agent_launch` (detached SHAPE) as the
+        // real launch site.
+        crate::profile::agent::resolve_run_agent_launch(
             prepared
                 .loaded_profile
                 .as_ref()
                 .and_then(|p| p.agent.as_ref()),
             run_args.purpose.as_deref(),
             run_args.detached,
+            internal_supervisor,
         )?;
         if !prepared.secrets.is_empty() && !silent {
             eprintln!(
@@ -232,7 +238,8 @@ pub(crate) fn run_sandbox(run_args: RunArgs, silent: bool) -> Result<()> {
         }
     }
 
-    let launch_plan = prepare_run_launch_plan(run_args, program, cmd_args, silent)?;
+    let launch_plan =
+        prepare_run_launch_plan(run_args, program, cmd_args, silent, internal_supervisor)?;
     execute_sandboxed(launch_plan)
 }
 

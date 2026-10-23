@@ -364,6 +364,7 @@ pub(crate) fn prepare_run_launch_plan(
     program: OsString,
     cmd_args: Vec<OsString>,
     silent: bool,
+    internal_supervisor: bool,
 ) -> Result<LaunchPlan> {
     let detach_sequence = load_configured_detach_sequence()?;
     let redaction_policy = load_configured_redaction_policy()?;
@@ -397,14 +398,17 @@ pub(crate) fn prepare_run_launch_plan(
     // Phase 126.1: validate the agent launch (purpose, detached, platform)
     // before anything else is built. The validated request rides in
     // `ExecutionFlags::agent` for plan 126.1-10; no key is minted here.
-    let agent_request = crate::profile::agent::resolve_agent_launch(
-        cfg!(windows),
+    // Plan 18 (B-CR-01): the detached input is the detached SHAPE (flag,
+    // internal supervisor, or NONO_DETACHED_LAUNCH present), shared with the
+    // dry-run site through `resolve_run_agent_launch`.
+    let agent_request = crate::profile::agent::resolve_run_agent_launch(
         prepared
             .loaded_profile
             .as_ref()
             .and_then(|p| p.agent.as_ref()),
         run_args.purpose.as_deref(),
         run_args.detached,
+        internal_supervisor,
     )?;
     // D-17: profile redaction extras widen the run's scrub policy.
     let redaction_policy =

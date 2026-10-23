@@ -123,13 +123,49 @@ fn valid_purposes() -> String {
         .join(", ")
 }
 
+/// Phase 126.1 plan 18 (B-CR-01): does this launch have the detached SHAPE?
+///
+/// The widest predicate on purpose: the `--detached` flag, the hidden
+/// `--internal-supervisor` flag, or `NONO_DETACHED_LAUNCH` present with ANY
+/// value (`var_os(..).is_some()`). That matches `app_runtime::run_or_detach`'s
+/// `var_os` rule for the same env var and is a superset of
+/// `is_windows_detached_launch` (`== "1"`), which is what actually selects the
+/// unrestricted `Null` token arm. The env var is not trusted (CLAUDE.md): any
+/// presence counts.
+pub(crate) fn agent_detached_shape(detached_flag: bool, internal_supervisor: bool) -> bool {
+    detached_flag || internal_supervisor || std::env::var_os(crate::DETACHED_LAUNCH_ENV).is_some()
+}
+
+/// The agent-launch decision for BOTH `nono run` resolution sites (the real
+/// launch in `launch_runtime::prepare_run_launch_plan` and the dry-run branch
+/// of `command_runtime::run_sandbox`), so the two cannot apply different
+/// detached rules: the `detached` input is always [`agent_detached_shape`].
+///
+/// # Errors
+///
+/// Every [`resolve_agent_launch`] refusal.
+pub(crate) fn resolve_run_agent_launch(
+    agent: Option<&AgentConfig>,
+    purpose: Option<&str>,
+    detached_flag: bool,
+    internal_supervisor: bool,
+) -> Result<Option<AgentLaunchRequest>> {
+    resolve_agent_launch(
+        cfg!(windows),
+        agent,
+        purpose,
+        agent_detached_shape(detached_flag, internal_supervisor),
+    )
+}
+
 /// Decide the agent launch for `nono run` (pure; no I/O, never mints).
 ///
 /// - no agent block and no `--purpose`: `Ok(None)` (ordinary run);
 /// - `--purpose` without an agent profile: refused;
 /// - agent profile without `--purpose`: refused;
-/// - agent profile with `--detached`: refused (the revoke guard must outlive
-///   the foreground supervisor);
+/// - agent profile with the detached shape (`detached`, computed by
+///   [`agent_detached_shape`]): refused (the revoke guard must outlive the
+///   foreground supervisor);
 /// - unknown purpose: refused with the valid list;
 /// - non-Windows: refused (D-13) before anything else.
 ///
@@ -153,9 +189,7 @@ pub(crate) fn resolve_agent_launch(
             "an agent profile requires --purpose <PURPOSE> (valid purposes: {})",
             valid_purposes()
         ))),
-        (Some(_), Some(_)) if detached => Err(refuse(
-            "agent sessions cannot be run with --detached (the session key lifetime is bound to the foreground supervisor)",
-        )),
+        (Some(_), Some(_)) if detached => Err(agent_detached_refusal()),
         (Some(cfg), Some(purpose)) => {
             let validated = validate_agent_config(cfg)?;
             AgentLaunchRequest::new(validated, purpose)
@@ -168,6 +202,16 @@ pub(crate) fn resolve_agent_launch(
                 })
         }
     }
+}
+
+/// The detached-shape refusal, shared by [`resolve_agent_launch`] and the
+/// foreground `nono run --detached` preflight (`app_runtime::detach_preflight`)
+/// so both entry points print the same message.
+pub(crate) fn agent_detached_refusal() -> NonoError {
+    refuse(
+        "agent sessions cannot run as a detached supervisor (--detached or \
+         NONO_DETACHED_LAUNCH); the session key lifetime is bound to the foreground supervisor",
+    )
 }
 
 fn refuse(msg: impl Into<String>) -> NonoError {
@@ -854,5 +898,127 @@ mod tests {
         assert!(e.contains("agent"), "{e}");
         let plain = Profile::default();
         assert!(crate::profile::reject_agent_in_base("plain", &plain).is_ok());
+    }
+
+    /// The env rows of the detached-shape matrix: `None` means the variable
+    /// is absent for the call.
+    const DETACHED_ENV_ROWS: [Option<&str>; 4] = [None, Some("1"), Some("0"), Some("")];
+
+    /// Run `f` with `NONO_DETACHED_LAUNCH` set to `value` (or removed) for the
+    /// single call under test, restoring it afterwards (CLAUDE.md env rule).
+    fn with_detached_env<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _lock = crate::test_env::lock_env();
+        let guard = crate::test_env::EnvVarGuard::set_all(&[(
+            "NONO_DETACHED_LAUNCH",
+            value.unwrap_or("placeholder-removed-below"),
+        )]);
+        if value.is_none() {
+            guard.remove("NONO_DETACHED_LAUNCH");
+        }
+        f()
+    }
+
+    /// Phase 126.1 plan 18 (B-CR-01): every detached shape refuses an agent
+    /// launch; none present accepts; a non-agent launch is never refused.
+    #[test]
+    fn agent_detached_shape_matrix() {
+        let c = cfg();
+        let decide = |flag: bool, internal: bool, env: Option<&str>| {
+            with_detached_env(env, || {
+                (
+                    resolve_agent_launch(
+                        true,
+                        Some(&c),
+                        Some("servicing"),
+                        agent_detached_shape(flag, internal),
+                    )
+                    .map(|r| r.is_some()),
+                    resolve_agent_launch(true, None, None, agent_detached_shape(flag, internal))
+                        .map(|r| r.is_some()),
+                )
+            })
+        };
+        for flag in [false, true] {
+            for internal in [false, true] {
+                for env in DETACHED_ENV_ROWS {
+                    let (agent, plain) = decide(flag, internal, env);
+                    let shaped = flag || internal || env.is_some();
+                    if shaped {
+                        let e = agent.map(|_| ()).unwrap_err().to_string();
+                        assert!(
+                            e.contains("detached supervisor") && e.contains("NONO_DETACHED_LAUNCH"),
+                            "flag={flag} internal={internal} env={env:?}: {e}"
+                        );
+                    } else {
+                        assert!(agent.unwrap(), "no detached shape must accept");
+                    }
+                    assert!(
+                        !plain.unwrap(),
+                        "a non-agent launch is never refused for the detached shape \
+                         (flag={flag} internal={internal} env={env:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Phase 126.1 plan 18: both `nono run` resolution sites call
+    /// `resolve_run_agent_launch` (never `resolve_agent_launch` directly), and
+    /// that function's verdict is exactly `resolve_agent_launch` over the
+    /// shared `agent_detached_shape` predicate for every input.
+    #[test]
+    fn agent_detached_both_call_sites_same_predicate() {
+        let wrapper = concat!("resolve_run_agent_launch", "(");
+        let direct = concat!("resolve_agent_launch", "(");
+        for (label, src) in [
+            ("launch_runtime.rs", include_str!("../launch_runtime.rs")),
+            ("command_runtime.rs", include_str!("../command_runtime.rs")),
+        ] {
+            let scan = crate::cfg_test_regions::scan_production(src);
+            scan.assert_split_is_correct(label);
+            let wrapper_calls = scan
+                .lines
+                .iter()
+                .filter(|(_, l)| l.contains(wrapper))
+                .count();
+            let direct_calls = scan
+                .lines
+                .iter()
+                .filter(|(_, l)| l.contains(direct) && !l.contains(wrapper))
+                .count();
+            assert_eq!(
+                wrapper_calls, 1,
+                "{label}: one resolve_run_agent_launch call"
+            );
+            assert_eq!(
+                direct_calls, 0,
+                "{label}: no direct resolve_agent_launch call"
+            );
+        }
+
+        let c = cfg();
+        for flag in [false, true] {
+            for internal in [false, true] {
+                for env in DETACHED_ENV_ROWS {
+                    let (run_site, rule) = with_detached_env(env, || {
+                        (
+                            resolve_run_agent_launch(Some(&c), Some("servicing"), flag, internal)
+                                .is_ok(),
+                            resolve_agent_launch(
+                                cfg!(windows),
+                                Some(&c),
+                                Some("servicing"),
+                                agent_detached_shape(flag, internal),
+                            )
+                            .is_ok(),
+                        )
+                    });
+                    assert_eq!(
+                        run_site, rule,
+                        "flag={flag} internal={internal} env={env:?}"
+                    );
+                }
+            }
+        }
     }
 }

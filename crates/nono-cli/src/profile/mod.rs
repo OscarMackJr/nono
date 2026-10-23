@@ -3197,18 +3197,49 @@ pub fn load_profile_for_inspection(name_or_path: &str) -> Result<Profile> {
 /// The embedded `policy.json` is checked on the raw JSON (fail-closed: an
 /// unparseable policy counts as declaring an agent) through the same
 /// path-included helper the daemon binary uses; user/pack/registry profiles
-/// are resolved with `allow_agent = true`. A profile that cannot be resolved
-/// declares nothing here; callers' existing unknown-profile guards refuse it.
+/// are resolved with `allow_agent = true`.
+///
+/// Phase 126.1 plan 18 (B-IN-09): this is the fail-closed `bool` form of
+/// [`profile_agent_status`]. A profile that cannot be resolved (missing,
+/// unreadable, invalid, or an uninstalled registry pack, which is never
+/// auto-pulled here) counts as declaring an agent, so a caller that refuses
+/// agent profiles refuses it too. It used to be `unwrap_or(false)`, which
+/// treated every load error as "not an agent profile" (fail-open).
 pub fn profile_declares_agent(name_or_path: &str) -> bool {
+    profile_agent_status(name_or_path).unwrap_or(true)
+}
+
+/// D-14 / B-IN-09: does the named/pathed profile declare an agent block,
+/// with load errors propagated instead of folded into an answer.
+///
+/// The embedded `policy.json` is checked on the raw JSON first (fail-closed:
+/// an unparseable policy counts as declaring an agent). Every other profile
+/// is resolved with `allow_agent: true` (so an agent block is reported, not
+/// refused) and `no_auto_pull: true`: answering this question never fetches
+/// a registry pack.
+///
+/// # Errors
+///
+/// Any profile resolution error (unknown name, unreadable or invalid file,
+/// registry pack not installed).
+pub fn profile_agent_status(name_or_path: &str) -> Result<bool> {
     if crate::agent_profile_gate::policy_profile_declares_agent(
         crate::config::embedded::embedded_policy_json(),
         name_or_path,
     ) {
-        return true;
+        return Ok(true);
     }
-    load_profile_for_inspection(name_or_path)
+    load_profile_with_context(name_or_path, &agent_status_resolve_context())
         .map(|p| p.agent.is_some())
-        .unwrap_or(false)
+}
+
+/// The resolution context [`profile_agent_status`] uses: report agent blocks
+/// rather than refuse them, and never auto-pull a registry pack.
+fn agent_status_resolve_context() -> ResolveContext {
+    ResolveContext {
+        allow_agent: true,
+        no_auto_pull: true,
+    }
 }
 
 fn load_profile_unchecked(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
@@ -5671,6 +5702,48 @@ mod tests {
     fn agent_profile_non_agent_profile_unaffected_by_allow_agent() {
         assert!(load_profile("claude-code").is_ok());
         assert!(!profile_declares_agent("claude-code"));
+    }
+
+    /// Phase 126.1 plan 18 (B-IN-09): the agent predicate propagates load
+    /// errors, its bool form fails closed, and neither auto-pulls a pack.
+    #[test]
+    fn agent_profile_status_fails_closed() {
+        let _lock = env_lock();
+        let tmp = tempdir().expect("tmpdir");
+        let _guard = EnvVarGuard::set_all(&[
+            ("XDG_CONFIG_HOME", tmp.path().to_str().expect("utf8 path")),
+            ("APPDATA", tmp.path().to_str().expect("utf8 path")),
+            ("HOME", tmp.path().to_str().expect("utf8 path")),
+            ("USERPROFILE", tmp.path().to_str().expect("utf8 path")),
+            ("NONO_TEST_HOME", ""),
+        ]);
+        _guard.remove("NONO_TEST_HOME");
+
+        // The resolution context never auto-pulls and reports agent blocks.
+        let ctx = agent_status_resolve_context();
+        assert!(ctx.no_auto_pull, "the agent predicate must never auto-pull");
+        assert!(ctx.allow_agent);
+
+        // Unknown profile: Err from the Result form, true from the bool form.
+        assert!(profile_agent_status("does-not-exist").is_err());
+        assert!(profile_declares_agent("does-not-exist"));
+
+        // An uninstalled registry pack is NOT fetched: the verbatim
+        // ProfileNotFound of the no-auto-pull path comes back.
+        match profile_agent_status("phase126-test/absent-pack") {
+            Err(NonoError::ProfileNotFound(name)) => {
+                assert_eq!(name, "phase126-test/absent-pack");
+            }
+            other => panic!("expected ProfileNotFound without an auto-pull, got {other:?}"),
+        }
+        assert!(profile_declares_agent("phase126-test/absent-pack"));
+
+        // Known answers are unchanged.
+        assert!(!profile_agent_status("claude-code").expect("built-in resolves"));
+        let dir = tempdir().expect("tmpdir");
+        let path = write_agent_profile(dir.path());
+        let p = path.to_str().expect("utf8");
+        assert!(profile_agent_status(p).expect("agent profile resolves"));
     }
 
     #[test]

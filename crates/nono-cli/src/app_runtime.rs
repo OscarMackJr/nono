@@ -251,13 +251,38 @@ fn run_command_with_banner_and_update<T>(
 
 fn run_or_detach(args: RunArgs, silent: bool, internal_supervisor: bool) -> Result<()> {
     if args.detached && !internal_supervisor && std::env::var_os(DETACHED_LAUNCH_ENV).is_none() {
+        // Phase 126.1 plan 18 (B-WR-08): refuse an agent launch HERE, in the
+        // foreground, before `run_detached_launch` spawns the background
+        // supervisor (where the refusal would only reach the startup log).
+        detach_preflight(&args, crate::profile::profile_agent_status)?;
         run_detached_launch(args, silent)
     } else {
         if !internal_supervisor {
             output::print_banner(silent);
         }
-        run_sandbox(args, silent)
+        run_sandbox(args, silent, internal_supervisor)
     }
+}
+
+/// Phase 126.1 plan 18 (B-WR-08): the foreground agent refusal for
+/// `nono run --detached`, run before anything is spawned.
+///
+/// Refuses when `--purpose` is given, or when `--profile` names a profile
+/// that declares an agent block. `status` is
+/// [`crate::profile::profile_agent_status`] in production (never auto-pulls);
+/// its load errors propagate, so an unresolvable profile fails closed here
+/// rather than being detached. Platform-neutral: off Windows agent sessions
+/// are refused anyway (D-13), and the detached refusal is the same rule.
+fn detach_preflight(args: &RunArgs, status: impl Fn(&str) -> Result<bool>) -> Result<()> {
+    if args.purpose.is_some() {
+        return Err(crate::profile::agent::agent_detached_refusal());
+    }
+    if let Some(profile) = args.sandbox.profile.as_deref() {
+        if status(profile)? {
+            return Err(crate::profile::agent::agent_detached_refusal());
+        }
+    }
+    Ok(())
 }
 
 fn run_setup(args: SetupArgs) -> Result<()> {
@@ -287,4 +312,89 @@ fn run_classify(args: crate::cli::ClassifyArgs) -> Result<()> {
     // and on Windows when the daemon is absent.
     let registry = std::sync::Arc::new(std::sync::Mutex::new(nono::AgentRegistry::new()));
     classify_runtime::run_classify(args, registry)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod detach_preflight_tests {
+    use super::detach_preflight;
+    use crate::cli::{Cli, Commands, RunArgs};
+    use clap::Parser;
+    use nono::NonoError;
+
+    fn run_args(argv: &[&str]) -> RunArgs {
+        let mut full = vec!["nono", "run"];
+        full.extend_from_slice(argv);
+        full.extend_from_slice(&["--", "cmd"]);
+        match Cli::parse_from(full).command {
+            Commands::Run(args) => *args,
+            other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    fn agent_named_agentp(name: &str) -> nono::Result<bool> {
+        Ok(name == "agentp")
+    }
+
+    /// Phase 126.1 plan 18 (B-WR-08): `nono run --detached` with `--purpose`
+    /// or an agent `--profile` is refused in the foreground by the pure
+    /// preflight, so nothing is spawned; the status function is injected.
+    #[test]
+    fn agent_detached_foreground_refusal() {
+        let purpose = run_args(&["--detached", "--purpose", "servicing"]);
+        assert!(purpose.detached);
+        let e = detach_preflight(&purpose, agent_named_agentp)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("detached supervisor"), "{e}");
+
+        let agent = run_args(&["--detached", "--profile", "agentp"]);
+        let e = detach_preflight(&agent, agent_named_agentp)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("detached supervisor"), "{e}");
+
+        // A profile whose status cannot be determined fails closed.
+        let broken = run_args(&["--detached", "--profile", "unknown"]);
+        let r = detach_preflight(&broken, |_| {
+            Err(NonoError::ProfileNotFound("unknown".to_string()))
+        });
+        assert!(matches!(r, Err(NonoError::ProfileNotFound(_))), "{r:?}");
+
+        // Controls: a non-agent profile and no profile detach normally.
+        let plain = run_args(&["--detached", "--profile", "plainp"]);
+        assert!(detach_preflight(&plain, agent_named_agentp).is_ok());
+        let bare = run_args(&["--detached"]);
+        assert!(detach_preflight(&bare, |_| -> nono::Result<bool> {
+            panic!("no profile: the status function must not be consulted")
+        })
+        .is_ok());
+    }
+
+    /// Placement: in `run_or_detach` the preflight runs before
+    /// `run_detached_launch` (the call that spawns the background process).
+    #[test]
+    fn agent_detached_foreground_preflight_precedes_spawn() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("app_runtime.rs"));
+        scan.assert_split_is_correct("app_runtime.rs");
+        let mut body: Vec<&str> = Vec::new();
+        let mut in_fn = false;
+        for (_, line) in &scan.lines {
+            if line.starts_with("fn run_or_detach(") {
+                in_fn = true;
+            } else if in_fn && line.starts_with("fn ") {
+                break;
+            }
+            if in_fn {
+                body.push(line.as_str());
+            }
+        }
+        let pos = |needle: &str| body.iter().position(|l| l.contains(needle));
+        let preflight = pos(concat!("detach_preflight", "(")).expect("preflight call");
+        let spawn = pos(concat!("run_detached_launch", "(")).expect("spawn call");
+        assert!(
+            preflight < spawn,
+            "preflight at {preflight} must precede spawn at {spawn}"
+        );
+    }
 }
