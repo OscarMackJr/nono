@@ -912,8 +912,7 @@ pub(crate) fn child_visible_path(path: &str) -> String {
         let b = plain.as_bytes();
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
     };
-    if plain.len() != path.len() && is_drive_path && plain.encode_utf16().count() < MAX_PATH_UNITS
-    {
+    if plain.len() != path.len() && is_drive_path && plain.encode_utf16().count() < MAX_PATH_UNITS {
         plain.to_string()
     } else {
         path.to_string()
