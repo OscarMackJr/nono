@@ -44,7 +44,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nono::{
     AgentId, KeyId, NonoError, PurposeId, Result, ServiceId, SessionEndRecord,
@@ -1016,6 +1016,7 @@ mod tests {
     use nono_proxy::popeye_stub::{PopeyeStub, StubMode, SENTINEL_AGENT_KEY, SENTINEL_USER_KEY};
     use std::collections::BTreeMap;
     use std::sync::mpsc;
+    use std::time::Duration;
     use zeroize::Zeroizing;
 
     /// The stub runs on its own thread + runtime: `mint_with_client` blocks the
