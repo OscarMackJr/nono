@@ -5750,7 +5750,7 @@ mod tests {
                     "key_ttl_seconds": 3600,
                     "inject_on": ["gateway"],
                     "services": { "gateway": "gateway.example.com" },
-                    "user_key": "keyring://nono/user-key",
+                    "user_key": "env://NONO_USER_KEY",
                     "profile_version": 1
                 }
             }"#,

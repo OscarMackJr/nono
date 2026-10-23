@@ -2038,6 +2038,259 @@ mod e2e {
     }
 
     // ===========================================================================
+    // Phase 126.1 plan 21 (B-WR-06): can the confined child read a Credential
+    // Manager entry the supervisor's user owns? The answer decides whether
+    // `keyring://` may be a user-key source (D-08: the source is never granted
+    // to the child).
+    // ===========================================================================
+
+    /// Plan 21 live keyring measurement (needs the `keyring` crate).
+    #[cfg(feature = "system-keyring")]
+    mod credread {
+        use super::*;
+
+        /// The full Credential Manager target name the probe child reads.
+        const CREDREAD_TARGET_ENV: &str = "NONO_TEST_CREDREAD_TARGET";
+        /// Where the probe child writes its one-line report (a control file).
+        const CREDREAD_REPORT_ENV: &str = "NONO_TEST_CREDREAD_REPORT";
+        /// The test service name; the account is a fresh random UUID per run, so
+        /// no existing credential is ever read, overwritten or deleted.
+        const CREDREAD_SERVICE: &str = "nono-test-126.1";
+        const CREDREAD_EXIT_OK: i32 = 40;
+        const CREDREAD_EXIT_FAILED: i32 = 41;
+        const CREDREAD_EXIT_NOT_FOUND: i32 = 42;
+        /// The probe child's source (kernel32 + advapi32 only; see its header).
+        const CREDREAD_PROBE_SRC: &str = include_str!("../../tests/fixtures/credread_probe.rs");
+
+        /// Deletes the throwaway entry in every outcome that unwinds (a hard kill
+        /// of the test process cannot run it; the account name is printed first
+        /// so a leftover can be found and deleted by hand).
+        struct CredCleanup {
+            entry: keyring::Entry,
+        }
+
+        impl Drop for CredCleanup {
+            fn drop(&mut self) {
+                let _ = self.entry.delete_credential();
+            }
+        }
+
+        /// Compile the probe child with the toolchain's `rustc` into `dir`.
+        fn build_credread_probe(dir: &std::path::Path) -> std::path::PathBuf {
+            let src = dir.join("credread_probe.rs");
+            std::fs::write(&src, CREDREAD_PROBE_SRC).unwrap();
+            let exe = dir.join("credread_probe.exe");
+            let out = std::process::Command::new("rustc")
+                .arg("--edition=2021")
+                .arg("-O")
+                .arg("-o")
+                .arg(&exe)
+                .arg(&src)
+                .output()
+                .expect("rustc must be on PATH to build the probe child");
+            assert!(
+                out.status.success() && exe.exists(),
+                "probe build failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            exe
+        }
+
+        /// Run from a NON-elevated PowerShell:
+        /// `cargo test -p nono-sandbox-cli --bin nono agent_user_key_keyring_live -- --ignored --nocapture`
+        ///
+        /// The supervisor side creates `nono-test-126.1/<random uuid>` with a
+        /// random secret through the `keyring` crate (the same crate and target
+        /// encoding nono's `keyring://` source uses), and proves two positive
+        /// controls: the supervisor reads it back, and the probe child, run
+        /// UNCONFINED as the same user, reads it too. It then runs the probe in a
+        /// real child on the same production path and token arm as
+        /// `agent_files_acl_live` (`execute_direct` -> `spawn_windows_child`, agent
+        /// session, gate, WriteRestricted). The entry is deleted afterwards in
+        /// every outcome that unwinds.
+        ///
+        /// The probe is a separate minimal native program, not this test binary:
+        /// the test binary re-invoked as the confined child exits with
+        /// STATUS_DLL_INIT_FAILED (0xC0000142) before `main` (measured
+        /// 2026-10-23), so it cannot measure anything.
+        #[test]
+        #[ignore = "live: creates a throwaway credential and spawns a real child; run non-elevated"]
+        fn agent_user_key_keyring_live() {
+            assert!(
+                !crate::exec_strategy::is_admin_process(),
+                "agent_user_key_keyring_live must run from a NON-elevated shell (same rule as \
+             agent_files_acl_live)"
+            );
+            // The probe and its report live in small temp directories: the launch
+            // grants the package SID read-attributes on the user-owned ancestors of
+            // the program, and a DACL write on `target\debug` re-propagates over the
+            // whole build tree (measured: no spawn after 10 minutes).
+            let probe_dir = tempfile::tempdir().unwrap();
+            let probe = build_credread_probe(probe_dir.path());
+
+            let account = format!("probe-{}", uuid::Uuid::new_v4());
+            let target = format!("{account}.{CREDREAD_SERVICE}");
+            println!("agent_user_key_keyring_live throwaway credential target: {target}");
+            let secret = Zeroizing::new(uuid::Uuid::new_v4().to_string());
+            let entry = keyring::Entry::new(CREDREAD_SERVICE, &account).unwrap();
+            // Precondition: the fresh random account does not exist yet, so the
+            // cleanup below can only ever delete the entry this test created.
+            assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+            entry.set_password(&secret).unwrap();
+            let cleanup = CredCleanup { entry };
+            let supervisor_read = cleanup
+                .entry
+                .get_password()
+                .map(|v| v == *secret)
+                .unwrap_or(false);
+            // Positive control 2: the probe reads the entry when NOT confined, so
+            // a confined denial is the confinement, not the probe or the target.
+            let unconfined = std::process::Command::new(&probe)
+                .env(CREDREAD_TARGET_ENV, &target)
+                .env_remove(CREDREAD_REPORT_ENV)
+                .output()
+                .unwrap();
+            let unconfined_exit = unconfined.status.code().unwrap_or(-1);
+            let unconfined_line = String::from_utf8_lossy(&unconfined.stdout)
+                .trim()
+                .to_string();
+
+            let sid = "e2e-21-credread-0001";
+            let stub = spawn_stub(StubMode::Normal);
+            let mut steps = E2eSteps::new(&stub, &[HOMETOWN_FQDN], sid);
+            let allowed = steps.allowed();
+            let launch =
+                prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                    .expect("the in-process popeye mint and session proxy must start");
+            let PreparedAgentLaunch {
+                context,
+                guard,
+                proxy,
+                record_env,
+            } = launch;
+            let session_sid = crate::exec_strategy::generate_session_sid();
+            let app_container_name = crate::exec_strategy::generate_app_container_name();
+            let package_sid = nono::package_sid_to_string(
+                &nono::derive_app_container_sid(&app_container_name)
+                    .expect("package SID derivation"),
+            )
+            .expect("package SID string");
+            let user = nono::current_user_sid_string().unwrap();
+            // The report file lives in a control directory the session SID may
+            // write (as in agent_files_acl_live).
+            let control_tmp = tempfile::tempdir().unwrap();
+            let full = |sid: &str| nono::ProtectedAce {
+                sid: sid.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: true,
+            };
+            nono::apply_protected_dacl(
+                control_tmp.path(),
+                &[full("S-1-5-18"), full(&user), full(&session_sid)],
+            )
+            .unwrap();
+            let report = std::fs::canonicalize(control_tmp.path())
+                .unwrap()
+                .join("credread.txt");
+
+            let command: Vec<std::ffi::OsString> = vec![probe.clone().into_os_string()];
+            let report_s = report.display().to_string();
+            let caps = nono::CapabilitySet::new();
+            let cwd = std::env::temp_dir();
+            let mut owned: Vec<(String, String)> = proxy.env_vars.clone();
+            owned.extend(record_env.iter().cloned());
+            owned.push((CREDREAD_TARGET_ENV.to_string(), target.clone()));
+            owned.push((CREDREAD_REPORT_ENV.to_string(), report_s));
+            let config = ExecConfig {
+                command: &command,
+                resolved_program: &probe,
+                caps: &caps,
+                env_vars: owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect(),
+                cap_file: None,
+                current_dir: &cwd,
+                session_sid: Some(session_sid),
+                app_container_name: Some(app_container_name),
+                package_sid: Some(package_sid),
+                interactive_shell: false,
+                session_token: None,
+                cap_pipe_rendezvous_path: None,
+                allowed_env_vars: None,
+                denied_env_vars: None,
+                prefers_low_il_broker: false,
+                interpreters: Vec::new(),
+                agent_session: Some(context.clone()),
+            };
+            let result = crate::exec_strategy::execute_direct(
+                &config,
+                &crate::launch_runtime::ResourceLimits::default(),
+                Some(sid),
+            );
+            if let Some(h) = proxy.handle.as_ref() {
+                h.shutdown();
+            }
+            let revoked = guard.finish(0);
+            let token_arm = std::fs::read(&context.paths.receipt)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<nono::EnforcementReceipt>(&b).ok())
+                .and_then(|r| r.token_arm);
+            let report_line = std::fs::read_to_string(&report).unwrap_or_default();
+            let exit = result.as_ref().ok().copied().unwrap_or(-1);
+            let credread = match exit {
+                CREDREAD_EXIT_OK => "ok",
+                CREDREAD_EXIT_FAILED | CREDREAD_EXIT_NOT_FOUND => "denied",
+                _ => "probe-did-not-run",
+            };
+            drop(cleanup);
+            let deleted = matches!(
+                keyring::Entry::new(CREDREAD_SERVICE, &account).and_then(|e| e.get_password()),
+                Err(keyring::Error::NoEntry)
+            );
+            println!(
+            "agent_user_key_keyring_live measurement: token_arm={token_arm:?} credread={credread} \
+             child_exit={exit} child_report={:?} supervisor_read={supervisor_read} \
+             unconfined_probe_exit={unconfined_exit} unconfined_probe={unconfined_line:?} \
+             revoked={revoked} entry_deleted={deleted}",
+            report_line.trim()
+        );
+
+            assert!(deleted, "the throwaway entry must be deleted");
+            assert!(
+                supervisor_read,
+                "positive control: the supervisor must read its own entry back"
+            );
+            assert_eq!(
+                unconfined_exit, CREDREAD_EXIT_OK,
+                "positive control: the unconfined probe must read the entry ({unconfined_line})"
+            );
+            let exit = result.expect("the real launch path must spawn and run the child");
+            assert_eq!(
+                token_arm,
+                Some(nono::TokenArm::WriteRestricted),
+                "the probe must run on the agent session arm"
+            );
+            assert!(
+                matches!(
+                    exit,
+                    CREDREAD_EXIT_OK | CREDREAD_EXIT_FAILED | CREDREAD_EXIT_NOT_FOUND
+                ),
+                "the probe did not run to a verdict (exit {exit}), so nothing was measured"
+            );
+            assert!(revoked);
+            // The pinned scheme set must agree with the measurement: a readable
+            // entry excludes keyring:// (D-08).
+            if credread == "ok" {
+                assert!(
+                    !crate::profile::agent::AGENT_USER_KEY_SCHEMES.contains(&"keyring://"),
+                    "the child read the keyring entry, so keyring:// must not be a user-key scheme"
+                );
+            }
+        }
+    }
+
+    // ===========================================================================
     // Production regions never reference the stub or a sentinel constant
     // ===========================================================================
 

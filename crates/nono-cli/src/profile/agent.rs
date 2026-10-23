@@ -30,6 +30,71 @@ use std::time::Duration;
 /// Maximum accepted session key TTL (seconds). Assumed cap.
 pub(crate) const MAX_KEY_TTL_SECONDS: u64 = 86_400;
 
+/// The credential-URI schemes `agent.user_key` may use (plan 21, B-WR-06).
+///
+/// D-08 names at most two sources, "system keyring; `env://` for CI", and
+/// requires that the source is never granted to the child. Every other
+/// keystore scheme (`file://`, `op://`, `bw://`, `apple-password://`,
+/// `cmd://`) and the bare keyring-account form are outside D-08 and refused.
+///
+/// `keyring://` is EXCLUDED by measurement. `agent_user_key_keyring_live`
+/// (2026-10-23, non-elevated Windows 11 host) created a throwaway Credential
+/// Manager entry and ran a real child on the agent session's production path
+/// and arm (`execute_direct` -> `spawn_windows_child`, WriteRestricted). The
+/// child read it: `token_arm=Some(WriteRestricted) credread=ok child_exit=40
+/// child_report="credread=ok blob_bytes=72"`. A same-user WriteRestricted
+/// child can therefore `CredReadW` the user key, so the keyring source would
+/// be granted to the child, which D-08 forbids. `env://` is kept: the
+/// variable is stripped from the child's environment (`denied_env_for`).
+///
+/// Re-admitting `keyring://` needs a new live measurement showing the read
+/// is denied on every arm an agent session can run on.
+pub(crate) const AGENT_USER_KEY_SCHEMES: &[&str] = &["env://"];
+
+/// The single refusal for every unacceptable `agent.user_key`. It never
+/// includes the value: a pasted key would otherwise be echoed to stderr.
+fn user_key_refusal() -> NonoError {
+    refuse(format!(
+        "agent.user_key must be a credential URI using one of: {} (the value is not shown)",
+        AGENT_USER_KEY_SCHEMES.join(", ")
+    ))
+}
+
+/// The allowed scheme `uri` uses (exact, case-sensitive prefix match), or
+/// `None`. Only the scheme is ever returned, never the remainder, so callers
+/// can name the source without revealing it.
+pub(crate) fn user_key_scheme(uri: &str) -> Option<&'static str> {
+    AGENT_USER_KEY_SCHEMES
+        .iter()
+        .copied()
+        .find(|scheme| uri.starts_with(scheme))
+}
+
+/// Validate `agent.user_key`: an allowed scheme plus a well-formed body.
+/// Every refusal is [`user_key_refusal`], whatever the reason.
+fn validate_user_key(uri: &str) -> Result<&'static str> {
+    let scheme = user_key_scheme(uri).ok_or_else(user_key_refusal)?;
+    let body = uri.strip_prefix(scheme).ok_or_else(user_key_refusal)?;
+    let well_formed = match scheme {
+        "env://" => {
+            let mut chars = body.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && nono::keystore::validate_env_uri(uri).is_ok()
+        }
+        "keyring://" => nono::keystore::validate_keyring_uri(uri).is_ok(),
+        // A scheme added to the list without a body rule is refused.
+        _ => false,
+    };
+    if well_formed {
+        Ok(scheme)
+    } else {
+        Err(user_key_refusal())
+    }
+}
+
 /// The only supported purpose source.
 pub(crate) const PURPOSE_SOURCE_LAUNCH_ARG: &str = "launch_arg";
 
@@ -48,7 +113,8 @@ pub struct AgentConfig {
     pub inject_on: Vec<String>,
     /// Service name to plain FQDN.
     pub services: BTreeMap<String, String>,
-    /// Credential URI of the user key (never key material).
+    /// Credential URI of the user key (never key material); its scheme must
+    /// be in [`AGENT_USER_KEY_SCHEMES`].
     pub user_key: String,
     /// Agent block contract version (distinct from `ProfileMeta.version`).
     pub profile_version: u32,
@@ -246,8 +312,9 @@ fn normalize_service_fqdn(service: &str, raw: &str) -> Result<String> {
 /// unknown `agent_id`, `purpose_source` other than `launch_arg`,
 /// `key_ttl_seconds` outside 1..=86400, empty/unknown `inject_on`, a named
 /// service without a `services` entry, an unknown `services` key, a services
-/// value that is not a plain domain, a missing gateway entry, an empty
-/// `user_key`.
+/// value that is not a plain domain, a missing gateway entry, a `user_key`
+/// that is not a well-formed URI in [`AGENT_USER_KEY_SCHEMES`] (one fixed
+/// message that never shows the value).
 pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
     let agent_id = AgentId::parse(&cfg.agent_id)
         .ok_or_else(|| refuse("agent.agent_id is not a known agent"))?;
@@ -264,9 +331,7 @@ pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
         )));
     }
 
-    if cfg.user_key.trim().is_empty() {
-        return Err(refuse("agent.user_key must be a non-empty credential URI"));
-    }
+    validate_user_key(&cfg.user_key)?;
 
     if cfg.inject_on.is_empty() {
         return Err(refuse("agent.inject_on must name at least one service"));
@@ -381,7 +446,7 @@ mod tests {
                 ("gateway".to_string(), "gateway.example.com".to_string()),
                 ("hometown".to_string(), "hometown.example.com".to_string()),
             ]),
-            user_key: "keyring://nono/user-key".into(),
+            user_key: "env://NONO_USER_KEY".into(),
             profile_version: 1,
         }
     }
@@ -590,6 +655,74 @@ mod tests {
         assert!(err_text(validate_agent_config(&c)).contains("agent.user_key"));
         c.user_key = "   ".into();
         assert!(err_text(validate_agent_config(&c)).contains("agent.user_key"));
+    }
+
+    /// Plan 21 (B-WR-06): the pinned scheme set is the measured one.
+    #[test]
+    fn agent_user_key_schemes_pinned_to_measurement() {
+        // agent_user_key_keyring_live, 2026-10-23: the WriteRestricted child
+        // read the Credential Manager entry (credread=ok), so keyring:// is
+        // excluded and only env:// remains.
+        assert_eq!(AGENT_USER_KEY_SCHEMES, &["env://"]);
+        assert!(!AGENT_USER_KEY_SCHEMES.contains(&"keyring://"));
+    }
+
+    /// Plan 21 (B-WR-06): only well-formed URIs in the allowed schemes pass,
+    /// and every refusal is one fixed message that never shows the value.
+    #[test]
+    fn agent_user_key_scheme_allowlist() {
+        let with_key = |k: &str| {
+            let mut c = cfg();
+            c.user_key = k.to_string();
+            validate_agent_config(&c)
+        };
+        assert!(with_key("env://NONO_USER_KEY").is_ok());
+        assert!(with_key("env://_X1").is_ok());
+        let keyring_allowed = AGENT_USER_KEY_SCHEMES.contains(&"keyring://");
+        assert_eq!(with_key("keyring://nono/user-key").is_ok(), keyring_allowed);
+
+        let fixed = user_key_refusal().to_string();
+        assert!(fixed.contains("agent.user_key") && fixed.contains("the value is not shown"));
+        let mut refused = vec![
+            "nono-user-key",
+            "sk-live-PASTED-KEY-1234567890",
+            "file:///C:/k",
+            "op://v/i/f",
+            "bw://x",
+            "apple-password://s/a",
+            "cmd://x",
+            "KEYRING://nono/user-key",
+            "ENV://NONO_USER_KEY",
+            " env://NONO_USER_KEY",
+            "env://",
+            "env://1BAD",
+            "env://BAD-NAME",
+            "env://BAD NAME",
+            "env://LD_PRELOAD",
+            "keyring://",
+            "keyring://nono",
+            "keyring://nono/a/b",
+            "",
+            "   ",
+        ];
+        if !keyring_allowed {
+            refused.push("keyring://nono/user-key");
+        }
+        for bad in refused {
+            let e = with_key(bad).map(|_| ()).unwrap_err().to_string();
+            assert_eq!(e, fixed, "{bad:?}: every refusal has one shape");
+            let body = bad.split_once("://").map_or(bad, |(_, rest)| rest).trim();
+            if !body.is_empty() {
+                assert!(!e.contains(body), "{bad:?}: the value is echoed: {e}");
+            }
+        }
+        // The scheme helper reports only the scheme.
+        assert_eq!(user_key_scheme("env://SECRET_NAME"), Some("env://"));
+        assert_eq!(
+            user_key_scheme("keyring://nono/user-key").is_some(),
+            keyring_allowed
+        );
+        assert_eq!(user_key_scheme("nono-user-key"), None);
     }
 
     #[test]
@@ -814,7 +947,7 @@ mod tests {
             "key_ttl_seconds": 3600,
             "inject_on": ["gateway", "hometown"],
             "services": {"gateway": "gateway.example.com", "hometown": "hometown.example.com"},
-            "user_key": "keyring://nono/user-key",
+            "user_key": "env://NONO_USER_KEY",
             "profile_version": 1
         }
     }"#;
