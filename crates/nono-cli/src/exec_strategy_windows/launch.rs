@@ -2008,6 +2008,15 @@ fn apply_startup_attestation_gate(
     )
 }
 
+/// Phase 126.1 plan 20 (B-IN-06): the ONE rule for the `AgentKeyInjection`
+/// evidence of an agent session, used by the gate and by every pre-gate
+/// refusal census. `Confirmed` needs enforcing-component facts, not merely
+/// "a context exists": the session proxy is bound (`proxy_port != 0`) and it
+/// installed exactly one session route per `inject_on` service.
+pub(super) fn agent_key_confirmed_from(ctx: &super::agent_session::AgentSessionContext) -> bool {
+    ctx.proxy_port != 0 && ctx.routes_registered == ctx.injected_on.len()
+}
+
 /// Phase 126.1 plan 11: the agent-session inputs to the attestation gate.
 /// `None` at the gate means a non-agent session (no per-session files, the
 /// agent census row stays `NotApplicable`).
@@ -2063,9 +2072,11 @@ fn apply_startup_attestation_gate_with_sink_dir(
 
 /// The gate body. For an agent session (`agent` is `Some`) this additionally:
 ///
-/// - sets the `AgentKeyInjection` census evidence from the supervisor-observed
-///   fact that the mint and the section 4.4 checks passed (a session context
-///   exists only after both);
+/// - sets the `AgentKeyInjection` census evidence from enforcing-component
+///   facts ([`agent_key_confirmed_from`]: the session proxy is bound and it
+///   installed one route per `inject_on` service);
+/// - makes the chained receipt write mandatory (plan 20, B-CR-02): a chain
+///   write failure refuses the agent launch whatever `RequireReceipts` says;
 /// - on `Proceed`, writes `<sid>.receipt.json` (the identical bytes hashed
 ///   into the chain), `<sid>.agent.json`, and the read-only child grants, all
 ///   BEFORE the caller resumes the thread; any failure there is fail-closed
@@ -2090,6 +2101,18 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
     if agent.is_some() {
         applied.agent_key_injection = Some(true);
     }
+    // Phase 126.1 plan 20 (B-CR-02, D-05): for an agent session the chained
+    // receipt is part of the contract, not an evidentiary nice-to-have. The
+    // `.receipt.json` projection is defined as the exact bytes hashed into
+    // the chain, so a session whose chain record could not be written must
+    // not run. The chain write is therefore mandatory for agent sessions
+    // independent of the machine's `RequireReceipts` policy (and of the test
+    // seam); ordinary sessions keep the D-04 degrade-by-default posture.
+    let require = if agent.is_some() {
+        Some(true)
+    } else {
+        require_receipts_override
+    };
     let input = attestation::AttestationInput {
         child_process: process,
         // Phase 117 review CR-02: the supervisor's own containment job, so
@@ -2099,10 +2122,11 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
         entry_path,
         token_arm,
         wfp_preconfirmed,
-        // Confirmed only from a supervisor-observed fact: an agent session
-        // context exists solely after the mint and the v0.4.1 section 4.4
-        // checks passed. Every non-agent session stays `false`.
-        agent_key_confirmed: agent.is_some(),
+        // Confirmed only from enforcing-component facts (plan 20, B-IN-06):
+        // the session proxy is bound and it installed one route per
+        // `inject_on` service. See `agent_key_confirmed_from`. Every
+        // non-agent session stays `false`.
+        agent_key_confirmed: agent.is_some_and(|a| agent_key_confirmed_from(a.ctx)),
         // Phase 117 review CR-09: the caller states which layers it actually
         // applied for THIS launch, instead of this module assuming every
         // `ConfiguredOnly` row was established.
@@ -2160,7 +2184,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
                 entry_path,
                 token_arm,
                 nono::SessionOutcome::Ran,
-                require_receipts_override,
+                require,
             )?;
             if let Some(agent) = agent {
                 publish_agent_projections_or_refuse(
@@ -2177,7 +2201,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
                             entry_path,
                             token_arm,
                             nono::SessionOutcome::Refused,
-                            require_receipts_override,
+                            require,
                         )
                         .ok()
                         .flatten()
@@ -2207,7 +2231,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
                 entry_path,
                 token_arm,
                 nono::SessionOutcome::Refused,
-                require_receipts_override,
+                require,
             )
             .ok()
             .flatten();
@@ -2234,7 +2258,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
                 entry_path,
                 token_arm,
                 nono::SessionOutcome::Ran,
-                require_receipts_override,
+                require,
             )?;
             if let Some(agent) = agent {
                 publish_agent_projections_or_refuse(
@@ -2251,7 +2275,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
                             entry_path,
                             token_arm,
                             nono::SessionOutcome::Refused,
-                            require_receipts_override,
+                            require,
                         )
                         .ok()
                         .flatten()
@@ -2377,8 +2401,11 @@ fn emit_enforcement_receipt(
 /// `serde_json::to_vec` bytes of the receipt, i.e. the bytes the chain hashes
 /// into its `leaf_hash` (D-05). The plain `<sid>.receipt.json` projection is
 /// written from these very bytes, never from a second serialization.
-/// `Ok(None)` when no receipt could be built or serialized (the degrade
-/// posture already recorded why).
+/// `Ok(None)` when no receipt could be built, serialized or WRITTEN (the
+/// degrade posture already recorded why). Phase 126.1 plan 20 (B-CR-02):
+/// bytes are returned only when the chain write succeeded, so no caller can
+/// publish a `.receipt.json` projection that claims a chain record which does
+/// not exist.
 #[allow(clippy::too_many_arguments)]
 fn emit_enforcement_receipt_bytes(
     sink_dir: &Path,
@@ -2456,7 +2483,7 @@ fn emit_enforcement_receipt_bytes(
 
     match write_result {
         Ok(()) => Ok(bytes),
-        Err(e) => record_receipt_write_outcome(e, require_receipts_override).map(|()| bytes),
+        Err(e) => record_receipt_write_outcome(e, require_receipts_override).map(|()| None),
     }
 }
 
@@ -2690,16 +2717,22 @@ fn census_for_pre_gate_refusal(
     wfp_preconfirmed: bool,
     applied: layer_registry::AppliedLayers,
     expected_session_sid: Option<&str>,
+    agent: Option<&super::agent_session::AgentSessionContext>,
 ) -> Vec<nono::LayerReceiptRow> {
+    // Phase 126.1 plan 20 (B-WR-04): an agent session's refusal receipt must
+    // never call the session non-agent. The row is expected, and its evidence
+    // is the same enforcing-component rule the gate uses.
+    let mut applied = applied;
+    if agent.is_some() {
+        applied.agent_key_injection = Some(true);
+    }
     let input = attestation::AttestationInput {
         child_process: process,
         containment_job,
         entry_path,
         token_arm,
         wfp_preconfirmed,
-        // Agent-session minting is plumbed by a later plan; until then no
-        // launch path can confirm the agent key (fail secure).
-        agent_key_confirmed: false,
+        agent_key_confirmed: agent.is_some_and(agent_key_confirmed_from),
         applied,
         expected_session_sid,
         // D-26: no CLI-flag or machine-policy tightening at this gap-closure
@@ -2743,6 +2776,7 @@ fn emit_pre_gate_refusal_receipt(
         wfp_preconfirmed,
         applied,
         expected_session_sid,
+        agent,
     );
     // SAFETY: `GetProcessId` has no preconditions beyond `process` being a
     // valid `HANDLE` value (see the identical call's SAFETY comment in
@@ -2796,10 +2830,34 @@ fn emit_pre_gate_refusal_receipt(
 /// `Unconfirmed` (`agent_key_injection: Some(false)`, `agent_key_confirmed:
 /// false`). `pid == 0` is valid only together with `Refused` (see
 /// `nono::EnforcementReceipt::pid`).
+///
+/// Classification: the mint was refused, so the row is expected but its
+/// evidence never existed: `Unconfirmed`, never `NotApplicable`.
 fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt {
+    build_unspawned_receipt_with(session_id, Some(false))
+}
+
+/// Phase 126.1 plan 20 (B-WR-05): the receipt for an agent session whose key
+/// WAS minted but that was refused before any child was spawned (session
+/// proxy start failure, a record path that is not UTF-8, any error in
+/// `execute_sandboxed` before the spawn, the plan-18 arm refusal).
+///
+/// Classification: minted, never spawned, injection never observed by any
+/// enforcing component for a running child: `Unconfirmed`
+/// (`agent_key_injection: Some(true)`, `agent_key_confirmed: false`), never
+/// `NotApplicable`. Same null handles, `pid == 0` and `Refused` outcome as
+/// [`build_unspawned_refusal_receipt`].
+fn build_unspawned_refusal_receipt_after_mint(session_id: &str) -> nono::EnforcementReceipt {
+    build_unspawned_receipt_with(session_id, Some(true))
+}
+
+fn build_unspawned_receipt_with(
+    session_id: &str,
+    agent_key_injection: Option<bool>,
+) -> nono::EnforcementReceipt {
     let entry_path = layer_registry::EntryPath::DirectCli;
     let applied = layer_registry::AppliedLayers {
-        agent_key_injection: Some(false),
+        agent_key_injection,
         ..layer_registry::AppliedLayers::default()
     };
     let census = census_for_pre_gate_refusal(
@@ -2809,6 +2867,7 @@ fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt
         None,
         false,
         applied,
+        None,
         None,
     );
     attestation::build_enforcement_receipt(
@@ -6806,6 +6865,27 @@ mod attestation_gate_tests {
         gate_session_id: &str,
         pre: impl FnOnce(&super::super::agent_session::AgentSessionContext),
     ) -> AgentRun {
+        run_agent_gate_with(
+            applied,
+            child_read_sids,
+            gate_session_id,
+            |sink| sink.to_path_buf(),
+            None,
+            |ctx| pre(ctx),
+        )
+    }
+
+    /// [`run_agent_gate`] with the gate's sink directory derived from the
+    /// session tempdir (`gate_sink`), an explicit `require_receipts` override,
+    /// and a mutable view of the context before the gate (plan 20).
+    fn run_agent_gate_with(
+        applied: layer_registry::AppliedLayers,
+        child_read_sids: Vec<String>,
+        gate_session_id: &str,
+        gate_sink: impl FnOnce(&Path) -> std::path::PathBuf,
+        require_receipts_override: Option<bool>,
+        pre: impl FnOnce(&mut super::super::agent_session::AgentSessionContext),
+    ) -> AgentRun {
         // Phase 126.1 plan 18: agent sessions run only on the measured
         // WriteRestricted arm (`AGENT_SESSION_MEASURED_ARMS`), so the gate is
         // driven on that arm with a child that really carries the token.
@@ -6823,12 +6903,13 @@ mod attestation_gate_tests {
 
         let sink = tempfile::tempdir().unwrap();
         let dir = SessionDir::create_in(sink.path(), AGENT_SID).unwrap();
-        let ctx = super::super::agent_session::AgentSessionContext::for_test(
+        let mut ctx = super::super::agent_session::AgentSessionContext::for_test(
             dir,
             AGENT_SID,
             vec!["USERKEY_VAR".to_string()],
         );
-        pre(&ctx);
+        pre(&mut ctx);
+        let gate_sink_dir = gate_sink(sink.path());
         let gate = AgentGate {
             ctx: &ctx,
             child_read_sids,
@@ -6843,8 +6924,8 @@ mod attestation_gate_tests {
             applied,
             Some(AGENT_RESTRICTING_SID),
             Some(gate_session_id),
-            sink.path(),
-            None,
+            &gate_sink_dir,
+            require_receipts_override,
             Some(&gate),
         );
         unsafe {
@@ -7143,6 +7224,201 @@ mod attestation_gate_tests {
             empty.result
         );
         assert!(agent_record_absent(&empty.ctx));
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 126.1 plan 20: fail-closed receipt bytes (B-CR-02) and one
+    // census rule for every agent refusal (B-WR-04, B-IN-06)
+    // -----------------------------------------------------------------------
+
+    /// A regular FILE where the sink directory should be: `create_dir_all`
+    /// fails, so every chain write fails.
+    fn blocked_sink(session_root: &Path) -> std::path::PathBuf {
+        let blocker = session_root.join("sink-is-a-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        blocker
+    }
+
+    #[test]
+    fn agent_receipt_fail_chain_write_refuses_agent() {
+        // `Some(false)` is the degrade posture; an agent session must refuse anyway.
+        let run = run_agent_gate_with(
+            fully_applied_layers(),
+            gate_sids(),
+            AGENT_SID,
+            blocked_sink,
+            Some(false),
+            |_| {},
+        );
+        assert!(
+            matches!(&run.result, Err(NonoError::LayerAttestationFailed { layer, .. }) if layer == "EnforcementReceiptEmitter"),
+            "a failed chain write must refuse an agent session: {:?}",
+            run.result
+        );
+        assert!(
+            !run.ctx.paths.receipt.exists(),
+            "no .receipt.json may claim a chain record that does not exist"
+        );
+        assert!(agent_record_absent(&run.ctx), "no .agent.json");
+        assert!(run.ctx.take_record_hold().is_none(), "nothing was held");
+    }
+
+    #[test]
+    fn agent_receipt_fail_non_agent_posture_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let sink = blocked_sink(root.path());
+        let sid = "126-20-non-agent-degrade";
+
+        // The emitter itself: Ok (degrade) but never bytes for a failed write.
+        let census = census_for_pre_gate_refusal(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            layer_registry::EntryPath::DirectCli,
+            None,
+            false,
+            fully_applied_layers(),
+            None,
+            None,
+        );
+        let bytes = emit_enforcement_receipt_bytes(
+            &sink,
+            census,
+            Some(sid),
+            None,
+            0,
+            layer_registry::EntryPath::DirectCli,
+            None,
+            nono::SessionOutcome::Refused,
+            Some(false),
+        );
+        assert!(
+            matches!(bytes, Ok(None)),
+            "a failed write returns no bytes: {:?}",
+            bytes.as_ref().map(|b| b.as_ref().map(Vec::len))
+        );
+
+        // The gate for an ordinary session keeps the D-04 degrade posture.
+        let child = spawn_suspended_cmd();
+        let job: HANDLE = unsafe {
+            // SAFETY: CreateJobObjectW with null name + attributes.
+            CreateJobObjectW(std::ptr::null(), std::ptr::null())
+        };
+        assert!(!job.is_null());
+        // SAFETY: both handles are owned by this test.
+        assert_ne!(unsafe { AssignProcessToJobObject(job, child.process) }, 0);
+        let result = apply_startup_attestation_gate_with_sink_dir(
+            child.process,
+            job,
+            layer_registry::EntryPath::DirectCli,
+            Some(WindowsTokenArm::Null),
+            false,
+            fully_applied_layers(),
+            None,
+            Some(sid),
+            &sink,
+            Some(false),
+        );
+        unsafe {
+            // SAFETY: `job` is a valid HANDLE this test owns.
+            CloseHandle(job);
+        }
+        assert!(result.is_ok(), "non-agent degrade posture: {result:?}");
+    }
+
+    fn census_agent_row(rows: &[nono::LayerReceiptRow]) -> nono::LayerAttestationStatus {
+        rows.iter()
+            .find(|r| r.id == nono::LayerId::AgentKeyInjection)
+            .map(|r| r.status)
+            .unwrap()
+    }
+
+    fn pre_gate_census(
+        agent: Option<&super::super::agent_session::AgentSessionContext>,
+    ) -> Vec<nono::LayerReceiptRow> {
+        // `applied` exactly as `PreparedWindowsLaunch` hands it to the three
+        // pre-gate emitters: `agent_key_injection: None`.
+        let mut applied = fully_applied_layers();
+        applied.agent_key_injection = None;
+        census_for_pre_gate_refusal(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            layer_registry::EntryPath::DirectCli,
+            Some(WindowsTokenArm::WriteRestricted),
+            false,
+            applied,
+            Some(AGENT_RESTRICTING_SID),
+            agent,
+        )
+    }
+
+    #[test]
+    fn agent_census_pre_gate_rows_never_not_applicable() {
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), AGENT_SID).unwrap();
+        let mut ctx =
+            super::super::agent_session::AgentSessionContext::for_test(dir, AGENT_SID, Vec::new());
+        assert_eq!(
+            census_agent_row(&pre_gate_census(Some(&ctx))),
+            nono::LayerAttestationStatus::Confirmed,
+            "bound port and every route installed"
+        );
+        ctx.routes_registered = ctx.injected_on.len() - 1;
+        assert_eq!(
+            census_agent_row(&pre_gate_census(Some(&ctx))),
+            nono::LayerAttestationStatus::Unconfirmed,
+            "fewer routes than inject_on"
+        );
+        assert_eq!(
+            census_agent_row(&pre_gate_census(None)),
+            nono::LayerAttestationStatus::NotApplicable,
+            "an ordinary session stays NotApplicable"
+        );
+        // The two unspawned builders: Unconfirmed, never NotApplicable.
+        for r in [
+            build_unspawned_refusal_receipt("126-20-a"),
+            build_unspawned_refusal_receipt_after_mint("126-20-b"),
+        ] {
+            assert_eq!(
+                agent_row_status(&r),
+                nono::LayerAttestationStatus::Unconfirmed
+            );
+        }
+    }
+
+    #[test]
+    fn agent_census_confirmed_needs_enforcing_facts() {
+        type Ctx = super::super::agent_session::AgentSessionContext;
+        let cases: [(&str, fn(&mut Ctx)); 3] = [
+            ("proxy port 0", |c| c.proxy_port = 0),
+            ("fewer routes", |c| c.routes_registered = 0),
+            ("more routes", |c| c.routes_registered = 2),
+        ];
+        for (name, mutate) in cases {
+            let run = run_agent_gate_with(
+                fully_applied_layers(),
+                gate_sids(),
+                AGENT_SID,
+                |sink| sink.to_path_buf(),
+                None,
+                mutate,
+            );
+            assert!(
+                matches!(&run.result, Err(NonoError::LayerAttestationFailed { layer, .. }) if layer == "AgentKeyInjection"),
+                "{name}: the launch aborts per the row default: {:?}",
+                run.result
+            );
+            let receipt = read_receipt_json(&run.ctx);
+            assert_eq!(receipt.outcome, nono::SessionOutcome::Refused, "{name}");
+            assert_eq!(
+                agent_row_status(&receipt),
+                nono::LayerAttestationStatus::Unconfirmed,
+                "{name}"
+            );
+            assert!(agent_record_absent(&run.ctx), "{name}");
+        }
+        // Control: the unmodified context confirms and proceeds.
+        let ok = proceed_run();
+        assert!(ok.result.is_ok(), "{:?}", ok.result);
     }
 
     #[test]

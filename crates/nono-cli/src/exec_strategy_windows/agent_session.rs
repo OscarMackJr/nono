@@ -517,6 +517,11 @@ pub(crate) struct AgentSessionContext {
     pub(crate) direct_gateway: bool,
     pub(crate) profile_version: u32,
     pub(crate) proxy_port: u16,
+    /// Session routes the running proxy actually installed
+    /// (`ProxyHandle::session_route_count`). Together with a bound
+    /// `proxy_port` it is the enforcing-component evidence for the
+    /// `AgentKeyInjection` row (Phase 126.1 plan 20, B-IN-06).
+    pub(crate) routes_registered: usize,
     pub(crate) paths: SessionPaths,
     /// The per-session directory handle the attestation gate writes the
     /// child-readable projections through (plan 126.1-11).
@@ -537,6 +542,7 @@ impl AgentSessionContext {
         req: &AgentLaunchRequest,
         session_id: &str,
         proxy_port: u16,
+        routes_registered: usize,
         dir: SessionDir,
         denied_env: Vec<String>,
     ) -> Self {
@@ -550,6 +556,7 @@ impl AgentSessionContext {
             direct_gateway: req.agent.inject_on.contains(&ServiceId::Gateway),
             profile_version: req.agent.profile_version,
             proxy_port,
+            routes_registered,
             paths: dir.paths().clone(),
             dir,
             denied_env,
@@ -589,6 +596,8 @@ impl AgentSessionContext {
             direct_gateway: true,
             profile_version: 3,
             proxy_port: 49152,
+            // Equals `injected_on.len()`: a fully installed session.
+            routes_registered: 1,
             paths: dir.paths().clone(),
             dir,
             denied_env,
@@ -695,10 +704,10 @@ pub(crate) fn prepare_agent_launch(
     let MintedSession { key, guard, .. } = minted;
 
     let proxy = steps.start_proxy(key, expires, routes)?;
-    let port = proxy
+    let (port, routes_registered) = proxy
         .handle
         .as_ref()
-        .map(|h| h.port)
+        .map(|h| (h.port, h.session_route_count()))
         .ok_or_else(|| refuse("the session proxy did not start"))?;
 
     let mut record_env = Vec::with_capacity(2);
@@ -719,6 +728,7 @@ pub(crate) fn prepare_agent_launch(
         direct_gateway: req.agent.inject_on.contains(&ServiceId::Gateway),
         profile_version: req.agent.profile_version,
         proxy_port: port,
+        routes_registered,
         paths,
         dir,
         denied_env,

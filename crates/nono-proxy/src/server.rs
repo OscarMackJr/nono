@@ -109,6 +109,17 @@ impl ProxyHandle {
         crate::session_route::session_service_env_vars(self.port, &self.session_services)
     }
 
+    /// Number of injecting session routes this proxy actually installed (0
+    /// for a non-agent session). `session_services` is assigned only after
+    /// the session routes were merged into the route store, so this counts
+    /// enforcing-component state, not the requested configuration. The
+    /// supervisor compares it with the profile's `inject_on` length before it
+    /// classifies the `AgentKeyInjection` row `Confirmed` (Phase 126.1 B-IN-06).
+    #[must_use]
+    pub fn session_route_count(&self) -> usize {
+        self.session_services.len()
+    }
+
     /// Startup diagnostics from credential loading.
     #[must_use]
     pub fn diagnostics(&self) -> &[crate::diagnostic::ProxyDiagnostic] {

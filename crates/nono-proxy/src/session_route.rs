@@ -421,6 +421,9 @@ mod tests {
         );
         let session = handle.session_env_vars();
         assert_eq!(session.len(), 2);
+        // Phase 126.1 plan 20 (B-IN-06): the installed-route count the
+        // supervisor's `AgentKeyInjection` evidence is derived from.
+        assert_eq!(handle.session_route_count(), 2);
         assert_c1_form(&session[0].1, handle.port, ServiceId::Hometown);
         assert_c1_form(&session[1].1, handle.port, ServiceId::Olive);
         assert!(
