@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+/// The marker may sit this many lines before or after a construction site.
 const WINDOW: usize = 20;
 const MARKER: &str = "SCHEMA1-COMPAT-FIXTURE";
 
@@ -15,40 +16,134 @@ struct Violation {
     line: usize,
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Byte offsets of every whole-word occurrence of `word` in `src`.
+fn word_positions(src: &str, word: &str) -> Vec<usize> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = src[from..].find(word) {
+        let pos = from + rel;
+        let end = pos + word.len();
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            out.push(pos);
+        }
+        from = end;
+    }
+    out
+}
+
+/// Offset of the `{` that follows `end` after any run of whitespace (spaces,
+/// tabs, newlines). `None` when something else follows.
+fn open_brace_after(src: &str, end: usize) -> Option<usize> {
+    let rest = &src[end..];
+    let trimmed = rest.trim_start();
+    if trimmed.starts_with('{') {
+        Some(end + (rest.len() - trimmed.len()))
+    } else {
+        None
+    }
+}
+
+/// Offset one past the `}` matching the `{` at `open`; end of source when
+/// unbalanced (fail toward scanning more text, never less).
+fn matching_close(src: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, b) in src.as_bytes().iter().enumerate().skip(open) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    src.len()
+}
+
+/// Self type named by an `impl` header line (`impl X {`, `impl<T> X<T> {`,
+/// `impl Tr for X {`).
+fn impl_self_type(header: &str) -> &str {
+    let after_for = header.rsplit_once(" for ").map_or(header, |(_, t)| t);
+    let after_for = after_for.trim_start_matches("impl").trim_start();
+    let after_generics = if after_for.starts_with('<') {
+        after_for.split_once('>').map_or(after_for, |(_, t)| t)
+    } else {
+        after_for
+    };
+    after_generics
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '<' || c == '{')
+        .next()
+        .unwrap_or("")
+}
+
+/// Does a `Self` at `pos` stand for `EnforcementReceipt`? Approximation: the
+/// nearest preceding `impl` header names it as the self type.
+fn self_is_receipt(src: &str, pos: usize) -> bool {
+    src[..pos]
+        .lines()
+        .rev()
+        .map(str::trim_start)
+        .find(|l| l.starts_with("impl ") || l.starts_with("impl<"))
+        .is_some_and(|h| impl_self_type(h) == "EnforcementReceipt")
+}
+
 /// Returns (construction_sites_found, violations) for one source string.
+///
+/// A site is `EnforcementReceipt` (or `Self` inside an `impl EnforcementReceipt`)
+/// followed, after any whitespace including newlines, by `{`, outside comments,
+/// impl headers, `struct` declarations and `-> T {` fn bodies. The construction
+/// body (up to the matching brace) must mention `RECEIPT_SCHEMA_VERSION`; the
+/// marker opt-out is unchanged.
 fn scan_source(src: &str) -> (usize, Vec<Violation>) {
     let lines: Vec<&str> = src.lines().collect();
+    let mut candidates: Vec<(usize, usize)> = word_positions(src, "EnforcementReceipt")
+        .into_iter()
+        .map(|p| (p, "EnforcementReceipt".len()))
+        .collect();
+    candidates.extend(
+        word_positions(src, "Self")
+            .into_iter()
+            .filter(|&p| self_is_receipt(src, p))
+            .map(|p| (p, "Self".len())),
+    );
+    candidates.sort_unstable();
     let mut sites = 0;
     let mut violations = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim_start();
+    for (pos, word_len) in candidates {
+        let Some(open) = open_brace_after(src, pos + word_len) else {
+            continue;
+        };
+        let line_start = src[..pos].rfind('\n').map_or(0, |n| n + 1);
+        let before = src[line_start..pos].trim_end();
+        let t = src[line_start..].trim_start();
         if t.starts_with("//") || t.starts_with("pub struct") || t.starts_with("struct ") {
             continue;
         }
-        let Some(pos) = line.find("EnforcementReceipt {") else {
-            continue;
-        };
-        let before = &line[..pos];
-        // Construction only: `= EnforcementReceipt {`, `nono::EnforcementReceipt {`
-        // as an expression start, or a bare tail expression. Exclude impl
-        // headers, type positions and `-> ... EnforcementReceipt {` fn bodies.
-        let b = before.trim_end();
-        if b.contains("impl") || b.contains("->") || b.contains("struct") {
+        // Construction only: exclude impl headers, type positions and
+        // `-> ... EnforcementReceipt {` fn bodies.
+        if before.contains("impl") || before.contains("->") || before.contains("struct") {
             continue;
         }
         sites += 1;
-        // Marker may sit in the 20 lines before or after the site.
-        let lo = i.saturating_sub(WINDOW);
-        let hi = (i + WINDOW + 1).min(lines.len());
+        let line = src[..pos].matches('\n').count();
+        let lo = line.saturating_sub(WINDOW);
+        let hi = (line + WINDOW + 1).min(lines.len());
         if lines[lo..hi].iter().any(|l| l.contains(MARKER)) {
             continue;
         }
-        let end = (i + WINDOW + 1).min(lines.len());
-        if !lines[i..end]
-            .iter()
-            .any(|l| l.contains("RECEIPT_SCHEMA_VERSION"))
-        {
-            violations.push(Violation { line: i + 1 });
+        let close = matching_close(src, open);
+        if !src[open..close].contains("RECEIPT_SCHEMA_VERSION") {
+            violations.push(Violation { line: line + 1 });
         }
     }
     (sites, violations)
@@ -133,4 +228,55 @@ fn type_positions_are_not_construction_sites() {
     let src = "pub struct EnforcementReceipt {\n    a: u8,\n}\nfn g() -> nono::EnforcementReceipt {\n    todo()\n}\nimpl X for EnforcementReceipt {\n}\n";
     let (n, _) = scan_source(src);
     assert_eq!(n, 0);
+}
+
+/// B-IN-05: construction sites written across lines are still found, and the
+/// constant must sit inside the construction body, not merely nearby.
+#[test]
+fn receipt_schema_producers_multiline_forms() {
+    // `EnforcementReceipt` and `{` on different lines.
+    let src = "fn f() {\n    let r = nono::EnforcementReceipt\n    {\n        schema_version: 1,\n    };\n}\n";
+    let (n, v) = scan_source(src);
+    assert_eq!((n, v.len()), (1, 1), "{src}");
+
+    // `Self` and `{` on different lines, inside `impl EnforcementReceipt`.
+    let src = "impl EnforcementReceipt {\n    fn n() -> Self {\n        Self\n        {\n            schema_version: 1,\n        }\n    }\n}\n";
+    let (n, v) = scan_source(src);
+    assert_eq!((n, v.len()), (1, 1), "{src}");
+
+    // The same two forms with the constant present are clean.
+    let src = "fn f() {\n    let r = nono::EnforcementReceipt\n    {\n        schema_version: nono::RECEIPT_SCHEMA_VERSION,\n    };\n}\n";
+    let (n, v) = scan_source(src);
+    assert_eq!((n, v.len()), (1, 0), "{src}");
+    let src = "impl EnforcementReceipt {\n    fn n() -> Self {\n        Self\n        {\n            schema_version: RECEIPT_SCHEMA_VERSION,\n        }\n    }\n}\n";
+    let (n, v) = scan_source(src);
+    assert_eq!((n, v.len()), (1, 0), "{src}");
+
+    // `Self {` in an impl of some other type is not a receipt site.
+    let src = "impl Other {\n    fn n() -> Self {\n        Self {\n            schema_version: 1,\n        }\n    }\n}\n";
+    let (n, _) = scan_source(src);
+    assert_eq!(n, 0, "{src}");
+
+    // A long construction body: the constant sits past the old 20-line window.
+    let mut long = String::from("let r = EnforcementReceipt {\n");
+    for i in 0..30 {
+        long.push_str(&format!("    f{i}: {i},\n"));
+    }
+    long.push_str("    schema_version: RECEIPT_SCHEMA_VERSION,\n};\n");
+    let (n, v) = scan_source(&long);
+    assert_eq!(
+        (n, v.len()),
+        (1, 0),
+        "a long body with the constant must pass"
+    );
+
+    // A literal schema with the constant used just AFTER the construction
+    // (outside its body): the old window heuristic let this through.
+    let src = "let r = EnforcementReceipt {\n    schema_version: 1,\n};\nlet v = RECEIPT_SCHEMA_VERSION;\n";
+    let (n, v) = scan_source(src);
+    assert_eq!(
+        (n, v.len()),
+        (1, 1),
+        "the constant outside the body must not satisfy the scan"
+    );
 }

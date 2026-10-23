@@ -16,6 +16,15 @@
 //! request ever leaves the machine; the upstream leg is NOT exercised here
 //! (the proxy crate proves injection against a loopback TLS upstream, see the
 //! plan 12 SUMMARY for what this module therefore does not claim).
+//!
+//! Token arm (plan 22, B-IN-05 (e)): the gate tests below run with a `Null`
+//! token arm (`Some(Null)`) because a real WriteRestricted child needs the live
+//! path. Production cannot reach the gate on `Null` for an agent session:
+//! `resolve_spawn_arm` (plan 18) refuses every arm except `WriteRestricted`
+//! before any token or process exists. The WriteRestricted arm itself is
+//! proven by the ignored live probe `agent_files_acl_live` (and
+//! `agent_user_key_keyring_live`), which spawn a real child through
+//! `execute_direct` -> `spawn_windows_child`.
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -571,14 +580,25 @@ mod e2e {
             );
         }
         // REQ-END-25: the contract paths are exactly the context paths.
-        assert_eq!(
-            env_get(&env, "NONO_RECEIPT_PATH"),
-            p.context.paths.receipt.to_str()
+        // B-IN-04: the child gets the plain drive form of the same paths.
+        let receipt = crate::exec_strategy::agent_session::child_visible_path(
+            p.context.paths.receipt.to_str().unwrap(),
         );
+        let agent = crate::exec_strategy::agent_session::child_visible_path(
+            p.context.paths.agent.to_str().unwrap(),
+        );
+        assert_eq!(env_get(&env, "NONO_RECEIPT_PATH"), Some(receipt.as_str()));
         assert_eq!(
             env_get(&env, "NONO_AGENT_RECORD_PATH"),
-            p.context.paths.agent.to_str()
+            Some(agent.as_str())
         );
+        for name in ["NONO_RECEIPT_PATH", "NONO_AGENT_RECORD_PATH"] {
+            let v = env_get(&env, name).unwrap();
+            assert!(
+                !v.starts_with(r"\?\"),
+                "agent_record_env_plain_drive_form: {name} must be a plain drive path: {v}"
+            );
+        }
         assert!(shutdown_and_finish(run));
     }
 
@@ -611,9 +631,12 @@ mod e2e {
     fn agent_record_e2e_spoofed_contract_variables_do_not_reach_the_child() {
         let run = ok_run(StubMode::Normal, "e2e-19-spoof");
         let env = child_env_for(prepared(&run), true);
+        let own = crate::exec_strategy::agent_session::child_visible_path(
+            prepared(&run).context.paths.receipt.to_str().unwrap(),
+        );
         assert_eq!(
             env_get(&env, "NONO_RECEIPT_PATH"),
-            prepared(&run).context.paths.receipt.to_str(),
+            Some(own.as_str()),
             "the inherited spoof is replaced by nono's own value"
         );
         assert!(env.iter().all(|(_, v)| v != "C:\\spoof\\r.json"));

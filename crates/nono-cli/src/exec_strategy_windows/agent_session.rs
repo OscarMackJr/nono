@@ -868,7 +868,7 @@ pub(crate) fn prepare_agent_launch(
         let value = value
             .to_str()
             .ok_or_else(|| refuse("session record path is not valid UTF-8"))?;
-        record_env.push((name.to_string(), value.to_string()));
+        record_env.push((name.to_string(), child_visible_path(value)));
     }
 
     let context = AgentSessionContext {
@@ -893,6 +893,31 @@ pub(crate) fn prepare_agent_launch(
         proxy,
         record_env,
     })
+}
+
+/// Windows `MAX_PATH` in UTF-16 units, including the terminating NUL.
+const MAX_PATH_UNITS: usize = 260;
+
+/// The form of a session record path handed to the child (B-IN-04).
+///
+/// `fs::canonicalize` yields the verbatim form `\\?\C:\ProgramData\...`, which
+/// some consumers mishandle. A plain disk path (`\\?\X:\...`, not `\\?\UNC\...`
+/// and not a volume-GUID path) shorter than `MAX_PATH` is handed over as
+/// `C:\ProgramData\...`; anything else stays verbatim, because stripping the
+/// prefix from a long path would make it unusable. Only the child's copy
+/// changes: the supervisor keeps using the canonical path.
+pub(crate) fn child_visible_path(path: &str) -> String {
+    let plain = crate::child_env::strip_verbatim(path);
+    let is_drive_path = {
+        let b = plain.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    if plain.len() != path.len() && is_drive_path && plain.encode_utf16().count() < MAX_PATH_UNITS
+    {
+        plain.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 /// Production steps: real sink directory, real mint (HKLM override honoured),
@@ -1827,6 +1852,36 @@ mod tests {
         env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
+    /// B-IN-04: a verbatim disk path shorter than MAX_PATH reaches the child
+    /// in plain drive form; UNC, volume-GUID, already-plain and 260+ unit
+    /// paths are left exactly as they are.
+    #[test]
+    fn agent_record_env_plain_drive_form() {
+        assert_eq!(
+            child_visible_path(r"\\?\C:\ProgramData\nono\receipts\s\s.agent.json"),
+            r"C:\ProgramData\nono\receipts\s\s.agent.json"
+        );
+        // Already plain: unchanged.
+        assert_eq!(
+            child_visible_path(r"C:\ProgramData\nono\receipts\s\s.receipt.json"),
+            r"C:\ProgramData\nono\receipts\s\s.receipt.json"
+        );
+        // UNC and volume-GUID verbatim forms stay verbatim.
+        for v in [
+            r"\\?\UNC\srv\share\nono\s.agent.json",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\nono\s.agent.json",
+        ] {
+            assert_eq!(child_visible_path(v), v);
+        }
+        // 259 units after stripping is the longest that is stripped; 260 is not.
+        let stem = r"C:\";
+        let fill = |total: usize| format!("{stem}{}", "a".repeat(total - stem.len()));
+        let short = fill(MAX_PATH_UNITS - 1);
+        assert_eq!(child_visible_path(&format!(r"\\?\{short}")), short);
+        let long = format!(r"\\?\{}", fill(MAX_PATH_UNITS));
+        assert_eq!(child_visible_path(&long), long);
+    }
+
     #[test]
     fn agent_wiring_order_is_dir_then_mint_then_proxy() {
         let stub = spawn_stub(StubMode::Normal);
@@ -1959,12 +2014,18 @@ mod tests {
         );
         assert_eq!(
             env_value(&p.record_env, "NONO_RECEIPT_PATH").unwrap(),
-            p.context.paths.receipt.to_str().unwrap()
+            child_visible_path(p.context.paths.receipt.to_str().unwrap())
         );
         assert_eq!(
             env_value(&p.record_env, "NONO_AGENT_RECORD_PATH").unwrap(),
-            p.context.paths.agent.to_str().unwrap()
+            child_visible_path(p.context.paths.agent.to_str().unwrap())
         );
+        for (_, v) in &p.record_env {
+            assert!(
+                !v.starts_with(r"\?\"),
+                "a short plain disk path must reach the child in plain drive form: {v}"
+            );
+        }
         assert_eq!(p.record_env.len(), 2);
         assert!(matches!(
             steps.caps.network_mode(),

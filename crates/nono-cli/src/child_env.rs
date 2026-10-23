@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Strip a leading `\\?\` verbatim prefix (disk form only) from a path string.
-fn strip_verbatim(path: &str) -> &str {
+pub(crate) fn strip_verbatim(path: &str) -> &str {
     match path.strip_prefix(r"\\?\") {
         // `\\?\UNC\srv\share` stays as-is: it is not a plain disk path.
         Some(rest) if !rest.starts_with("UNC\\") => rest,

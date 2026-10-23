@@ -157,6 +157,27 @@ jobs:
       - name: Build
         run: cargo build --workspace --verbose
 
+      # Phase 126.1 A-IN-04: the nono-sandbox-proxy `test-support` feature
+      # compiles in a stub popeye endpoint and extra root trust. It is enabled
+      # only through nono-sandbox-cli [dev-dependencies]; a normal (release)
+      # dependency graph must never carry it. `cargo tree` has no `--release`;
+      # `-e normal,features` excludes dev edges. Fails if the feature appears,
+      # and also if the proxy is missing from the graph (a vacuous pass).
+      - name: Assert release graph excludes proxy test-support
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph="$(cargo tree -p nono-sandbox-cli -e normal,features -i nono-sandbox-proxy)"
+          echo "${graph}"
+          if ! grep -q 'nono-sandbox-proxy' <<<"${graph}"; then
+            echo "::error::cargo tree did not resolve nono-sandbox-proxy; the guard went blind"
+            exit 1
+          fi
+          if grep -q 'test-support' <<<"${graph}"; then
+            echo "::error::nono-sandbox-proxy test-support is enabled in the release dependency graph"
+            exit 1
+          fi
+
       - name: Run tests
         run: cargo test --workspace --verbose
 
