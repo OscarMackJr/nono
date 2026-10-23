@@ -20,7 +20,9 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod e2e {
-    use super::super::attestation_gate_tests::{fully_applied_layers, spawn_suspended_cmd};
+    use super::super::attestation_gate_tests::{
+        fully_applied_layers, spawn_suspended_cmd, spawn_suspended_cmd_write_restricted,
+    };
     use super::super::*;
     use crate::agent_session_files::{sddl_grants_write_to, SessionDir};
     use crate::exec_strategy::agent_session::{
@@ -48,6 +50,9 @@ mod e2e {
     const GATEWAY_FQDN: &str = "gateway.nono-e2e.invalid";
     const OTHER_FQDN: &str = "other.nono-e2e.invalid";
     const CHILD_SID: &str = "S-1-5-117-12-22-33-44";
+    /// The WriteRestricted arm's synthetic per-session restricting SID for
+    /// the gate-driven runs.
+    const E2E_RESTRICTING_SID: &str = "S-1-5-117-126-18-12-1";
 
     fn real_now() -> u64 {
         std::time::SystemTime::now()
@@ -228,7 +233,10 @@ mod e2e {
     /// suspended, job-contained child. The sink is the run's own tempdir.
     fn run_gate(run: &Run, child_read_sids: Vec<String>) -> nono::Result<()> {
         let p = prepared(run);
-        let child = spawn_suspended_cmd();
+        // Phase 126.1 plan 18: an agent session runs only on the measured
+        // WriteRestricted arm (`AGENT_SESSION_MEASURED_ARMS`); the gate is
+        // driven on that arm with a child that really carries the token.
+        let child = spawn_suspended_cmd_write_restricted(E2E_RESTRICTING_SID);
         let job: HANDLE = unsafe {
             // SAFETY: CreateJobObjectW with a null name and null attributes.
             CreateJobObjectW(std::ptr::null(), std::ptr::null())
@@ -245,10 +253,10 @@ mod e2e {
             child.process,
             job,
             layer_registry::EntryPath::DirectCli,
-            Some(WindowsTokenArm::Null),
+            Some(WindowsTokenArm::WriteRestricted),
             false,
             fully_applied_layers(),
-            None,
+            Some(E2E_RESTRICTING_SID),
             Some(&run.steps.session_id),
             run.steps.sink.path(),
             None,
@@ -1527,6 +1535,137 @@ mod e2e {
         );
         assert_eq!(out.exit, 0, "unexpected child exit code");
         assert!(out.revoked);
+    }
+
+    // ===========================================================================
+    // Phase 126.1 plan 18: an agent session on an unmeasured arm is refused on
+    // the REAL launch path, before any child process exists
+    // ===========================================================================
+
+    struct RefusedOutcome {
+        result: nono::Result<i32>,
+        marker_created: bool,
+        revoked: bool,
+    }
+
+    /// The `live_run` ExecConfig shape (synthetic session SID, AppContainer
+    /// moniker and package SID), driven through the real `execute_direct` ->
+    /// `spawn_windows_child` path. The child command would create `marker`, so
+    /// its absence proves no child ever ran. `detached_env` sets
+    /// `NONO_DETACHED_LAUNCH=1` for the single launch call only (CLAUDE.md
+    /// env-var rule; `lock_env` serializes against the other env tests).
+    fn refused_arm_run(
+        sid: &str,
+        detached_env: bool,
+        prefers_low_il_broker: bool,
+    ) -> RefusedOutcome {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = E2eSteps::new(&stub, &[HOMETOWN_FQDN], sid);
+        let allowed = steps.allowed();
+        let launch =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                .expect("the in-process popeye mint and session proxy must start");
+        let PreparedAgentLaunch {
+            context,
+            guard,
+            proxy,
+            record_env,
+        } = launch;
+        let session_sid = crate::exec_strategy::generate_session_sid();
+        let app_container_name = crate::exec_strategy::generate_app_container_name();
+        let package_sid = nono::package_sid_to_string(
+            &nono::derive_app_container_sid(&app_container_name).expect("package SID derivation"),
+        )
+        .expect("package SID string");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let cmd_exe = std::path::PathBuf::from(&system_root)
+            .join("System32")
+            .join("cmd.exe");
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("child-ran.txt");
+        let command: Vec<std::ffi::OsString> = vec![
+            cmd_exe.clone().into_os_string(),
+            "/s".into(),
+            "/c".into(),
+            format!("echo MARK>{}", marker.display()).into(),
+        ];
+        let caps = nono::CapabilitySet::new();
+        let cwd = std::env::temp_dir();
+        let mut owned: Vec<(String, String)> = proxy.env_vars.clone();
+        owned.extend(record_env.iter().cloned());
+        let config = ExecConfig {
+            command: &command,
+            resolved_program: &cmd_exe,
+            caps: &caps,
+            env_vars: owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            cap_file: None,
+            current_dir: &cwd,
+            session_sid: Some(session_sid),
+            app_container_name: Some(app_container_name),
+            package_sid: Some(package_sid),
+            interactive_shell: false,
+            session_token: None,
+            cap_pipe_rendezvous_path: None,
+            allowed_env_vars: None,
+            denied_env_vars: None,
+            prefers_low_il_broker,
+            interpreters: Vec::new(),
+            agent_session: Some(context.clone()),
+        };
+        let result = {
+            let _lock = crate::test_env::lock_env();
+            let _env = crate::test_env::EnvVarGuard::set_all(&[("NONO_DETACHED_LAUNCH", "1")]);
+            if !detached_env {
+                _env.remove("NONO_DETACHED_LAUNCH");
+            }
+            crate::exec_strategy::execute_direct(
+                &config,
+                &crate::launch_runtime::ResourceLimits::default(),
+                Some(sid),
+            )
+        };
+        if let Some(h) = proxy.handle.as_ref() {
+            h.shutdown();
+        }
+        let revoked = guard.finish(1);
+        // Give a (wrongly) spawned child time to have written the marker.
+        std::thread::sleep(Duration::from_millis(300));
+        RefusedOutcome {
+            result,
+            marker_created: marker.exists(),
+            revoked,
+        }
+    }
+
+    fn assert_refused_on_arm(out: &RefusedOutcome, arm: &str) {
+        match &out.result {
+            Err(nono::NonoError::LayerAttestationFailed { layer, reason }) => {
+                assert_eq!(layer, "AgentKeyInjection");
+                assert!(reason.contains(arm), "{reason}");
+            }
+            other => panic!("agent session on the {arm} arm must be refused, got {other:?}"),
+        }
+        assert!(!out.marker_created, "a child ran on the {arm} arm");
+        assert!(out.revoked, "the minted key must be revoked on the refusal");
+    }
+
+    /// B-CR-01: `NONO_DETACHED_LAUNCH=1` without `--detached` selects the Null
+    /// arm; the real launch path refuses before CreateProcess.
+    #[test]
+    fn agent_arm_detached_env_refused_on_real_launch_path() {
+        let out = refused_arm_run("e2e-18-arm-detached", true, false);
+        assert_refused_on_arm(&out, "Null");
+    }
+
+    /// B-WR-11: the `windows_low_il_broker` preference selects
+    /// BrokerLaunchNoPty; the real launch path refuses before the broker spawns.
+    #[test]
+    fn agent_arm_broker_refused_on_real_launch_path() {
+        let out = refused_arm_run("e2e-18-arm-broker", false, true);
+        assert_refused_on_arm(&out, "BrokerLaunchNoPty");
     }
 
     // ===========================================================================

@@ -1678,6 +1678,79 @@ pub(super) fn select_windows_token_arm(
     }
 }
 
+/// Phase 126.1 plan 18 (B-CR-01 backstop, B-WR-11): the token arms an agent
+/// session may run on.
+///
+/// Only `WriteRestricted` is listed, because it is the only arm on which
+/// 126.1-UAT.md measured the record-file protection (REQ-END-25 PASS: the
+/// confined child cannot write `<sid>.receipt.json` / `<sid>.agent.json`).
+/// `Null` runs the child on the caller's full token (owner of the records,
+/// implicit WRITE_DAC). The broker arms produce a second receipt producer
+/// whose `Refused` outcome is never reconciled with `.agent.json`.
+///
+/// Adding an arm here requires its own live measurement of the record-file
+/// protection AND reconciliation of any second receipt producer (the
+/// broker). [`arm_is_measured_for_agent`] must be updated in the same change,
+/// and the `agent_arm_only_measured_arms_accepted` test enforces that the two
+/// agree.
+pub(super) const AGENT_SESSION_MEASURED_ARMS: &[WindowsTokenArm] =
+    &[WindowsTokenArm::WriteRestricted];
+
+/// Exhaustive classification of every [`WindowsTokenArm`] for agent sessions.
+/// Written as a `match` with every variant and no wildcard, so a new variant
+/// fails compilation here until someone classifies it. A variant is measured
+/// only when it is in [`AGENT_SESSION_MEASURED_ARMS`]; the `match` exists so
+/// the list cannot silently miss a new variant.
+fn arm_is_measured_for_agent(arm: WindowsTokenArm) -> bool {
+    let listed = AGENT_SESSION_MEASURED_ARMS.contains(&arm);
+    match arm {
+        WindowsTokenArm::WriteRestricted => listed,
+        WindowsTokenArm::Null
+        | WindowsTokenArm::LowIlPrimary
+        | WindowsTokenArm::BrokerLaunch
+        | WindowsTokenArm::BrokerLaunchNoPty => listed,
+    }
+}
+
+/// The refusal returned when an agent session selected an unmeasured arm.
+fn agent_arm_refusal(arm: WindowsTokenArm) -> NonoError {
+    NonoError::LayerAttestationFailed {
+        layer: "AgentKeyInjection".to_string(),
+        reason: format!(
+            "agent sessions run only on a measured token arm (WriteRestricted); \
+             this launch selected {arm:?}"
+        ),
+    }
+}
+
+/// The single arm decision for `spawn_windows_child`, and the ONLY production
+/// caller of [`select_windows_token_arm`].
+///
+/// For an agent session the selected arm must be a measured one
+/// ([`AGENT_SESSION_MEASURED_ARMS`]); otherwise this returns `Err` before any
+/// token or process is built, so no child ever exists on an unmeasured arm.
+/// Non-agent sessions get the cascade's arm unchanged.
+pub(super) fn resolve_spawn_arm(
+    is_detached: bool,
+    has_pty: bool,
+    has_session_sid: bool,
+    caps_demand_low_il: bool,
+    prefers_low_il_broker: bool,
+    is_agent_session: bool,
+) -> Result<WindowsTokenArm> {
+    let arm = select_windows_token_arm(
+        is_detached,
+        has_pty,
+        has_session_sid,
+        caps_demand_low_il,
+        prefers_low_il_broker,
+    );
+    if is_agent_session && !arm_is_measured_for_agent(arm) {
+        return Err(agent_arm_refusal(arm));
+    }
+    Ok(arm)
+}
+
 // Phase 31 D-06: `create_low_integrity_primary_token` was lifted into the `nono`
 // crate as `nono::create_low_integrity_primary_token` so that both `nono-cli`
 // and `nono-shell-broker` consume the same source-of-truth implementation.
@@ -2869,13 +2942,17 @@ pub(super) fn spawn_windows_child(
     // on this path (falls back to AppID-based filtering, same as Phase 15
     // detached-path waiver). See .planning/phases/30-windows-nono-shell-architecture/30-CONTEXT.md.
     let is_windows_detached_launch = is_windows_detached_launch();
-    let arm = select_windows_token_arm(
+    // Phase 126.1 plan 18: the sole arm decision. An agent session on an
+    // unmeasured arm is refused here, before any token or process exists;
+    // the agent guard's Drop revokes the minted key on this early return.
+    let arm = resolve_spawn_arm(
         is_windows_detached_launch,
         pty.is_some(),
         config.session_sid.is_some(),
         should_use_low_integrity_windows_launch(config.caps),
         config.prefers_low_il_broker,
-    );
+        config.agent_session.is_some(),
+    )?;
 
     // Phase 117 D-21 (Blocker-1 resolution, Task 2): tell nono-shell-broker.exe
     // which layers it must itself confirm active before resuming its own
@@ -4249,6 +4326,163 @@ mod pty_token_gate_tests {
     }
 }
 
+/// Phase 126.1 plan 18 (B-CR-01 backstop, B-WR-11): an agent session runs only
+/// on a measured token arm.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod agent_arm_tests {
+    use super::{
+        arm_is_measured_for_agent, is_windows_detached_launch, resolve_spawn_arm, WindowsTokenArm,
+        AGENT_SESSION_MEASURED_ARMS,
+    };
+    use crate::test_env::{lock_env, EnvVarGuard};
+
+    /// Every variant, produced by an exhaustive `match` with no wildcard, so
+    /// a new `WindowsTokenArm` variant fails compilation here until it is
+    /// listed (and then fails the assertions below until it is classified).
+    fn every_arm() -> Vec<WindowsTokenArm> {
+        let all = [
+            WindowsTokenArm::Null,
+            WindowsTokenArm::WriteRestricted,
+            WindowsTokenArm::LowIlPrimary,
+            WindowsTokenArm::BrokerLaunch,
+            WindowsTokenArm::BrokerLaunchNoPty,
+        ];
+        for arm in all {
+            match arm {
+                WindowsTokenArm::Null
+                | WindowsTokenArm::WriteRestricted
+                | WindowsTokenArm::LowIlPrimary
+                | WindowsTokenArm::BrokerLaunch
+                | WindowsTokenArm::BrokerLaunchNoPty => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    /// The cascade inputs that select exactly `arm` (pinned by
+    /// `pty_token_gate_tests`), so `resolve_spawn_arm` is driven to each one.
+    /// Returns `(is_detached, has_pty, has_session_sid, caps_demand_low_il,
+    /// prefers_low_il_broker)`.
+    fn inputs_selecting(arm: WindowsTokenArm) -> (bool, bool, bool, bool, bool) {
+        match arm {
+            WindowsTokenArm::Null => (true, false, true, false, false),
+            WindowsTokenArm::WriteRestricted => (false, false, true, false, false),
+            WindowsTokenArm::LowIlPrimary => (false, false, false, true, false),
+            WindowsTokenArm::BrokerLaunch => (false, true, true, false, false),
+            WindowsTokenArm::BrokerLaunchNoPty => (false, false, true, false, true),
+        }
+    }
+
+    fn resolve(arm: WindowsTokenArm, is_agent: bool) -> nono::Result<WindowsTokenArm> {
+        let (d, p, s, l, b) = inputs_selecting(arm);
+        resolve_spawn_arm(d, p, s, l, b, is_agent)
+    }
+
+    #[test]
+    fn agent_arm_only_measured_arms_accepted() {
+        assert_eq!(
+            AGENT_SESSION_MEASURED_ARMS,
+            &[WindowsTokenArm::WriteRestricted],
+            "only WriteRestricted was measured (126.1-UAT.md); widening needs a live measurement"
+        );
+        for arm in every_arm() {
+            // Non-agent sessions: every arm accepted, unchanged.
+            assert_eq!(resolve(arm, false).unwrap(), arm, "non-agent {arm:?}");
+            let agent = resolve(arm, true);
+            let measured = arm_is_measured_for_agent(arm);
+            if arm == WindowsTokenArm::WriteRestricted {
+                assert!(measured, "WriteRestricted must be measured");
+                assert_eq!(agent.unwrap(), arm);
+            } else {
+                assert!(!measured, "{arm:?} must not be measured");
+                match agent {
+                    Err(nono::NonoError::LayerAttestationFailed { layer, reason }) => {
+                        assert_eq!(layer, "AgentKeyInjection");
+                        assert!(reason.contains(&format!("{arm:?}")), "{reason}");
+                        assert!(reason.contains("measured token arm"), "{reason}");
+                    }
+                    other => panic!("agent session on {arm:?} must be refused, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_arm_detached_env_refused() {
+        let _lock = lock_env();
+        let _g = EnvVarGuard::set_all(&[("NONO_DETACHED_LAUNCH", "1")]);
+        let detached = is_windows_detached_launch();
+        assert!(detached, "control: the env var selects the detached shape");
+        // Control: a non-agent session on the same shape gets Null.
+        assert_eq!(
+            resolve_spawn_arm(detached, false, true, false, false, false).unwrap(),
+            WindowsTokenArm::Null
+        );
+        let r = resolve_spawn_arm(detached, false, true, false, false, true);
+        assert!(
+            matches!(r, Err(nono::NonoError::LayerAttestationFailed { .. })),
+            "an agent session on the detached (Null) arm must be refused: {r:?}"
+        );
+    }
+
+    #[test]
+    fn agent_arm_pty_and_low_il_broker_refused() {
+        // has_pty -> BrokerLaunch
+        assert!(resolve_spawn_arm(false, true, true, false, false, true).is_err());
+        // prefers_low_il_broker -> BrokerLaunchNoPty
+        assert!(resolve_spawn_arm(false, false, true, false, true, true).is_err());
+        // No session SID, caps demand Low IL -> LowIlPrimary
+        assert!(resolve_spawn_arm(false, false, false, true, false, true).is_err());
+        // No session SID at all -> Null fallback
+        assert!(resolve_spawn_arm(false, false, false, false, false, true).is_err());
+        // Control: the measured shape is accepted.
+        assert_eq!(
+            resolve_spawn_arm(false, false, true, false, false, true).unwrap(),
+            WindowsTokenArm::WriteRestricted
+        );
+    }
+
+    /// PLACEMENT check (the behavioural tests above are the property check):
+    /// the cascade is called exactly once in production code in this file,
+    /// and that call is inside `resolve_spawn_arm`, so no second arm decision
+    /// can bypass the agent allowlist.
+    #[test]
+    fn agent_arm_single_production_caller() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let needle = concat!("select_windows_token_arm", "(");
+        let mut current_fn = String::new();
+        let mut calls: Vec<String> = Vec::new();
+        let mut definitions = 0usize;
+        for (_, line) in &scan.lines {
+            let trimmed = line.trim_start();
+            for prefix in ["pub(super) fn ", "pub(crate) fn ", "pub fn ", "fn "] {
+                if line.starts_with(prefix) {
+                    current_fn = trimmed[prefix.len()..]
+                        .split('(')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                }
+            }
+            if line.contains(needle) {
+                if line.contains(concat!("fn ", "select_windows_token_arm")) {
+                    definitions += 1;
+                } else {
+                    calls.push(current_fn.clone());
+                }
+            }
+        }
+        assert_eq!(definitions, 1, "non-vacuity: the definition is in the scan");
+        assert_eq!(
+            calls,
+            vec!["resolve_spawn_arm".to_string()],
+            "the cascade must have exactly one production caller, resolve_spawn_arm"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod low_integrity_primary_token_tests {
     // Phase 31 D-06: function lifted to the `nono` crate; the test exercises
@@ -4685,6 +4919,66 @@ mod attestation_gate_tests {
             created,
             0,
             "CreateProcessW(cmd.exe) failed; GetLastError={}",
+            unsafe {
+                // SAFETY: GetLastError is a thread-local lookup with no
+                // safety preconditions.
+                GetLastError()
+            }
+        );
+        SuspendedTestProcess {
+            process: pi.hProcess,
+            thread: pi.hThread,
+        }
+    }
+
+    /// Phase 126.1 plan 18: a suspended `cmd.exe /c exit 0` on the REAL
+    /// `WriteRestricted` arm token — `create_restricted_token_with_sid`, the
+    /// same constructor `spawn_windows_child` uses — so agent-gate tests drive
+    /// the one arm an agent session may run on (`AGENT_SESSION_MEASURED_ARMS`)
+    /// and the gate's `RestrictedToken` live probe sees `session_sid` among the
+    /// child's restricting SIDs.
+    pub(super) fn spawn_suspended_cmd_write_restricted(session_sid: &str) -> SuspendedTestProcess {
+        let token = super::restricted_token::create_restricted_token_with_sid(session_sid)
+            .expect("create_restricted_token_with_sid");
+        let mut cmd_buf: Vec<u16> = std::ffi::OsStr::new("cmd.exe /c exit 0")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut si: STARTUPINFOW = unsafe {
+            // SAFETY: STARTUPINFOW is a plain Win32 struct safe to
+            // zero-initialize; `cb` is set immediately below.
+            std::mem::zeroed()
+        };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe {
+            // SAFETY: PROCESS_INFORMATION is a plain Win32 struct safe to
+            // zero-initialize; populated by CreateProcessAsUserW on success.
+            std::mem::zeroed()
+        };
+        let created = unsafe {
+            // SAFETY: `token.h_token` is a valid primary token owned by
+            // `token` for the duration of the call; `cmd_buf` is
+            // null-terminated UTF-16; `si`/`pi` are valid mutable references.
+            // CREATE_SUSPENDED means no instruction runs before this test
+            // explicitly probes/terminates.
+            CreateProcessAsUserW(
+                token.h_token,
+                std::ptr::null(),
+                cmd_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        assert_ne!(
+            created,
+            0,
+            "CreateProcessAsUserW(cmd.exe, WRITE_RESTRICTED) failed; GetLastError={}",
             unsafe {
                 // SAFETY: GetLastError is a thread-local lookup with no
                 // safety preconditions.
@@ -6425,6 +6719,8 @@ mod attestation_gate_tests {
 
     const AGENT_SCHEMA: &str = include_str!("../../tests/fixtures/agent-record.schema.json");
     const AGENT_SID: &str = "126-11-agent-record-session";
+    /// The WriteRestricted arm's synthetic per-session restricting SID.
+    const AGENT_RESTRICTING_SID: &str = "S-1-5-117-126-18-11-1";
     const NOW: u64 = 1_700_000_123;
 
     struct AgentRun {
@@ -6458,7 +6754,10 @@ mod attestation_gate_tests {
         gate_session_id: &str,
         pre: impl FnOnce(&super::super::agent_session::AgentSessionContext),
     ) -> AgentRun {
-        let child = spawn_suspended_cmd();
+        // Phase 126.1 plan 18: agent sessions run only on the measured
+        // WriteRestricted arm (`AGENT_SESSION_MEASURED_ARMS`), so the gate is
+        // driven on that arm with a child that really carries the token.
+        let child = spawn_suspended_cmd_write_restricted(AGENT_RESTRICTING_SID);
         let job: HANDLE = unsafe {
             // SAFETY: CreateJobObjectW with null name + attributes.
             CreateJobObjectW(std::ptr::null(), std::ptr::null())
@@ -6487,10 +6786,10 @@ mod attestation_gate_tests {
             child.process,
             job,
             layer_registry::EntryPath::DirectCli,
-            Some(WindowsTokenArm::Null),
+            Some(WindowsTokenArm::WriteRestricted),
             false,
             applied,
-            None,
+            Some(AGENT_RESTRICTING_SID),
             Some(gate_session_id),
             sink.path(),
             None,
@@ -6535,6 +6834,16 @@ mod attestation_gate_tests {
             nono::LayerAttestationStatus::Confirmed
         );
         assert!(run.ctx.paths.agent.exists());
+        // Phase 126.1 plan 18: the session ran on the measured arm, and the
+        // RestrictedToken live probe confirmed this launch's own restricting
+        // SID on the child (not a Null-arm stand-in).
+        assert_eq!(receipt.token_arm, Some(nono::TokenArm::WriteRestricted));
+        let restricted = receipt
+            .layers
+            .iter()
+            .find(|r| r.id == nono::LayerId::RestrictedToken)
+            .unwrap();
+        assert_eq!(restricted.status, nono::LayerAttestationStatus::Confirmed);
     }
 
     #[test]
