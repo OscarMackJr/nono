@@ -156,6 +156,13 @@ fn agent_cli_unknown_purpose_is_refused_and_lists_the_vocabulary() {
 /// exit 0 proves the dry run never loaded the user key and never contacted
 /// popeye. The control run below shows the same inputs without `--dry-run`
 /// fail at exactly that step.
+///
+/// Side effect of the control run (Phase 126.1 plan 20, B-WR-03): it creates
+/// the session directory and writes a `Refused` record to the REAL machine
+/// sink `%ProgramData%\nono\receipts`, provisioning that sink first on a fresh
+/// host. The sink cannot be relocated for a test by design
+/// (`resolve_sink_dir` rejects redirection), so this is the same footprint as
+/// the REQ-END-25 UAT.
 #[test]
 fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
     let f = fixture();
@@ -196,9 +203,22 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
         "the control run must be refused: {}",
         text(&live)
     );
+    // Step-specific: the refusal is the user-key load (current keystore
+    // text; plan 126.1-21 replaces it with a fixed message), and NOT the
+    // session-directory step that failed first on a host with no sink before
+    // plan 20 provisioned the sink ahead of the directory (B-WR-03).
+    let lt = text(&live);
     assert!(
-        text(&live).contains(USER_KEY_VAR),
-        "the control run must fail at the user-key load: {}",
-        text(&live)
+        lt.contains("Secret not found in keystore") && lt.contains(USER_KEY_VAR),
+        "the control run must fail at the user-key load: {lt}"
     );
+    for wrong_step in [
+        "cannot canonicalize sink dir",
+        "cannot create session directory",
+    ] {
+        assert!(
+            !lt.contains(wrong_step),
+            "the control run failed at the directory step ({wrong_step}): {lt}"
+        );
+    }
 }
