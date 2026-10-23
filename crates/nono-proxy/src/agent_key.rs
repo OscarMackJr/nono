@@ -10,6 +10,15 @@
 //!   replayed to another host.
 //! - The user key and the minted agent key live in [`Zeroizing`] memory and are
 //!   never logged. Every secret-bearing type has a hand-written redacting `Debug`.
+//!   This covers the copies this crate owns: the Authorization value is built in
+//!   a zeroizing buffer, the mint response body is moved into one (and the
+//!   collected `Bytes` zeroed when uniquely owned), and `key` deserializes
+//!   straight into `Zeroizing<String>`. Accepted residual (A-WR-03): copies made
+//!   inside dependencies are out of reach - the `http::HeaderValue`'s own
+//!   `Bytes`, hyper's connection write and read buffers, the per-frame buffers
+//!   `collect()` concatenates, and serde_json's scratch buffer for a key that
+//!   contains JSON escapes. The user key is only ever placed in mint and revoke
+//!   requests to popeye.
 //! - All popeye wire details live in [`wire`] so a correction against the real
 //!   popeye is a one-file change.
 
@@ -19,7 +28,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum accepted agent-key length in bytes (header-injection / DoS guard).
 const MAX_KEY_LEN: usize = 4096;
@@ -174,11 +183,36 @@ pub(crate) fn check_response(req: &MintRequest, resp: &RawResponse) -> Result<()
     if resp.purpose != req.purpose {
         return Err(AgentKeyError::PurposeMismatch);
     }
-    let obo = resp.on_behalf_of.trim();
-    if obo.is_empty() || obo.starts_with("agent:") || obo == req.agent_id {
+    // REQ-VOC-10 (POPEYE_v0.4 section 2): `on_behalf_of` must name the human
+    // principal and must not itself be an agent. A-WR-05: the refusal is case-
+    // and separator-insensitive. Refused: empty; `agent` alone; `agent`
+    // followed by any non-alphanumeric byte (`agent:x`, `Agent/x`, `AGENT-x`,
+    // `agent_x`, `agent.x`, ...); the requested agent id in any ASCII case.
+    // `agent` followed by an alphanumeric (`agentsmith@example.com`) is an
+    // ordinary name, not agent-shaped.
+    //
+    // [ASSUMED] POPEYE_v0.4 section 2 defines no positive user-principal
+    // format, so this stays a negative predicate (the review's "require a
+    // `user:` prefix" option needs that format); confirm the wire with the
+    // popeye owner before the live gate.
+    let obo = resp.on_behalf_of.trim().to_ascii_lowercase();
+    if obo.is_empty() || obo_is_agent_shaped(&obo) || obo.eq_ignore_ascii_case(&req.agent_id) {
         return Err(AgentKeyError::OnBehalfOfInvalid);
     }
     Ok(())
+}
+
+/// `true` for `agent` alone or `agent` followed by a non-alphanumeric byte.
+/// `obo` is already trimmed and ASCII-lowercased.
+fn obo_is_agent_shaped(obo: &str) -> bool {
+    const PREFIX: &str = "agent";
+    match obo.strip_prefix(PREFIX) {
+        None => false,
+        Some(rest) => rest
+            .as_bytes()
+            .first()
+            .is_none_or(|b| !b.is_ascii_alphanumeric()),
+    }
 }
 
 /// Popeye wire adapter. Everything popeye-specific is here.
@@ -203,9 +237,20 @@ mod wire {
         .into_bytes()
     }
 
+    /// Deserialize the agent key straight into zeroizing memory, so the key
+    /// is zeroed even when a LATER field fails and the partially built
+    /// `Wire` is dropped (A-WR-03).
+    fn zeroizing_string<'de, D>(d: D) -> Result<Zeroizing<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <String as serde::Deserialize>::deserialize(d).map(Zeroizing::new)
+    }
+
     #[derive(serde::Deserialize)]
     struct Wire {
-        key: String,
+        #[serde(deserialize_with = "zeroizing_string")]
+        key: Zeroizing<String>,
         key_id: String,
         expires_at: String,
         agent_id: String,
@@ -217,7 +262,7 @@ mod wire {
     pub(super) fn parse_mint(body: &[u8]) -> Result<RawResponse, AgentKeyError> {
         let w: Wire = serde_json::from_slice(body).map_err(|_| AgentKeyError::MalformedResponse)?;
         Ok(RawResponse {
-            key: Zeroizing::new(w.key),
+            key: w.key,
             key_id: w.key_id,
             expires_at: w.expires_at,
             agent_id: w.agent_id,
@@ -325,9 +370,21 @@ impl AgentKeyClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<http::Request<Full<Bytes>>, AgentKeyError> {
-        let auth = Zeroizing::new(format!("{} {}", wire::AUTH_SCHEME, *self.user_key));
+        // Built in a pre-sized zeroizing buffer (no intermediate `format!`
+        // String, no reallocation copies). `HeaderValue::from_bytes` copies it
+        // into its own `Bytes`, and hyper serializes it into its write buffer;
+        // neither can be zeroized from here (accepted residual, A-WR-03; see
+        // the module doc). `set_sensitive` keeps it out of HPACK tables/logs.
+        let scheme = wire::AUTH_SCHEME.as_bytes();
+        let key = self.user_key.as_bytes();
+        let mut auth: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(
+            scheme.len().saturating_add(1).saturating_add(key.len()),
+        ));
+        auth.extend_from_slice(scheme);
+        auth.push(b' ');
+        auth.extend_from_slice(key);
         let mut value =
-            http::HeaderValue::from_str(&auth).map_err(|_| AgentKeyError::KeyMaterialInvalid)?;
+            http::HeaderValue::from_bytes(&auth).map_err(|_| AgentKeyError::KeyMaterialInvalid)?;
         value.set_sensitive(true);
         let mut b = http::Request::builder()
             .method(method)
@@ -344,7 +401,12 @@ impl AgentKeyClient {
             .map_err(|_| AgentKeyError::Transport("request build failed".to_string()))
     }
 
-    async fn send(&self, req: http::Request<Full<Bytes>>) -> Result<(u16, Bytes), AgentKeyError> {
+    /// Send one request; the body is returned in zeroizing memory (it carries
+    /// the agent key on a mint).
+    async fn send(
+        &self,
+        req: http::Request<Full<Bytes>>,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), AgentKeyError> {
         let client = self.http_client()?;
         let resp = client
             .request(req)
@@ -354,11 +416,17 @@ impl AgentKeyClient {
         if (300..400).contains(&status) {
             return Err(AgentKeyError::RedirectRefused);
         }
-        let body = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
+        let bytes = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
             .collect()
             .await
             .map_err(|_| AgentKeyError::MalformedResponse)?
             .to_bytes();
+        let body = Zeroizing::new(bytes.to_vec());
+        // Zero the collected buffer too when this is its only owner (the
+        // common case: `to_bytes` of a single frame or a fresh concatenation).
+        if let Ok(mut owned) = bytes.try_into_mut() {
+            owned.as_mut().zeroize();
+        }
         Ok((status, body))
     }
 
@@ -710,5 +778,132 @@ mod tests {
         .unwrap();
         assert_eq!(res, (true, true));
         assert_eq!(stub.revoke_calls(), 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Plan 16: A-WR-05 (on_behalf_of predicate) and A-WR-03 (zeroizing)
+    // ------------------------------------------------------------------
+
+    fn liam_req() -> MintRequest {
+        MintRequest {
+            agent_id: "liam".to_string(),
+            ..req()
+        }
+    }
+
+    fn liam_raw(obo: &str) -> RawResponse {
+        RawResponse {
+            agent_id: "liam".to_string(),
+            on_behalf_of: obo.to_string(),
+            ..raw()
+        }
+    }
+
+    #[test]
+    fn agent_key_obo_refuses_agent_shapes() {
+        for obo in [
+            "agent:liam",
+            "Agent:liam",
+            "AGENT:liam",
+            " agent:liam ",
+            "agent/liam",
+            "agent-liam",
+            "agent_liam",
+            "agent.liam",
+            "agent",
+            "AGENT",
+            "LIAM",
+            "Liam",
+            "liam",
+            "",
+            "   ",
+        ] {
+            assert!(
+                matches!(
+                    check_response(&liam_req(), &liam_raw(obo)),
+                    Err(AgentKeyError::OnBehalfOfInvalid)
+                ),
+                "on_behalf_of {obo:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_key_obo_accepts_user_principals() {
+        for obo in [
+            "oscar@example.com",
+            "user:oscar",
+            "agentsmith@example.com",
+            "DOMAIN\\oscar",
+            "liam2",
+        ] {
+            assert!(
+                check_response(&liam_req(), &liam_raw(obo)).is_ok(),
+                "on_behalf_of {obo:?} must be accepted"
+            );
+        }
+    }
+
+    /// Compile-time pin: only a zeroizing buffer is accepted here.
+    fn require_zeroizing_body(body: &Zeroizing<Vec<u8>>) -> usize {
+        body.len()
+    }
+
+    #[tokio::test]
+    async fn agent_key_zeroize_body_wrapped() {
+        let stub = PopeyeStub::spawn(StubMode::Normal).await;
+        let c = client(&stub);
+        let http_req = c
+            .request(
+                http::Method::POST,
+                wire::MINT_PATH,
+                Some(wire::mint_body(&req())),
+            )
+            .unwrap();
+        let (status, body): (u16, Zeroizing<Vec<u8>>) = c.send(http_req).await.unwrap();
+        assert!((200..300).contains(&status), "{status}");
+        assert!(require_zeroizing_body(&body) > 0);
+        // The zeroizing body is the one the mint path parses.
+        let parsed = wire::parse_mint(&body).unwrap();
+        assert!(validate_secret(parsed.key.as_str()).is_ok());
+    }
+
+    #[test]
+    fn agent_key_zeroize_deserialize_error_path() {
+        // `key` parses (into Zeroizing<String>), a later field is missing:
+        // the partial value is dropped and the result is MalformedResponse.
+        let body = br#"{"key":"agentkey-PARTIAL-secret","key_id":"kid","expires_at":"x","agent_id":"liam","purpose":"coding","on_behalf_of":"user:oscar"}"#;
+        assert!(matches!(
+            wire::parse_mint(body),
+            Err(AgentKeyError::MalformedResponse)
+        ));
+        // Control: the same body with the missing field parses.
+        let full = br#"{"key":"agentkey-PARTIAL-secret","key_id":"kid","expires_at":"x","agent_id":"liam","purpose":"coding","on_behalf_of":"user:oscar","principal_type":"agent"}"#;
+        let parsed = wire::parse_mint(full).unwrap();
+        assert_eq!(parsed.key.as_str(), "agentkey-PARTIAL-secret");
+        // A key that is not a string is malformed too.
+        let bad_key = br#"{"key":7,"key_id":"kid","expires_at":"x","agent_id":"liam","purpose":"coding","on_behalf_of":"user:oscar","principal_type":"agent"}"#;
+        assert!(matches!(
+            wire::parse_mint(bad_key),
+            Err(AgentKeyError::MalformedResponse)
+        ));
+    }
+
+    #[test]
+    fn agent_key_authorization_value_is_exact_and_sensitive() {
+        let c = AgentKeyClient::new(
+            "https://x.example".into(),
+            Zeroizing::new(SENTINEL_USER_KEY.to_string()),
+        )
+        .unwrap();
+        let r = c
+            .request(http::Method::DELETE, "/v1/agent-keys/k", None)
+            .unwrap();
+        let v = r.headers().get(http::header::AUTHORIZATION).unwrap();
+        assert!(v.is_sensitive());
+        assert_eq!(
+            v.as_bytes(),
+            format!("Bearer {SENTINEL_USER_KEY}").as_bytes()
+        );
     }
 }
