@@ -1,7 +1,8 @@
 //! Strict request-header parsing for every client request the proxy handles.
 //!
 //! Why strict (A-CR-01, 126.1-REVIEW-part-A.md): the proxy used to read
-//! client headers by raw-line prefix (`lower.starts_with("authorization:")`)
+//! client headers by raw-line prefix (a lowercased line tested for an
+//! `authorization:` prefix)
 //! in several independent places. A line the prefix test did not recognise
 //! (a leading space or tab, a space before the colon) was ignored by the
 //! authentication check, survived the strip, and was then re-emitted upstream

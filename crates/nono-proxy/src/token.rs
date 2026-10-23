@@ -9,6 +9,7 @@
 //! This prevents other local processes from hijacking the proxy session.
 
 use crate::error::{ProxyError, Result};
+use crate::http_headers::RequestHeaders;
 use subtle::ConstantTimeEq;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
@@ -63,30 +64,37 @@ const HEX_CHARS: [char; 16] = [
 /// - `Proxy-Authorization: Bearer <token>` (nono-aware clients)
 /// - `Proxy-Authorization: Basic base64(nono:<token>)` (standard HTTP clients like curl)
 ///
-/// Case-insensitive header name and scheme matching per HTTP spec.
-pub fn validate_proxy_auth(header_bytes: &[u8], session_token: &Zeroizing<String>) -> Result<()> {
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| ProxyError::InvalidToken)?;
+/// Reads the field from the strictly parsed [`RequestHeaders`] by exact
+/// lowercase name (A-CR-01): a duplicate or folded Proxy-Authorization was
+/// already refused by the parser, so the field authenticated here is the
+/// only one that exists. The value is parsed as `scheme 1*SP credentials`
+/// with a case-insensitive scheme compare.
+pub(crate) fn validate_proxy_auth(
+    headers: &RequestHeaders,
+    session_token: &Zeroizing<String>,
+) -> Result<()> {
+    let Some(value) = headers.get("proxy-authorization") else {
+        debug!("Missing Proxy-Authorization header");
+        return Err(ProxyError::InvalidToken);
+    };
+    let Some((scheme, credentials)) = value.split_once([' ', '\t']) else {
+        warn!("Malformed Proxy-Authorization header (no credentials)");
+        return Err(ProxyError::InvalidToken);
+    };
+    let credentials = credentials.trim_matches([' ', '\t']);
 
-    const BEARER_PREFIX: &str = "proxy-authorization: bearer ";
-    const BASIC_PREFIX: &str = "proxy-authorization: basic ";
-
-    for line in header_str.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with(BEARER_PREFIX) {
-            let value = line[BEARER_PREFIX.len()..].trim();
-            if constant_time_eq(value.as_bytes(), session_token.as_bytes()) {
-                return Ok(());
-            }
-            warn!("Invalid proxy authorization token (Bearer)");
-            return Err(ProxyError::InvalidToken);
+    if scheme.eq_ignore_ascii_case("bearer") {
+        if constant_time_eq(credentials.as_bytes(), session_token.as_bytes()) {
+            return Ok(());
         }
-        if lower.starts_with(BASIC_PREFIX) {
-            let encoded = line[BASIC_PREFIX.len()..].trim();
-            return validate_basic_auth(encoded, session_token);
-        }
+        warn!("Invalid proxy authorization token (Bearer)");
+        return Err(ProxyError::InvalidToken);
+    }
+    if scheme.eq_ignore_ascii_case("basic") {
+        return validate_basic_auth(credentials, session_token);
     }
 
-    debug!("Missing Proxy-Authorization header");
+    warn!("Unsupported Proxy-Authorization scheme");
     Err(ProxyError::InvalidToken)
 }
 
@@ -123,6 +131,11 @@ fn validate_basic_auth(encoded: &str, session_token: &Zeroizing<String>) -> Resu
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::http_headers::parse_request_headers;
+
+    fn auth(raw: &[u8], token: &Zeroizing<String>) -> Result<()> {
+        validate_proxy_auth(&parse_request_headers(raw).unwrap(), token)
+    }
 
     #[test]
     fn test_generate_token_length() {
@@ -173,21 +186,21 @@ mod tests {
     fn test_validate_proxy_auth_bearer() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Proxy-Authorization: Bearer abc123\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_ok());
+        assert!(auth(header, &token).is_ok());
     }
 
     #[test]
     fn test_validate_proxy_auth_bearer_case_insensitive() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"proxy-authorization: BEARER abc123\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_ok());
+        assert!(auth(header, &token).is_ok());
     }
 
     #[test]
     fn test_validate_proxy_auth_bearer_invalid() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Proxy-Authorization: Bearer wrong\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_err());
+        assert!(auth(header, &token).is_err());
     }
 
     #[test]
@@ -197,7 +210,7 @@ mod tests {
         let token = Zeroizing::new("abc123".to_string());
         let encoded = STANDARD.encode("nono:abc123");
         let header = format!("Proxy-Authorization: Basic {}\r\n\r\n", encoded);
-        assert!(validate_proxy_auth(header.as_bytes(), &token).is_ok());
+        assert!(auth(header.as_bytes(), &token).is_ok());
     }
 
     #[test]
@@ -207,7 +220,7 @@ mod tests {
         let token = Zeroizing::new("abc123".to_string());
         let encoded = STANDARD.encode("nono:wrong");
         let header = format!("Proxy-Authorization: Basic {}\r\n\r\n", encoded);
-        assert!(validate_proxy_auth(header.as_bytes(), &token).is_err());
+        assert!(auth(header.as_bytes(), &token).is_err());
     }
 
     #[test]
@@ -218,13 +231,37 @@ mod tests {
         // Any username should work — only password matters
         let encoded = STANDARD.encode("whatever:abc123");
         let header = format!("Proxy-Authorization: Basic {}\r\n\r\n", encoded);
-        assert!(validate_proxy_auth(header.as_bytes(), &token).is_ok());
+        assert!(auth(header.as_bytes(), &token).is_ok());
     }
 
     #[test]
     fn test_validate_proxy_auth_missing() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Host: example.com\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_err());
+        assert!(auth(header, &token).is_err());
+    }
+
+    #[test]
+    fn header_strict_proxy_auth_exact() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let token = Zeroizing::new("abc123".to_string());
+        assert!(auth(b"Proxy-Authorization: Bearer abc123\r\n", &token).is_ok());
+        // OWS after the colon and between scheme and credentials.
+        assert!(auth(b"proxy-authorization:   bearer   abc123\r\n", &token).is_ok());
+        assert!(auth(b"Proxy-Authorization: Bearer\tabc123\r\n", &token).is_ok());
+        let basic = format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            STANDARD.encode("nono:abc123")
+        );
+        assert!(auth(basic.as_bytes(), &token).is_ok());
+        // Missing, scheme only, unknown scheme, prefix-glued scheme.
+        assert!(auth(b"Host: a\r\n", &token).is_err());
+        assert!(auth(b"Proxy-Authorization: Bearer\r\n", &token).is_err());
+        assert!(auth(b"Proxy-Authorization: Token abc123\r\n", &token).is_err());
+        assert!(auth(b"Proxy-Authorization: Bearerabc123\r\n", &token).is_err());
+        // A Proxy-Authorization whose NAME the parser does not recognise is
+        // not a Proxy-Authorization (and is refused before it gets here).
+        assert!(parse_request_headers(b"Proxy-Authorization : Bearer abc123\r\n").is_err());
     }
 }

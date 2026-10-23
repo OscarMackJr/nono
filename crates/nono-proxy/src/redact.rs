@@ -363,7 +363,7 @@ mod wr0ab_tests {
         let err = crate::external::handle_external_proxy(
             "CONNECT 8.8.8.8:443 HTTP/1.1",
             &mut server_stream,
-            b"\r\n",
+            &crate::http_headers::parse_request_headers(b"\r\n").unwrap(),
             &ctx,
             &cfg,
         )

@@ -14,7 +14,7 @@ use crate::credential::CredentialStore;
 use crate::error::{ProxyError, Result};
 use crate::external;
 use crate::filter::ProxyFilter;
-use crate::http_headers;
+use crate::http_headers::{self, RequestHeaders};
 use crate::reverse;
 use crate::route::{self, RouteStore};
 use crate::token;
@@ -1000,32 +1000,84 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
     ))
 }
 
-/// Strip hop-by-hop proxy headers (`Proxy-Connection`, `Proxy-Authorization`)
-/// from a raw header block before forwarding upstream.
+/// Rebuild the forward-path header block from the strictly parsed
+/// [`RequestHeaders`] (A-CR-01): every field is re-emitted as
+/// `name: value\r\n`, never copied from a raw client line.
 ///
-/// These headers are meaningful only on the client<->proxy hop and must never
-/// be forwarded: `Proxy-Authorization` carries the session token, and
-/// `Proxy-Connection` is a non-standard hop-by-hop hint. Other headers
-/// (including `Host`) are preserved verbatim so the forwarded request matches
-/// what the client sent.
-fn strip_proxy_headers(header_bytes: &[u8]) -> Vec<u8> {
-    let header_str = match std::str::from_utf8(header_bytes) {
-        Ok(s) => s,
-        // Non-UTF-8 headers: forward unchanged rather than corrupt the block.
-        // The upstream will reject malformed headers itself.
-        Err(_) => return header_bytes.to_vec(),
-    };
-    let mut out = Vec::with_capacity(header_bytes.len());
-    for line in header_str.split_inclusive("\r\n") {
-        let name = line.split(':').next().unwrap_or("").trim();
-        if name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-        {
+/// Dropped:
+/// - `Proxy-Authorization` (carries the session token) and
+///   `Proxy-Connection` (client<->proxy hop only);
+/// - `Content-Length`: the caller appends the proxy's own length of the
+///   body it actually read;
+/// - `Transfer-Encoding` (refused at parse time; listed for defence in
+///   depth).
+///
+/// `Host` is kept (the caller has already pinned it to the request-target
+/// authority); when the client sent none, `Host: <authority>` is added.
+fn forward_headers(headers: &RequestHeaders, authority: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    if headers.get("host").is_none() {
+        out.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
+    }
+    for field in headers.iter() {
+        if matches!(
+            field.name_lower(),
+            "proxy-authorization" | "proxy-connection" | "content-length" | "transfer-encoding"
+        ) {
             continue;
         }
-        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(field.name().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(field.value().as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     out
+}
+
+/// Whether a forward-path `Host` header value names the same origin as the
+/// absolute-form request-target (`uri_host` from `Url::host_str`,
+/// `uri_port` with the scheme default already applied).
+///
+/// Hosts are compared after `nono::net_filter::normalize_host` (case,
+/// trailing dot, IDNA, numeric IPv4 spellings); a missing Host port means
+/// 80 (this path is `http://` only). Anything un-normalisable or with a
+/// non-digit / out-of-range port does not match (fail closed).
+fn forward_host_matches_authority(host_value: &str, uri_host: &str, uri_port: u16) -> bool {
+    fn port_of(digits: &str) -> Option<u16> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u16>().ok()
+    }
+    let (host, port) = if let Some(rest) = host_value.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if after.is_empty() {
+            80
+        } else {
+            match after.strip_prefix(':').and_then(port_of) {
+                Some(p) => p,
+                None => return false,
+            }
+        };
+        (format!("[{inner}]"), port)
+    } else {
+        match host_value.rsplit_once(':') {
+            Some((h, p)) => match port_of(p) {
+                Some(port) => (h.to_string(), port),
+                None => return false,
+            },
+            None => (host_value.to_string(), 80),
+        }
+    };
+    match (
+        nono::net_filter::normalize_host(&host),
+        nono::net_filter::normalize_host(uri_host),
+    ) {
+        (Ok(a), Ok(b)) => a == b && port == uri_port,
+        _ => false,
+    }
 }
 
 /// Handle an absolute-form `http://` forward-proxy request.
@@ -1062,7 +1114,7 @@ fn strip_proxy_headers(header_bytes: &[u8]) -> Vec<u8> {
 async fn handle_forward_http(
     first_line: &str,
     stream: &mut tokio::net::TcpStream,
-    header_bytes: &[u8],
+    headers: &RequestHeaders,
     buffered: &[u8],
     state: &ProxyState,
 ) -> Result<()> {
@@ -1084,7 +1136,7 @@ async fn handle_forward_http(
     //    to loopback bind addresses, so this path is never reachable from
     //    another host unauthenticated.
     if state.config.require_auth {
-        if let Err(e) = token::validate_proxy_auth(header_bytes, &state.session_token) {
+        if let Err(e) = token::validate_proxy_auth(headers, &state.session_token) {
             // Parse the target host for the audit record where possible; fall
             // back to a placeholder so a malformed line still audits.
             let (host, port) =
@@ -1218,6 +1270,29 @@ async fn handle_forward_http(
         );
     }
 
+    // A-CR-01 / A-WR-01 (forward sub-item): the Host header must name the
+    // same origin as the absolute-form request-target, so a shared frontend
+    // cannot be steered to another virtual host. Refused with 400 before any
+    // DNS lookup or upstream connect. An absent Host is added below.
+    if let Some(host_value) = headers.get("host") {
+        if !forward_host_matches_authority(host_value, &host, port) {
+            warn!("Refused forward-HTTP request whose Host differs from the request-target");
+            audit::log_denied(
+                state.audit_log.as_ref(),
+                audit::ProxyMode::Reverse,
+                nono::undo::NetworkAuditDenialCategory::MalformedRequest,
+                &audit::EventContext::default(),
+                &host,
+                port,
+                "Host header does not match the request-target authority",
+            );
+            let response =
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(response.as_bytes()).await?;
+            return Ok(());
+        }
+    }
+
     let check = state.filter.check_host(&host, port).await?;
     if !check.result.is_allowed() {
         let reason = check.result.reason();
@@ -1236,11 +1311,11 @@ async fn handle_forward_http(
         return Ok(());
     }
 
-    // 3. Build the origin-form request: rewritten request line + proxy-header
-    //    -stripped header block, then read the body honoring Content-Length.
-    //    `filtered_headers` already retains any client-sent Content-Length
-    //    verbatim (strip_proxy_headers only removes Proxy-Connection and
-    //    Proxy-Authorization), so no Content-Length is re-added here.
+    // 3. Build the origin-form request: rewritten request line + a header
+    //    block rebuilt from the parsed fields (A-CR-01), then read the body
+    //    honoring the validated Content-Length. The client's Content-Length
+    //    is dropped by `forward_headers` and replaced by the proxy's own
+    //    length of the body it actually read.
     let origin_line = rewrite_absolute_to_origin_form(first_line)?;
     let inbound_path = origin_line
         .split_whitespace()
@@ -1253,9 +1328,14 @@ async fn handle_forward_http(
         .unwrap_or("GET")
         .to_string();
 
-    let filtered_headers = strip_proxy_headers(header_bytes);
+    let authority = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let filtered_headers = forward_headers(headers, &authority);
 
-    let content_length = reverse::extract_content_length(header_bytes);
+    let content_length = headers.content_length();
     let body = if let Some(len) = content_length {
         if len > MAX_FORWARD_BODY {
             let response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n";
@@ -1280,6 +1360,9 @@ async fn handle_forward_http(
         Vec::with_capacity(origin_line.len() + filtered_headers.len() + body.len() + 2);
     request_bytes.extend_from_slice(origin_line.as_bytes());
     request_bytes.extend_from_slice(&filtered_headers);
+    if content_length.is_some() {
+        request_bytes.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
     request_bytes.extend_from_slice(b"\r\n");
     if !body.is_empty() {
         request_bytes.extend_from_slice(&body);
@@ -1450,8 +1533,6 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             return Ok(());
         }
     };
-    let _parsed_headers = headers;
-
     // Dispatch by method
     if first_line.starts_with("CONNECT ") {
         // Block CONNECT tunnels to route upstreams. These must go
@@ -1615,14 +1696,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 audit_log: state.audit_log.as_ref(),
                 require_auth: state.config.require_auth,
             };
-            external::handle_external_proxy(
-                first_line,
-                &mut stream,
-                &header_bytes,
-                &ext_ctx,
-                ext_config,
-            )
-            .await
+            external::handle_external_proxy(first_line, &mut stream, &headers, &ext_ctx, ext_config)
+                .await
         } else if state.config.external_proxy.is_some() {
             // Bypass route: enforce strict session token validation before
             // routing direct. Without this, bypassed hosts would inherit
@@ -1631,14 +1706,14 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             // Phase 112 SEC-07: skipped entirely when require_auth is false
             // (standalone `nono proxy --no-auth`).
             if state.config.require_auth {
-                token::validate_proxy_auth(&header_bytes, &state.session_token)?;
+                token::validate_proxy_auth(&headers, &state.session_token)?;
             }
             connect::handle_connect(
                 first_line,
                 &mut stream,
                 &state.filter,
                 &state.session_token,
-                &header_bytes,
+                &headers,
                 state.audit_log.as_ref(),
                 state.config.require_auth && state.config.strict_connect_auth,
             )
@@ -1649,7 +1724,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &mut stream,
                 &state.filter,
                 &state.session_token,
-                &header_bytes,
+                &headers,
                 state.audit_log.as_ref(),
                 state.config.require_auth && state.config.strict_connect_auth,
             )
@@ -1661,7 +1736,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         // This branch is checked BEFORE the origin-form reverse-proxy path so
         // that absolute-form URLs never reach parse_service_prefix (which
         // would misread the scheme as a service name — see issue #1334).
-        handle_forward_http(first_line, &mut stream, &header_bytes, &buffered, state).await
+        handle_forward_http(first_line, &mut stream, &headers, &buffered, state).await
     } else if classify_request_target(first_line) == RequestTargetForm::AbsoluteHttps {
         // Absolute-form `https://…` cannot be forwarded as cleartext: the
         // proxy would have to originate TLS to the upstream on the client's
@@ -1686,7 +1761,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             require_auth: state.config.require_auth,
             rate_limiter: &state.rate_limiter,
         };
-        reverse::handle_reverse_proxy(first_line, &mut stream, &header_bytes, &ctx, &buffered).await
+        reverse::handle_reverse_proxy(first_line, &mut stream, &headers, &ctx, &buffered).await
     } else {
         // No routes configured, reject non-CONNECT requests
         let response = "HTTP/1.1 400 Bad Request\r\n\r\n";
@@ -1844,20 +1919,49 @@ mod tests {
     }
 
     #[test]
-    fn strip_proxy_headers_removes_proxy_hop_by_hop_only() {
-        let headers = b"Host: example.com\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic abc\r\nAccept: */*\r\n";
-        let stripped = strip_proxy_headers(headers);
-        let s = String::from_utf8(stripped).unwrap();
-        assert!(s.contains("Host: example.com"));
-        assert!(s.contains("Accept: */*"));
-        assert!(
-            !s.to_lowercase().contains("proxy-connection"),
-            "Proxy-Connection must be stripped, got: {s:?}"
-        );
-        assert!(
-            !s.to_lowercase().contains("proxy-authorization"),
-            "Proxy-Authorization must be stripped, got: {s:?}"
-        );
+    fn header_strict_forward_reemits_parsed_fields() {
+        let parsed = crate::http_headers::parse_request_headers(
+            b"Host: example.com\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic abc\r\nAccept:   */*  \r\nContent-Length: 5\r\nX-MiXeD: v\r\n",
+        )
+        .unwrap();
+        let out = String::from_utf8(forward_headers(&parsed, "example.com")).unwrap();
+        assert_eq!(out, "Host: example.com\r\nAccept: */*\r\nX-MiXeD: v\r\n");
+        // No Host from the client: the proxy adds the authority.
+        let parsed = crate::http_headers::parse_request_headers(b"Accept: */*\r\n").unwrap();
+        let out = String::from_utf8(forward_headers(&parsed, "example.com:8080")).unwrap();
+        assert_eq!(out, "Host: example.com:8080\r\nAccept: */*\r\n");
+    }
+
+    #[test]
+    fn header_strict_forward_host_matcher_table() {
+        for (value, ok) in [
+            ("allowed.example", true),
+            ("ALLOWED.example", true),
+            ("allowed.example.", true),
+            ("allowed.example:80", true),
+            ("allowed.example:8080", false),
+            ("allowed.example:", false),
+            ("allowed.example:+80", false),
+            ("allowed.example:99999", false),
+            ("gateway.example.com", false),
+            ("allowed.example@gateway.example.com", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                forward_host_matches_authority(value, "allowed.example", 80),
+                ok,
+                "{value:?}"
+            );
+        }
+        assert!(forward_host_matches_authority("[::1]:8080", "[::1]", 8080));
+        assert!(forward_host_matches_authority("[::1]", "[::1]", 80));
+        assert!(!forward_host_matches_authority("[::1]:80", "[::2]", 80));
+        assert!(!forward_host_matches_authority("[::1", "[::1]", 80));
+        assert!(forward_host_matches_authority(
+            "127.0.0.1:9",
+            "127.0.0.1",
+            9
+        ));
     }
 
     /// Spawn a one-shot local HTTP/1.1 origin server that echoes the received
@@ -4319,6 +4423,86 @@ mod tests {
         assert_eq!(up.accepted.load(Ordering::SeqCst), 1);
         let seen = up.requests.lock().unwrap().clone();
         assert!(seen[0].starts_with("GET /x HTTP/1.1"), "{seen:?}");
+        handle.shutdown();
+    }
+
+    /// A-WR-01 forward sub-item: the forward path pins Host to the
+    /// request-target authority (400, no upstream connect, on mismatch), adds
+    /// Host when absent, and replaces the client's Content-Length with its own.
+    #[tokio::test]
+    async fn header_strict_forward_host_must_match_authority() {
+        let up = spawn_tcp_recorder().await;
+        let handle = start(ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            enable_network_audit: true,
+            ..ProxyConfig::default()
+        })
+        .await
+        .unwrap();
+        let creds = basic_creds(&handle.token);
+        let p = up.port;
+        let req = |host_line: &str| {
+            format!(
+                "GET http://127.0.0.1:{p}/x HTTP/1.1\r\n{host_line}Proxy-Authorization: Basic {creds}\r\n\r\n"
+            )
+        };
+
+        for bad in [
+            "Host: gateway.example.com\r\n".to_string(),
+            format!("Host: 127.0.0.1:{}\r\n", p.wrapping_add(1)),
+            "Host: 127.0.0.1\r\n".to_string(),
+            format!("Host: 127.0.0.1:{p}@gateway.example.com\r\n"),
+        ] {
+            let resp = send_raw(handle.port, req(&bad).as_bytes()).await;
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad:?}: {resp:?}");
+        }
+        assert_eq!(
+            up.accepted.load(Ordering::SeqCst),
+            0,
+            "a Host mismatch must never reach the upstream"
+        );
+        assert!(handle
+            .drain_audit_events()
+            .iter()
+            .any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)));
+
+        // Matching Host (case / default-port normalisation is covered by
+        // header_strict_forward_host_matcher_table): forwarded unchanged.
+        let resp = send_raw(
+            handle.port,
+            req(&format!("Host: 127.0.0.1:{p}\r\n")).as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        // Absent Host: the proxy adds exactly one, naming the authority.
+        let resp = send_raw(handle.port, req("").as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        // Client Content-Length is replaced by the proxy's own.
+        let post = format!(
+            "POST http://127.0.0.1:{p}/x HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Length: 5\r\nProxy-Authorization: Basic {creds}\r\n\r\nhello"
+        );
+        let resp = send_raw(handle.port, post.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+
+        let seen = up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        for r in &seen {
+            let lower = r.to_ascii_lowercase();
+            assert_eq!(lower.matches("\r\nhost:").count(), 1, "{r:?}");
+            assert!(r.contains(&format!("\r\nHost: 127.0.0.1:{p}\r\n")), "{r:?}");
+            assert!(!lower.contains("proxy-authorization"), "{r:?}");
+        }
+        assert_eq!(
+            seen[2]
+                .to_ascii_lowercase()
+                .matches("content-length:")
+                .count(),
+            1,
+            "{:?}",
+            seen[2]
+        );
+        assert!(seen[2].contains("Content-Length: 5\r\n"), "{:?}", seen[2]);
         handle.shutdown();
     }
 }

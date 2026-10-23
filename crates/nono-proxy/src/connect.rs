@@ -13,6 +13,7 @@
 use crate::audit;
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
+use crate::http_headers::RequestHeaders;
 use crate::token;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,12 +37,12 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// non-fatal — Node.js undici doesn't send Proxy-Authorization from URL
 /// userinfo for CONNECT requests, and the OS sandbox is the trust boundary
 /// there instead.
-pub async fn handle_connect(
+pub(crate) async fn handle_connect(
     first_line: &str,
     stream: &mut TcpStream,
     filter: &ProxyFilter,
     session_token: &Zeroizing<String>,
-    remaining_header: &[u8],
+    headers: &RequestHeaders,
     audit_log: Option<&audit::SharedAuditLog>,
     strict_auth: bool,
 ) -> Result<()> {
@@ -50,7 +51,7 @@ pub async fn handle_connect(
     debug!("CONNECT request to {}:{}", host, port);
 
     // Validate session token from Proxy-Authorization header.
-    if let Err(e) = validate_proxy_auth(remaining_header, session_token) {
+    if let Err(e) = validate_proxy_auth(headers, session_token) {
         if strict_auth {
             debug!("CONNECT auth rejected (strict mode): {}", e);
             audit::log_denied(
@@ -196,8 +197,8 @@ fn parse_connect_target(line: &str) -> Result<(String, u16)> {
 ///
 /// Delegates to `token::validate_proxy_auth` which accepts both Bearer
 /// and Basic auth formats.
-fn validate_proxy_auth(header_bytes: &[u8], session_token: &Zeroizing<String>) -> Result<()> {
-    token::validate_proxy_auth(header_bytes, session_token)
+fn validate_proxy_auth(headers: &RequestHeaders, session_token: &Zeroizing<String>) -> Result<()> {
+    token::validate_proxy_auth(headers, session_token)
 }
 
 /// Send an HTTP response line to the client.
@@ -282,21 +283,33 @@ mod tests {
     fn test_validate_proxy_auth_valid() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Proxy-Authorization: Bearer abc123\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_ok());
+        assert!(validate_proxy_auth(
+            &crate::http_headers::parse_request_headers(header).unwrap(),
+            &token
+        )
+        .is_ok());
     }
 
     #[test]
     fn test_validate_proxy_auth_invalid() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Proxy-Authorization: Bearer wrong\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_err());
+        assert!(validate_proxy_auth(
+            &crate::http_headers::parse_request_headers(header).unwrap(),
+            &token
+        )
+        .is_err());
     }
 
     #[test]
     fn test_validate_proxy_auth_missing() {
         let token = Zeroizing::new("abc123".to_string());
         let header = b"Host: example.com\r\n\r\n";
-        assert!(validate_proxy_auth(header, &token).is_err());
+        assert!(validate_proxy_auth(
+            &crate::http_headers::parse_request_headers(header).unwrap(),
+            &token
+        )
+        .is_err());
     }
 
     use nono::undo::{NetworkAuditDecision, NetworkAuditDenialCategory, NetworkAuditMode};
@@ -497,7 +510,7 @@ mod tests {
             &mut server_stream,
             &filter,
             &session_token,
-            remaining_header,
+            &crate::http_headers::parse_request_headers(remaining_header).unwrap(),
             Some(&log),
             false,
         )

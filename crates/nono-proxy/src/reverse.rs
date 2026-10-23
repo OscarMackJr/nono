@@ -21,6 +21,7 @@ use crate::config::InjectMode;
 use crate::credential::{CredentialStore, LoadedCredential, SpiffeAssertionRoute};
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
+use crate::http_headers::RequestHeaders;
 use crate::redact::{path_target, strip_userinfo, RedactedTarget};
 use crate::route::{LoadedRoute, RouteStore};
 use crate::token;
@@ -95,10 +96,10 @@ pub struct ReverseProxyCtx<'a> {
 /// 2. Looks up which header that service uses (e.g., `Authorization` or `x-api-key`)
 /// 3. Validates the phantom token from that header
 /// 4. Replaces it with the real credential from keyring
-pub async fn handle_reverse_proxy(
+pub(crate) async fn handle_reverse_proxy(
     first_line: &str,
     stream: &mut TcpStream,
-    remaining_header: &[u8],
+    headers: &RequestHeaders,
     ctx: &ReverseProxyCtx<'_>,
     buffered_body: &[u8],
 ) -> Result<()> {
@@ -229,7 +230,7 @@ pub async fn handle_reverse_proxy(
         return handle_spiffe_route(
             first_line,
             stream,
-            remaining_header,
+            headers,
             ctx,
             buffered_body,
             &service,
@@ -242,7 +243,7 @@ pub async fn handle_reverse_proxy(
         return handle_spiffe_assertion_credential(
             first_line,
             stream,
-            remaining_header,
+            headers,
             ctx,
             buffered_body,
             &service,
@@ -296,7 +297,7 @@ pub async fn handle_reverse_proxy(
             // header (mode-dependent: header, url_path, query_param, basic_auth).
             if let Err(e) = validate_phantom_token_for_mode(
                 &cred.inject_mode,
-                remaining_header,
+                headers,
                 &upstream_path,
                 &cred.header_name,
                 cred.path_pattern.as_deref(),
@@ -324,7 +325,7 @@ pub async fn handle_reverse_proxy(
             // No-credential route (L7 filtering only): validate session token
             // via Proxy-Authorization header. This is the same auth path that
             // CONNECT tunnels use — the token arrives via HTTPS_PROXY userinfo.
-            if let Err(e) = token::validate_proxy_auth(remaining_header, ctx.session_token) {
+            if let Err(e) = token::validate_proxy_auth(headers, ctx.session_token) {
                 audit::log_denied(
                     ctx.audit_log,
                     audit::ProxyMode::Reverse,
@@ -435,8 +436,8 @@ pub async fn handle_reverse_proxy(
     // When no credential is present, pass all other headers through —
     // the caller may have a real Authorization header for the upstream.
     let strip_header = cred.map(|c| c.header_name.as_str()).unwrap_or("");
-    let filtered_headers = filter_headers(remaining_header, strip_header);
-    let content_length = extract_content_length(remaining_header);
+    let filtered_headers = filter_headers(headers, strip_header);
+    let content_length = headers.content_length();
 
     // Read request body if present, with size limit.
     // `buffered_body` may contain bytes the BufReader read ahead beyond
@@ -614,7 +615,7 @@ pub async fn handle_reverse_proxy(
 async fn handle_spiffe_route(
     first_line: &str,
     stream: &mut TcpStream,
-    remaining_header: &[u8],
+    headers: &RequestHeaders,
     ctx: &ReverseProxyCtx<'_>,
     buffered_body: &[u8],
     service: &str,
@@ -631,7 +632,7 @@ async fn handle_spiffe_route(
     // session token itself (T-113-15: no bypass path — this is the SAME
     // code the static_cred/no-credential branches call, not a duplicate).
     if ctx.require_auth {
-        if let Err(e) = token::validate_proxy_auth(remaining_header, ctx.session_token) {
+        if let Err(e) = token::validate_proxy_auth(headers, ctx.session_token) {
             audit::log_denied(
                 ctx.audit_log,
                 audit::ProxyMode::Reverse,
@@ -810,8 +811,8 @@ async fn handle_spiffe_route(
     // Strip the client's own copy of the injection header (if any) — the
     // real bearer token is injected fresh below and must never be shadowed
     // or duplicated by a client-supplied value.
-    let filtered_headers = filter_headers(remaining_header, header);
-    let content_length = extract_content_length(remaining_header);
+    let filtered_headers = filter_headers(headers, header);
+    let content_length = headers.content_length();
 
     // Read request body if present, with size limit — identical to the
     // static_cred path's body-read sequence.
@@ -1010,7 +1011,7 @@ async fn handle_spiffe_route(
 async fn handle_spiffe_assertion_credential(
     first_line: &str,
     stream: &mut TcpStream,
-    remaining_header: &[u8],
+    headers: &RequestHeaders,
     ctx: &ReverseProxyCtx<'_>,
     buffered_body: &[u8],
     service: &str,
@@ -1022,7 +1023,7 @@ async fn handle_spiffe_assertion_credential(
     // Auth gate — IDENTICAL call to handle_spiffe_route's / the
     // no-credential branch's session-token check.
     if ctx.require_auth {
-        if let Err(e) = token::validate_proxy_auth(remaining_header, ctx.session_token) {
+        if let Err(e) = token::validate_proxy_auth(headers, ctx.session_token) {
             audit::log_denied(
                 ctx.audit_log,
                 audit::ProxyMode::Reverse,
@@ -1159,8 +1160,8 @@ async fn handle_spiffe_assertion_credential(
 
     // Strip the client's own copy of the injection header — the exchanged
     // access token is injected fresh below.
-    let filtered_headers = filter_headers(remaining_header, &spiffe_assertion.inject_header);
-    let content_length = extract_content_length(remaining_header);
+    let filtered_headers = filter_headers(headers, &spiffe_assertion.inject_header);
+    let content_length = headers.content_length();
 
     let body = if let Some(len) = content_length {
         if len > MAX_REQUEST_BODY {
@@ -1404,41 +1405,48 @@ fn parse_service_prefix(path: &str) -> Result<(String, String)> {
 /// for that service (e.g., `Authorization: Bearer <token>` for OpenAI,
 /// `x-api-key: <token>` for Anthropic). We validate the token matches the
 /// session token before swapping in the real credential.
+///
+/// A-CR-01: reads the strictly parsed [`RequestHeaders`] by exact lowercase
+/// name. A folded or `Name : value` spelling never reaches this function
+/// (refused at the entry gate), and the credential header must appear
+/// EXACTLY once: `Authorization` duplicates are refused by the parser, and a
+/// repeated custom header (`x-api-key`) is refused here, so the field
+/// authenticated is the only one that exists.
 fn validate_phantom_token(
-    header_bytes: &[u8],
+    headers: &RequestHeaders,
     header_name: &str,
     session_token: &Zeroizing<String>,
 ) -> Result<()> {
-    let header_str = std::str::from_utf8(header_bytes).map_err(|_| ProxyError::InvalidToken)?;
-    let header_name_lower = header_name.to_lowercase();
-
-    for line in header_str.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with(&format!("{}:", header_name_lower)) {
-            let value = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
-
-            // Handle "Bearer <token>" format (strip "Bearer " prefix if present)
-            // Use case-insensitive check, then slice original value by length
-            let value_lower = value.to_lowercase();
-            let token_value = if value_lower.starts_with("bearer ") {
-                // "bearer ".len() == 7
-                value[7..].trim()
-            } else {
-                value
-            };
-
-            if token::constant_time_eq(token_value.as_bytes(), session_token.as_bytes()) {
-                return Ok(());
-            }
-            warn!("Invalid phantom token in {} header", header_name);
+    let header_name_lower = header_name.to_ascii_lowercase();
+    match headers.count(&header_name_lower) {
+        0 => {
+            warn!(
+                "Missing {} header for phantom token validation",
+                header_name
+            );
+            return Err(ProxyError::InvalidToken);
+        }
+        1 => {}
+        _ => {
+            warn!("Duplicate {} header refused", header_name);
             return Err(ProxyError::InvalidToken);
         }
     }
+    let value = headers.get(&header_name_lower).unwrap_or("");
 
-    warn!(
-        "Missing {} header for phantom token validation",
-        header_name
-    );
+    // Handle "Bearer <token>" format (strip the scheme if present,
+    // case-insensitively, with one or more SP/HTAB before the token).
+    let token_value = match value.split_once([' ', '\t']) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => {
+            rest.trim_matches([' ', '\t'])
+        }
+        _ => value,
+    };
+
+    if token::constant_time_eq(token_value.as_bytes(), session_token.as_bytes()) {
+        return Ok(());
+    }
+    warn!("Invalid phantom token in {} header", header_name);
     Err(ProxyError::InvalidToken)
 }
 
@@ -1450,7 +1458,57 @@ fn validate_phantom_token(
 /// the UPSTREAM to hold the connection open — on the capture path, whose
 /// buffered read then had nothing to terminate on. Each of these describes
 /// the client<->proxy hop, never the proxy<->upstream hop.
-const HOP_BY_HOP_HEADER_PREFIXES: &[&str] = &[
+const HOP_BY_HOP_HEADER_NAMES: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// Request header names the reverse path always drops: the proxy writes its
+/// own `Host` and `Content-Length`, `Transfer-Encoding` is refused at parse
+/// time anyway (listed for defence in depth), and `Proxy-Authorization`
+/// carries the session token.
+const REQUEST_STRIP_NAMES: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "proxy-authorization",
+];
+
+/// Filter request headers, removing hop-by-hop and proxy-internal headers.
+///
+/// Always strips (exact lowercase name match, never a raw-line prefix,
+/// A-CR-01):
+/// - every [`REQUEST_STRIP_NAMES`] header
+/// - every [`HOP_BY_HOP_HEADER_NAMES`] header (CR-02)
+///
+/// When `cred_header` is non-empty, also strips that header (it contains
+/// the phantom token that must not be forwarded alongside the real credential).
+/// When `cred_header` is empty (no-credential route), all other headers
+/// including `Authorization` are passed through to the upstream, with their
+/// original name casing and parsed (OWS-trimmed) value.
+fn filter_headers(headers: &RequestHeaders, cred_header: &str) -> Vec<(String, String)> {
+    let cred_header_lower = cred_header.to_ascii_lowercase();
+    headers
+        .iter()
+        .filter(|f| {
+            let name = f.name_lower();
+            !REQUEST_STRIP_NAMES.contains(&name)
+                && !HOP_BY_HOP_HEADER_NAMES.contains(&name)
+                && (cred_header_lower.is_empty() || name != cred_header_lower)
+        })
+        .map(|f| (f.name().to_string(), f.value().to_string()))
+        .collect()
+}
+
+/// Line-prefix forms of the names [`filter_response_headers`] drops.
+const RESPONSE_STRIP_PREFIXES: &[&str] = &[
+    "host:",
+    "content-length:",
+    "proxy-authorization:",
     "connection:",
     "keep-alive:",
     "proxy-connection:",
@@ -1459,36 +1517,21 @@ const HOP_BY_HOP_HEADER_PREFIXES: &[&str] = &[
     "upgrade:",
 ];
 
-/// Filter headers, removing hop-by-hop and proxy-internal headers.
+/// Lenient header filter for an UPSTREAM RESPONSE header block (the capture
+/// relay rebuilds the response it forwards to the child).
 ///
-/// Always strips:
-/// - `Host` (rewritten to upstream)
-/// - `Content-Length` (re-added after body is read)
-/// - `Proxy-Authorization` (hop-by-hop, contains session token)
-/// - every [`HOP_BY_HOP_HEADER_PREFIXES`] header (CR-02)
-///
-/// When `cred_header` is non-empty, also strips that header (it contains
-/// the phantom token that must not be forwarded alongside the real credential).
-/// When `cred_header` is empty (no-credential route), all other headers
-/// including `Authorization` are passed through to the upstream.
-fn filter_headers(header_bytes: &[u8], cred_header: &str) -> Vec<(String, String)> {
+/// Never use this on request headers: requests go through the strict
+/// `http_headers::parse_request_headers` gate and [`filter_headers`]. This
+/// keeps the pre-A-CR-01 line-prefix behaviour for responses only, so the
+/// strict request parser is never weakened to serve response parsing.
+fn filter_response_headers(header_bytes: &[u8]) -> Vec<(String, String)> {
     let header_str = std::str::from_utf8(header_bytes).unwrap_or("");
-    let cred_header_lower = if cred_header.is_empty() {
-        String::new()
-    } else {
-        format!("{}:", cred_header.to_lowercase())
-    };
     let mut headers = Vec::new();
-
     for line in header_str.lines() {
         let lower = line.to_lowercase();
-        if lower.starts_with("host:")
-            || lower.starts_with("content-length:")
-            || lower.starts_with("proxy-authorization:")
-            || HOP_BY_HOP_HEADER_PREFIXES
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-            || (!cred_header_lower.is_empty() && lower.starts_with(&cred_header_lower))
+        if RESPONSE_STRIP_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
             || line.trim().is_empty()
         {
             continue;
@@ -1497,21 +1540,20 @@ fn filter_headers(header_bytes: &[u8], cred_header: &str) -> Vec<(String, String
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
     }
-
     headers
 }
 
-/// Extract Content-Length value from raw headers.
-///
-/// `pub(crate)`: reused by the forward-proxy path (`server::handle_forward_http`,
-/// #1335) so both paths parse Content-Length identically instead of
-/// duplicating this logic.
-pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
+/// Lenient Content-Length lookup over an UPSTREAM RESPONSE header block
+/// (first match wins), used only for response framing. Request bodies are
+/// sized from [`RequestHeaders::content_length`], which the strict parser
+/// validated; never use this on request headers.
+fn response_content_length(header_bytes: &[u8]) -> Option<usize> {
     let header_str = std::str::from_utf8(header_bytes).ok()?;
     for line in header_str.lines() {
-        if line.to_lowercase().starts_with("content-length:") {
-            let value = line.split_once(':')?.1.trim();
-            return value.parse().ok();
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return value.trim().parse().ok();
+            }
         }
     }
     None
@@ -2312,7 +2354,7 @@ fn response_framing_complete(raw: &[u8]) -> bool {
     if parse_capture_response_headers(header_block).chunked {
         return chunked_body_complete(body);
     }
-    if let Some(len) = extract_content_length(header_block) {
+    if let Some(len) = response_content_length(header_block) {
         return body.len() >= len;
     }
     false
@@ -2636,7 +2678,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     };
 
     let mut response = format!("{status_line}\r\n");
-    for (name, value) in filter_headers(header_block, "") {
+    for (name, value) in filter_response_headers(header_block) {
         let lower = name.to_lowercase();
         if lower == "transfer-encoding" {
             continue;
@@ -3820,7 +3862,7 @@ mod capture_egress_tests {
             let mut tmp = [0u8; 4096];
             loop {
                 if let Some(marker_pos) = find_header_end(&buf) {
-                    let content_length = extract_content_length(&buf[..marker_pos]).unwrap_or(0);
+                    let content_length = response_content_length(&buf[..marker_pos]).unwrap_or(0);
                     if buf.len() >= marker_pos + 4 + content_length {
                         break;
                     }
@@ -3953,7 +3995,7 @@ mod capture_egress_tests {
         let result = handle_reverse_proxy(
             first_line,
             &mut server_stream,
-            remaining_header.as_bytes(),
+            &crate::http_headers::parse_request_headers(remaining_header.as_bytes()).unwrap(),
             &ctx,
             &request_body,
         )
@@ -3998,7 +4040,7 @@ mod capture_egress_tests {
 /// - `QueryParam`: From the query parameter (e.g., `?api_key=<token>`)
 fn validate_phantom_token_for_mode(
     mode: &InjectMode,
-    header_bytes: &[u8],
+    headers: &RequestHeaders,
     path: &str,
     header_name: &str,
     path_pattern: Option<&str>,
@@ -4008,7 +4050,7 @@ fn validate_phantom_token_for_mode(
     match mode {
         InjectMode::Header | InjectMode::BasicAuth => {
             // Validate from header (existing behavior)
-            validate_phantom_token(header_bytes, header_name, session_token)
+            validate_phantom_token(headers, header_name, session_token)
         }
         InjectMode::UrlPath => {
             // Validate from URL path
@@ -4304,52 +4346,105 @@ mod tests {
         assert_eq!(path, "/");
     }
 
+    fn ph(raw: &[u8]) -> crate::http_headers::RequestHeaders {
+        crate::http_headers::parse_request_headers(raw).unwrap()
+    }
+
     #[test]
     fn test_validate_phantom_token_bearer_valid() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"Authorization: Bearer secret123\r\nContent-Type: application/json\r\n\r\n";
-        assert!(validate_phantom_token(header, "Authorization", &token).is_ok());
+        assert!(validate_phantom_token(&ph(header), "Authorization", &token).is_ok());
     }
 
     #[test]
     fn test_validate_phantom_token_bearer_invalid() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"Authorization: Bearer wrong\r\n\r\n";
-        assert!(validate_phantom_token(header, "Authorization", &token).is_err());
+        assert!(validate_phantom_token(&ph(header), "Authorization", &token).is_err());
     }
 
     #[test]
     fn test_validate_phantom_token_x_api_key_valid() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"x-api-key: secret123\r\nContent-Type: application/json\r\n\r\n";
-        assert!(validate_phantom_token(header, "x-api-key", &token).is_ok());
+        assert!(validate_phantom_token(&ph(header), "x-api-key", &token).is_ok());
     }
 
     #[test]
     fn test_validate_phantom_token_x_goog_api_key_valid() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"x-goog-api-key: secret123\r\nContent-Type: application/json\r\n\r\n";
-        assert!(validate_phantom_token(header, "x-goog-api-key", &token).is_ok());
+        assert!(validate_phantom_token(&ph(header), "x-goog-api-key", &token).is_ok());
     }
 
     #[test]
     fn test_validate_phantom_token_missing() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"Content-Type: application/json\r\n\r\n";
-        assert!(validate_phantom_token(header, "Authorization", &token).is_err());
+        assert!(validate_phantom_token(&ph(header), "Authorization", &token).is_err());
     }
 
     #[test]
     fn test_validate_phantom_token_case_insensitive_header() {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"AUTHORIZATION: Bearer secret123\r\n\r\n";
-        assert!(validate_phantom_token(header, "Authorization", &token).is_ok());
+        assert!(validate_phantom_token(&ph(header), "Authorization", &token).is_ok());
+    }
+
+    /// A-CR-01: the credential header is found by exact lowercase name, and
+    /// it must be the ONLY one. The smuggling shapes from the finding are
+    /// unrepresentable: the parser refuses them before this function runs.
+    #[test]
+    fn header_strict_phantom_exact_name() {
+        let token = Zeroizing::new("secret123".to_string());
+        // Exact name, any case.
+        assert!(
+            validate_phantom_token(&ph(b"x-API-key: secret123\r\n"), "X-Api-Key", &token).is_ok()
+        );
+        // A name that merely starts with the credential header's name is a
+        // different header.
+        assert!(validate_phantom_token(
+            &ph(b"x-api-key-extra: secret123\r\n"),
+            "x-api-key",
+            &token
+        )
+        .is_err());
+        // A repeated custom credential header is refused, whichever copy
+        // carries the phantom token.
+        assert!(validate_phantom_token(
+            &ph(b"x-api-key: secret123\r\nx-api-key: other\r\n"),
+            "x-api-key",
+            &token
+        )
+        .is_err());
+        assert!(validate_phantom_token(
+            &ph(b"x-api-key: other\r\nX-API-KEY: secret123\r\n"),
+            "x-api-key",
+            &token
+        )
+        .is_err());
+        // OWS between the Bearer scheme and the token.
+        assert!(validate_phantom_token(
+            &ph(b"Authorization: bearer \t secret123\r\n"),
+            "Authorization",
+            &token
+        )
+        .is_ok());
+        // The A-CR-01 smuggling shapes never parse.
+        for raw in [
+            &b"Authorization: Bearer secret123\r\n Authorization: Bearer evil\r\n"[..],
+            b"Authorization: Bearer secret123\r\nAuthorization : Bearer evil\r\n",
+            b"Authorization: Bearer secret123\r\nAuthorization: Bearer evil\r\n",
+        ] {
+            assert!(crate::http_headers::parse_request_headers(raw).is_err());
+        }
     }
 
     #[test]
     fn test_filter_headers_removes_host_auth() {
         let header = b"Host: localhost:8080\r\nAuthorization: Bearer old\r\nContent-Type: application/json\r\nAccept: */*\r\n\r\n";
-        let filtered = filter_headers(header, "Authorization");
+        let filtered = filter_headers(&ph(header), "Authorization");
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].0, "Content-Type");
         assert_eq!(filtered[1].0, "Accept");
@@ -4358,7 +4453,7 @@ mod tests {
     #[test]
     fn test_filter_headers_removes_x_api_key() {
         let header = b"x-api-key: sk-old\r\nContent-Type: application/json\r\n\r\n";
-        let filtered = filter_headers(header, "x-api-key");
+        let filtered = filter_headers(&ph(header), "x-api-key");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, "Content-Type");
     }
@@ -4366,21 +4461,56 @@ mod tests {
     #[test]
     fn test_filter_headers_removes_custom_header() {
         let header = b"PRIVATE-TOKEN: phantom123\r\nContent-Type: application/json\r\n\r\n";
-        let filtered = filter_headers(header, "PRIVATE-TOKEN");
+        let filtered = filter_headers(&ph(header), "PRIVATE-TOKEN");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, "Content-Type");
     }
 
     #[test]
-    fn test_extract_content_length() {
-        let header = b"Content-Type: application/json\r\nContent-Length: 42\r\n\r\n";
-        assert_eq!(extract_content_length(header), Some(42));
+    fn header_strict_filter_drops_by_exact_name() {
+        let header = b"Host: h\r\nContent-Length: 0\r\nProxy-Authorization: Bearer t\r\n\
+Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\n\
+Trailer: X\r\nUpgrade: h2c\r\nX-Api-Key: phantom\r\nX-Api-Key-Extra: kept\r\nTEX: kept\r\n\
+Content-Type: application/json\r\nX-MiXeD: v\r\n";
+        let filtered = filter_headers(&ph(header), "x-api-key");
+        let names: Vec<&str> = filtered.iter().map(|(n, _)| n.as_str()).collect();
+        // Names that only START with a stripped name are different headers
+        // and pass through; original casing is preserved.
+        assert_eq!(names, ["X-Api-Key-Extra", "TEX", "Content-Type", "X-MiXeD"]);
+        for (name, _) in &filtered {
+            let lower = name.to_ascii_lowercase();
+            for dropped in REQUEST_STRIP_NAMES.iter().chain(HOP_BY_HOP_HEADER_NAMES) {
+                assert_ne!(&lower, dropped);
+            }
+            assert_ne!(lower, "x-api-key");
+        }
+        // No-credential route: Authorization passes, framing still dropped.
+        let filtered = filter_headers(&ph(b"Authorization: Bearer real\r\nHost: h\r\n"), "");
+        assert_eq!(
+            filtered,
+            [("Authorization".to_string(), "Bearer real".to_string())]
+        );
     }
 
     #[test]
-    fn test_extract_content_length_missing() {
-        let header = b"Content-Type: application/json\r\n\r\n";
-        assert_eq!(extract_content_length(header), None);
+    fn test_request_content_length_from_parsed_headers() {
+        let header = b"Content-Type: application/json\r\nContent-Length: 42\r\n\r\n";
+        assert_eq!(ph(header).content_length(), Some(42));
+        assert_eq!(
+            ph(b"Content-Type: application/json\r\n\r\n").content_length(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_response_content_length_and_filter_stay_lenient() {
+        let block = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\nX-A: b\r\n";
+        assert_eq!(response_content_length(block), Some(7));
+        let kept = filter_response_headers(block);
+        assert!(kept.iter().any(|(n, _)| n == "X-A"));
+        assert!(!kept
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("connection")));
     }
 
     #[test]
@@ -4681,8 +4811,14 @@ mod tests {
         let first_line = "GET /testservice/forbidden HTTP/1.1";
         let remaining_header = b"Host: example.invalid\r\n\r\n";
 
-        let _result =
-            handle_reverse_proxy(first_line, &mut server_stream, remaining_header, &ctx, &[]).await;
+        let _result = handle_reverse_proxy(
+            first_line,
+            &mut server_stream,
+            &crate::http_headers::parse_request_headers(remaining_header).unwrap(),
+            &ctx,
+            &[],
+        )
+        .await;
 
         // Drop the server side so the client reader can drain to EOF.
         drop(server_stream);
@@ -4811,8 +4947,14 @@ mod tests {
         let first_line = "GET /spiffesvc/v1/models HTTP/1.1";
         let remaining_header = b"Host: example.invalid\r\n\r\n";
 
-        let _result =
-            handle_reverse_proxy(first_line, &mut server_stream, remaining_header, &ctx, &[]).await;
+        let _result = handle_reverse_proxy(
+            first_line,
+            &mut server_stream,
+            &crate::http_headers::parse_request_headers(remaining_header).unwrap(),
+            &ctx,
+            &[],
+        )
+        .await;
 
         drop(server_stream);
         let response = read_to_string(&mut client_conn).await;
@@ -5016,7 +5158,13 @@ mod tests {
         let remaining_header = b"Host: localhost\r\n\r\n";
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            handle_reverse_proxy(&first_line, &mut server_stream, remaining_header, &ctx, &[]),
+            handle_reverse_proxy(
+                &first_line,
+                &mut server_stream,
+                &crate::http_headers::parse_request_headers(remaining_header).unwrap(),
+                &ctx,
+                &[],
+            ),
         )
         .await;
         drop(server_stream);
@@ -5648,7 +5796,13 @@ mod wr02_tests {
         let first_line = format!("GET {request_path} HTTP/1.1");
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            handle_reverse_proxy(&first_line, &mut server_stream, remaining_header, &ctx, &[]),
+            handle_reverse_proxy(
+                &first_line,
+                &mut server_stream,
+                &crate::http_headers::parse_request_headers(remaining_header).unwrap(),
+                &ctx,
+                &[],
+            ),
         )
         .await
         .expect("handler timed out");
@@ -6477,7 +6631,7 @@ mod spiffe_gate_tests {
         let prod = text.split("#[cfg(test)]").next().unwrap();
         for (handler, gate_helper) in [
             (
-                "pub async fn handle_reverse_proxy(",
+                "pub(crate) async fn handle_reverse_proxy(",
                 "resolve_upstream_target(",
             ),
             (
@@ -6899,7 +7053,7 @@ mod s2p_tests {
             handle_reverse_proxy(
                 "GET /svc/v1/x HTTP/1.1",
                 &mut server_stream,
-                b"Host: localhost\r\n\r\n",
+                &crate::http_headers::parse_request_headers(b"Host: localhost\r\n\r\n").unwrap(),
                 &ctx,
                 &[],
             ),

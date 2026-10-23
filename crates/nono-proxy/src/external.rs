@@ -8,6 +8,7 @@ use crate::audit;
 use crate::config::ExternalProxyConfig;
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
+use crate::http_headers::RequestHeaders;
 use crate::token;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -109,10 +110,10 @@ pub struct ExternalProxyCtx<'a> {
 /// 4. Send CONNECT to enterprise proxy (with optional Proxy-Authorization)
 /// 5. Wait for enterprise proxy 200
 /// 6. Bidirectional tunnel: agent <-> enterprise proxy <-> upstream
-pub async fn handle_external_proxy(
+pub(crate) async fn handle_external_proxy(
     first_line: &str,
     stream: &mut TcpStream,
-    remaining_header: &[u8],
+    headers: &RequestHeaders,
     ctx: &ExternalProxyCtx<'_>,
     external_config: &ExternalProxyConfig,
 ) -> Result<()> {
@@ -122,7 +123,7 @@ pub async fn handle_external_proxy(
 
     // Validate session token
     if ctx.require_auth {
-        validate_proxy_auth(remaining_header, ctx.session_token)?;
+        validate_proxy_auth(headers, ctx.session_token)?;
     }
 
     // Check cloud metadata deny list.
@@ -279,8 +280,8 @@ fn parse_connect_target(line: &str) -> Result<(String, u16)> {
 ///
 /// Delegates to `token::validate_proxy_auth` which accepts both Bearer
 /// and Basic auth formats.
-fn validate_proxy_auth(header_bytes: &[u8], session_token: &Zeroizing<String>) -> Result<()> {
-    token::validate_proxy_auth(header_bytes, session_token)
+fn validate_proxy_auth(headers: &RequestHeaders, session_token: &Zeroizing<String>) -> Result<()> {
+    token::validate_proxy_auth(headers, session_token)
 }
 
 /// Parse HTTP status code from a response line.

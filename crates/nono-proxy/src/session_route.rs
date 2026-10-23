@@ -645,7 +645,7 @@ Content-Length: {}
         let result = crate::reverse::handle_reverse_proxy(
             &first_line,
             &mut server_stream,
-            headers.as_bytes(),
+            &crate::http_headers::parse_request_headers(headers.as_bytes()).unwrap(),
             &ctx,
             body,
         )
@@ -979,7 +979,7 @@ Content-Length: {}
         let result = crate::reverse::handle_reverse_proxy(
             "GET /svc/hometown HTTP/1.1",
             &mut server_stream,
-            b"Host: 127.0.0.1\r\n\r\n",
+            &crate::http_headers::parse_request_headers(b"Host: 127.0.0.1\r\n\r\n").unwrap(),
             &ctx,
             &[],
         )
