@@ -402,6 +402,23 @@ pub fn parse_allow_entry(entry: &str) -> crate::error::Result<HostPattern> {
     parse_host_pattern(host, true).map_err(|r| entry_error(entry, r))
 }
 
+/// Whether an allow-list entry means "every host".
+///
+/// This is the single classification rule for the agent-session refusal of an
+/// allow-all filter. It is decided over the PARSED [`HostPattern`] (true exactly
+/// when [`parse_allow_entry`] yields [`HostPattern::Any`]), never by comparing
+/// the string with `*`, so a future grammar change cannot reopen the hole. Both
+/// mirrors call it: `nono-cli` `profile::agent::validate_inject_allowlist` and
+/// `nono_proxy::session_route::validate_session_allowlist`.
+///
+/// # Errors
+///
+/// Returns the parse error for a malformed entry. Callers must treat that as a
+/// refusal (fail closed), never as "not allow-all".
+pub fn allow_entry_is_allow_all(entry: &str) -> crate::error::Result<bool> {
+    Ok(matches!(parse_allow_entry(entry)?, HostPattern::Any))
+}
+
 /// Parse a deny-list entry: bare host, `*.domain`, `[v6]`, each with an
 /// optional `:port` (u16, 1..=65535; no ranges).
 ///
@@ -1634,6 +1651,26 @@ mod tests {
                 "allow {bad:?}"
             );
             assert!(parse_deny_entry(bad).is_err(), "deny {bad:?}");
+        }
+    }
+
+    #[test]
+    fn allow_all_classify_table() {
+        for entry in ["*"] {
+            assert!(
+                matches!(allow_entry_is_allow_all(entry), Ok(true)),
+                "{entry:?}"
+            );
+        }
+        for entry in ["example.com", "*.example.com", "[::1]", "10.0.0.1"] {
+            assert!(
+                matches!(allow_entry_is_allow_all(entry), Ok(false)),
+                "{entry:?}"
+            );
+        }
+        // Malformed entries stay errors; they are never "not allow-all".
+        for entry in ["*evil.com", "a:443", ""] {
+            assert!(allow_entry_is_allow_all(entry).is_err(), "{entry:?}");
         }
     }
 

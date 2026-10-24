@@ -194,6 +194,42 @@ impl SessionSetup {
     }
 }
 
+/// Refuse an agent-session allowlist that is empty or allow-all.
+///
+/// Classification is `nono::net_filter::allow_entry_is_allow_all` (over the
+/// parsed pattern, not a string compare); a malformed entry is a refusal too
+/// (fail closed). The CLI mirror is `validate_inject_allowlist`.
+///
+/// # Errors
+///
+/// `ProxyError::Config` on an empty list, any allow-all entry, or any
+/// malformed entry.
+pub fn validate_session_allowlist(allowed_hosts: &[String]) -> Result<()> {
+    if allowed_hosts.is_empty() {
+        return Err(ProxyError::Config(
+            "agent sessions require a non-empty network allowlist".to_string(),
+        ));
+    }
+    for entry in allowed_hosts {
+        match nono::net_filter::allow_entry_is_allow_all(entry) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ProxyError::Config(
+                    "agent sessions refuse an allow-all allowlist entry ('*'); \
+                     list the hosts the agent may reach"
+                        .to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(ProxyError::Config(format!(
+                    "agent session allowlist entry is invalid: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Start a proxy with session-scoped injecting routes.
 ///
 /// `key` is validated agent-key material; it is duplicated internally per
@@ -203,25 +239,24 @@ impl SessionSetup {
 ///
 /// # Errors
 ///
-/// Fails closed on an empty `cfg.allowed_hosts`, on an invalid or duplicate
-/// `fqdn`/service, and on any error the underlying proxy start reports.
+/// Fails closed on an empty `cfg.allowed_hosts`, on any allow-all entry, on a
+/// malformed entry, on an invalid or duplicate `fqdn`/service, and on any error
+/// the underlying proxy start reports.
 ///
-/// An agent session never runs on an allow-all filter (A-WR-01): the filter
-/// is always strict here, whatever `cfg.strict_filter` says, and an empty
-/// allowlist is refused rather than becoming deny-all silently. This mirrors
-/// the CLI rule in `nono-cli` `profile::agent::validate_inject_allowlist`
-/// (two mirrors of one rule; an embedder that bypasses the CLI still gets it).
+/// An agent session never runs on an allow-all filter (A-WR-01, R2-A-WR-01):
+/// the filter is always strict here, whatever `cfg.strict_filter` says, and an
+/// empty or allow-all allowlist is refused ([`validate_session_allowlist`]).
+/// This mirrors the CLI rule in `nono-cli`
+/// `profile::agent::validate_inject_allowlist` (two mirrors of one rule, both
+/// driven by `nono::net_filter::allow_entry_is_allow_all`; an embedder that
+/// bypasses the CLI still gets it).
 pub async fn start_with_session_routes(
     mut cfg: ProxyConfig,
     key: KeyMaterial,
     expires_at_unix: u64,
     routes: Vec<SessionRouteSpec>,
 ) -> Result<ProxyHandle> {
-    if cfg.allowed_hosts.is_empty() {
-        return Err(ProxyError::Config(
-            "agent sessions require a non-empty network allowlist".to_string(),
-        ));
-    }
+    validate_session_allowlist(&cfg.allowed_hosts)?;
     cfg.strict_filter = true;
     let setup = SessionSetup::from_specs(key, expires_at_unix, &routes)?;
     crate::server::start_inner(cfg, Some(setup)).await
@@ -1976,6 +2011,70 @@ Content-Length: {}
             "{:?}",
             String::from_utf8_lossy(&head)
         );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn session_reach_allow_all_refused() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        for bad in [
+            s(&["*"]),
+            s(&["api.example.com", "*"]),
+            s(&[]),
+            s(&["*evil.com"]),
+        ] {
+            assert!(
+                matches!(validate_session_allowlist(&bad), Err(ProxyError::Config(_))),
+                "{bad:?}"
+            );
+        }
+        match validate_session_allowlist(&s(&["api.example.com", "*"])) {
+            Err(ProxyError::Config(m)) => assert!(m.contains("allow-all"), "{m}"),
+            other => panic!("expected allow-all refusal, got {other:?}"),
+        }
+        assert!(validate_session_allowlist(&s(&["api.example.com"])).is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_reach_start_refuses_allow_all_before_binding() {
+        let r = start_with_session_routes(
+            ProxyConfig {
+                allowed_hosts: vec!["*".to_string()],
+                ..ProxyConfig::default()
+            },
+            key(),
+            FAR_FUTURE,
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await;
+        match r {
+            Err(ProxyError::Config(m)) => assert!(m.contains("allow-all"), "{m}"),
+            other => panic!("allow-all must refuse, got {:?}", other.err()),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_reach_started_proxy_denies_unlisted() {
+        let handle = start_with_session_routes(
+            ProxyConfig {
+                allowed_hosts: vec!["allowed.example".to_string()],
+                ..ProxyConfig::default()
+            },
+            key(),
+            FAR_FUTURE,
+            vec![spec(ServiceId::Hometown, "allowed.example")],
+        )
+        .await
+        .unwrap();
+        let b = base64_basic(&handle.token);
+        let resp = raw(
+            handle.port,
+            &format!(
+                "CONNECT unlisted.example:443 HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {b}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp:?}");
         handle.shutdown();
     }
 

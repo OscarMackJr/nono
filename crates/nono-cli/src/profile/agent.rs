@@ -48,7 +48,11 @@ pub(crate) const MAX_KEY_TTL_SECONDS: u64 = 86_400;
 /// variable is stripped from the child's environment (`denied_env_for`).
 ///
 /// Re-admitting `keyring://` needs a new live measurement showing the read
-/// is denied on every arm an agent session can run on.
+/// is denied on every arm an agent session can run on (re-run
+/// `agent_user_key_keyring_live`, see plan 126.1-21), AND a body rule in
+/// `validate_user_key`, AND a sample in
+/// `agent_user_key_every_scheme_has_body_rule`. A scheme listed here without a
+/// body rule is refused by `validate_user_key` (fail closed) and fails that test.
 pub(crate) const AGENT_USER_KEY_SCHEMES: &[&str] = &["env://"];
 
 /// The single refusal for every unacceptable `agent.user_key`. It never
@@ -84,7 +88,6 @@ fn validate_user_key(uri: &str) -> Result<&'static str> {
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && nono::keystore::validate_env_uri(uri).is_ok()
         }
-        "keyring://" => nono::keystore::validate_keyring_uri(uri).is_ok(),
         // A scheme added to the list without a body rule is refused.
         _ => false,
     };
@@ -450,11 +453,12 @@ pub fn validate_agent_config(cfg: &AgentConfig) -> Result<ValidatedAgent> {
 /// Check every injection FQDN against the FINAL expanded allowlist using the
 /// proxy filter's own name-matching semantics (exact, wildcard, spelling).
 ///
-/// An empty allowlist is refused outright, whatever `inject_on` holds: an
-/// agent session never runs on an allow-all or deny-all-by-accident filter
-/// (A-WR-01). The proxy mirrors this rule in
-/// `nono_proxy::session_route::start_with_session_routes`, which also forces
-/// a strict filter.
+/// An empty allowlist, or one holding an allow-all entry, is refused outright,
+/// whatever `inject_on` holds: an agent session never runs on an allow-all or
+/// deny-all-by-accident filter (A-WR-01, R2-A-WR-01). The proxy mirrors this
+/// rule in `nono_proxy::session_route::validate_session_allowlist` (called by
+/// `start_with_session_routes`, which also forces a strict filter); both use
+/// `nono::net_filter::allow_entry_is_allow_all`.
 ///
 /// The gateway is checked like every other service when it is in
 /// `inject_on`: `session_routes` then registers an injecting `/svc/gateway`
@@ -473,6 +477,16 @@ pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String
         return Err(refuse(
             "agent sessions require a non-empty network allowlist; refusing to inject a key",
         ));
+    }
+    for entry in allowed_hosts {
+        // Same classifier as the proxy mirror; a malformed entry propagates as
+        // an error (fail closed), never as "not allow-all".
+        if nono::net_filter::allow_entry_is_allow_all(entry)? {
+            return Err(refuse(
+                "agent sessions refuse an allow-all allowlist entry ('*'); \
+                 list the hosts the agent may reach; refusing to inject a key",
+            ));
+        }
     }
     let filter = HostFilter::try_new_strict(allowed_hosts)?;
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -744,12 +758,12 @@ mod tests {
         };
         assert!(with_key("env://NONO_USER_KEY").is_ok());
         assert!(with_key("env://_X1").is_ok());
-        let keyring_allowed = AGENT_USER_KEY_SCHEMES.contains(&"keyring://");
-        assert_eq!(with_key("keyring://nono/user-key").is_ok(), keyring_allowed);
+        assert_eq!(AGENT_USER_KEY_SCHEMES, &["env://"]);
+        assert!(with_key("keyring://nono/user-key").is_err());
 
         let fixed = user_key_refusal().to_string();
         assert!(fixed.contains("agent.user_key") && fixed.contains("the value is not shown"));
-        let mut refused = vec![
+        let refused = vec![
             "nono-user-key",
             "sk-live-PASTED-KEY-1234567890",
             "file:///C:/k",
@@ -768,12 +782,10 @@ mod tests {
             "keyring://",
             "keyring://nono",
             "keyring://nono/a/b",
+            "keyring://nono/user-key",
             "",
             "   ",
         ];
-        if !keyring_allowed {
-            refused.push("keyring://nono/user-key");
-        }
         for bad in refused {
             let e = with_key(bad).map(|_| ()).unwrap_err().to_string();
             assert_eq!(e, fixed, "{bad:?}: every refusal has one shape");
@@ -784,11 +796,30 @@ mod tests {
         }
         // The scheme helper reports only the scheme.
         assert_eq!(user_key_scheme("env://SECRET_NAME"), Some("env://"));
-        assert_eq!(
-            user_key_scheme("keyring://nono/user-key").is_some(),
-            keyring_allowed
-        );
+        assert_eq!(user_key_scheme("keyring://nono/user-key"), None);
         assert_eq!(user_key_scheme("nono-user-key"), None);
+    }
+
+    /// R2-B-IN-01: every listed scheme must have a body rule. Add a sample here
+    /// when re-admitting a scheme; a scheme without one fails this test instead
+    /// of silently refusing every user key.
+    #[test]
+    fn agent_user_key_every_scheme_has_body_rule() {
+        let sample = |scheme: &str| match scheme {
+            "env://" => Some("env://NONO_USER_KEY"),
+            _ => None,
+        };
+        for scheme in AGENT_USER_KEY_SCHEMES {
+            let uri = sample(scheme).unwrap_or_else(|| {
+                panic!("scheme {scheme} has no sample; add a body rule + sample")
+            });
+            let mut c = cfg();
+            c.user_key = uri.to_string();
+            assert!(
+                validate_agent_config(&c).is_ok(),
+                "scheme {scheme} is listed but its well-formed sample is refused"
+            );
+        }
     }
 
     #[test]
@@ -970,6 +1001,44 @@ mod tests {
         assert!(validate_inject_allowlist(&v, &allowed).is_ok());
         // But an empty allowlist is still refused for this shape.
         assert!(validate_inject_allowlist(&v, &[]).is_err());
+    }
+
+    /// R2-A-WR-01: one table drives BOTH mirrors, so a one-sided relaxation
+    /// fails a named row.
+    #[test]
+    #[cfg(windows)]
+    fn agent_allow_all_mirrors_agree() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let table: Vec<(&str, Vec<String>, bool)> = vec![
+            ("star", s(&["*"]), true),
+            ("star_first", s(&["*", "x.example"]), true),
+            (
+                "star_last",
+                s(&["hometown.example.com", "gateway.example.com", "*"]),
+                true,
+            ),
+            ("empty", s(&[]), true),
+            ("malformed_port", s(&["hometown.example.com:443"]), true),
+            ("malformed_wildcard", s(&["*evil.com"]), true),
+            ("malformed_empty_entry", s(&[""]), true),
+            (
+                "valid_covering_all",
+                s(&["hometown.example.com", "gateway.example.com"]),
+                false,
+            ),
+            (
+                "valid_wildcard_zone",
+                s(&["*.example.com", "gateway.example.com"]),
+                false,
+            ),
+        ];
+        let agent = validated();
+        for (name, entries, refused) in &table {
+            let cli = validate_inject_allowlist(&agent, entries).is_err();
+            let proxy = nono_proxy::session_route::validate_session_allowlist(entries).is_err();
+            assert_eq!(cli, *refused, "CLI mirror, row {name}");
+            assert_eq!(proxy, *refused, "proxy mirror, row {name}");
+        }
     }
 
     #[test]
