@@ -2,7 +2,7 @@
 #
 # Proves, from a NON-elevated PowerShell, that a real confined child can READ its
 # agent-session record files but cannot WRITE them. It runs the ignored live test
-# `agent_files_acl_live` (crates/nono-cli/src/exec_strategy_windows/agent_e2e_tests.rs):
+# `agent_files_acl_live` and (plan 126.1-29) `agent_files_acl_live_grandchild` (crates/nono-cli/src/exec_strategy_windows/agent_e2e_tests.rs):
 # popeye stub in-process, real launcher child through execute_direct ->
 # spawn_windows_child with the production token arm, real protected-DACL files.
 #
@@ -192,6 +192,61 @@ if ($measure) {
     Write-Host "WriteRestricted (non-PTY, no windows_low_il_broker), but it was not observed."
 }
 $allOk = (Write-Check 'token_arm recorded' $armOk $(if ($measure) { $measure.token_arm } else { 'not recorded' })) -and $allOk
+
+# ---------------------------------------------------------------------------
+# 4. Plan 126.1-29 (R2-B-CR-02): a grandchild that outlives the main child
+# ---------------------------------------------------------------------------
+# The real child starts a delete-looping grandchild with the same token and
+# exits; ProcessContainment must keep the record hold until the job is empty.
+# The test prints its measurement line BEFORE its assertions, and appends a
+# unique-session chain record (e2e-gc-<pid>-<epoch>) to the machine sink.
+$GcTestName = 'agent_files_acl_live_grandchild'
+$gcLogPath = Join-Path $env:TEMP ("uat-126.1-req-end-25-gc-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+Write-Host ""
+Write-Host "Running: cargo test -p nono-sandbox-cli --bin nono $GcTestName -- --ignored --nocapture"
+Write-Host "Log:     $gcLogPath"
+Write-Host ""
+
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$gcOutput = & cargo test -p nono-sandbox-cli --bin nono $GcTestName -- --ignored --nocapture 2>&1 |
+    ForEach-Object { "$_" }
+$gcExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPref
+
+$gcOutput | Set-Content -LiteralPath $gcLogPath -Encoding UTF8
+$gcOutput | Where-Object {
+    $_ -match '^(running \d+ test|test .+ \.\.\. |test result:|agent_files_acl_live_grandchild measurement:|thread .+ panicked|error)'
+} | ForEach-Object { Write-Host "  $_" }
+Write-Host ""
+
+$gcText = $gcOutput -join "`n"
+$gcPassed = 0
+if ($gcText -match 'test result: ok\. (\d+) passed') { $gcPassed = [int]$Matches[1] }
+$gcTestLineOk = $gcText -match ("test [^\r\n]*::{0} \.\.\. ok" -f $GcTestName)
+$gcRanOk = ($gcExit -eq 0) -and ($gcPassed -ge 1) -and $gcTestLineOk
+$allOk = (Write-Check 'Grandchild test ran' $gcRanOk ("cargo exit {0}, {1} passed, '{2} ... ok' present: {3}" -f $gcExit, $gcPassed, $GcTestName, $gcTestLineOk)) -and $allOk
+
+$gcLine = ($gcOutput | Where-Object { $_ -match 'agent_files_acl_live_grandchild measurement:' } | Select-Object -First 1)
+function Get-GcField {
+    param([string]$Line, [string]$Field)
+    if ($Line -and ("$Line" -match ("\b{0}=(\S+)" -f $Field))) { return $Matches[1] }
+    return $null
+}
+
+$gcDenied = Get-GcField $gcLine 'grandchild_delete_denied'
+$allOk = (Write-Check 'Grandchild delete denied' ($gcDenied -eq 'true') $(if ($null -eq $gcDenied) { 'field missing from the measurement line' } else { "grandchild_delete_denied=$gcDenied" })) -and $allOk
+
+$gcIntact = Get-GcField $gcLine 'records_intact'
+$allOk = (Write-Check 'Records intact after the run' ($gcIntact -eq 'true') $(if ($null -eq $gcIntact) { 'field missing from the measurement line' } else { "records_intact=$gcIntact" })) -and $allOk
+
+$gcOutcome = Get-GcField $gcLine 'last_chain_outcome'
+$allOk = (Write-Check 'Last chain record is Ran' ($gcOutcome -eq 'Ran') $(if ($null -eq $gcOutcome) { 'field missing from the measurement line' } else { "last_chain_outcome=$gcOutcome" })) -and $allOk
+
+# Non-vacuity: the grandchild must actually have looped (>= 3 heartbeats).
+$gcBeats = Get-GcField $gcLine 'heartbeats'
+$beatsOk = ($null -ne $gcBeats) -and ([int]$gcBeats -ge 3)
+$allOk = (Write-Check 'Grandchild was running (heartbeats>=3)' $beatsOk $(if ($null -eq $gcBeats) { 'field missing from the measurement line' } else { "heartbeats=$gcBeats" })) -and $allOk
 
 Write-Host ""
 if ($allOk) {

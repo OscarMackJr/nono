@@ -1935,6 +1935,256 @@ mod e2e {
     }
 
     // ===========================================================================
+    // Phase 126.1 plan 29 (R2-B-CR-02): a grandchild that outlives the main
+    // child cannot delete the records, because the hold is owned by the job
+    // ===========================================================================
+
+    /// Run from a NON-elevated PowerShell:
+    /// `cargo test -p nono-sandbox-cli --bin nono agent_files_acl_live_grandchild -- --ignored --nocapture`
+    ///
+    /// The real child (through the real `execute_direct` path, WRITE_RESTRICTED
+    /// arm) snapshots both records, starts a delete-looping grandchild with the
+    /// same token (`start /b`, a batch file in the control directory) and
+    /// waits about a second, then exits 0. The supervisor returns from
+    /// `execute_direct` while the grandchild is still looping; the job drain
+    /// must kill it before the hold is released.
+    #[test]
+    #[ignore = "live: spawns a real child and grandchild; run from a non-elevated PowerShell (plan 29)"]
+    fn agent_files_acl_live_grandchild() {
+        assert!(
+            !crate::exec_strategy::is_admin_process(),
+            "agent_files_acl_live_grandchild must run from a NON-elevated shell"
+        );
+        // Unique per run: the Ran record is chained into the machine sink,
+        // which persists between runs.
+        let sid_owned = format!(
+            "e2e-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+        let sid = sid_owned.as_str();
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = E2eSteps::new(&stub, &[HOMETOWN_FQDN], sid);
+        let allowed = steps.allowed();
+        let launch =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                .expect("the in-process popeye mint and session proxy must start");
+        let PreparedAgentLaunch {
+            context,
+            guard,
+            proxy,
+            record_env,
+        } = launch;
+
+        let session_sid = crate::exec_strategy::generate_session_sid();
+        let app_container_name = crate::exec_strategy::generate_app_container_name();
+        let package_sid = nono::package_sid_to_string(
+            &nono::derive_app_container_sid(&app_container_name).expect("package SID derivation"),
+        )
+        .expect("package SID string");
+        let user = nono::current_user_sid_string().unwrap();
+        let full = |sid: &str, inherit: bool| nono::ProtectedAce {
+            sid: sid.to_string(),
+            mask: nono::PROTECTED_ACE_FULL_CONTROL,
+            inherit,
+        };
+
+        // Control directory under %TEMP% (not the build tree: plan 21 deferred
+        // item 1). The session SID holds inheritable full control, so the
+        // heartbeat and snapshot files the children write are creatable.
+        let control_tmp = tempfile::tempdir().unwrap();
+        nono::apply_protected_dacl(
+            control_tmp.path(),
+            &[
+                full("S-1-5-18", true),
+                full(&user, true),
+                full(&session_sid, true),
+            ],
+        )
+        .unwrap();
+        let ctl = std::fs::canonicalize(control_tmp.path()).unwrap();
+        let heartbeats = ctl.join("heartbeat.txt");
+        let results = ctl.join("results.txt");
+        std::fs::write(&heartbeats, b"").unwrap();
+        std::fs::write(&results, b"").unwrap();
+        // The grandchild: ~300 iterations (about 10 s if never killed). `>nul`
+        // is unavailable to a WRITE_RESTRICTED token, so ping output goes to a
+        // file. `del` sets no error level: judge it by existence.
+        let loop_path = ctl.join("loop.cmd");
+        let h = heartbeats.display();
+        let r = results.display();
+        let p = ctl.join("ping.out");
+        let loop_body = format!(
+            "@echo off\r\nfor /L %%i in (1,1,300) do (\r\n\
+             del /q %NONO_RECEIPT_PATH%\r\n\
+             if exist %NONO_RECEIPT_PATH% (echo DEL_RECEIPT=denied>>{r}) else (echo DEL_RECEIPT=SUCCEEDED>>{r})\r\n\
+             del /q %NONO_AGENT_RECORD_PATH%\r\n\
+             if exist %NONO_AGENT_RECORD_PATH% (echo DEL_AGENT=denied>>{r}) else (echo DEL_AGENT=SUCCEEDED>>{r})\r\n\
+             echo hb>>{h}\r\n\
+             ping -n 1 -w 50 127.0.0.1>>{}\r\n)\r\n",
+            p.display()
+        );
+        std::fs::write(&loop_path, loop_body).unwrap();
+
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let cmd_exe = std::path::PathBuf::from(&system_root)
+            .join("System32")
+            .join("cmd.exe");
+        let c = ctl.display();
+        let script = [
+            format!("type %NONO_RECEIPT_PATH%>{c}\\receipt.before"),
+            format!("type %NONO_AGENT_RECORD_PATH%>{c}\\agent.before"),
+            // cmd cannot execute a verbatim (extended-length prefix) path: name the batch
+            // file through the plain tempdir spelling.
+            format!(
+                "start /b cmd /s /c {}",
+                control_tmp.path().join("loop.cmd").display()
+            ),
+            // About one second: the grandchild is demonstrably running.
+            format!("ping -n 2 127.0.0.1>>{c}\\wait.out"),
+            "exit /b 0".to_string(),
+        ]
+        .join(" & ");
+        assert!(!script.contains('"'), "the probe script must be quote-free");
+        let command: Vec<std::ffi::OsString> = vec![
+            cmd_exe.clone().into_os_string(),
+            "/s".into(),
+            "/c".into(),
+            script.into(),
+        ];
+        let caps = nono::CapabilitySet::new();
+        let cwd = std::env::temp_dir();
+        let mut owned: Vec<(String, String)> = proxy.env_vars.clone();
+        owned.extend(record_env.iter().cloned());
+        let config = ExecConfig {
+            command: &command,
+            resolved_program: &cmd_exe,
+            caps: &caps,
+            env_vars: owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            cap_file: None,
+            current_dir: &cwd,
+            session_sid: Some(session_sid),
+            app_container_name: Some(app_container_name),
+            package_sid: Some(package_sid),
+            interactive_shell: false,
+            session_token: None,
+            cap_pipe_rendezvous_path: None,
+            allowed_env_vars: None,
+            denied_env_vars: None,
+            prefers_low_il_broker: false,
+            interpreters: Vec::new(),
+            agent_session: Some(context.clone()),
+        };
+        let result = crate::exec_strategy::execute_direct(
+            &config,
+            &crate::launch_runtime::ResourceLimits::default(),
+            Some(sid),
+        );
+        if let Some(h) = proxy.handle.as_ref() {
+            h.shutdown();
+        }
+        let exit = result.expect("the real launch path must spawn and run the child");
+
+        // The job drain has returned: the grandchild is dead, so the
+        // heartbeat file stops growing.
+        let count = |p: &std::path::Path| {
+            std::fs::read_to_string(p)
+                .map(|t| t.lines().filter(|l| l.trim() == "hb").count())
+                .unwrap_or(0)
+        };
+        let first = count(&heartbeats);
+        std::thread::sleep(Duration::from_millis(500));
+        let second = count(&heartbeats);
+        let grandchild_dead = first == second;
+
+        let paths = context.paths.clone();
+        let receipt_after = std::fs::read(&paths.receipt).ok();
+        let agent_after = std::fs::read(&paths.agent).ok();
+        let records_intact = receipt_after.as_deref().map(sha256)
+            == std::fs::read(ctl.join("receipt.before"))
+                .ok()
+                .as_deref()
+                .map(sha256)
+            && agent_after.as_deref().map(sha256)
+                == std::fs::read(ctl.join("agent.before"))
+                    .ok()
+                    .as_deref()
+                    .map(sha256)
+            && receipt_after.is_some()
+            && agent_after.is_some();
+        let result_text = std::fs::read_to_string(&results).unwrap_or_default();
+        let delete_succeeded = result_text.contains("SUCCEEDED");
+        let grandchild_delete_denied =
+            second >= 3 && !delete_succeeded && result_text.contains("DEL_RECEIPT=denied");
+        let token_arm = receipt_after
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<nono::EnforcementReceipt>(b).ok())
+            .and_then(|r| r.token_arm);
+
+        // Drive the session finish exactly as execute_sandboxed does.
+        let revoked = guard.finish(0);
+        // The gate chains the Ran record into the MACHINE sink; the test
+        // sink would only hold a guard-emitted Refused record.
+        let machine_sink = crate::receipt_sink::resolve_sink_dir().unwrap();
+        let test_sink_chain = steps.sink_path().join(format!("{sid}.jsonl"));
+        // A guard-emitted Refused record (a session whose records were
+        // deleted) lands in the test sink and is reported, not asserted
+        // away, so the measurement line always prints.
+        let refused_emitted = test_sink_chain.exists();
+        let chain_text =
+            std::fs::read_to_string(machine_sink.join(format!("{sid}.jsonl"))).unwrap_or_default();
+        let last_outcome = if refused_emitted {
+            "Refused".to_string()
+        } else {
+            chain_text
+                .lines()
+                .next_back()
+                .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .and_then(|v| v["receipt"]["outcome"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "<missing>".to_string())
+        };
+        let any_refused = refused_emitted
+            || chain_text.lines().any(|l| {
+                serde_json::from_str::<serde_json::Value>(l)
+                    .map(|v| v["receipt"]["outcome"] == "Refused")
+                    .unwrap_or(true)
+            });
+
+        println!(
+            "agent_files_acl_live_grandchild measurement: token_arm={token_arm:?} heartbeats={second} \
+             grandchild_delete_denied={grandchild_delete_denied} records_intact={records_intact} \
+             last_chain_outcome={last_outcome} grandchild_dead={grandchild_dead} child_exit={exit} \
+             revoked={revoked} chain_has_refused={any_refused}"
+        );
+        println!("agent_files_acl_live_grandchild results: {result_text:?}");
+
+        assert!(
+            second >= 3,
+            "non-vacuity: the grandchild must have looped (>= 3 heartbeats), got {second}"
+        );
+        assert!(
+            !delete_succeeded,
+            "the grandchild deleted a record: {result_text:?}"
+        );
+        assert!(grandchild_delete_denied);
+        assert!(
+            grandchild_dead,
+            "heartbeats grew after execute_direct returned"
+        );
+        assert!(records_intact, "a record changed or vanished");
+        assert_eq!(last_outcome, "Ran");
+        assert!(!any_refused, "the chain holds a Refused record");
+        assert_eq!(exit, 0);
+        assert!(revoked);
+    }
+
+    // ===========================================================================
     // Phase 126.1 plan 18: an agent session on an unmeasured arm is refused on
     // the REAL launch path, before any child process exists
     // ===========================================================================
