@@ -187,6 +187,25 @@ impl ProxyHandle {
         }
     }
 
+    /// Test-only: shorten the forward-path idle and overall response bounds
+    /// for connections accepted after this call (R2-A-WR-05).
+    #[cfg(test)]
+    fn set_forward_timeouts_for_test(
+        &self,
+        idle: std::time::Duration,
+        deadline: std::time::Duration,
+    ) {
+        if let Some(state) = self.state_weak.upgrade() {
+            let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+            state
+                .forward_idle_timeout_ms
+                .store(ms(idle), Ordering::SeqCst);
+            state
+                .forward_deadline_ms
+                .store(ms(deadline), Ordering::SeqCst);
+        }
+    }
+
     /// Drain and return collected network audit events.
     #[must_use]
     pub fn drain_audit_events(&self) -> Vec<nono::undo::NetworkAuditEvent> {
@@ -609,6 +628,14 @@ struct ProxyState {
     /// (A-WR-04). Production always uses `reverse::REQUEST_READ_TIMEOUT`.
     #[cfg(test)]
     header_read_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Test-only override of [`FORWARD_UPSTREAM_IDLE_TIMEOUT`] in
+    /// milliseconds (R2-A-WR-05). Never reachable from production config.
+    #[cfg(test)]
+    forward_idle_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Test-only override of [`FORWARD_RESPONSE_DEADLINE`] in milliseconds
+    /// (R2-A-WR-05). Never reachable from production config.
+    #[cfg(test)]
+    forward_deadline_ms: std::sync::atomic::AtomicU64,
 }
 
 impl ProxyState {
@@ -623,7 +650,39 @@ impl ProxyState {
             reverse::REQUEST_READ_TIMEOUT
         }
     }
+
+    /// Idle bound for each forward-path upstream read (R2-A-WR-05).
+    fn forward_idle_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            std::time::Duration::from_millis(self.forward_idle_timeout_ms.load(Ordering::SeqCst))
+        }
+        #[cfg(not(test))]
+        {
+            FORWARD_UPSTREAM_IDLE_TIMEOUT
+        }
+    }
+
+    /// Overall bound for the forward-path response relay (R2-A-WR-05).
+    fn forward_response_deadline(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            std::time::Duration::from_millis(self.forward_deadline_ms.load(Ordering::SeqCst))
+        }
+        #[cfg(not(test))]
+        {
+            FORWARD_RESPONSE_DEADLINE
+        }
+    }
 }
+
+/// Longest the forward path waits for the upstream to send the next chunk of
+/// a response (R2-A-WR-05). Matches `reverse::REQUEST_READ_TIMEOUT`.
+const FORWARD_UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Longest the forward path keeps one response relay alive overall
+/// (R2-A-WR-05), so a trickling upstream cannot pin a connection slot.
+const FORWARD_RESPONSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Start the proxy server.
 ///
@@ -852,6 +911,14 @@ pub(crate) async fn start_inner(
         #[cfg(test)]
         header_read_timeout_ms: std::sync::atomic::AtomicU64::new(
             u64::try_from(reverse::REQUEST_READ_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+        ),
+        #[cfg(test)]
+        forward_idle_timeout_ms: std::sync::atomic::AtomicU64::new(
+            u64::try_from(FORWARD_UPSTREAM_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+        ),
+        #[cfg(test)]
+        forward_deadline_ms: std::sync::atomic::AtomicU64::new(
+            u64::try_from(FORWARD_RESPONSE_DEADLINE.as_millis()).unwrap_or(u64::MAX),
         ),
     });
     #[cfg(test)]
@@ -1088,6 +1155,10 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
 /// Dropped:
 /// - `Proxy-Authorization` (carries the session token) and
 ///   `Proxy-Connection` (client<->proxy hop only);
+/// - every [`reverse::HOP_BY_HOP_HEADER_NAMES`] header (the same list the
+///   reverse path uses) and every header the client named in its
+///   `Connection` header (RFC 9110 7.6.1), since they describe the
+///   client<->proxy hop only (R2-A-WR-05);
 /// - `Content-Length`: the caller appends the proxy's own length of the
 ///   body it actually read;
 /// - `Transfer-Encoding` (refused at parse time; listed for defence in
@@ -1095,16 +1166,28 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
 ///
 /// `Host` is kept (the caller has already pinned it to the request-target
 /// authority); when the client sent none, `Host: <authority>` is added.
+/// A single `Connection: close` is appended so the upstream ends the
+/// exchange instead of holding the connection open.
 fn forward_headers(headers: &RequestHeaders, authority: &str) -> Vec<u8> {
     let mut out = Vec::new();
     if headers.get("host").is_none() {
         out.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
     }
+    let nominated: Vec<String> = headers
+        .iter()
+        .filter(|f| f.name_lower() == "connection")
+        .flat_map(|f| f.value().split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     for field in headers.iter() {
+        let name = field.name_lower();
         if matches!(
-            field.name_lower(),
+            name,
             "proxy-authorization" | "proxy-connection" | "content-length" | "transfer-encoding"
-        ) {
+        ) || reverse::HOP_BY_HOP_HEADER_NAMES.contains(&name)
+            || nominated.iter().any(|n| n == name)
+        {
             continue;
         }
         out.extend_from_slice(field.name().as_bytes());
@@ -1112,6 +1195,7 @@ fn forward_headers(headers: &RequestHeaders, authority: &str) -> Vec<u8> {
         out.extend_from_slice(field.value().as_bytes());
         out.extend_from_slice(b"\r\n");
     }
+    out.extend_from_slice(b"Connection: close\r\n");
     out
 }
 
@@ -1497,12 +1581,28 @@ async fn handle_forward_http(
     let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
+    // R2-A-WR-05: every upstream read is bounded by an idle timeout and the
+    // whole relay by an overall deadline. On expiry both sockets are closed
+    // (by return/drop) and the audit event below records the status seen so
+    // far. No content is logged.
+    let idle = state.forward_idle_timeout();
+    let relay_deadline = tokio::time::Instant::now() + state.forward_response_deadline();
+
     loop {
-        let n = match upstream.read(&mut response_buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
+        let read = tokio::time::timeout_at(
+            relay_deadline.min(tokio::time::Instant::now() + idle),
+            upstream.read(&mut response_buf),
+        )
+        .await;
+        let n = match read {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
                 debug!("forward-http upstream read error: {}", e);
+                break;
+            }
+            Err(_) => {
+                debug!("forward-http upstream idle timeout or response deadline reached");
                 break;
             }
         };
@@ -1512,8 +1612,19 @@ async fn handle_forward_http(
             first_chunk = false;
         }
 
-        stream.write_all(&response_buf[..n]).await?;
-        stream.flush().await?;
+        let write = tokio::time::timeout_at(relay_deadline, async {
+            stream.write_all(&response_buf[..n]).await?;
+            stream.flush().await
+        })
+        .await;
+        match write {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                debug!("forward-http response deadline reached while writing to client");
+                break;
+            }
+        }
     }
 
     // The forward path is transparent pass-through: no managed credential is
@@ -2173,11 +2284,17 @@ mod tests {
         )
         .unwrap();
         let out = String::from_utf8(forward_headers(&parsed, "example.com")).unwrap();
-        assert_eq!(out, "Host: example.com\r\nAccept: */*\r\nX-MiXeD: v\r\n");
+        assert_eq!(
+            out,
+            "Host: example.com\r\nAccept: */*\r\nX-MiXeD: v\r\nConnection: close\r\n"
+        );
         // No Host from the client: the proxy adds the authority.
         let parsed = crate::http_headers::parse_request_headers(b"Accept: */*\r\n").unwrap();
         let out = String::from_utf8(forward_headers(&parsed, "example.com:8080")).unwrap();
-        assert_eq!(out, "Host: example.com:8080\r\nAccept: */*\r\n");
+        assert_eq!(
+            out,
+            "Host: example.com:8080\r\nAccept: */*\r\nConnection: close\r\n"
+        );
     }
 
     #[test]
@@ -2312,6 +2429,179 @@ mod tests {
         );
 
         handle.shutdown();
+    }
+
+    /// Start a proxy allowing 127.0.0.1 and return it with its Basic creds.
+    async fn forward_close_proxy() -> (ProxyHandle, String) {
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("nono:{}", handle.token.as_str()))
+        };
+        (handle, creds)
+    }
+
+    /// R2-A-WR-05: hop-by-hop and Connection-nominated headers never reach the
+    /// upstream and exactly one `Connection: close` does.
+    #[tokio::test]
+    async fn forward_close_hop_by_hop_stripped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (origin_addr, origin_rx) = spawn_echo_origin().await;
+        let (handle, creds) = forward_close_proxy().await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let port = origin_addr.port();
+        let request = format!(
+            "GET http://127.0.0.1:{port}/h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Basic {creds}\r\nConnection: keep-alive, X-Secret-Hop\r\nKeep-Alive: timeout=5\r\nUpgrade: websocket\r\nTE: trailers\r\nX-Secret-Hop: 1\r\nX-Normal: 1\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("client read must finish")
+        .unwrap();
+        let received = origin_rx.await.unwrap().to_lowercase();
+        let lines: Vec<&str> = received.split("\r\n").collect();
+        for banned in ["keep-alive:", "upgrade:", "te:", "x-secret-hop:"] {
+            assert!(
+                !lines.iter().any(|l| l.starts_with(banned)),
+                "{banned} must not reach upstream: {received:?}"
+            );
+        }
+        assert!(lines.contains(&"x-normal: 1"), "{received:?}");
+        let conn: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("connection:"))
+            .collect();
+        assert_eq!(conn, vec![&"connection: close"], "{received:?}");
+        handle.shutdown();
+    }
+
+    /// Spawn an origin that answers with a Content-Length body and then keeps
+    /// the socket open (never closes) until the test ends.
+    async fn spawn_keepalive_origin() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+        addr
+    }
+
+    /// R2-A-WR-05: a keep-alive upstream cannot pin the relay; the client gets
+    /// the full response and the proxy closes within the idle bound.
+    #[tokio::test]
+    async fn forward_close_keepalive_origin_finishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin_addr = spawn_keepalive_origin().await;
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(60),
+        );
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let port = origin_addr.port();
+        let request = format!(
+            "GET http://127.0.0.1:{port}/k HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let start = std::time::Instant::now();
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            stream.read_to_end(&mut response),
+        )
+        .await;
+        assert!(read.is_ok(), "proxy must close within idle timeout + 1 s");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(400));
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text:?}");
+        assert!(text.ends_with("ok"), "{text:?}");
+        handle.shutdown();
+    }
+
+    /// R2-A-WR-05: an origin trickling one byte at a time hits the overall
+    /// deadline, and the audit event is still recorded.
+    #[tokio::test]
+    async fn forward_close_trickle_origin_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n").await;
+                for _ in 0..600 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if sock.write_all(b"x").await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(1),
+        );
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/t HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            stream.read_to_end(&mut response),
+        )
+        .await;
+        assert!(read.is_ok(), "trickle relay must stop at the deadline");
+        let events = handle.drain_audit_events();
+        assert!(
+            events.iter().any(|e| e.target == "127.0.0.1"
+                && e.decision == nono::undo::NetworkAuditDecision::Allow
+                && e.status == Some(200)),
+            "audit event with the status seen so far: {events:?}"
+        );
+        handle.shutdown();
+    }
+
+    /// R2-A-WR-05: every name in the reverse path's shared list is dropped by
+    /// the forward path (so the two cannot drift apart).
+    #[test]
+    fn forward_close_shares_hop_by_hop_list() {
+        for name in reverse::HOP_BY_HOP_HEADER_NAMES {
+            let raw = format!("Host: example.com\r\n{name}: v\r\nX-Keep: 1\r\n");
+            let parsed = crate::http_headers::parse_request_headers(raw.as_bytes()).unwrap();
+            let out = String::from_utf8(forward_headers(&parsed, "example.com")).unwrap();
+            assert_eq!(
+                out, "Host: example.com\r\nX-Keep: 1\r\nConnection: close\r\n",
+                "{name}"
+            );
+        }
     }
 
     /// The forward path is a TRANSPARENT proxy: it must never inject a managed
@@ -3890,6 +4180,8 @@ mod tests {
 
         let state = Arc::new(ProxyState {
             header_read_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
+            forward_idle_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
+            forward_deadline_ms: std::sync::atomic::AtomicU64::new(300_000),
             filter,
             session_token,
             route_store,
@@ -4938,6 +5230,8 @@ mod tests {
         let audit_log = audit::new_audit_log();
         let state = Arc::new(ProxyState {
             header_read_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
+            forward_idle_timeout_ms: std::sync::atomic::AtomicU64::new(30_000),
+            forward_deadline_ms: std::sync::atomic::AtomicU64::new(300_000),
             filter: ProxyFilter::allow_all(),
             session_token: Zeroizing::new(token.clone()),
             route_store,

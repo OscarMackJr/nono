@@ -1542,7 +1542,7 @@ fn validate_phantom_token(
 /// the UPSTREAM to hold the connection open — on the capture path, whose
 /// buffered read then had nothing to terminate on. Each of these describes
 /// the client<->proxy hop, never the proxy<->upstream hop.
-const HOP_BY_HOP_HEADER_NAMES: &[&str] = &[
+pub(crate) const HOP_BY_HOP_HEADER_NAMES: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-connection",
