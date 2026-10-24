@@ -6,6 +6,14 @@
 //!
 //! CONNECT method -> [`connect`] or [`external`] handler
 //! Other methods  -> [`reverse`] handler (credential injection)
+//!
+//! Head-byte zeroization (R3-A-IN-02): the request-line buffer, the header
+//! block buffer and the copied read-ahead are `Zeroizing<Vec<u8>>`, allocated
+//! at their cap so they never reallocate, and zeroed when dropped. Residual
+//! (T-126.1-173): the `BufReader`'s internal buffer can hold
+//! `Proxy-Authorization` bytes and is not zeroized, because tokio exposes no
+//! mutable access to it; the session token is known to the child, so this is
+//! the same class as T-126.1-144.
 
 use crate::audit;
 use crate::config::ProxyConfig;
@@ -1766,14 +1774,28 @@ enum RequestHead {
     /// The header block exceeded `MAX_HEADER_SIZE`. Carries the audit mode
     /// derived from the raw request line.
     TooLarge(audit::ProxyMode),
+    /// The client closed the connection (EOF) before the blank line that ends
+    /// the header block, or the request line had no terminator. Carries the
+    /// audit mode derived from the raw request line (R3-A-IN-01).
+    Truncated(audit::ProxyMode),
     /// The raw request line (terminator included) and the raw header block
     /// (without the terminator). Both are bytes: classification, including
-    /// non-UTF-8, belongs to the strict parsers.
+    /// non-UTF-8, belongs to the strict parsers. Both are `Zeroizing`
+    /// buffers allocated at their cap, so they never reallocate (no freed,
+    /// unzeroed copy of a `Proxy-Authorization` / `Authorization` value) and
+    /// are zeroed on drop (R3-A-IN-02).
     Complete {
-        first_line: Vec<u8>,
-        header_bytes: Vec<u8>,
+        first_line: Zeroizing<Vec<u8>>,
+        header_bytes: Zeroizing<Vec<u8>>,
     },
 }
+
+/// Capacity of the request-line buffer: the cap plus one detection byte.
+const REQUEST_LINE_BUF_CAP: usize = MAX_REQUEST_LINE + 1;
+
+/// Capacity of the header-block buffer: the header budget plus room for the
+/// terminating CRLF and one detection byte of the last line read.
+const HEADER_BLOCK_BUF_CAP: usize = MAX_HEADER_SIZE + 3;
 
 /// Audit mode for a request head, derived from the RAW request-line bytes so
 /// it is available for rejections that happen before (or instead of) the
@@ -1805,8 +1827,9 @@ fn head_mode(first_line: &[u8]) -> audit::ProxyMode {
 async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<RequestHead> {
-    let mut first_line = Vec::new();
-    let line_cap = u64::try_from(MAX_REQUEST_LINE.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut first_line: Zeroizing<Vec<u8>> =
+        Zeroizing::new(Vec::with_capacity(REQUEST_LINE_BUF_CAP));
+    let line_cap = u64::try_from(REQUEST_LINE_BUF_CAP).unwrap_or(u64::MAX);
     (&mut *reader)
         .take(line_cap)
         .read_until(b'\n', &mut first_line)
@@ -1817,30 +1840,56 @@ async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
     if first_line.len() > MAX_REQUEST_LINE {
         return Ok(RequestHead::LineTooLong(head_mode(&first_line)));
     }
-    let mut header_bytes: Vec<u8> = Vec::new();
+    if first_line.last() != Some(&b'\n') {
+        // EOF inside the request line.
+        return Ok(RequestHead::Truncated(head_mode(&first_line)));
+    }
+    // Header lines are read straight into the one pre-sized block buffer
+    // (the line under test is the tail `header_bytes[start..]`), so no second
+    // buffer ever holds a copy of a credential-bearing line. The `take` cap
+    // never lets the block exceed `HEADER_BLOCK_BUF_CAP`, so it cannot grow.
+    let mut header_bytes: Zeroizing<Vec<u8>> =
+        Zeroizing::new(Vec::with_capacity(HEADER_BLOCK_BUF_CAP));
     loop {
         // Remaining budget for header content; the terminating empty line
         // (at most CRLF) is not counted against it, and one extra byte
         // detects an over-budget line.
-        let remaining = MAX_HEADER_SIZE.saturating_sub(header_bytes.len());
+        let start = header_bytes.len();
+        let remaining = MAX_HEADER_SIZE.saturating_sub(start);
         let cap = u64::try_from(remaining.saturating_add(3)).unwrap_or(u64::MAX);
-        let mut line = Vec::new();
         let n = (&mut *reader)
             .take(cap)
-            .read_until(b'\n', &mut line)
+            .read_until(b'\n', &mut header_bytes)
             .await?;
-        if n == 0 || line == b"\r\n" || line == b"\n" {
+        if n == 0 {
+            // EOF before the blank line: the head is incomplete (R3-A-IN-01).
+            return Ok(RequestHead::Truncated(head_mode(&first_line)));
+        }
+        let line = &header_bytes[start..];
+        if line == b"\r\n" || line == b"\n" {
+            header_bytes.truncate(start);
             break;
         }
         if line.len() > remaining {
             return Ok(RequestHead::TooLarge(head_mode(&first_line)));
         }
-        header_bytes.extend_from_slice(&line);
     }
     Ok(RequestHead::Complete {
         first_line,
         header_bytes,
     })
+}
+
+/// Copy the bytes a `BufReader` read ahead past the head into an exactly
+/// sized `Zeroizing` buffer (R3-A-IN-02). The tokio `BufReader`'s own
+/// internal buffer is the one head-byte buffer that is NOT zeroized: it
+/// exposes no mutable access, and replacing it would mean re-implementing the
+/// per-line bounds of [`read_request_head`]. That residual is accepted: the
+/// session token is known to the child (same class as T-126.1-144).
+fn read_ahead_copy(read_ahead: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut copy = Zeroizing::new(Vec::with_capacity(read_ahead.len()));
+    copy.extend_from_slice(read_ahead);
+    copy
 }
 
 /// Maximum bytes drained after an over-cap rejection, and how long to drain.
@@ -1910,7 +1959,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         read_request_head(&mut buf_reader),
     )
     .await;
-    let (first_line, header_bytes) = match head {
+    let (raw_first_line, header_bytes) = match head {
         Err(_elapsed) => {
             drop(buf_reader);
             debug!("Request head not received within the read deadline");
@@ -1918,6 +1967,22 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         }
         Ok(read) => match read? {
             RequestHead::Disconnected => return Ok(()),
+            RequestHead::Truncated(mode) => {
+                drop(buf_reader);
+                warn!("Refused request head that ended before the blank line");
+                audit::log_denied(
+                    state.audit_log.as_ref(),
+                    mode,
+                    nono::undo::NetworkAuditDenialCategory::MalformedRequest,
+                    &audit::EventContext::default(),
+                    "unknown",
+                    0,
+                    "request head ended before the blank line",
+                );
+                let response =
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                return reject_and_drain(&mut stream, response).await;
+            }
             over @ (RequestHead::LineTooLong(_) | RequestHead::TooLarge(_)) => {
                 let (response, reason, mode) = match over {
                     RequestHead::LineTooLong(mode) => {
@@ -1926,7 +1991,9 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                     RequestHead::TooLarge(mode) => {
                         (HEADER_TOO_LARGE_RESPONSE, "request headers too large", mode)
                     }
-                    RequestHead::Disconnected | RequestHead::Complete { .. } => {
+                    RequestHead::Disconnected
+                    | RequestHead::Truncated(_)
+                    | RequestHead::Complete { .. } => {
                         return Ok(());
                     }
                 };
@@ -1954,18 +2021,22 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     // BufReader may have read ahead into the request body. We capture
     // those bytes and pass them to the reverse proxy handler so no body
     // data is lost. For CONNECT requests this is always empty (no body).
-    let buffered = buf_reader.buffer().to_vec();
+    // Zeroizing: the read-ahead can include credential-bearing bytes.
+    let buffered = read_ahead_copy(buf_reader.buffer());
     drop(buf_reader);
 
     // R2-A-IN-02: the ONE strict request-line gate, before the header gate
     // and method dispatch, so CONNECT, forward and reverse all see only a
     // validated line (method all tchar, no control bytes, HTTP/1.0 or 1.1).
     // Non-UTF-8 request lines (R2-A-IN-01) land here as well.
-    let req_mode = head_mode(&first_line);
-    let request_line = match http_headers::parse_request_line_strict(&first_line) {
+    let req_mode = head_mode(&raw_first_line);
+    let request_line = match http_headers::parse_request_line_strict(&raw_first_line) {
         Ok(rl) => rl,
         Err(e) => return refuse_malformed(&mut stream, state, req_mode, &e).await,
     };
+    // The raw line buffer is no longer needed; free (and zero) it now rather
+    // than at the end of the connection.
+    drop(raw_first_line);
     let first_line = format!(
         "{} {} {}",
         request_line.method, request_line.target, request_line.version
@@ -1981,6 +2052,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         Ok(h) => h,
         Err(e) => return refuse_malformed(&mut stream, state, req_mode, &e).await,
     };
+    // Parsed fields hold their own `Zeroizing` values; zero the raw block now.
+    drop(header_bytes);
     // Dispatch by method
     if first_line.starts_with("CONNECT ") {
         // Block CONNECT tunnels to route upstreams. These must go
@@ -5573,6 +5646,7 @@ mod tests {
         Disconnected,
         LineTooLong,
         TooLarge,
+        Truncated,
         Complete,
     }
 
@@ -5585,6 +5659,7 @@ mod tests {
             RequestHead::Disconnected => RequestHeadKind::Disconnected,
             RequestHead::LineTooLong(_) => RequestHeadKind::LineTooLong,
             RequestHead::TooLarge(_) => RequestHeadKind::TooLarge,
+            RequestHead::Truncated(_) => RequestHeadKind::Truncated,
             RequestHead::Complete { .. } => RequestHeadKind::Complete,
         };
         (kind, data.len() - r.len())
@@ -5633,6 +5708,133 @@ mod tests {
         assert_eq!(kind, RequestHeadKind::Complete, "exactly the budget");
         let (kind, _) = head_of(&build(MAX_HEADER_SIZE + 1)).await;
         assert_eq!(kind, RequestHeadKind::TooLarge, "one byte over");
+    }
+
+    /// R3-A-IN-01: EOF before the blank line (including an LF-less final
+    /// fragment and an LF-less request line) is `Truncated`, never `Complete`.
+    #[tokio::test]
+    async fn head_truncated_kinds() {
+        for data in [
+            &b"GET / HTTP/1.1\r\nHost: a\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Partial",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX-Partial: v\r\n",
+            b"GET / HTTP/1.1",
+            b"GET / HTTP/1.1\r\n",
+        ] {
+            let (kind, _) = head_of(data).await;
+            assert_eq!(kind, RequestHeadKind::Truncated, "{data:?}");
+        }
+        let (kind, _) = head_of(b"").await;
+        assert_eq!(kind, RequestHeadKind::Disconnected);
+    }
+
+    /// R3-A-IN-01 end to end: a client that half-closes before the blank line
+    /// gets a 400 and one MalformedRequest audit event; nothing goes upstream.
+    #[tokio::test]
+    async fn head_truncated_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let tcp_up = spawn_tcp_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let creds = basic_creds(&proxy.token);
+        let p = tcp_up.port;
+        let complete = format!(
+            "GET http://127.0.0.1:{p}/x HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nProxy-Authorization: Basic {creds}\r\n"
+        );
+        for tail in ["", "X-Partial"] {
+            let _ = audit::drain_audit_events(&proxy.audit_log);
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port))
+                .await
+                .unwrap();
+            s.write_all(format!("{complete}{tail}").as_bytes())
+                .await
+                .unwrap();
+            s.shutdown().await.unwrap();
+            let mut buf = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf))
+                .await
+                .expect("proxy must answer a truncated head")
+                .unwrap();
+            let resp = String::from_utf8_lossy(&buf).into_owned();
+            assert!(resp.starts_with("HTTP/1.1 400"), "{tail:?}: {resp:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let events = audit::drain_audit_events(&proxy.audit_log);
+            let n = events
+                .iter()
+                .filter(|e| {
+                    e.denial_category
+                        == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)
+                })
+                .count();
+            assert_eq!(n, 1, "{tail:?}: {events:?}");
+            assert_eq!(tcp_up.accepted.load(Ordering::SeqCst), 0, "{tail:?}");
+            assert_eq!(tcp_up.bytes.load(Ordering::SeqCst), 0, "{tail:?}");
+        }
+    }
+
+    /// A complete head with a body is unchanged: the same line and block
+    /// bytes, and the body is left in the reader.
+    #[tokio::test]
+    async fn head_complete_still_ok() {
+        let data = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
+        let mut r: &[u8] = data;
+        let RequestHead::Complete {
+            first_line,
+            header_bytes,
+        } = read_request_head(&mut r).await.unwrap()
+        else {
+            panic!("expected a complete head");
+        };
+        assert_eq!(&first_line[..], b"POST /a HTTP/1.1\r\n");
+        assert_eq!(&header_bytes[..], b"Host: a\r\nContent-Length: 3\r\n");
+        assert_eq!(r, b"abc");
+        // Bare-LF terminators are still complete.
+        let mut r: &[u8] = b"GET / HTTP/1.1\nHost: a\n\n";
+        assert!(matches!(
+            read_request_head(&mut r).await.unwrap(),
+            RequestHead::Complete { .. }
+        ));
+    }
+
+    /// R3-A-IN-02: the head buffers are `Zeroizing`, allocated at their caps,
+    /// and keep exactly that capacity after a maximal head (no reallocation
+    /// can leave a freed copy of a credential-bearing line).
+    #[tokio::test]
+    async fn head_buffers_presized_no_realloc() {
+        let mut data = b"GET /".to_vec();
+        data.resize(MAX_REQUEST_LINE - 2, b'a');
+        data.extend_from_slice(b"\r\n");
+        let mut block = Vec::new();
+        while MAX_HEADER_SIZE - block.len() > 1000 {
+            block.extend_from_slice(format!("X: {}\r\n", "a".repeat(1000 - 5)).as_bytes());
+        }
+        let left = MAX_HEADER_SIZE - block.len();
+        block.extend_from_slice(format!("Y: {}\r\n", "b".repeat(left - 5)).as_bytes());
+        assert_eq!(block.len(), MAX_HEADER_SIZE);
+        data.extend_from_slice(&block);
+        data.extend_from_slice(b"\r\n");
+        let mut r: &[u8] = &data;
+        let RequestHead::Complete {
+            first_line,
+            header_bytes,
+        } = read_request_head(&mut r).await.unwrap()
+        else {
+            panic!("expected a complete head");
+        };
+        let first_line: &Zeroizing<Vec<u8>> = &first_line;
+        let header_bytes: &Zeroizing<Vec<u8>> = &header_bytes;
+        assert_eq!(first_line.len(), MAX_REQUEST_LINE);
+        assert_eq!(first_line.capacity(), REQUEST_LINE_BUF_CAP);
+        assert_eq!(REQUEST_LINE_BUF_CAP, MAX_REQUEST_LINE + 1);
+        assert_eq!(header_bytes.len(), MAX_HEADER_SIZE);
+        assert_eq!(header_bytes.capacity(), HEADER_BLOCK_BUF_CAP);
+        assert_eq!(HEADER_BLOCK_BUF_CAP, MAX_HEADER_SIZE + 3);
+
+        // The read-ahead copy is exactly sized and zeroizing.
+        let copy: Zeroizing<Vec<u8>> = read_ahead_copy(b"abc");
+        assert_eq!(&copy[..], b"abc");
+        assert_eq!(copy.capacity(), 3);
     }
 
     #[tokio::test]
