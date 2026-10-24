@@ -87,11 +87,6 @@ pub(super) enum WindowsSupervisedChild {
         // (`execute_direct`/`execute_supervised`) finishes waiting for the
         // child to exit and this struct goes out of scope.
         _sink_sid_guard: Option<crate::receipt_sink::SinkSidGuard>,
-        // Phase 126.1 plan 19: the supervisor's delete-excluding handles on
-        // an agent session's two child-readable records, held for the
-        // child's entire run and closed when this value drops after the wait
-        // (closing deletes nothing). `None` for non-agent sessions.
-        _record_hold: Option<crate::agent_session_files::RecordHold>,
     },
 }
 

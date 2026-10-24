@@ -26,10 +26,21 @@
 //! installed together with the console handler, revokes the registered
 //! session best-effort. Panic hooks run BEFORE the abort, so the revoke (and
 //! the end record) happen first and then the previous hook prints the panic.
-//! The hook never blocks: it uses `try_lock` on the session slot and on the
-//! revoke serializer and returns at once when the panicking thread (or any
-//! other) holds either. A double panic, a stack overflow (which does not run
-//! hooks) or a hard kill still leaves only the TTL expiry.
+//! The hook never waits on a lock: it uses `try_lock` on the session slot and on
+//! the revoke serializer and returns at once when the panicking thread (or
+//! any other) holds either. It takes no `tracing` writer lock (its revoke
+//! path is quiet) and its only wait is the job drain, bounded by
+//! [`TEARDOWN_DRAIN_BOUND`] (2 s) plus the 4 s revoke timeout. A double
+//! panic, a stack overflow (which does not run hooks) or a hard kill still
+//! leaves only the TTL expiry.
+//!
+//! Job drain (plan 29, R2-B-CR-02): the console handler and the panic hook
+//! first terminate the session's job through a duplicated job handle owned
+//! by the revoke context and wait, bounded, for it to report zero active
+//! processes, and only then revoke and write `.end.json`. Release builds
+//! abort on panic (no `Drop`), so the hook must do this itself. Detached
+//! agent sessions are refused (`resolve_run_agent_launch`, plan 18), so no
+//! detached exit path exists for an agent session.
 //!
 //! Every refusal after the mint is recorded (plan 20, B-WR-05): when the
 //! guard revokes and the session directory holds no `.receipt.json` yet, it
@@ -42,7 +53,7 @@
 //! error, which names the variable, account or path, is dropped.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,7 +62,13 @@ use nono::{
     END_RECORD_SCHEMA_VERSION,
 };
 use nono_proxy::agent_key::{AgentKeyClient, AgentKeyError, KeyMaterial, MintRequest, MintedKey};
-use windows_sys::Win32::Foundation::BOOL;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use super::launch::{drain_job, JobOps, Win32JobOps};
+use super::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
@@ -68,6 +85,11 @@ const LAYER: &str = "AgentKeyInjection";
 // The revoke timeout on teardown paths (T-126.1-44) is the nono-proxy client
 // default (4 s, `nono_proxy::agent_key`); this module has no timeout constant
 // of its own.
+
+/// Bound on the job drain the console handler and the panic hook perform
+/// before they revoke (plan 29). The panic hook therefore waits at most this
+/// long, plus the revoke timeout, and never on a lock.
+pub(crate) const TEARDOWN_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// [ASSUMED A10] Slack allowed between the requested lifetime and the expiry
 /// popeye reports (clock skew and rounding), in seconds.
@@ -407,6 +429,95 @@ struct RevokeCtx {
     /// Set by the first trigger; later triggers never revoke again.
     done: AtomicBool,
     revoked: AtomicBool,
+    /// A DUPLICATE of the session's job handle (JOB_OBJECT_TERMINATE |
+    /// JOB_OBJECT_QUERY), stored as a raw value (0 = none) so the console
+    /// handler and the panic hook read it without a lock. Owned by this
+    /// context and closed exactly once in `Drop`, so a handler racing the
+    /// main thread's containment drop never uses a closed or reused handle.
+    job: AtomicUsize,
+}
+
+impl RevokeCtx {
+    /// The duplicated job handle, if one is attached.
+    fn job_handle(&self) -> Option<HANDLE> {
+        match self.job.load(Ordering::SeqCst) {
+            0 => None,
+            raw => Some(raw as HANDLE),
+        }
+    }
+}
+
+impl Drop for RevokeCtx {
+    fn drop(&mut self) {
+        let raw = self.job.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            // SAFETY: `raw` is the handle `attach_job` duplicated into this
+            // process and stored here; the swap above guarantees it is
+            // closed exactly once.
+            unsafe {
+                CloseHandle(raw as HANDLE);
+            }
+        }
+    }
+}
+
+/// Duplicate `job` into the registered session's revoke context (plan 29).
+/// `key_id` must match the registered session: an unregistered or different
+/// session is refused (fail closed) so a job is never attached to another
+/// session's guard.
+///
+/// # Errors
+///
+/// `NonoError::LayerAttestationFailed` when no matching session is
+/// registered or the duplication fails.
+pub(crate) fn attach_job(key_id: KeyId, job: HANDLE) -> Result<()> {
+    let ctx = lock(slot()).clone();
+    match ctx {
+        Some(ctx) if ctx.key_id == key_id => ctx.attach_job_handle(job),
+        _ => Err(refuse(
+            "no registered agent session to attach the job object to",
+        )),
+    }
+}
+
+impl RevokeCtx {
+    fn attach_job_handle(&self, job: HANDLE) -> Result<()> {
+        let mut dup: HANDLE = std::ptr::null_mut();
+        // SAFETY: `job` is a live job handle owned by the caller's
+        // containment; source and target process are this process; `dup` is
+        // writable. The duplicate is a new handle owned by this context.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                job,
+                GetCurrentProcess(),
+                &mut dup,
+                JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY,
+                0,
+                0 as DUPLICATE_HANDLE_OPTIONS,
+            )
+        };
+        if ok == 0 || dup.is_null() {
+            return Err(refuse("could not duplicate the job object handle"));
+        }
+        let old = self.job.swap(dup as usize, Ordering::SeqCst);
+        if old != 0 {
+            // SAFETY: `old` was a duplicate stored by an earlier attach and
+            // is closed exactly once here (the swap removed it).
+            unsafe {
+                CloseHandle(old as HANDLE);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Terminate the registered job and wait, bounded, for it to empty. A no-op
+/// when no job is attached. Lock-free and log-free by construction.
+fn drain_registered_job(ctx: &RevokeCtx, ops: &impl JobOps) {
+    if let Some(job) = ctx.job_handle() {
+        let _ = drain_job(job, TEARDOWN_DRAIN_BOUND, ops);
+    }
 }
 
 static REVOKE_CTX: OnceLock<Mutex<Option<Arc<RevokeCtx>>>> = OnceLock::new();
@@ -451,11 +562,22 @@ fn acquire<T>(m: &Mutex<T>, how: Acquire) -> Option<MutexGuard<'_, T>> {
 /// revoked (by this or an earlier trigger).
 fn run_revoke_once(ctx: &RevokeCtx) -> bool {
     let _serial = lock(&ctx.run_lock);
-    revoke_once_serialized(ctx, Acquire::Wait)
+    revoke_once_serialized(ctx, Acquire::Wait, Verbosity::Normal)
+}
+
+/// Whether the revoke body may write through `tracing`. The console handler
+/// and the panic hook run when the tracing writer lock may be held by the
+/// panicking thread, so they run `Quiet`: errors are recorded only in
+/// `.end.json`'s `key_revoked` field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verbosity {
+    Normal,
+    Quiet,
 }
 
 /// The body of [`run_revoke_once`]; the caller holds `ctx.run_lock`.
-fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
+fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -> bool {
+    let quiet = verbosity == Verbosity::Quiet;
     if ctx
         .done
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -465,10 +587,12 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
     }
     let revoked = revoke_blocking(&ctx.client, &ctx.key_id.to_string());
     ctx.revoked.store(revoked, Ordering::SeqCst);
-    if revoked {
-        tracing::debug!("agent key revoked");
-    } else {
-        tracing::warn!("agent key revoke failed; the key stays valid until its TTL expires");
+    if !quiet {
+        if revoked {
+            tracing::debug!("agent key revoked");
+        } else {
+            tracing::warn!("agent key revoke failed; the key stays valid until its TTL expires");
+        }
     }
     let Some(target_guard) = acquire(&ctx.target, how) else {
         return revoked;
@@ -481,7 +605,11 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
             // the child cannot create files in the directory (measured, plan
             // 19). No record hold exists here: the hold opens the receipt, so
             // an absent receipt means nothing is held.
-            if receipt_absent(&target.dir.paths().receipt) {
+            // The panic hook (quiet and no-wait) skips the emitter: it logs
+            // through `tracing` on failure, and the hook must not block on
+            // the writer lock. The end record below is still written.
+            let may_emit = !(quiet && how == Acquire::NoWait);
+            if may_emit && receipt_absent(&target.dir.paths().receipt) {
                 if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {
                     if let Some(emit) = emitter.as_ref() {
                         emit(&target.session_id, &target.dir);
@@ -495,10 +623,12 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
                 key_revoked: revoked,
                 ended_at_unix: system_now_unix_or_zero(),
             };
-            write_end_record(&target.dir, &record);
+            write_end_record(&target.dir, &record, quiet);
         }
         None => {
-            tracing::warn!("agent end record skipped: no session directory");
+            if !quiet {
+                tracing::warn!("agent end record skipped: no session directory");
+            }
         }
     }
     revoked
@@ -509,7 +639,21 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire) -> bool {
 /// exits): it is logged on the `nono_security` target, moved aside to
 /// `<sid>.end.json.foreign` (never replacing anything), and the genuine
 /// record is written (Phase 126.1 plan 19, B-WR-02). Contents are never logged.
-fn write_end_record(dir: &SessionDir, record: &SessionEndRecord) {
+fn write_end_record(dir: &SessionDir, record: &SessionEndRecord, quiet: bool) {
+    if quiet {
+        // No `tracing` on this path (it may run inside the panic hook). A
+        // pre-existing record is still moved aside (tamper evidence is the
+        // `.foreign` file) and the genuine record written.
+        match dir.write_end_json(record) {
+            Ok(()) | Err(EndWriteError::Failed(_)) => {}
+            Err(EndWriteError::AlreadyExists) => {
+                if dir.quarantine_foreign_end().is_ok() {
+                    let _ = dir.write_end_json(record);
+                }
+            }
+        }
+        return;
+    }
     match dir.write_end_json(record) {
         Ok(()) => {}
         Err(EndWriteError::AlreadyExists) => match dir.quarantine_foreign_end() {
@@ -584,6 +728,7 @@ impl AgentKeySession {
             run_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
+            job: AtomicUsize::new(0),
         });
         *lock(slot()) = Some(Arc::clone(&ctx));
         Self {
@@ -636,13 +781,20 @@ impl Drop for AgentKeySession {
 // Console control handler
 // ---------------------------------------------------------------------------
 
-/// What the console handler runs: revoke whatever session is registered in
-/// `registered` (the process-global slot in production; a private slot in
-/// tests, so parallel tests cannot revoke each other's sessions).
+/// What the console handler runs: terminate and drain the registered
+/// session's job, then revoke whatever session is registered in `registered`
+/// (the process-global slot in production; a private slot in tests, so
+/// parallel tests cannot revoke each other's sessions). Quiet: no `tracing`.
 fn revoke_registered(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
+    revoke_registered_with(registered, &Win32JobOps);
+}
+
+fn revoke_registered_with(registered: &Mutex<Option<Arc<RevokeCtx>>>, ops: &impl JobOps) {
     let ctx = lock(registered).clone();
     if let Some(ctx) = ctx {
-        run_revoke_once(&ctx);
+        drain_registered_job(&ctx, ops);
+        let _serial = lock(&ctx.run_lock);
+        revoke_once_serialized(&ctx, Acquire::Wait, Verbosity::Quiet);
     }
 }
 
@@ -662,11 +814,17 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
     0
 }
 
-/// What the panic hook runs (plan 20, B-WR-07): revoke the session
-/// registered in `registered` at most once, WITHOUT ever blocking. When the
-/// slot or the session's revoke serializer is held (possibly by the panicking
-/// thread itself) it returns at once, without printing.
+/// What the panic hook runs (plan 20, B-WR-07; plan 29): terminate and drain
+/// the registered session's job (bounded by [`TEARDOWN_DRAIN_BOUND`]), then
+/// revoke the session registered in `registered` at most once, WITHOUT
+/// waiting on any lock and without `tracing`. When the slot or the session's
+/// revoke serializer is held (possibly by the panicking thread itself) it
+/// returns at once, without printing.
 fn panic_revoke(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
+    panic_revoke_with(registered, &Win32JobOps);
+}
+
+fn panic_revoke_with(registered: &Mutex<Option<Arc<RevokeCtx>>>, ops: &impl JobOps) {
     let ctx = match try_lock_now(registered) {
         Some(slot_guard) => slot_guard.clone(),
         None => return,
@@ -674,10 +832,11 @@ fn panic_revoke(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
     let Some(ctx) = ctx else {
         return;
     };
+    drain_registered_job(&ctx, ops);
     let Some(_serial) = try_lock_now(&ctx.run_lock) else {
         return;
     };
-    revoke_once_serialized(&ctx, Acquire::NoWait);
+    revoke_once_serialized(&ctx, Acquire::NoWait, Verbosity::Quiet);
 }
 
 /// Chain the panic hook once per process: revoke first, then the previous
@@ -1580,7 +1739,7 @@ mod tests {
             key_revoked: false,
             ended_at_unix: 9,
         };
-        let logs = crate::test_links::capture_logs(|| write_end_record(&dir, &rec));
+        let logs = crate::test_links::capture_logs(|| write_end_record(&dir, &rec, false));
         assert!(logs.contains("nono_security"), "{logs}");
         assert_eq!(
             std::fs::read(dir.paths().dir.join("sess-end-3.end.json.foreign.1")).unwrap(),
@@ -1786,6 +1945,174 @@ mod tests {
 
         // An empty slot is a no-op.
         panic_revoke(&Mutex::new(None));
+    }
+
+    // -- Plan 126.1-29: job drain before revoke (R2-B-CR-02, R2-B-IN-04) -----
+
+    /// Records the order of the job operations and, at every poll, whether
+    /// the key was already revoked or the end record already written.
+    struct OrderOps {
+        log: std::cell::RefCell<Vec<String>>,
+        stub: Arc<StubGuard>,
+        end_path: std::path::PathBuf,
+    }
+
+    impl JobOps for OrderOps {
+        fn terminate(&self, _job: HANDLE) -> bool {
+            self.log.borrow_mut().push("terminate".to_string());
+            true
+        }
+        fn active_processes(&self, _job: HANDLE) -> Option<u32> {
+            let early = self.stub.revoke_calls() != 0 || self.end_path.exists();
+            self.log
+                .borrow_mut()
+                .push(format!("drain(revoked_or_ended_early={early})"));
+            Some(0)
+        }
+        fn close(&self, _job: HANDLE) {}
+    }
+
+    fn order_fixture(sid: &str) -> (Arc<StubGuard>, AgentKeySession, SessionDir, OrderOps) {
+        let stub = Arc::new(spawn_stub(StubMode::Normal));
+        let sink = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let dir = SessionDir::create_in(sink.path(), sid).unwrap();
+        let guard = guard_for(&stub);
+        guard.attach_session(sid, dir.clone(), noop_emitter());
+        // A fake, never-closed job value: the context must not own it.
+        guard.ctx.job.store(0x1000, Ordering::SeqCst);
+        let ops = OrderOps {
+            log: std::cell::RefCell::new(Vec::new()),
+            stub: Arc::clone(&stub),
+            end_path: dir.paths().end.clone(),
+        };
+        (stub, guard, dir, ops)
+    }
+
+    fn assert_order(ops: &OrderOps, stub: &StubGuard, dir: &SessionDir) {
+        assert_eq!(
+            *ops.log.borrow(),
+            vec![
+                "terminate".to_string(),
+                "drain(revoked_or_ended_early=false)".to_string()
+            ],
+            "the job is terminated and observed empty BEFORE revoke / end record"
+        );
+        assert_eq!(stub.revoke_calls(), 1, "then the key is revoked");
+        assert!(dir.paths().end.exists(), "then the end record is written");
+    }
+
+    #[test]
+    fn agent_hold_job_ctrl_terminates_first() {
+        let (stub, guard, dir, ops) = order_fixture("sess-ctrl-1");
+        let slot = Mutex::new(Some(Arc::clone(&guard.ctx)));
+        revoke_registered_with(&slot, &ops);
+        assert_order(&ops, &stub, &dir);
+        guard.ctx.job.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn agent_hold_job_panic_hook_terminates_first() {
+        let (stub, guard, dir, ops) = order_fixture("sess-panic-1");
+        let slot = Mutex::new(Some(Arc::clone(&guard.ctx)));
+        panic_revoke_with(&slot, &ops);
+        assert_order(&ops, &stub, &dir);
+        guard.ctx.job.store(0, Ordering::SeqCst);
+    }
+
+    /// A tracing writer whose every write blocks on a lock the test holds.
+    #[derive(Clone)]
+    struct BlockedWriter(Arc<Mutex<()>>);
+
+    impl std::io::Write for BlockedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _g = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BlockedWriter {
+        type Writer = BlockedWriter;
+        fn make_writer(&'a self) -> BlockedWriter {
+            self.clone()
+        }
+    }
+
+    /// The panic path must not touch the tracing writer: with a writer lock
+    /// held for the whole call (as the panicking thread may hold it), the
+    /// hook body still returns within 2 s, writes the end record (including
+    /// the foreign-record quarantine, which logs in the normal path) and
+    /// logs nothing.
+    #[test]
+    fn agent_hold_job_panic_hook_no_tracing() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), "sess-quiet-1").unwrap();
+        std::fs::write(&dir.paths().end, b"{\"forged\":1}").unwrap();
+        let guard = guard_for(&stub);
+        guard.attach_session("sess-quiet-1", dir.clone(), noop_emitter());
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&guard.ctx))));
+
+        let writer_lock = Arc::new(Mutex::new(()));
+        let held = lock(&writer_lock);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(BlockedWriter(Arc::clone(&writer_lock)))
+            .finish();
+        let (tx, rx) = mpsc::channel();
+        let worker_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            tracing::subscriber::with_default(subscriber, || panic_revoke(&worker_slot));
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        // Release the writer first so a failing run does not leak a blocked thread.
+        drop(held);
+        assert!(
+            finished,
+            "the panic path blocked on the tracing writer lock"
+        );
+        assert_eq!(stub.revoke_calls(), 1);
+        assert!(dir
+            .paths()
+            .dir
+            .join("sess-quiet-1.end.json.foreign")
+            .exists());
+        assert!(guard.finish(0));
+    }
+
+    #[test]
+    fn agent_hold_job_job_handle_owned() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        let stub = spawn_stub(StubMode::Normal);
+        let guard = guard_for(&stub);
+        let containment = super::super::launch::create_process_containment(None, None).unwrap();
+        guard.ctx.attach_job_handle(containment.job).unwrap();
+        let dup = guard.ctx.job_handle().unwrap();
+        assert_ne!(dup, containment.job, "the context owns a DUPLICATE");
+        let mut flags = 0u32;
+        // SAFETY: both are live handles in this process; `flags` is writable.
+        assert_ne!(unsafe { GetHandleInformation(dup, &mut flags) }, 0);
+        drop(guard);
+        // SAFETY: as above; the duplicate must now be closed (exactly once),
+        // the original untouched.
+        assert_eq!(unsafe { GetHandleInformation(dup, &mut flags) }, 0);
+        assert_ne!(
+            unsafe { GetHandleInformation(containment.job, &mut flags) },
+            0
+        );
+    }
+
+    #[test]
+    fn agent_hold_job_attach_refuses_unregistered_session() {
+        let other = KeyId::parse("0190f3a0-1b2c-7d4e-8f50-0000000000ee").unwrap();
+        let containment = super::super::launch::create_process_containment(None, None).unwrap();
+        assert!(attach_job(other, containment.job).is_err());
     }
 
     #[test]

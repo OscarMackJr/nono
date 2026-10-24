@@ -33,15 +33,188 @@ use crate::agent_session_files::SessionDir;
 // `pub(crate) use nono::OwnedHandle;` re-export in
 // `crates/nono-cli/src/exec_strategy_windows/mod.rs`.
 
+/// Upper bound on how long [`ProcessContainment`]'s `Drop` waits for a
+/// terminated job to report zero active processes before it gives up and
+/// keeps the record hold open until supervisor exit (fail closed: a job that
+/// does not empty must never release the records).
+pub(crate) const JOB_DRAIN_BOUND: Duration = Duration::from_secs(5);
+
+/// Poll interval while draining a job.
+const JOB_DRAIN_POLL: Duration = Duration::from_millis(10);
+
+/// The three Job Object operations the drain needs, injectable so the order
+/// (terminate, drain, close, release) is testable without a process.
+pub(crate) trait JobOps {
+    /// `TerminateJobObject`; `true` on success.
+    fn terminate(&self, job: HANDLE) -> bool;
+    /// `ActiveProcesses` of the job, `None` when it cannot be queried.
+    fn active_processes(&self, job: HANDLE) -> Option<u32>;
+    /// `CloseHandle(job)`.
+    fn close(&self, job: HANDLE);
+}
+
+/// Production [`JobOps`] over the Win32 calls.
+pub(crate) struct Win32JobOps;
+
+impl JobOps for Win32JobOps {
+    fn terminate(&self, job: HANDLE) -> bool {
+        let ok = unsafe {
+            // SAFETY: `job` is a live Job Object handle with
+            // JOB_OBJECT_TERMINATE access, owned by the caller for this call.
+            TerminateJobObject(job, 1)
+        };
+        ok != 0
+    }
+
+    fn active_processes(&self, job: HANDLE) -> Option<u32> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe {
+            // SAFETY: plain FFI struct of integers; all-zero is valid.
+            std::mem::zeroed()
+        };
+        let ok = unsafe {
+            // SAFETY: `info` is writable memory of exactly the struct type
+            // `JobObjectBasicAccountingInformation` returns; `job` is a live
+            // handle with JOB_OBJECT_QUERY access.
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(info.ActiveProcesses)
+        }
+    }
+
+    fn close(&self, job: HANDLE) {
+        unsafe {
+            // SAFETY: `job` is a handle owned by the caller, closed exactly
+            // once by it.
+            CloseHandle(job);
+        }
+    }
+}
+
+/// Terminate the job and wait, up to `bound`, for it to report zero active
+/// processes. `true` only when the job is observed empty (a failed query
+/// counts as not empty: fail closed).
+pub(crate) fn drain_job(job: HANDLE, bound: Duration, ops: &impl JobOps) -> bool {
+    // A failed terminate is not an early exit: the processes may still be
+    // gone by the poll, and an empty job is the only thing that matters.
+    let _ = ops.terminate(job);
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        if ops.active_processes(job) == Some(0) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(JOB_DRAIN_POLL);
+    }
+}
+
+/// R2-B-CR-02: terminate the job, wait for it to empty, close it, and only
+/// then release `hold`. When the job does not empty within `bound` the hold
+/// is deliberately leaked (`mem::forget`) so its handles stay open until the
+/// supervisor exits, and a `nono_security` warning is emitted; the job handle
+/// is closed either way (KILL_ON_JOB_CLOSE is the kernel backstop).
+pub(crate) fn drain_job_then_release<H>(
+    job: HANDLE,
+    hold: Option<H>,
+    bound: Duration,
+    ops: &impl JobOps,
+) {
+    let emptied = drain_job(job, bound, ops);
+    ops.close(job);
+    match hold {
+        Some(hold) if emptied => drop(hold),
+        Some(hold) => {
+            tracing::warn!(
+                target: "nono_security",
+                "agent job did not empty within the drain bound; the session records stay held until supervisor exit"
+            );
+            std::mem::forget(hold);
+        }
+        None => {}
+    }
+}
+
+impl ProcessContainment {
+    /// Wrap a freshly created job handle (no record hold).
+    pub(crate) fn new(job: HANDLE) -> Self {
+        Self {
+            job,
+            record_hold: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Hand the agent session's record hold to the containment. Called by
+    /// `spawn_windows_child` BEFORE the child is resumed, so there is no
+    /// instant at which a running job has no owner for the hold.
+    pub(crate) fn attach_record_hold(&self, hold: crate::agent_session_files::RecordHold) {
+        *self
+            .record_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
+    }
+
+    /// Take the hold back (the pre-resume refusal path releases it before the
+    /// corrective reconcile deletes and rewrites the records).
+    pub(crate) fn take_record_hold(&self) -> Option<crate::agent_session_files::RecordHold> {
+        self.record_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// What `ProcessContainment::drop` does with the job and the hold: drain
+/// then release when a hold is present, otherwise exactly the historical
+/// close-only behaviour (so non-agent sessions are unaffected).
+pub(crate) fn release_containment<H>(
+    job: HANDLE,
+    hold: Option<H>,
+    bound: Duration,
+    ops: &impl JobOps,
+) {
+    if hold.is_some() {
+        drain_job_then_release(job, hold, bound, ops);
+    } else {
+        ops.close(job);
+    }
+}
+
 impl Drop for ProcessContainment {
     fn drop(&mut self) {
-        if !self.job.is_null() {
-            unsafe {
-                // SAFETY: `self.job` was returned by CreateJobObjectW and is
-                // owned by this struct. Closing the handle releases the job.
-                CloseHandle(self.job);
-            }
+        let hold = self
+            .record_hold
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if self.job.is_null() {
+            return;
         }
+        // `self.job` was returned by CreateJobObjectW and is owned by this
+        // struct; `release_containment` closes it exactly once.
+        release_containment(self.job, hold, JOB_DRAIN_BOUND, &Win32JobOps);
+    }
+}
+
+/// Phase 126.1 plan 29: give the agent session's revoke guard a duplicated
+/// job handle so the console handler and the panic hook can terminate and
+/// drain the job before they revoke. A no-op for non-agent sessions.
+pub(super) fn register_agent_job(
+    config: &ExecConfig<'_>,
+    containment: &ProcessContainment,
+) -> Result<()> {
+    match config.agent_session.as_ref() {
+        Some(ctx) => super::agent_session::attach_job(ctx.key_id, containment.job),
+        None => Ok(()),
     }
 }
 
@@ -356,7 +529,7 @@ pub(crate) fn create_process_containment(
         ));
     }
 
-    Ok(ProcessContainment { job })
+    Ok(ProcessContainment::new(job))
 }
 
 /// Construct a human-readable error message for an `AssignProcessToJobObject`
@@ -4064,9 +4237,11 @@ pub(super) fn spawn_windows_child(
     // child BEFORE resume, so the records are held for the child's entire
     // run and released only when the child value drops after the wait. An
     // agent session without a hold is refused (fail closed).
-    let record_hold = match config.agent_session.as_ref() {
+    // Phase 126.1 plan 29 (R2-B-CR-02): the hold is attached to the
+    // CONTAINMENT, not the child, so it outlives every process in the job.
+    match config.agent_session.as_ref() {
         Some(ctx) => match ctx.take_record_hold() {
-            Some(hold) => Some(hold),
+            Some(hold) => containment.attach_record_hold(hold),
             None => {
                 terminate_suspended_process(process.raw(), "agent record hold missing");
                 emit_pre_gate_refusal_receipt(
@@ -4085,12 +4260,12 @@ pub(super) fn spawn_windows_child(
                 ));
             }
         },
-        None => None,
-    };
+        None => {}
+    }
 
     if let Err(err) = resume_contained_process(process.raw(), thread.raw()) {
         // Release before the corrective reconcile deletes and rewrites.
-        drop(record_hold);
+        drop(containment.take_record_hold());
         emit_pre_gate_refusal_receipt(
             process.raw(),
             containment.job,
@@ -4114,7 +4289,6 @@ pub(super) fn spawn_windows_child(
             // the confined child's session ends (this value's Drop), not
             // when this function returns.
             _sink_sid_guard: sink_sid_guard,
-            _record_hold: record_hold,
         },
         detached_stdio,
     ))
@@ -9898,9 +10072,7 @@ mod assign_failure_tests {
     fn apply_process_handle_to_containment_invalid_job_returns_err() {
         // A ProcessContainment with an invalid job handle — use INVALID_HANDLE_VALUE
         // which is a well-known sentinel that Win32 APIs reject.
-        let bad_containment = ProcessContainment {
-            job: INVALID_HANDLE_VALUE,
-        };
+        let bad_containment = ProcessContainment::new(INVALID_HANDLE_VALUE);
         // Use a similarly invalid process handle; Win32 validates the job first.
         let result = apply_process_handle_to_containment(&bad_containment, INVALID_HANDLE_VALUE);
         assert!(
@@ -9920,9 +10092,7 @@ mod assign_failure_tests {
     #[cfg(feature = "layer-fault-injection")]
     #[test]
     fn apply_process_handle_to_containment_fails_when_forced_unavailable() {
-        let bad_containment = ProcessContainment {
-            job: INVALID_HANDLE_VALUE,
-        };
+        let bad_containment = ProcessContainment::new(INVALID_HANDLE_VALUE);
 
         force_job_object_unavailable(true);
         let result = apply_process_handle_to_containment(&bad_containment, INVALID_HANDLE_VALUE);
@@ -10060,5 +10230,249 @@ mod agent_unspawned_refusal_tests {
         std::fs::write(&blocker, b"x").unwrap();
         // Must neither panic nor return an error type: the launch is already refused.
         emit_unspawned_refusal_receipt_in(&blocker, "20261022-000000-5", None);
+    }
+}
+
+// Phase 126.1 plan 29 (R2-B-CR-02): the record hold is released only after
+// the job is empty.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod agent_hold_job_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+
+    struct FakeOps {
+        log: Log,
+        /// Successive `active_processes` answers; the last repeats.
+        answers: Vec<u32>,
+        next: Cell<usize>,
+    }
+
+    impl FakeOps {
+        fn new(log: &Log, answers: &[u32]) -> Self {
+            Self {
+                log: Rc::clone(log),
+                answers: answers.to_vec(),
+                next: Cell::new(0),
+            }
+        }
+    }
+
+    impl JobOps for FakeOps {
+        fn terminate(&self, _job: HANDLE) -> bool {
+            self.log.borrow_mut().push("terminate");
+            true
+        }
+        fn active_processes(&self, _job: HANDLE) -> Option<u32> {
+            self.log.borrow_mut().push("query");
+            let i = self.next.get();
+            self.next.set(i + 1);
+            self.answers.get(i).or(self.answers.last()).copied()
+        }
+        fn close(&self, _job: HANDLE) {
+            self.log.borrow_mut().push("close");
+        }
+    }
+
+    struct DropFlag(Log);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("hold-dropped");
+        }
+    }
+
+    #[test]
+    fn agent_hold_job_drain_order() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[2, 1, 0]);
+        drain_job_then_release(
+            std::ptr::null_mut(),
+            Some(DropFlag(Rc::clone(&log))),
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "terminate",
+                "query",
+                "query",
+                "query",
+                "close",
+                "hold-dropped"
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_hold_job_drain_timeout_keeps_hold() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[3]);
+        drain_job_then_release(
+            std::ptr::null_mut(),
+            Some(DropFlag(Rc::clone(&log))),
+            Duration::from_millis(60),
+            &ops,
+        );
+        let log = log.borrow();
+        assert!(
+            !log.contains(&"hold-dropped"),
+            "a job that never empties must not release the hold: {log:?}"
+        );
+        assert_eq!(log.last(), Some(&"close"), "close still runs: {log:?}");
+    }
+
+    #[test]
+    fn agent_hold_job_drain_no_hold_unchanged() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[0]);
+        release_containment::<DropFlag>(std::ptr::null_mut(), None, Duration::from_secs(5), &ops);
+        assert_eq!(*log.borrow(), vec!["close"], "close only, no terminate");
+    }
+
+    #[test]
+    fn agent_hold_job_query_failure_counts_as_not_empty() {
+        struct Failing;
+        impl JobOps for Failing {
+            fn terminate(&self, _job: HANDLE) -> bool {
+                false
+            }
+            fn active_processes(&self, _job: HANDLE) -> Option<u32> {
+                None
+            }
+            fn close(&self, _job: HANDLE) {}
+        }
+        assert!(!drain_job(
+            std::ptr::null_mut(),
+            Duration::from_millis(30),
+            &Failing
+        ));
+    }
+
+    /// A real job, a real long-running process and a real hold.
+    #[test]
+    fn agent_hold_job_real_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(tmp.path(), "hold-real-1").unwrap();
+        dir.write_receipt_json(b"{}").unwrap();
+        std::fs::write(&dir.paths().agent, b"{}").unwrap();
+        let hold = dir.hold_records().unwrap();
+
+        let containment = create_process_containment(None, None).unwrap();
+        containment.attach_record_hold(hold);
+
+        let mut cmd: Vec<u16> = std::ffi::OsStr::new("cmd.exe /c ping -n 30 127.0.0.1")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut si: STARTUPINFOW = unsafe {
+            // SAFETY: plain Win32 struct; zero is valid; `cb` set below.
+            std::mem::zeroed()
+        };
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe {
+            // SAFETY: plain Win32 struct; populated by CreateProcessW.
+            std::mem::zeroed()
+        };
+        let created = unsafe {
+            // SAFETY: `cmd` is NUL-terminated UTF-16; `si`/`pi` are valid.
+            // CREATE_SUSPENDED: nothing runs until it is in the job.
+            CreateProcessW(
+                std::ptr::null(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        assert_ne!(created, 0, "CreateProcessW failed");
+        apply_process_handle_to_containment(&containment, pi.hProcess).unwrap();
+        resume_contained_process(pi.hProcess, pi.hThread).unwrap();
+
+        // While the containment lives the records cannot be deleted.
+        assert!(std::fs::remove_file(&dir.paths().receipt).is_err());
+        assert!(std::fs::remove_file(&dir.paths().agent).is_err());
+
+        drop(containment);
+
+        let waited = unsafe {
+            // SAFETY: `pi.hProcess` is a live process handle owned by this test.
+            WaitForSingleObject(pi.hProcess, 1000)
+        };
+        assert_eq!(waited, 0, "WAIT_OBJECT_0: the process must be dead");
+        // Only now are the records deletable.
+        std::fs::remove_file(&dir.paths().receipt).unwrap();
+        std::fs::remove_file(&dir.paths().agent).unwrap();
+        unsafe {
+            // SAFETY: both handles are owned by this test and closed once.
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    }
+
+    /// The hold has exactly one production owner after spawn:
+    /// `ProcessContainment` (plus the pre-spawn transient slot in
+    /// `AgentSessionContext`). Panics on a vacuous scan.
+    #[test]
+    fn agent_hold_job_single_owner() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("exec_strategy_windows");
+        let mut matches_by_file: Vec<(String, usize)> = Vec::new();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let src = std::fs::read_to_string(&path).unwrap();
+            let production = src.split("#[cfg(test)]").next().unwrap();
+            let hits = production
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains("RecordHold") || l.contains("record_hold"))
+                .count();
+            matches_by_file.push((name, hits));
+        }
+        let total: usize = matches_by_file.iter().map(|(_, n)| n).sum();
+        assert!(total > 0, "vacuous scan: no RecordHold found anywhere");
+        for (name, hits) in &matches_by_file {
+            if *hits > 0 {
+                assert!(
+                    matches!(name.as_str(), "mod.rs" | "launch.rs" | "agent_session.rs"),
+                    "{name} holds a RecordHold ({hits} lines); only ProcessContainment \
+                     (mod.rs/launch.rs) and the transient AgentSessionContext slot may"
+                );
+            }
+        }
+        let supervisor = matches_by_file
+            .iter()
+            .find(|(n, _)| n == "supervisor.rs")
+            .unwrap();
+        assert_eq!(
+            supervisor.1, 0,
+            "WindowsSupervisedChild must not own a hold"
+        );
+        let mod_rs = std::fs::read_to_string(root.join("mod.rs")).unwrap();
+        let containment_decl = mod_rs
+            .split("pub(crate) struct ProcessContainment")
+            .nth(1)
+            .unwrap()
+            .split("\x7d")
+            .next()
+            .unwrap();
+        assert!(
+            containment_decl.contains("RecordHold"),
+            "ProcessContainment must own the hold"
+        );
     }
 }

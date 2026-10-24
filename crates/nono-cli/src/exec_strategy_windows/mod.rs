@@ -47,9 +47,10 @@ use windows_sys::Win32::Security::{
     TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectCpuRateControlInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
@@ -869,6 +870,14 @@ pub(crate) struct WindowsWfpUninstallReport {
 #[derive(Debug)]
 pub(crate) struct ProcessContainment {
     pub(crate) job: HANDLE,
+    /// Phase 126.1 plan 29 (R2-B-CR-02): the agent session's record hold. The
+    /// hold must outlive EVERY process in the job (a grandchild carries the
+    /// same restricted token), so it is owned here, not by the main child:
+    /// `Drop` terminates the job, waits for it to report zero active
+    /// processes and only then releases the hold. `None` for non-agent
+    /// sessions. A `Mutex` so `spawn_windows_child` (which borrows the
+    /// containment) can attach it before the child is resumed.
+    record_hold: std::sync::Mutex<Option<crate::agent_session_files::RecordHold>>,
 }
 
 // Phase 31 D-06: `OwnedHandle` lifted into the `nono` crate. Re-exported here
@@ -1091,6 +1100,7 @@ pub fn execute_direct(
         config.interactive_shell,
     );
     let containment = create_process_containment(session_id, config.package_sid.as_deref())?;
+    register_agent_job(config, &containment)?;
 
     // Phase 17 (Task 2): spawn_windows_child now returns
     // (WindowsSupervisedChild, Option<DetachedStdioPipes>). The Direct
@@ -1161,6 +1171,12 @@ pub fn execute_supervised(
     // in last-declared-first order: with `containment` declared first, the
     // runtime drops first (its `Drop` does not touch `containment_job`),
     // then `containment` drops last and calls `CloseHandle` exactly once.
+    // Phase 126.1 plan 29 (R2-B-CR-02): `containment` also OWNS the agent
+    // session's record hold (attached by `spawn_windows_child` before the
+    // child is resumed), and its `Drop` terminates the job, waits for it to
+    // empty and only then releases the hold. The child value no longer
+    // carries the hold, so the child dropping earlier than the job can no
+    // longer expose the records to a surviving grandchild.
     let prepared = prepare_live_windows_launch(config, session_id)?;
     let launch_program = prepared.launch_program.as_path();
 
@@ -1170,6 +1186,7 @@ pub fn execute_supervised(
         config.interactive_shell,
     );
     let containment = create_process_containment(session_id, config.package_sid.as_deref())?;
+    register_agent_job(config, &containment)?;
 
     let mut runtime = WindowsSupervisorRuntime::initialize(
         supervisor,
