@@ -4233,14 +4233,12 @@ pub(super) fn spawn_windows_child(
     // `resumed == u32::MAX` branch) and the daemon's own established
     // pattern — a governance consumer reading receipts for this session_id
     // takes the LAST record as authoritative.
-    // Phase 126.1 plan 19: move the gate's record hold into the supervised
-    // child BEFORE resume, so the records are held for the child's entire
-    // run and released only when the child value drops after the wait. An
+    // Phase 126.1 plan 19: hand the gate's record hold on BEFORE resume. An
     // agent session without a hold is refused (fail closed).
     // Phase 126.1 plan 29 (R2-B-CR-02): the hold is attached to the
     // CONTAINMENT, not the child, so it outlives every process in the job.
-    match config.agent_session.as_ref() {
-        Some(ctx) => match ctx.take_record_hold() {
+    if let Some(ctx) = config.agent_session.as_ref() {
+        match ctx.take_record_hold() {
             Some(hold) => containment.attach_record_hold(hold),
             None => {
                 terminate_suspended_process(process.raw(), "agent record hold missing");
@@ -4259,8 +4257,7 @@ pub(super) fn spawn_windows_child(
                     "the supervisor does not hold the agent session records",
                 ));
             }
-        },
-        None => {}
+        }
     }
 
     if let Err(err) = resume_contained_process(process.raw(), thread.raw()) {
