@@ -7,6 +7,22 @@
 pub(crate) mod agent;
 #[cfg(target_os = "windows")]
 pub(crate) mod agent_acl;
+
+/// Test-only opt-out from the Windows agent-profile ACL trust test (plan
+/// 126.1-43). The rule is ENFORCED by default in tests; a test that writes an
+/// agent profile to a temp dir and is NOT about the trust rule holds one of
+/// these (with a reason) for its duration. On non-Windows there is no ACL
+/// rule, so the guard is inert.
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use agent_acl::test_bypass::BypassGuard as AclSeamGuard;
+#[cfg(all(test, not(target_os = "windows")))]
+pub(crate) struct AclSeamGuard;
+#[cfg(all(test, not(target_os = "windows")))]
+impl AclSeamGuard {
+    pub(crate) fn new(_reason: &str) -> Self {
+        Self
+    }
+}
 pub(crate) mod builtin;
 pub(crate) mod credential_provider;
 
@@ -6300,6 +6316,8 @@ mod tests {
 
     #[test]
     fn agent_profile_resolve_context_defaults_to_refusing() {
+        let _seam =
+            AclSeamGuard::new("resolver plumbing with a temp-dir profile; not the trust rule");
         assert!(!ResolveContext::default().allow_agent);
         let dir = tempdir().expect("tmpdir");
         let path = write_agent_profile(dir.path());
@@ -6479,6 +6497,8 @@ mod tests {
     /// origin; with no agent block every origin is accepted.
     #[test]
     fn agent_profile_origin_matrix() {
+        let _seam =
+            AclSeamGuard::new("origin tagging over a temp-dir explicit file; not the trust rule");
         for (i, o) in ALL_ORIGINS.iter().enumerate() {
             assert_eq!(origin_index(*o), i, "ALL_ORIGINS lists every variant once");
         }
@@ -6748,6 +6768,8 @@ mod tests {
     /// R2-B-WR-01: an override without an agent block keeps the user's block.
     #[test]
     fn agent_provenance_override_keeps_user_block() {
+        let _seam =
+            AclSeamGuard::new("platform-override merge over a temp-dir file; not the trust rule");
         let os_key = crate::platform::current_os_name();
         let dir = tempdir().expect("tmpdir");
         let path = dir.path().join("keep.json");
@@ -7127,6 +7149,9 @@ mod tests {
     /// agent field: only the top level of the named file is honoured.
     #[test]
     fn agent_provenance_matrix() {
+        let _seam = AclSeamGuard::new(
+            "agent field placement matrix over temp-dir files; not the trust rule",
+        );
         let block = ORIGIN_AGENT_BLOCK;
         let plain = |n: &str, extends: Option<&str>| -> String {
             match extends {
@@ -14471,6 +14496,9 @@ mod agent_origin_tests {
 
     #[test]
     fn agent_origin_absolute_explicit_accepted() {
+        let _seam = AclSeamGuard::new(
+            "records agent_source for a temp-dir explicit file; not the trust rule",
+        );
         crate::test_links::with_pack_env(|root| {
             let real = root.join("abs-liam.json");
             write(&real, &agent_json());

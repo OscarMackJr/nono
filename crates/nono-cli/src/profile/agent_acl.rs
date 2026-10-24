@@ -190,11 +190,92 @@ fn setup_hint(dir: &Path) -> String {
     )
 }
 
-fn refuse(name: &str, why: &str, home: &Path) -> NonoError {
+/// icacls rights Users keep on an ancestor so a non-elevated receipt writer can
+/// still create the sink under it: `WD` = FILE_ADD_FILE, `AD` =
+/// FILE_ADD_SUBDIRECTORY. Both are in the tolerated set of the Ancestor rule
+/// (asserted by `agent_acl_ancestor_hint_passes_ancestor_rule`).
+const ANCESTOR_USERS_CREATE_ICACLS: &str = "(CI)(WD,AD)";
+
+/// icacls rights Users hold on the receipt sink so the NON-ELEVATED writer can
+/// create receipts, apply its DENY ACE (WRITE_DAC) and its label (WRITE_OWNER).
+/// Must cover `receipt_sink::UNELEVATED_WRITER_REQUIRED_RIGHTS` (asserted).
+const SINK_USERS_ICACLS: &str = "(OI)(CI)(M,WDAC,WO)";
+
+/// A path as an operator can paste it into `takeown`/`icacls`: the verbatim
+/// `\\?\` prefix of a canonical drive path is dropped (those tools reject it).
+fn shell_path(p: &Path) -> String {
+    let text = p.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => text,
+    }
+}
+
+/// The remedy for an ANCESTOR of the profile directory that failed the
+/// Ancestor rule. It names that ancestor and is derived from the Ancestor
+/// predicate: the result is owned by Administrators with no non-trusted
+/// write-class right beyond [`ANCESTOR_USERS_CREATE_ICACLS`], which the
+/// predicate tolerates. When `sink` lies under `ancestor`, the receipt sink
+/// keeps the rights the non-elevated receipt writer needs.
+fn ancestor_setup_hint(ancestor: &Path, sink: &Path) -> String {
+    let anc = shell_path(ancestor);
+    // A volume root or a direct child of it (C:\, C:\ProgramData, C:\Windows)
+    // is a system object: re-owning it is not a remedy this tool prints.
+    if ancestor.components().count() <= 3 {
+        return format!(
+            "the system directory {anc} fails the ancestor rule; restore its stock owner and \
+             ACL from an elevated shell (do not re-own system directories with takeown) and \
+             re-run"
+        );
+    }
+    let mut hint = format!(
+        "the directory {anc} (an ancestor of the profile directory) must be owned by \
+         Administrators and not writable by other users; from an ELEVATED shell run: \
+         takeown /F {anc} /A ; icacls {anc} /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
+         \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" ; icacls {anc} /grant \
+         \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""
+    );
+    if sink.starts_with(ancestor) {
+        let s = shell_path(sink);
+        hint.push_str(&format!(
+            " ; keep the receipt sink usable by the non-elevated receipt writer: \
+             (if {s} does not exist yet: mkdir {s}) ; icacls {s} /grant \
+             \"*S-1-5-32-545:{SINK_USERS_ICACLS}\""
+        ));
+    }
+    hint
+}
+
+/// The receipt sink directory, when the ProgramData known folder resolves.
+fn default_sink_dir() -> Option<PathBuf> {
+    nono::known_folder_program_data().ok().map(|p| {
+        p.join("nono")
+            .join(crate::receipt_sink::RECEIPT_SINK_DIRNAME)
+    })
+}
+
+/// A refusal. `failing` is the object whose descriptor failed and `role` says
+/// which rule it failed, so the printed remedy is for THAT object: the
+/// profile-directory lock-down for a profile object, the ancestor remedy for
+/// an ancestor (R3-B-WR-05).
+fn refuse(name: &str, why: &str, failing: &Path, role: AclRole) -> NonoError {
+    refuse_with_sink(name, why, failing, role, default_sink_dir().as_deref())
+}
+
+fn refuse_with_sink(
+    name: &str,
+    why: &str,
+    failing: &Path,
+    role: AclRole,
+    sink: Option<&Path>,
+) -> NonoError {
+    let hint = match role {
+        AclRole::ProfileObject => setup_hint(failing),
+        AclRole::Ancestor => ancestor_setup_hint(failing, sink.unwrap_or(Path::new(""))),
+    };
     NonoError::ProfileParse(format!(
         "profile '{name}': a profile with an agent block is trusted only from a locked-down \
-         directory ({why}); {} (fail-secure: not started)",
-        setup_hint(home)
+         directory ({why}); {hint} (fail-secure: not started)"
     ))
 }
 
@@ -229,6 +310,7 @@ pub(crate) fn read_trusted_profile(name: &str, canonical: &Path) -> Result<Strin
                 canonical.display()
             ),
             &home,
+            AclRole::ProfileObject,
         ));
     }
     let (text, _handle_sddl) = open_and_check(name, canonical, &home)?;
@@ -258,6 +340,7 @@ fn open_and_check(name: &str, canonical: &Path, home: &Path) -> Result<(String, 
             name,
             "the file is a link or not a regular file",
             home,
+            AclRole::ProfileObject,
         ));
     }
     let final_path = final_path_of(&file).map_err(read_err)?;
@@ -271,38 +354,64 @@ fn open_and_check(name: &str, canonical: &Path, home: &Path) -> Result<(String, 
                 canonical.display()
             ),
             home,
+            AclRole::ProfileObject,
         ));
     }
     let file_sddl = nono::owner_dacl_sddl_of_file(&file, canonical)?;
-    classify_owner_dacl(&file_sddl, AclRole::ProfileObject)
-        .map_err(|why| refuse(name, &format!("the file: {why}"), home))?;
+    classify_owner_dacl(&file_sddl, AclRole::ProfileObject).map_err(|why| {
+        refuse(
+            name,
+            &format!("the file: {why}"),
+            home,
+            AclRole::ProfileObject,
+        )
+    })?;
 
-    let dir = canonical
-        .parent()
-        .ok_or_else(|| refuse(name, "the file has no parent directory", home))?;
+    let dir = canonical.parent().ok_or_else(|| {
+        refuse(
+            name,
+            "the file has no parent directory",
+            home,
+            AclRole::ProfileObject,
+        )
+    })?;
     let dir_sddl = nono::owner_dacl_sddl(dir)?;
     classify_owner_dacl(&dir_sddl, AclRole::ProfileObject).map_err(|why| {
         refuse(
             name,
             &format!("the directory {}: {why}", dir.display()),
             home,
+            AclRole::ProfileObject,
         )
     })?;
-    for ancestor in dir.ancestors().skip(1) {
-        let sddl = nono::owner_dacl_sddl(ancestor)?;
-        classify_owner_dacl(&sddl, AclRole::Ancestor).map_err(|why| {
-            refuse(
-                name,
-                &format!("ancestor {}: {why}", ancestor.display()),
-                home,
-            )
-        })?;
-    }
+    check_ancestors(dir).map_err(|(ancestor, why)| {
+        refuse(
+            name,
+            &format!("ancestor {}: {why}", ancestor.display()),
+            &ancestor,
+            AclRole::Ancestor,
+        )
+    })?;
 
     // Parse from these bytes: the file cannot change under the share mode.
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(read_err)?;
     Ok((text, file_sddl))
+}
+
+/// Walk every ancestor of `dir` (nearest first, up to the volume root) and
+/// apply the Ancestor rule. On the first failure returns the failing ancestor
+/// and the violated rule. A descriptor that cannot be read is a failure of
+/// that ancestor too (fail closed). Split out so a live test can run it over a
+/// scratch root.
+fn check_ancestors(dir: &Path) -> std::result::Result<(), (PathBuf, String)> {
+    for ancestor in dir.ancestors().skip(1) {
+        let sddl = nono::owner_dacl_sddl(ancestor)
+            .map_err(|e| (ancestor.to_path_buf(), format!("cannot read its ACL: {e}")))?;
+        classify_owner_dacl(&sddl, AclRole::Ancestor)
+            .map_err(|why| (ancestor.to_path_buf(), why))?;
+    }
+    Ok(())
 }
 
 /// The normalized path the open handle names (`GetFinalPathNameByHandleW`).
@@ -344,28 +453,44 @@ fn final_path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
     ))
 }
 
-/// Test-only switch: unit tests that exercise the rest of profile resolution
-/// with a temp-dir agent profile run with the trust test bypassed; the tests
-/// of this module (and the resolver test that proves enforcement) turn it
-/// off for their own thread.
+/// Test-only seam. The trust test is ENFORCED by default on every thread, so a
+/// test that forgets to opt out fails loudly instead of silently skipping the
+/// rule. A unit test that exercises the rest of profile resolution with a
+/// temp-dir agent profile must wrap its body in [`bypassed`], which names the
+/// reason at the call site. Compiled only under `cfg(test)`; a release build
+/// has neither this module nor the branch in `read_trusted_profile`.
 #[cfg(test)]
 pub(crate) mod test_bypass {
     use std::cell::Cell;
 
     thread_local! {
-        static BYPASS: Cell<bool> = const { Cell::new(true) };
+        static BYPASS: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn is_bypassed() -> bool {
         BYPASS.with(Cell::get)
     }
 
-    /// Run `f` with the trust test enforced on this thread.
-    pub(crate) fn enforced<R>(f: impl FnOnce() -> R) -> R {
-        let prev = BYPASS.with(|b| b.replace(false));
-        let out = f();
-        BYPASS.with(|b| b.set(prev));
-        out
+    /// RAII opt-out: the trust test is bypassed on this thread until the guard
+    /// drops (also on panic). `_reason` is the call site's stated justification.
+    pub(crate) struct BypassGuard(bool);
+
+    impl BypassGuard {
+        pub(crate) fn new(_reason: &str) -> Self {
+            Self(BYPASS.with(|b| b.replace(true)))
+        }
+    }
+
+    impl Drop for BypassGuard {
+        fn drop(&mut self) {
+            BYPASS.with(|b| b.set(self.0));
+        }
+    }
+
+    /// Run `f` with the trust test bypassed on this thread.
+    pub(crate) fn bypassed<R>(reason: &str, f: impl FnOnce() -> R) -> R {
+        let _guard = BypassGuard::new(reason);
+        f()
     }
 }
 
@@ -605,11 +730,10 @@ mod tests {
                 allow_agent: true,
                 inspection: false,
             };
-            let err = test_bypass::enforced(|| {
-                crate::profile::load_profile_with_context(file.to_str().unwrap(), &ctx)
-            })
-            .unwrap_err()
-            .to_string();
+            // Not wrapped in `bypassed`: this test proves enforcement.
+            let err = crate::profile::load_profile_with_context(file.to_str().unwrap(), &ctx)
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("locked-down directory") && err.contains("elevated shell"),
                 "{err}"
@@ -651,5 +775,204 @@ mod tests {
                 dir.display()
             );
         }
+    }
+
+    /// Map an icacls rights group like `(OI)(CI)(M,WDAC,WO)` to an access mask
+    /// (inheritance flags contribute nothing). Panics on an unknown token so a
+    /// new token in a hint constant cannot be silently ignored.
+    fn icacls_mask(group: &str) -> u32 {
+        let mut mask = 0u32;
+        for part in group.split(')') {
+            let part = part.trim_start_matches('(');
+            for tok in part.split(',').filter(|t| !t.is_empty()) {
+                mask |= match tok {
+                    "OI" | "CI" | "IO" | "NP" => 0,
+                    "M" => 0x0013_01BF,
+                    "WDAC" => WRITE_DAC,
+                    "WO" => WRITE_OWNER,
+                    "WD" => FILE_WRITE_DATA,
+                    "AD" => FILE_APPEND_DATA,
+                    other => panic!("unmapped icacls token {other}"),
+                };
+            }
+        }
+        mask
+    }
+
+    const SINK: &str = r"C:\ProgramData\nono\receipts";
+
+    /// R3-B-WR-05: a refusal caused by an ancestor names that ancestor and
+    /// prints the ancestor remedy; a profile-object refusal keeps the
+    /// profile-directory remedy.
+    #[test]
+    fn agent_acl_ancestor_hint_names_ancestor() {
+        let anc = Path::new(r"C:\ProgramData\nono");
+        let e = refuse_with_sink(
+            "p",
+            r"ancestor C:\ProgramData\nono: the owner is a user",
+            anc,
+            AclRole::Ancestor,
+            Some(Path::new(SINK)),
+        )
+        .to_string();
+        assert!(e.contains(r"takeown /F C:\ProgramData\nono /A"), "{e}");
+        assert!(
+            e.contains(r"icacls C:\ProgramData\nono /inheritance:r /grant:r"),
+            "{e}"
+        );
+        assert!(e.contains("ancestor of the profile directory"), "{e}");
+        assert!(!e.contains(&setup_hint(anc)), "{e}");
+
+        let home = Path::new(r"C:\ProgramData\nono\profiles");
+        let p = refuse_with_sink(
+            "p",
+            "x",
+            home,
+            AclRole::ProfileObject,
+            Some(Path::new(SINK)),
+        )
+        .to_string();
+        assert!(p.contains(&setup_hint(home)), "{p}");
+        assert!(!p.contains("takeown"), "{p}");
+    }
+
+    /// The remedy for `C:\ProgramData\nono` also grants the sink the rights the
+    /// non-elevated writer needs, asserted against receipt_sink's constant.
+    #[test]
+    fn agent_acl_ancestor_hint_keeps_sink_rights() {
+        let anc = Path::new(r"C:\ProgramData\nono");
+        let hint = ancestor_setup_hint(anc, Path::new(SINK));
+        assert!(
+            hint.contains(&format!(
+                "icacls {SINK} /grant \"*S-1-5-32-545:{SINK_USERS_ICACLS}\""
+            )),
+            "{hint}"
+        );
+        let granted = icacls_mask(SINK_USERS_ICACLS);
+        let need = crate::receipt_sink::UNELEVATED_WRITER_REQUIRED_RIGHTS;
+        assert_eq!(
+            granted & need,
+            need,
+            "granted 0x{granted:X} need 0x{need:X}"
+        );
+        // A sink that is not under the ancestor gets no sink step.
+        let other = ancestor_setup_hint(Path::new(r"C:\ProgramData\nono-x"), Path::new(SINK));
+        assert!(!other.contains("mkdir"), "{other}");
+        assert!(!other.contains(SINK), "{other}");
+    }
+
+    /// The ancestor remedy leaves a descriptor the Ancestor rule accepts: what
+    /// Users keep on the ancestor is within the tolerated set.
+    #[test]
+    fn agent_acl_ancestor_hint_passes_ancestor_rule() {
+        let create = icacls_mask(ANCESTOR_USERS_CREATE_ICACLS);
+        assert_ne!(create, 0);
+        assert_eq!(create & ANCESTOR_WRITE_CLASS, 0);
+        let sddl = format!(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x{create:x};;;BU)"
+        );
+        assert_eq!(check(&sddl, AclRole::Ancestor), Ok(()));
+        // The sink grant would NOT pass on an ancestor: it must stay on the sink.
+        let sink_rights = icacls_mask(SINK_USERS_ICACLS);
+        assert_ne!(sink_rights & ANCESTOR_WRITE_CLASS, 0);
+    }
+
+    /// A volume root or a direct child of it gets no takeown instruction.
+    #[test]
+    fn agent_acl_ancestor_hint_system_directory_not_reowned() {
+        for d in [r"C:\", r"C:\ProgramData"] {
+            let h = ancestor_setup_hint(Path::new(d), Path::new(SINK));
+            assert!(!h.contains("takeown /F"), "{d}: {h}");
+            assert!(h.contains("system directory"), "{d}: {h}");
+        }
+    }
+
+    /// R3-B-IN-05: the seam defaults to ENFORCED; `bypassed` flips it only for
+    /// the closure and restores it afterwards, even on panic.
+    #[test]
+    fn agent_acl_bypass_default_enforced() {
+        let seen = std::thread::spawn(test_bypass::is_bypassed).join().unwrap();
+        assert!(!seen, "a fresh thread must start enforced");
+        assert!(!test_bypass::is_bypassed());
+        test_bypass::bypassed("test", || assert!(test_bypass::is_bypassed()));
+        assert!(!test_bypass::is_bypassed());
+        let r = std::panic::catch_unwind(|| {
+            test_bypass::bypassed("test", || panic!("boom"));
+        });
+        assert!(r.is_err());
+        assert!(!test_bypass::is_bypassed(), "restored after a panic");
+    }
+
+    /// Live (non-elevated): a user-owned intermediate directory under
+    /// %ProgramData% is named by the ancestor walk and by the remedy.
+    #[test]
+    #[ignore = "creates a directory under %ProgramData%; run explicitly from a NON-elevated shell"]
+    fn agent_acl_live_user_owned_ancestor_named() {
+        let base = nono::known_folder_program_data().unwrap();
+        let root = base.join(format!("nono-r3-acl-{}", std::process::id()));
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(profiles.join("p.json"), "{}").unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let walk = check_ancestors(&canonical_root.join("profiles"));
+        let removed = std::fs::remove_dir_all(&root);
+        removed.unwrap();
+        assert!(!root.exists(), "scratch tree still present");
+        let (ancestor, why) = walk.unwrap_err();
+        assert_eq!(ancestor, canonical_root, "{why}");
+        let err = refuse(
+            "live",
+            &format!("ancestor {}: {why}", ancestor.display()),
+            &ancestor,
+            AclRole::Ancestor,
+        )
+        .to_string();
+        let shown = shell_path(&canonical_root);
+        assert!(!shown.starts_with(r"\\?\"), "{shown}");
+        assert!(err.contains(&format!("takeown /F {shown} /A")), "{err}");
+        println!("{err}");
+    }
+
+    /// Live, operator-driven (plan 44 UAT). Creates and deletes nothing:
+    /// `NONO_R3_ACL_ROOT` is a directory holding `profiles` and `receipts`;
+    /// `NONO_R3_ACL_EXPECT` is `refused` or `accepted`.
+    #[test]
+    #[ignore = "operator-driven; needs NONO_R3_ACL_ROOT and NONO_R3_ACL_EXPECT"]
+    fn agent_acl_live_scratch_root() {
+        let root = PathBuf::from(std::env::var("NONO_R3_ACL_ROOT").unwrap());
+        let expect = std::env::var("NONO_R3_ACL_EXPECT").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let profiles = root.join("profiles");
+        let sink = root.join("receipts");
+        assert!(profiles.is_dir(), "{} must exist", profiles.display());
+        assert!(sink.is_dir(), "{} must exist", sink.display());
+        let walk = check_ancestors(&profiles);
+        let mut sink_ok = false;
+        match (expect.as_str(), walk) {
+            ("refused", Err((ancestor, why))) => {
+                let err = refuse(
+                    "live",
+                    &format!("ancestor {}: {why}", ancestor.display()),
+                    &ancestor,
+                    AclRole::Ancestor,
+                )
+                .to_string();
+                println!("{err}");
+            }
+            ("accepted", Ok(())) => {
+                let sid = "S-1-5-21-1111111111-2222222222-3333333333-4242";
+                crate::receipt_sink::ensure_sink_guarded(&sink, Some(sid), None).unwrap();
+                let probe = sink.join("acl-probe.tmp");
+                let wrote = std::fs::write(&probe, b"probe");
+                let removed = std::fs::remove_file(&probe);
+                let revoked = nono::revoke_sid_on_path(&sink, sid);
+                wrote.unwrap();
+                removed.unwrap();
+                revoked.unwrap();
+                sink_ok = true;
+            }
+            (e, other) => panic!("expected {e}, walk gave {other:?}"),
+        }
+        println!("acl_scratch outcome={expect} sink_ok={sink_ok}");
     }
 }
