@@ -273,13 +273,34 @@ fn run_or_detach(args: RunArgs, silent: bool, internal_supervisor: bool) -> Resu
 /// its load errors propagate, so an unresolvable profile fails closed here
 /// rather than being detached. Platform-neutral: off Windows agent sessions
 /// are refused anyway (D-13), and the detached refusal is the same rule.
+///
+/// Plan 24 (R2-B-WR-03): the one deliberate exception is a `namespace/name`
+/// registry reference that is not installed while auto-pull is allowed. The
+/// status function never pulls, so it answers `ProfileNotFound`, which would
+/// break auto-pull for every detached registry run (agent or not). That case
+/// is deferred to the inner supervisor, and deferral cannot admit an agent
+/// session: a registry-origin profile is never `ProfileOrigin::may_carry_agent`
+/// (`check_agent_block` refuses its agent block), and the inner supervisor's
+/// detached shape (`resolve_run_agent_launch` with `internal_supervisor`)
+/// refuses every agent profile. Bare names, explicit paths, `--no-auto-pull`
+/// and every other error still fail closed here.
 fn detach_preflight(args: &RunArgs, status: impl Fn(&str) -> Result<bool>) -> Result<()> {
     if args.purpose.is_some() {
         return Err(crate::profile::agent::agent_detached_refusal());
     }
     if let Some(profile) = args.sandbox.profile.as_deref() {
-        if status(profile)? {
-            return Err(crate::profile::agent::agent_detached_refusal());
+        match status(profile) {
+            Ok(true) => return Err(crate::profile::agent::agent_detached_refusal()),
+            Ok(false) => {}
+            Err(nono::NonoError::ProfileNotFound(_))
+                if crate::profile::is_registry_ref(profile)
+                    && !args.profile_resolver.no_auto_pull =>
+            {
+                tracing::debug!(
+                    "detached run of uninstalled registry profile '{profile}': agent decision deferred to the inner supervisor"
+                );
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -369,6 +390,60 @@ mod detach_preflight_tests {
             panic!("no profile: the status function must not be consulted")
         })
         .is_ok());
+    }
+
+    fn not_found(name: &str) -> nono::Result<bool> {
+        Err(NonoError::ProfileNotFound(name.to_string()))
+    }
+
+    /// R2-B-WR-03: an uninstalled registry pack with auto-pull allowed is
+    /// deferred to the inner supervisor instead of refused in the foreground.
+    #[test]
+    fn agent_detach_registry_uninstalled_deferred() {
+        let args = run_args(&["--detached", "--profile", "acme/tool"]);
+        assert!(!args.profile_resolver.no_auto_pull);
+        assert!(detach_preflight(&args, |n| not_found(n)).is_ok());
+        // The versioned spelling is a registry ref too.
+        let versioned = run_args(&["--detached", "--profile", "acme/tool@1.2.3"]);
+        assert!(detach_preflight(&versioned, |n| not_found(n)).is_ok());
+    }
+
+    #[test]
+    fn agent_detach_registry_no_auto_pull_fails_closed() {
+        let args = run_args(&["--detached", "--no-auto-pull", "--profile", "acme/tool"]);
+        assert!(args.profile_resolver.no_auto_pull);
+        let r = detach_preflight(&args, |n| not_found(n));
+        assert!(matches!(r, Err(NonoError::ProfileNotFound(_))), "{r:?}");
+    }
+
+    #[test]
+    fn agent_detach_bare_name_not_found_fails_closed() {
+        for name in ["unknown", "./p.json", "dir/p.json"] {
+            let args = run_args(&["--detached", "--profile", name]);
+            let r = detach_preflight(&args, |n| not_found(n));
+            assert!(
+                matches!(r, Err(NonoError::ProfileNotFound(_))),
+                "{name}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_detach_registry_other_error_fails_closed() {
+        let args = run_args(&["--detached", "--profile", "acme/tool"]);
+        let r = detach_preflight(&args, |_| Err(NonoError::ProfileParse("bad".to_string())));
+        assert!(matches!(r, Err(NonoError::ProfileParse(_))), "{r:?}");
+    }
+
+    #[test]
+    fn agent_detach_registry_agent_status_true_refused() {
+        let args = run_args(&["--detached", "--profile", "acme/tool"]);
+        let e = detach_preflight(&args, |_| Ok(true))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("detached supervisor"), "{e}");
+        // Non-vacuity: Ok(false) detaches.
+        assert!(detach_preflight(&args, |_| Ok(false)).is_ok());
     }
 
     /// Placement: in `run_or_detach` the preflight runs before
