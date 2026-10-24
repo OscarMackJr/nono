@@ -100,7 +100,7 @@ try {
     Write-Host "Running: cargo build -p nono-sandbox-cli --bin nono"
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $buildOutput = & cargo build -p nono-sandbox-cli --bin nono 2>&1 | ForEach-Object { "$_" }
+    $buildOutput = & cargo build -p nono-sandbox-cli --bin nono 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
     $buildExit = $LASTEXITCODE
     $ErrorActionPreference = $prevPref
     $log.Add('--- cargo build ---')
@@ -121,7 +121,7 @@ try {
         $args2 = @('run', '--dry-run', '--profile', $ProfilePath, '--purpose', 'servicing', '--', 'cmd', '/c', 'exit', '0')
         $prev = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $out = & $nono @args2 2>&1 | ForEach-Object { "$_" }
+        $out = & $nono @args2 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } }
         $code = $LASTEXITCODE
         $ErrorActionPreference = $prev
         return [pscustomobject]@{ Exit = $code; Text = ($out -join "`n"); Lines = @($out) }
