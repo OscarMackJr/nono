@@ -3806,7 +3806,68 @@ fn merge_implicit_default_groups(profile: &mut Profile) -> Result<()> {
 /// `label` names the profile in messages (a path or "bytes"). Messages name
 /// the field path and the rule, never a value.
 fn validate_agent_profile_self_contained(label: &str, profile: &Profile) -> Result<()> {
-    check_self_contained(label, profile, "", profile.agent.is_some())
+    check_self_contained(label, profile, "", profile.agent.is_some())?;
+    if profile.agent.is_some() {
+        check_agent_templates(label, profile)?;
+    }
+    Ok(())
+}
+
+/// Phase 126.1 plan 36 (R3-B-CR-01): the template-token half of the rule. In a
+/// profile with an agent block every string value and every object key (top
+/// level, the agent block and every `platform_overrides.<os>` block) may name
+/// only nono's own path variables ([`BUILTIN_TEMPLATE_VARS`] and a leading
+/// `~`). Any other bare `$NAME`, any `${...}` and any `%NAME%` is refused
+/// before capabilities are built, before any path is expanded and before
+/// anything is logged, because `policy::expand_env_vars` would otherwise read
+/// the value from the supervisor's environment (the user key's source
+/// included). The message names the field path and the token class, never the
+/// variable's name or value.
+fn check_agent_templates(label: &str, profile: &Profile) -> Result<()> {
+    let value = serde_json::to_value(profile).map_err(|_| {
+        NonoError::ProfileParse(format!(
+            "profile '{label}': an agent profile must be self-contained: the profile could not \
+             be scanned for environment templates (fail-secure: not started)"
+        ))
+    })?;
+    match find_non_builtin_template(&value, "") {
+        Some(field_path) => Err(NonoError::ProfileParse(format!(
+            "profile '{label}': an agent profile must be self-contained: {field_path}: a \
+             non-built-in environment template is not allowed (only $WORKDIR, $HOME, \
+             $TMPDIR, $UID, $XDG_*, $NONO_CONFIG, $NONO_PACKAGES and a leading ~; \
+             fail-secure: not started)"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Walk `value` schema-free; return the field path of the first string (or
+/// object key) that carries a template token outside [`BUILTIN_TEMPLATE_VARS`].
+/// A matching object KEY is reported as `<parent>.<key>`: the key text is the
+/// template and must not be echoed.
+fn find_non_builtin_template(value: &serde_json::Value, path: &str) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => {
+            (!crate::policy::non_builtin_template_tokens(s, BUILTIN_TEMPLATE_VARS).is_empty())
+                .then(|| path.to_string())
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, v)| find_non_builtin_template(v, &format!("{path}[{i}]"))),
+        serde_json::Value::Object(map) => map.iter().find_map(|(k, v)| {
+            if !crate::policy::non_builtin_template_tokens(k, BUILTIN_TEMPLATE_VARS).is_empty() {
+                return Some(format!("{path}.<key>"));
+            }
+            let child = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            find_non_builtin_template(v, &child)
+        }),
+        _ => None,
+    }
 }
 
 fn self_contained_refusal(label: &str, field_path: &str) -> NonoError {
@@ -5262,6 +5323,27 @@ pub(crate) fn is_valid_profile_name(name: &str) -> bool {
         && !name.starts_with('-')
         && !name.ends_with('-')
 }
+
+/// The `$NAME` template variables nono itself replaces in profile path text.
+///
+/// MUST list exactly what [`expand_vars`] replaces (a test compares this
+/// constant to the `"$NAME"` literals in its body). A leading `~` is also a
+/// built-in but is not a `$` token. In a profile with an agent block anything
+/// outside this set is refused at parse time (plan 126.1-36); the match is
+/// exact and case-sensitive.
+pub(crate) const BUILTIN_TEMPLATE_VARS: &[&str] = &[
+    "WORKDIR",
+    "TMPDIR",
+    "UID",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "NONO_CONFIG",
+    "NONO_PACKAGES",
+];
 
 /// Expand environment variables in a path string
 ///

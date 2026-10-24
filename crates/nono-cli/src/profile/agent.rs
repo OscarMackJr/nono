@@ -2095,6 +2095,280 @@ mod tests {
         }
     }
 
+    // ---- plan 36 (R3-B-CR-01): agent profiles name only built-in template tokens ----
+
+    use crate::profile::BUILTIN_TEMPLATE_VARS;
+
+    /// The `"$NAME"` string literals in the body of `expand_vars`.
+    fn expand_vars_literals() -> BTreeSet<String> {
+        let src = include_str!("mod.rs");
+        let start = src
+            .find("pub fn expand_vars(")
+            .expect("expand_vars not found (stale test)");
+        let body = &src[start..];
+        let end = body
+            .find("\n\x7d\n")
+            .expect("end of expand_vars not found (stale test)");
+        let body = &body[..end];
+        let mut out = BTreeSet::new();
+        let mut rest = body;
+        while let Some(at) = rest.find("\"$") {
+            let after = &rest[at + 2..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && after[name.len()..].starts_with('"') {
+                out.insert(name);
+            }
+            rest = after;
+        }
+        out
+    }
+
+    #[test]
+    fn template_tokens_builtin_set_matches_expand_vars() {
+        let found = expand_vars_literals();
+        assert!(found.len() >= 8, "scan found too few literals: {found:?}");
+        let declared: BTreeSet<String> = BUILTIN_TEMPLATE_VARS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            declared.len(),
+            BUILTIN_TEMPLATE_VARS.len(),
+            "BUILTIN_TEMPLATE_VARS has duplicates"
+        );
+        assert_eq!(
+            declared, found,
+            "BUILTIN_TEMPLATE_VARS must equal the $NAMEs expand_vars replaces"
+        );
+    }
+
+    /// A sentinel that must never appear in a refusal.
+    const TPL_SENTINEL: &str = "NONO_R3_TPL_SENTINEL_VAR";
+
+    /// (spelling name, template text to place in a string).
+    fn tpl_spellings() -> Vec<(&'static str, String)> {
+        vec![
+            ("bare", format!("C:/p/${TPL_SENTINEL}/x")),
+            ("lowercase", "C:/p/$nono_user_key/x".to_string()),
+            ("prefix-of-builtin", "C:/p/$HOMEX/x".to_string()),
+            ("braced", format!("C:/p/${{{TPL_SENTINEL}}}/x")),
+            ("percent", format!("C:/p/%{TPL_SENTINEL}%/x")),
+            ("digit", "C:/p/$1/x".to_string()),
+        ]
+    }
+
+    /// (name, builder from a template string to a member list, expected field
+    /// path the refusal must name).
+    type TplPlacement = (&'static str, fn(&str) -> String, &'static str);
+
+    fn tpl_placements() -> Vec<TplPlacement> {
+        vec![
+            (
+                "filesystem.read",
+                |t| format!(r#""filesystem": {{"read": ["{t}"]}}"#),
+                "filesystem.read[0]",
+            ),
+            (
+                "filesystem.read_file",
+                |t| format!(r#""filesystem": {{"read_file": ["{t}"]}}"#),
+                "filesystem.read_file[0]",
+            ),
+            (
+                "filesystem.allow",
+                |t| format!(r#""filesystem": {{"allow": ["{t}"]}}"#),
+                "filesystem.allow[0]",
+            ),
+            (
+                "network.allow_domain",
+                |t| format!(r#""network": {{"allow_domain": ["{t}"]}}"#),
+                "network.allow_domain[0]",
+            ),
+            (
+                "meta.description",
+                |t| format!(r#""meta": {{"name": "sc", "description": "{t}"}}"#),
+                "meta.description",
+            ),
+            (
+                "environment.set_vars value",
+                |t| format!(r#""environment": {{"set_vars": {{"FOO": "{t}"}}}}"#),
+                "environment.set_vars.FOO",
+            ),
+            (
+                "environment.set_vars key",
+                |t| format!(r#""environment": {{"set_vars": {{"{t}": "v"}}}}"#),
+                "environment.set_vars.<key>",
+            ),
+            (
+                "env_credentials key",
+                |t| format!(r#""env_credentials": {{"{t}": "env://SOME_REF"}}"#),
+                "env_credentials.<key>",
+            ),
+            (
+                "platform_overrides.windows.filesystem.read",
+                |t| {
+                    format!(
+                        r#""platform_overrides": {{"windows": {{"filesystem": {{"read": ["{t}"]}}}}}}"#
+                    )
+                },
+                "platform_overrides.windows.filesystem.read[0]",
+            ),
+        ]
+    }
+
+    /// An agent text; a member list that starts with `meta` replaces the
+    /// default `meta` member.
+    fn tpl_agent_text(members: &str, agent: &str) -> String {
+        if members.starts_with(r#""meta""#) {
+            format!(r#"{{{members}, {agent}}}"#)
+        } else {
+            format!(r#"{{"meta": {{"name": "sc"}}, {agent}, {members}}}"#)
+        }
+    }
+
+    fn tpl_agent_with_services(service_key: &str, service_val: &str) -> String {
+        format!(
+            r#""agent": {{
+            "agent_id": "liam", "purpose_source": "launch_arg", "key_ttl_seconds": 3600,
+            "inject_on": ["hometown"],
+            "services": {{"gateway": "gateway.example.com", "{service_key}": "{service_val}"}},
+            "user_key": "env://NONO_USER_KEY", "profile_version": 1}}"#
+        )
+    }
+
+    #[test]
+    fn agent_template_refused_rows() {
+        let mut checked = 0usize;
+        for (spelling, tpl) in tpl_spellings() {
+            for (place, build, f) in tpl_placements() {
+                let text = tpl_agent_text(&build(&tpl), SC_AGENT);
+                for (i, result) in sc_parse_both(&text).into_iter().enumerate() {
+                    let entry = ["parse_profile_text", "parse_profile_bytes"][i];
+                    let err = match result {
+                        Ok(_) => panic!("{spelling} in {place} via {entry}: accepted"),
+                        Err(e) => e.to_string(),
+                    };
+                    checked += 1;
+                    assert!(
+                        !err.contains(TPL_SENTINEL) && !err.contains("nono_user_key"),
+                        "{spelling} in {place} via {entry}: message echoes the template: {err}"
+                    );
+                    assert!(
+                        err.contains("self-contained")
+                            && err.contains(&format!("{f}: a non-built-in environment template")),
+                        "{spelling} in {place} via {entry}: must name {f}: {err}"
+                    );
+                }
+            }
+            // agent.services value and key.
+            for (place, agent, f) in [
+                (
+                    "agent.services value",
+                    tpl_agent_with_services("hometown", &tpl),
+                    "agent.services.hometown",
+                ),
+                (
+                    "agent.services key",
+                    tpl_agent_with_services(&tpl, "x.example.com"),
+                    "agent.services.<key>",
+                ),
+            ] {
+                let text = format!(r#"{{"meta": {{"name": "sc"}}, {agent}}}"#);
+                for result in sc_parse_both(&text) {
+                    let err = result
+                        .err()
+                        .unwrap_or_else(|| panic!("{spelling} in {place}: accepted"))
+                        .to_string();
+                    checked += 1;
+                    assert!(
+                        !err.contains(TPL_SENTINEL) && !err.contains("nono_user_key"),
+                        "{spelling} in {place}: message echoes the template: {err}"
+                    );
+                    assert!(
+                        err.contains("self-contained")
+                            && err.contains(&format!("{f}: a non-built-in environment template")),
+                        "{spelling} in {place}: must name {f}: {err}"
+                    );
+                }
+            }
+        }
+        assert!(checked >= 100, "table shrank: {checked}");
+    }
+
+    #[test]
+    fn agent_template_builtins_allowed() {
+        let mut texts: Vec<String> = BUILTIN_TEMPLATE_VARS
+            .iter()
+            .map(|n| format!("${n}/x"))
+            .collect();
+        texts.extend(
+            [
+                "$WORKDIR/x",
+                "$HOME/AppData/y",
+                "$TMPDIR",
+                "~/z",
+                "~",
+                "$HOME\\y",
+            ]
+            .iter()
+            .map(|s| (*s).to_string()),
+        );
+        for t in texts {
+            let escaped = t.replace('\\', "\\\\");
+            let members = format!(r#""filesystem": {{"read": ["{escaped}"]}}"#);
+            for r in sc_parse_both(&tpl_agent_text(&members, SC_AGENT)) {
+                if let Err(e) = r {
+                    panic!("builtin template {t:?} must be accepted: {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_template_liam_shape_parses() {
+        // The plan-35 liam-shape fixture stays accepted under the new rule.
+        for r in sc_parse_both(SC_LIAM_SHAPE) {
+            r.expect("the liam shape must parse under the template rule");
+        }
+    }
+
+    #[test]
+    fn agent_template_non_agent_unchanged() {
+        for (spelling, tpl) in tpl_spellings() {
+            for (place, build, _) in tpl_placements() {
+                // Keys that the typed validators reject for any profile.
+                if [
+                    "env_credentials key",
+                    "network.allow_domain",
+                    "environment.set_vars key",
+                ]
+                .contains(&place)
+                {
+                    continue;
+                }
+                let members = build(&tpl);
+                let text = if members.starts_with(r#""meta""#) {
+                    format!("{{{members}}}")
+                } else {
+                    sc_plain_json(&members)
+                };
+                for r in sc_parse_both(&text) {
+                    if let Err(e) = r {
+                        // `${...}` is a glob character for filesystem grants
+                        // and is rejected for ANY profile; what matters is
+                        // that the agent rule is not what rejects it.
+                        assert!(
+                            spelling == "braced" && !e.to_string().contains("self-contained"),
+                            "{spelling} in {place}: non-agent must keep it: {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // ---- plan 35 discovery: hook-resolution sites and profile parse sites ----
 
     /// Enclosing `fn` name for each trimmed code line (empty before the first).

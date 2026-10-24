@@ -342,7 +342,7 @@ pub(crate) fn substitute_vars<E>(
             Some((_, next_c)) if var_start(next_c) => {
                 let mut name = String::new();
                 while let Some((_, nc)) = chars.peek().copied() {
-                    if nc.is_ascii_alphanumeric() || nc == '_' {
+                    if is_template_name_char(nc) {
                         name.push(nc);
                         chars.next();
                     } else {
@@ -377,12 +377,95 @@ pub(crate) fn substitute_vars<E>(
 pub(crate) fn expand_env_vars(s: &str) -> String {
     substitute_vars(
         s,
-        |nc| nc.is_ascii_alphanumeric() || nc == '_',
+        is_template_name_char,
         |name| -> std::result::Result<Option<String>, std::convert::Infallible> {
             Ok(std::env::var(name).ok())
         },
     )
     .unwrap_or_else(|e| match e {})
+}
+
+/// The one predicate that decides which characters make up a `$NAME` token,
+/// both as its first character and as its continuation. Shared by
+/// [`substitute_vars`], [`expand_env_vars`] and the template classifier so the
+/// classifier can never disagree with the expander about where a token ends.
+fn is_template_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Class of a template token found in profile text. It deliberately carries no
+/// name: a refusal built from it can say which kind of template was found, and
+/// can never echo the variable's name or value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplateToken {
+    /// A bare `$NAME` that `expand_env_vars` would look up in the environment.
+    Bare,
+    /// A braced `${...}` form (not expanded by nono, passed through).
+    Braced,
+    /// A `%NAME%` form (not expanded by nono; a `cmd` child expands it).
+    Percent,
+}
+
+/// The `$NAME` names `expand_env_vars` would look up in `s`, in order. Driven
+/// through [`substitute_vars`] itself, so tokenization is by construction the
+/// expander's own.
+fn env_template_names(s: &str) -> Vec<String> {
+    let seen = std::cell::RefCell::new(Vec::new());
+    let _ = substitute_vars(
+        s,
+        is_template_name_char,
+        |name| -> std::result::Result<Option<String>, std::convert::Infallible> {
+            seen.borrow_mut().push(name.to_string());
+            Ok(None)
+        },
+    );
+    seen.into_inner()
+}
+
+/// True when `s` contains `${`.
+fn has_braced_template(s: &str) -> bool {
+    s.contains("${")
+}
+
+/// True when `s` contains `%NAME%` with `NAME` = `[A-Za-z_][A-Za-z0-9_]*`.
+fn has_percent_template(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let start = i.saturating_add(1);
+            let mut j = start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j = j.saturating_add(1);
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'%' && !bytes[start].is_ascii_digit() {
+                return true;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
+}
+
+/// Classify every template token in `s` that is NOT one of `builtins`.
+///
+/// `builtins` are the exact (case-sensitive) names nono itself replaces. Any
+/// other bare `$NAME` would be read from the supervisor's environment by
+/// [`expand_env_vars`], so it is reported; so is any `${...}` and any
+/// `%NAME%`. An empty result means `s` names only nono's own variables.
+pub(crate) fn non_builtin_template_tokens(s: &str, builtins: &[&str]) -> Vec<TemplateToken> {
+    let mut found: Vec<TemplateToken> = env_template_names(s)
+        .iter()
+        .filter(|name| !builtins.contains(&name.as_str()))
+        .map(|_| TemplateToken::Bare)
+        .collect();
+    if has_braced_template(s) {
+        found.push(TemplateToken::Braced);
+    }
+    if has_percent_template(s) {
+        found.push(TemplateToken::Percent);
+    }
+    found
 }
 
 /// Check whether a path resides inside the Nix store (`/nix/store`).
@@ -7258,5 +7341,97 @@ mod tests {
             .glob_roots()
             .iter()
             .any(|g| g.via_link.as_deref() == Some(secrets.join("link").as_path())));
+    }
+
+    // ---- plan 126.1-36 (R3-B-CR-01): template token classifier ----
+
+    /// (input, names `substitute_vars` must look up, in order). The oracle is
+    /// written by hand from the tokenization rules, independent of the code.
+    const TEMPLATE_TOKEN_ROWS: &[(&str, &[&str])] = &[
+        ("", &[]),
+        ("plain/path", &[]),
+        ("$HOME", &["HOME"]),
+        ("$HOME/x", &["HOME"]),
+        ("$HOMEX", &["HOMEX"]),
+        ("$HOME_X", &["HOME_X"]),
+        ("$home", &["home"]),
+        ("$1", &["1"]),
+        ("$1abc/x", &["1abc"]),
+        ("$_x", &["_x"]),
+        ("$$HOME", &["HOME"]),
+        ("$$", &[]),
+        ("a$", &[]),
+        ("$", &[]),
+        ("$ HOME", &[]),
+        ("${HOME}", &[]),
+        ("${HOME}/$WORKDIR", &["WORKDIR"]),
+        ("pre$NAME/post", &["NAME"]),
+        ("$A$B", &["A", "B"]),
+        ("$A-$B", &["A", "B"]),
+        ("$A.$B\\$C", &["A", "B", "C"]),
+        ("%USERPROFILE%", &[]),
+        ("%20", &[]),
+        ("~/x", &[]),
+        ("C:\\nono-probe\\$NONO_R3_X", &["NONO_R3_X"]),
+        ("$NONO_USER_KEY", &["NONO_USER_KEY"]),
+    ];
+
+    #[test]
+    fn template_tokens_tokenize_like_substitute_vars() {
+        assert!(TEMPLATE_TOKEN_ROWS.len() >= 20, "table shrank");
+        for (input, expected) in TEMPLATE_TOKEN_ROWS {
+            // What substitute_vars itself passes to its lookup.
+            let seen = std::cell::RefCell::new(Vec::<String>::new());
+            let _ = substitute_vars(
+                input,
+                is_template_name_char,
+                |name| -> std::result::Result<Option<String>, std::convert::Infallible> {
+                    seen.borrow_mut().push(name.to_string());
+                    Ok(None)
+                },
+            );
+            let seen = seen.into_inner();
+            assert_eq!(&seen, expected, "oracle vs substitute_vars: {input:?}");
+            assert_eq!(
+                &env_template_names(input),
+                expected,
+                "classifier names: {input:?}"
+            );
+            // No builtins: every bare name is reported, once per name.
+            let bare = non_builtin_template_tokens(input, &[])
+                .iter()
+                .filter(|t| **t == TemplateToken::Bare)
+                .count();
+            assert_eq!(bare, expected.len(), "bare count: {input:?}");
+        }
+    }
+
+    #[test]
+    fn template_tokens_classes_and_builtin_exactness() {
+        let b = &["HOME", "WORKDIR"];
+        assert!(non_builtin_template_tokens("$HOME/x/$WORKDIR", b).is_empty());
+        assert!(non_builtin_template_tokens("~/x", b).is_empty());
+        assert!(non_builtin_template_tokens("%20/100%", b).is_empty());
+        assert!(non_builtin_template_tokens("a$", b).is_empty());
+        // Exact, case-sensitive.
+        for s in ["$home", "$HOMEX", "$HOME_X", "$1", "$_x", "$NONO_USER_KEY"] {
+            assert_eq!(
+                non_builtin_template_tokens(s, b),
+                vec![TemplateToken::Bare],
+                "{s}"
+            );
+        }
+        assert_eq!(
+            non_builtin_template_tokens("${HOME}", b),
+            vec![TemplateToken::Braced]
+        );
+        assert_eq!(
+            non_builtin_template_tokens("%USERPROFILE%", b),
+            vec![TemplateToken::Percent]
+        );
+        assert_eq!(
+            non_builtin_template_tokens("x/%_a1%/y", b),
+            vec![TemplateToken::Percent]
+        );
     }
 }
