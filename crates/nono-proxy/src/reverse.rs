@@ -451,7 +451,7 @@ pub(crate) async fn handle_reverse_proxy(
 
     // Transform the path based on injection mode (url_path and query_param modes).
     // When no credential is configured, the path is forwarded unchanged.
-    let transformed_path = if let Some(cred) = cred {
+    let transformed_path: Zeroizing<String> = if let Some(cred) = cred {
         transform_path_for_mode(
             &cred.inject_mode,
             &upstream_path,
@@ -461,16 +461,14 @@ pub(crate) async fn handle_reverse_proxy(
             &cred.raw_credential,
         )?
     } else {
-        upstream_path.clone()
+        exact_string(&[upstream_path.as_str()])?
     };
 
     // Parse upstream URL with potentially transformed path.
-    // Upstream URL comes from the route, not the credential.
-    let upstream_url = format!(
-        "{}{}",
-        route.upstream.trim_end_matches('/'),
-        transformed_path
-    );
+    // Upstream URL comes from the route, not the credential. In
+    // url_path/query_param modes it embeds the credential, so it is built in
+    // place in a Zeroizing buffer of exact capacity (R2-A-WR-03).
+    let upstream_url = exact_string(&[route.upstream.trim_end_matches('/'), &transformed_path])?;
     // Never log `upstream_url`: in url_path/query_param modes it embeds the
     // real credential.
     debug!(
@@ -526,7 +524,11 @@ pub(crate) async fn handle_reverse_proxy(
     // When no credential is present, pass all other headers through —
     // the caller may have a real Authorization header for the upstream.
     let strip_header = cred.map(|c| c.header_name.as_str()).unwrap_or("");
-    let filtered_headers = filter_headers(headers, strip_header);
+    let filtered_headers = filter_headers(
+        headers,
+        strip_header,
+        ctx.route_store.is_session_route(&service),
+    );
     let content_length = headers.content_length();
 
     // Read request body if present, with size limit and a deadline
@@ -607,17 +609,6 @@ pub(crate) async fn handle_reverse_proxy(
         }
     };
 
-    // Build the upstream request into a Zeroizing buffer since it may contain
-    // credential values. This ensures credentials are zeroed from heap memory
-    // when the buffer is dropped.
-    let mut request = Zeroizing::new(format!(
-        "{} {} {}\r\nHost: {}\r\n",
-        method,
-        upstream_path_full,
-        version,
-        format_host_header(upstream_scheme, &upstream_host, upstream_port)
-    ));
-
     // A-WR-04: re-check the session deadline immediately before the key is
     // written. The lookup above ran before the body read, the DNS check and
     // the upstream connect, any of which can outlast the key; an expired key
@@ -631,18 +622,12 @@ pub(crate) async fn handle_reverse_proxy(
         }
     }
 
-    // Inject credential based on mode (only if credential is configured)
-    if let Some(cred) = cred {
-        inject_credential_for_mode(cred, &mut request);
-    }
-
-    // Forward filtered headers. The credential's auth header was already
-    // stripped by filter_headers() when a credential is present, so no
-    // additional skipping is needed here.
-    for (name, value) in &filtered_headers {
-        request.push_str(&format!("{}: {}\r\n", name, value));
-    }
-
+    // R2-A-WR-03: the whole head (credential header or credential-bearing
+    // target included) is assembled in ONE Zeroizing buffer allocated at its
+    // exact final size before any credential byte is written, so it is zeroed
+    // on drop and no growth leaves a freed copy. The credential's auth header
+    // was already stripped by filter_headers().
+    //
     // CR-02 (114-REVIEW.md): a capture-declared route's response is
     // BUFFERED, not streamed, so the proxy must know where the response
     // ends. `read_capped_response`'s framing-based termination is the
@@ -651,15 +636,18 @@ pub(crate) async fn handle_reverse_proxy(
     // being pinned for the lifetime of the buffered read. Capture routes
     // only — every other route keeps the upstream's default connection
     // reuse, unchanged (D-06).
-    if route.capture.is_some() {
-        request.push_str("Connection: close\r\n");
-    }
-
-    // Content-Length for body
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
+    let host_header = format_host_header(upstream_scheme, &upstream_host, upstream_port);
+    let cred_parts: [&str; 1] = [cred.map(|c| c.header_value.as_str()).unwrap_or("")];
+    let request = assemble_upstream_request(&UpstreamRequestSpec {
+        method: &method,
+        target: &upstream_path_full,
+        version: &version,
+        host_header: &host_header,
+        injected: cred.and_then(|c| injected_header_for_mode(c, &cred_parts)),
+        headers: &filtered_headers,
+        connection_close: route.capture.is_some(),
+        body_len: body.len(),
+    })?;
 
     tls_stream.write_all(request.as_bytes()).await?;
     if !body.is_empty() {
@@ -926,7 +914,8 @@ async fn handle_spiffe_route(
     // Strip the client's own copy of the injection header (if any) — the
     // real bearer token is injected fresh below and must never be shadowed
     // or duplicated by a client-supplied value.
-    let filtered_headers = filter_headers(headers, header);
+    let filtered_headers =
+        filter_headers(headers, header, ctx.route_store.is_session_route(service));
     let content_length = headers.content_length();
 
     // Read request body if present, with size limit and deadline: the same
@@ -975,40 +964,33 @@ async fn handle_spiffe_route(
         }
     };
 
-    // Build the upstream request into a Zeroizing buffer since it contains
-    // the injected credential. This ensures the token is zeroed from heap
-    // memory when the buffer is dropped.
-    let mut request = Zeroizing::new(format!(
-        "{} {} {}\r\nHost: {}\r\n",
-        method,
-        upstream_path_full,
-        version,
-        format_host_header(upstream_scheme, &upstream_host, upstream_port)
-    ));
-
-    // Inject the freshly-fetched bearer token using the resolved credential
-    // format (mirrors inject_credential_for_mode's Header/BasicAuth arm).
-    request.push_str(&format!(
-        "{}: {}\r\n",
-        header,
-        credential_format.replace("{}", svid_token.as_str())
-    ));
-
-    for (name, value) in &filtered_headers {
-        request.push_str(&format!("{}: {}\r\n", name, value));
+    // R2-A-WR-03: one Zeroizing buffer at its exact final size, assembled with
+    // push-only writes; the SVID token is spliced into the resolved credential
+    // format as separate segments, never joined into a temporary String.
+    let mut value_parts: Vec<&str> = Vec::new();
+    for (i, piece) in credential_format.split("{}").enumerate() {
+        if i > 0 {
+            value_parts.push(svid_token.as_str());
+        }
+        value_parts.push(piece);
     }
-
     // CR-02: see site 1's identical comment — a buffered (capture-declared)
     // response asks the upstream to close afterwards as a backstop to
     // `read_capped_response`'s framing-based termination.
-    if route.capture.is_some() {
-        request.push_str("Connection: close\r\n");
-    }
-
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
+    let host_header = format_host_header(upstream_scheme, &upstream_host, upstream_port);
+    let request = assemble_upstream_request(&UpstreamRequestSpec {
+        method: &method,
+        target: &upstream_path_full,
+        version: &version,
+        host_header: &host_header,
+        injected: Some(InjectedHeader {
+            name: header,
+            value_parts: &value_parts,
+        }),
+        headers: &filtered_headers,
+        connection_close: route.capture.is_some(),
+        body_len: body.len(),
+    })?;
 
     tls_stream.write_all(request.as_bytes()).await?;
     if !body.is_empty() {
@@ -1271,7 +1253,11 @@ async fn handle_spiffe_assertion_credential(
 
     // Strip the client's own copy of the injection header — the exchanged
     // access token is injected fresh below.
-    let filtered_headers = filter_headers(headers, &spiffe_assertion.inject_header);
+    let filtered_headers = filter_headers(
+        headers,
+        &spiffe_assertion.inject_header,
+        ctx.route_store.is_session_route(service),
+    );
     let content_length = headers.content_length();
 
     let read = read_request_body(
@@ -1335,33 +1321,23 @@ async fn handle_spiffe_assertion_credential(
         .get(service)
         .and_then(|r| r.capture.as_ref());
 
-    let mut request = Zeroizing::new(format!(
-        "{} {} {}\r\nHost: {}\r\n",
-        method,
-        upstream_path_full,
-        version,
-        format_host_header(upstream_scheme, &upstream_host, upstream_port)
-    ));
-
-    request.push_str(&format!(
-        "{}: Bearer {}\r\n",
-        spiffe_assertion.inject_header,
-        access_token.as_str()
-    ));
-
-    for (name, value) in &filtered_headers {
-        request.push_str(&format!("{}: {}\r\n", name, value));
-    }
-
+    // R2-A-WR-03: see site 1 - exact-capacity push-only assembly.
     // CR-02: see site 1's identical comment.
-    if route_capture.is_some() {
-        request.push_str("Connection: close\r\n");
-    }
-
-    if !body.is_empty() {
-        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
+    let host_header = format_host_header(upstream_scheme, &upstream_host, upstream_port);
+    let bearer_parts: [&str; 2] = ["Bearer ", access_token.as_str()];
+    let request = assemble_upstream_request(&UpstreamRequestSpec {
+        method: &method,
+        target: &upstream_path_full,
+        version: &version,
+        host_header: &host_header,
+        injected: Some(InjectedHeader {
+            name: &spiffe_assertion.inject_header,
+            value_parts: &bearer_parts,
+        }),
+        headers: &filtered_headers,
+        connection_close: route_capture.is_some(),
+        body_len: body.len(),
+    })?;
 
     tls_stream.write_all(request.as_bytes()).await?;
     if !body.is_empty() {
@@ -1598,18 +1574,219 @@ const REQUEST_STRIP_NAMES: &[&str] = &[
 /// When `cred_header` is empty (no-credential route), all other headers
 /// including `Authorization` are passed through to the upstream, with their
 /// original name casing and parsed (OWS-trimmed) value.
-fn filter_headers(headers: &RequestHeaders, cred_header: &str) -> Vec<(String, String)> {
+///
+/// When `session_route` is true (a [`RouteStore::is_session_route`] route:
+/// the proxy injects the agent key) the strip-list behaviour is replaced by
+/// an ALLOWLIST: only [`SESSION_ROUTE_FORWARD_ALLOWLIST`] names survive
+/// (R2-A-WR-04). The strip and hop-by-hop lists still apply on top of it as
+/// defence in depth. Dropped header NAMES are logged at debug; values never.
+fn filter_headers(
+    headers: &RequestHeaders,
+    cred_header: &str,
+    session_route: bool,
+) -> Vec<(String, String)> {
     let cred_header_lower = cred_header.to_ascii_lowercase();
-    headers
+    let mut dropped: Vec<&str> = Vec::new();
+    let kept: Vec<(String, String)> = headers
         .iter()
         .filter(|f| {
             let name = f.name_lower();
-            !REQUEST_STRIP_NAMES.contains(&name)
+            let base = !REQUEST_STRIP_NAMES.contains(&name)
                 && !HOP_BY_HOP_HEADER_NAMES.contains(&name)
-                && (cred_header_lower.is_empty() || name != cred_header_lower)
+                && (cred_header_lower.is_empty() || name != cred_header_lower);
+            let keep = base && (!session_route || SESSION_ROUTE_FORWARD_ALLOWLIST.contains(&name));
+            if session_route && !keep && !REQUEST_STRIP_NAMES.contains(&name) {
+                dropped.push(f.name());
+            }
+            keep
         })
         .map(|f| (f.name().to_string(), f.value().to_string()))
-        .collect()
+        .collect();
+    if session_route && !dropped.is_empty() {
+        // Names only: header values may carry credentials.
+        debug!(
+            "session route: dropped non-allowlisted request headers: {}",
+            dropped.join(", ")
+        );
+    }
+    kept
+}
+
+/// Client request headers forwarded on a session route (a route where the
+/// proxy injects the agent key), lowercase. Everything else is dropped,
+/// including `Cookie`, `X-Api-Key`, `Forwarded`, `X-Forwarded-*`,
+/// `X-Original-URL`, `X-Rewrite-URL` and `X-HTTP-Method-Override`, because
+/// those carry alternative credentials or steer routing next to the agent key
+/// (R2-A-WR-04). The proxy writes `Host`, `Content-Length` and the injected
+/// `Authorization` itself.
+///
+/// This list is part of the contract: adding a header is a code change that
+/// needs review (plan 126.1-34 copies the list into the contract document).
+pub(crate) const SESSION_ROUTE_FORWARD_ALLOWLIST: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "content-type",
+    "content-encoding",
+    "user-agent",
+    "x-request-id",
+    "idempotency-key",
+];
+
+/// Exact byte length of a sum of parts; an overflow is a refusal, not a panic.
+fn checked_total(parts: &[usize]) -> Result<usize> {
+    parts.iter().try_fold(0usize, |acc, n| {
+        acc.checked_add(*n)
+            .ok_or_else(|| ProxyError::HttpParse("request too large to assemble".to_string()))
+    })
+}
+
+/// Number of decimal digits of `n`.
+fn decimal_len(n: usize) -> usize {
+    let mut digits = 1;
+    let mut rest = n / 10;
+    while rest > 0 {
+        digits += 1;
+        rest /= 10;
+    }
+    digits
+}
+
+/// Append `n` in decimal without a formatting temporary.
+fn push_decimal(buf: &mut String, n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    let mut rest = n;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    for b in &tmp[i..] {
+        buf.push(char::from(*b));
+    }
+}
+
+/// The header the proxy injects: a name and a value given as segments so a
+/// credential never has to be joined into a temporary `String`.
+struct InjectedHeader<'a> {
+    name: &'a str,
+    value_parts: &'a [&'a str],
+}
+
+/// Everything that goes on the wire in the upstream request head.
+struct UpstreamRequestSpec<'a> {
+    method: &'a str,
+    target: &'a str,
+    version: &'a str,
+    host_header: &'a str,
+    injected: Option<InjectedHeader<'a>>,
+    headers: &'a [(String, String)],
+    connection_close: bool,
+    body_len: usize,
+}
+
+/// Exact final length of the request head (R2-A-WR-03). Checked arithmetic:
+/// an overflow refuses the request.
+fn upstream_request_len(spec: &UpstreamRequestSpec<'_>) -> Result<usize> {
+    let mut total = checked_total(&[
+        spec.method.len(),
+        1,
+        spec.target.len(),
+        1,
+        spec.version.len(),
+        2,
+        "Host: ".len(),
+        spec.host_header.len(),
+        2,
+    ])?;
+    if let Some(inj) = &spec.injected {
+        let mut value = 0usize;
+        for part in inj.value_parts {
+            value = checked_total(&[value, part.len()])?;
+        }
+        total = checked_total(&[total, inj.name.len(), 2, value, 2])?;
+    }
+    for (name, value) in spec.headers {
+        total = checked_total(&[total, name.len(), 2, value.len(), 2])?;
+    }
+    if spec.connection_close {
+        total = checked_total(&[total, "Connection: close\r\n".len()])?;
+    }
+    if spec.body_len > 0 {
+        total = checked_total(&[
+            total,
+            "Content-Length: ".len(),
+            decimal_len(spec.body_len),
+            2,
+        ])?;
+    }
+    checked_total(&[total, 2])
+}
+
+/// Write the request head into `buf` with `push_str`/`push` only. `buf` must
+/// have been allocated with [`upstream_request_len`] bytes so nothing grows.
+fn write_upstream_request(spec: &UpstreamRequestSpec<'_>, buf: &mut Zeroizing<String>) {
+    buf.push_str(spec.method);
+    buf.push(' ');
+    buf.push_str(spec.target);
+    buf.push(' ');
+    buf.push_str(spec.version);
+    buf.push_str("\r\nHost: ");
+    buf.push_str(spec.host_header);
+    buf.push_str("\r\n");
+    if let Some(inj) = &spec.injected {
+        buf.push_str(inj.name);
+        buf.push_str(": ");
+        for part in inj.value_parts {
+            buf.push_str(part);
+        }
+        buf.push_str("\r\n");
+    }
+    for (name, value) in spec.headers {
+        buf.push_str(name);
+        buf.push_str(": ");
+        buf.push_str(value);
+        buf.push_str("\r\n");
+    }
+    if spec.connection_close {
+        buf.push_str("Connection: close\r\n");
+    }
+    if spec.body_len > 0 {
+        buf.push_str("Content-Length: ");
+        push_decimal(buf, spec.body_len);
+        buf.push_str("\r\n");
+    }
+    buf.push_str("\r\n");
+}
+
+/// Assemble the upstream request head in ONE `Zeroizing` buffer allocated at
+/// its exact final size before any credential byte is written, so no growth
+/// can leave a freed, unzeroed copy of the credential in heap (R2-A-WR-03).
+fn assemble_upstream_request(spec: &UpstreamRequestSpec<'_>) -> Result<Zeroizing<String>> {
+    let total = upstream_request_len(spec)?;
+    let mut buf = Zeroizing::new(String::with_capacity(total));
+    write_upstream_request(spec, &mut buf);
+    Ok(buf)
+}
+
+/// The header to inject for `cred`'s mode: header/basic-auth modes inject the
+/// formatted value; url_path/query_param already placed the credential in the
+/// target.
+fn injected_header_for_mode<'a>(
+    cred: &'a LoadedCredential,
+    value_parts: &'a [&'a str],
+) -> Option<InjectedHeader<'a>> {
+    match cred.inject_mode {
+        InjectMode::Header | InjectMode::BasicAuth => Some(InjectedHeader {
+            name: cred.header_name.as_str(),
+            value_parts,
+        }),
+        InjectMode::UrlPath | InjectMode::QueryParam => None,
+    }
 }
 
 /// Line-prefix forms of the names [`filter_response_headers`] drops.
@@ -1866,7 +2043,7 @@ fn resolve_upstream_target(
     route_upstream: &str,
     request_path: &str,
     upstream_url: &str,
-) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
+) -> Result<Option<UpstreamTarget>> {
     let (scheme, host, port, wire_path) = parse_upstream_url(upstream_url)?;
     if !crate::config::forward_path_matches_policy(route_upstream, request_path, &wire_path) {
         return Ok(None);
@@ -1891,8 +2068,8 @@ async fn spiffe_route_forward_gate(
     method: &str,
     route_upstream: &str,
     upstream_path: &str,
-) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
-    let upstream_url = format!("{}{}", route_upstream.trim_end_matches('/'), upstream_path);
+) -> Result<Option<UpstreamTarget>> {
+    let upstream_url = exact_string(&[route_upstream.trim_end_matches('/'), upstream_path])?;
     match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
         Some(target) => Ok(Some(target)),
         None => {
@@ -1915,8 +2092,8 @@ async fn spiffe_assertion_forward_gate(
     method: &str,
     route_upstream: &str,
     upstream_path: &str,
-) -> Result<Option<(UpstreamScheme, String, u16, String)>> {
-    let upstream_url = format!("{}{}", route_upstream.trim_end_matches('/'), upstream_path);
+) -> Result<Option<UpstreamTarget>> {
+    let upstream_url = exact_string(&[route_upstream.trim_end_matches('/'), upstream_path])?;
     match resolve_upstream_target(route_upstream, upstream_path, &upstream_url)? {
         Some(target) => Ok(Some(target)),
         None => {
@@ -2020,8 +2197,28 @@ async fn deny_forward_path_mismatch(
     send_error(stream, 403, "Forbidden").await
 }
 
+/// Resolved upstream target: scheme, host, port and the wire path. The path is
+/// `Zeroizing` because in url_path/query_param modes it embeds the credential.
+type UpstreamTarget = (UpstreamScheme, String, u16, Zeroizing<String>);
+
+/// Concatenate `parts` into a `Zeroizing` String allocated at its exact final
+/// size (no growth, so no freed unzeroed copy; R2-A-WR-03). A length overflow
+/// is a refusal.
+fn exact_string(parts: &[&str]) -> Result<Zeroizing<String>> {
+    let lens: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+    let mut out = Zeroizing::new(String::with_capacity(checked_total(&lens)?));
+    for part in parts {
+        out.push_str(part);
+    }
+    Ok(out)
+}
+
 /// Parse an upstream URL into (scheme, host, port, path).
-fn parse_upstream_url(url_str: &str) -> Result<(UpstreamScheme, String, u16, String)> {
+///
+/// Residual: the `url::Url` value and the `&str` it exposes are owned by the
+/// `url` crate and are not zeroized; the returned wire path (which the proxy
+/// owns and writes onto the wire) is.
+fn parse_upstream_url(url_str: &str) -> Result<UpstreamTarget> {
     let parsed = url::Url::parse(url_str)
         .map_err(|e| ProxyError::HttpParse(format!("invalid upstream URL: {}", e)))?;
 
@@ -2043,18 +2240,16 @@ fn parse_upstream_url(url_str: &str) -> Result<(UpstreamScheme, String, u16, Str
 
     let port = parsed.port().unwrap_or(scheme.default_port());
 
-    let path = parsed.path().to_string();
-    let path = if path.is_empty() {
-        "/".to_string()
+    let path = if parsed.path().is_empty() {
+        "/"
     } else {
-        path
+        parsed.path()
     };
 
     // Include query string if present
-    let path_with_query = if let Some(query) = parsed.query() {
-        format!("{}?{}", path, query)
-    } else {
-        path
+    let path_with_query = match parsed.query() {
+        Some(query) => exact_string(&[path, "?", query])?,
+        None => exact_string(&[path])?,
     };
 
     Ok((scheme, host, port, path_with_query))
@@ -4267,11 +4462,11 @@ fn transform_path_for_mode(
     path_replacement: Option<&str>,
     query_param_name: Option<&str>,
     credential: &Zeroizing<String>,
-) -> Result<String> {
+) -> Result<Zeroizing<String>> {
     match mode {
         InjectMode::Header | InjectMode::BasicAuth => {
             // No path transformation needed
-            Ok(path.to_string())
+            exact_string(&[path])
         }
         InjectMode::UrlPath => {
             let pattern = path_pattern.ok_or_else(|| {
@@ -4297,7 +4492,7 @@ fn transform_url_path(
     pattern: &str,
     replacement: &str,
     credential: &Zeroizing<String>,
-) -> Result<String> {
+) -> Result<Zeroizing<String>> {
     // Split pattern on {} to get prefix and suffix
     let parts: Vec<&str> = pattern.split("{}").collect();
     if parts.len() != 2 {
@@ -4343,14 +4538,9 @@ fn transform_url_path(
 
         let before = &path[..start];
         let after = &path[after_prefix + end_offset + pattern_suffix.len()..];
-        return Ok(format!(
-            "{}{}{}{}{}",
-            before,
-            repl_prefix,
-            credential.as_str(),
-            repl_suffix,
-            after
-        ));
+        // R2-A-WR-03: built in place at exact capacity, no format! temporary
+        // holding the credential.
+        return exact_string(&[before, repl_prefix, credential.as_str(), repl_suffix, after]);
     }
 
     Err(ProxyError::HttpParse(format!(
@@ -4359,67 +4549,118 @@ fn transform_url_path(
     )))
 }
 
+/// Percent-encoded length of `value` under [`push_percent_encoded`].
+fn percent_encoded_len(value: &str) -> usize {
+    value
+        .bytes()
+        .map(|b| if is_unreserved(b) { 1 } else { 3 })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+/// Percent-encode `value` into `out` in place (same alphabet as
+/// `urlencoding::encode`: unreserved bytes pass, everything else is `%XX`
+/// with uppercase hex). Replaces `urlencoding::encode`, whose owned result is
+/// a plain, unzeroized copy of the credential.
+fn push_percent_encoded(out: &mut String, value: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in value.bytes() {
+        if is_unreserved(b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+}
+
 /// Transform query string by adding or replacing a parameter with the credential.
+///
+/// R2-A-WR-03: the result and the encoded value are built in place in one
+/// `Zeroizing` buffer of exact capacity; no temporary holds the credential.
 fn transform_query_param(
     path: &str,
     param_name: &str,
     credential: &Zeroizing<String>,
-) -> Result<String> {
-    let encoded_value = urlencoding::encode(credential.as_str());
+) -> Result<Zeroizing<String>> {
+    let enc_len = percent_encoded_len(credential.as_str());
+    // "<param>=<encoded>"
+    let assignment_len = checked_total(&[param_name.len(), 1, enc_len])?;
 
-    if let Some(query_start) = path.find('?') {
-        let base_path = &path[..query_start];
-        let query = &path[query_start + 1..];
+    let (base_path, query) = match path.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (path, None),
+    };
 
-        // Check if parameter already exists
-        let mut found = false;
-        let new_query: Vec<String> = query
-            .split('&')
-            .map(|pair| {
-                if let Some((name, _)) = pair.split_once('=') {
-                    if name == param_name {
-                        found = true;
-                        return format!("{}={}", param_name, encoded_value);
-                    }
+    let replace_existing = query.is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.split_once('=')
+                .is_some_and(|(name, _)| name == param_name)
+        })
+    });
+
+    let total = match query {
+        None => checked_total(&[path.len(), 1, assignment_len])?,
+        Some(q) if replace_existing => {
+            let mut total = checked_total(&[base_path.len(), 1])?;
+            for (i, pair) in q.split('&').enumerate() {
+                let is_target = pair
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name == param_name);
+                let piece = if is_target {
+                    assignment_len
+                } else {
+                    pair.len()
+                };
+                let sep = usize::from(i > 0);
+                total = checked_total(&[total, sep, piece])?;
+            }
+            total
+        }
+        Some(q) => checked_total(&[base_path.len(), 1, q.len(), 1, assignment_len])?,
+    };
+
+    let mut out = Zeroizing::new(String::with_capacity(total));
+    out.push_str(base_path);
+    match query {
+        None => {
+            out.push('?');
+            out.push_str(param_name);
+            out.push('=');
+            push_percent_encoded(&mut out, credential.as_str());
+        }
+        Some(q) if replace_existing => {
+            out.push('?');
+            for (i, pair) in q.split('&').enumerate() {
+                if i > 0 {
+                    out.push('&');
                 }
-                pair.to_string()
-            })
-            .collect();
-
-        if found {
-            Ok(format!("{}?{}", base_path, new_query.join("&")))
-        } else {
-            // Append the parameter
-            Ok(format!(
-                "{}?{}&{}={}",
-                base_path, query, param_name, encoded_value
-            ))
+                if pair
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name == param_name)
+                {
+                    out.push_str(param_name);
+                    out.push('=');
+                    push_percent_encoded(&mut out, credential.as_str());
+                } else {
+                    out.push_str(pair);
+                }
+            }
         }
-    } else {
-        // No query string, add one
-        Ok(format!("{}?{}={}", path, param_name, encoded_value))
-    }
-}
-
-/// Inject credential into request based on mode.
-///
-/// For header/basic_auth modes, adds the credential header.
-/// For url_path/query_param modes, the credential is already in the path.
-fn inject_credential_for_mode(cred: &LoadedCredential, request: &mut Zeroizing<String>) {
-    match cred.inject_mode {
-        InjectMode::Header | InjectMode::BasicAuth => {
-            // Inject credential header
-            request.push_str(&format!(
-                "{}: {}\r\n",
-                cred.header_name,
-                cred.header_value.as_str()
-            ));
-        }
-        InjectMode::UrlPath | InjectMode::QueryParam => {
-            // Credential is already injected into the URL path/query
-            // No header injection needed
+        Some(q) => {
+            out.push('?');
+            out.push_str(q);
+            out.push('&');
+            out.push_str(param_name);
+            out.push('=');
+            push_percent_encoded(&mut out, credential.as_str());
         }
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -4552,7 +4793,7 @@ mod tests {
     #[test]
     fn test_filter_headers_removes_host_auth() {
         let header = b"Host: localhost:8080\r\nAuthorization: Bearer old\r\nContent-Type: application/json\r\nAccept: */*\r\n\r\n";
-        let filtered = filter_headers(&ph(header), "Authorization");
+        let filtered = filter_headers(&ph(header), "Authorization", false);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].0, "Content-Type");
         assert_eq!(filtered[1].0, "Accept");
@@ -4561,7 +4802,7 @@ mod tests {
     #[test]
     fn test_filter_headers_removes_x_api_key() {
         let header = b"x-api-key: sk-old\r\nContent-Type: application/json\r\n\r\n";
-        let filtered = filter_headers(&ph(header), "x-api-key");
+        let filtered = filter_headers(&ph(header), "x-api-key", false);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, "Content-Type");
     }
@@ -4569,7 +4810,7 @@ mod tests {
     #[test]
     fn test_filter_headers_removes_custom_header() {
         let header = b"PRIVATE-TOKEN: phantom123\r\nContent-Type: application/json\r\n\r\n";
-        let filtered = filter_headers(&ph(header), "PRIVATE-TOKEN");
+        let filtered = filter_headers(&ph(header), "PRIVATE-TOKEN", false);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, "Content-Type");
     }
@@ -4580,7 +4821,7 @@ mod tests {
 Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nTE: trailers\r\n\
 Trailer: X\r\nUpgrade: h2c\r\nX-Api-Key: phantom\r\nX-Api-Key-Extra: kept\r\nTEX: kept\r\n\
 Content-Type: application/json\r\nX-MiXeD: v\r\n";
-        let filtered = filter_headers(&ph(header), "x-api-key");
+        let filtered = filter_headers(&ph(header), "x-api-key", false);
         let names: Vec<&str> = filtered.iter().map(|(n, _)| n.as_str()).collect();
         // Names that only START with a stripped name are different headers
         // and pass through; original casing is preserved.
@@ -4593,7 +4834,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             assert_ne!(lower, "x-api-key");
         }
         // No-credential route: Authorization passes, framing still dropped.
-        let filtered = filter_headers(&ph(b"Authorization: Bearer real\r\nHost: h\r\n"), "");
+        let filtered = filter_headers(&ph(b"Authorization: Bearer real\r\nHost: h\r\n"), "", false);
         assert_eq!(
             filtered,
             [("Authorization".to_string(), "Bearer real".to_string())]
@@ -4627,7 +4868,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             parse_upstream_url("https://api.openai.com/v1/chat/completions").unwrap();
         assert_eq!(host, "api.openai.com");
         assert_eq!(port, 443);
-        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(path.as_str(), "/v1/chat/completions");
     }
 
     #[test]
@@ -4635,7 +4876,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let (_scheme, host, port, path) = parse_upstream_url("http://localhost:8080/api").unwrap();
         assert_eq!(host, "localhost");
         assert_eq!(port, 8080);
-        assert_eq!(path, "/api");
+        assert_eq!(path.as_str(), "/api");
     }
 
     #[test]
@@ -4643,7 +4884,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let (_scheme, host, port, path) = parse_upstream_url("https://api.anthropic.com").unwrap();
         assert_eq!(host, "api.anthropic.com");
         assert_eq!(port, 443);
-        assert_eq!(path, "/");
+        assert_eq!(path.as_str(), "/");
     }
 
     #[test]
@@ -4715,7 +4956,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let pattern = "/bot/{}/";
         let replacement = "/bot/{}/";
         let result = transform_url_path(path, pattern, replacement, &credential).unwrap();
-        assert_eq!(result, "/bot/real_token/getMe");
+        assert_eq!(result.as_str(), "/bot/real_token/getMe");
     }
 
     #[test]
@@ -4725,7 +4966,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let pattern = "/api/v1/{}/";
         let replacement = "/v2/bot/{}/";
         let result = transform_url_path(path, pattern, replacement, &credential).unwrap();
-        assert_eq!(result, "/v2/bot/real_token/chat");
+        assert_eq!(result.as_str(), "/v2/bot/real_token/chat");
     }
 
     #[test]
@@ -4735,7 +4976,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let pattern = "/bot/{}";
         let replacement = "/bot/{}";
         let result = transform_url_path(path, pattern, replacement, &credential).unwrap();
-        assert_eq!(result, "/bot/real_token");
+        assert_eq!(result.as_str(), "/bot/real_token");
     }
 
     // ============================================================================
@@ -4782,7 +5023,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let credential = Zeroizing::new("real_key".to_string());
         let path = "/api/data";
         let result = transform_query_param(path, "api_key", &credential).unwrap();
-        assert_eq!(result, "/api/data?api_key=real_key");
+        assert_eq!(result.as_str(), "/api/data?api_key=real_key");
     }
 
     #[test]
@@ -4790,7 +5031,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let credential = Zeroizing::new("real_key".to_string());
         let path = "/api/data?other=value";
         let result = transform_query_param(path, "api_key", &credential).unwrap();
-        assert_eq!(result, "/api/data?other=value&api_key=real_key");
+        assert_eq!(result.as_str(), "/api/data?other=value&api_key=real_key");
     }
 
     #[test]
@@ -4798,7 +5039,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let credential = Zeroizing::new("real_key".to_string());
         let path = "/api/data?api_key=phantom&other=value";
         let result = transform_query_param(path, "api_key", &credential).unwrap();
-        assert_eq!(result, "/api/data?api_key=real_key&other=value");
+        assert_eq!(result.as_str(), "/api/data?api_key=real_key&other=value");
     }
 
     #[test]
@@ -4806,7 +5047,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         let credential = Zeroizing::new("key with spaces".to_string());
         let path = "/api/data";
         let result = transform_query_param(path, "api_key", &credential).unwrap();
-        assert_eq!(result, "/api/data?api_key=key%20with%20spaces");
+        assert_eq!(result.as_str(), "/api/data?api_key=key%20with%20spaces");
     }
 
     // ============================================================================
@@ -5438,7 +5679,8 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             let (_, _, _, wire) = parse_upstream_url(&url).unwrap();
             assert!(
                 !forward_path_matches_policy("http://127.0.0.1:9", req, &wire),
-                "{req} (wire {wire}) must be rejected"
+                "{req} (wire {}) must be rejected",
+                wire.as_str()
             );
         }
     }
@@ -6555,7 +6797,7 @@ mod spiffe_gate_tests {
     }
 
     struct GateRun {
-        outcome: Option<(UpstreamScheme, String, u16, String)>,
+        outcome: Option<UpstreamTarget>,
         response: String,
         audit: Vec<nono::undo::NetworkAuditEvent>,
     }
@@ -6689,7 +6931,7 @@ mod spiffe_gate_tests {
                 (scheme, host.as_str(), port),
                 (UpstreamScheme::Http, "127.0.0.1", 1)
             );
-            assert!(wire.ends_with(path), "wire {wire} vs {path}");
+            assert!(wire.ends_with(path), "wire {} vs {path}", wire.as_str());
             assert!(run.response.is_empty(), "nothing written on a pass");
             assert!(run.audit.is_empty(), "no audit event on a pass");
         }
@@ -7381,5 +7623,588 @@ mod s2p_tests {
         );
         let dump = format!("{:?}|{}|{:?}", run.audit, run.response, run.result);
         assert!(!dump.contains(REAL), "credential leaked: {dump}");
+    }
+}
+
+// ============================================================================
+// R2-A-WR-03 / R2-A-WR-04 (plan 126.1-32): pre-sized, format-free assembly of
+// every credential-carrying request, and the session-route header allowlist.
+// ============================================================================
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod session_key_zeroize_tests {
+    use super::*;
+
+    const KEY: &str = "agentkey-AAAA-1111-secret";
+
+    fn hdrs(n: usize) -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| (format!("X-Hdr-{i}"), format!("value-number-{i}")))
+            .collect()
+    }
+
+    fn spec<'a>(
+        target: &'a str,
+        parts: &'a [&'a str],
+        headers: &'a [(String, String)],
+        close: bool,
+        body_len: usize,
+    ) -> UpstreamRequestSpec<'a> {
+        UpstreamRequestSpec {
+            method: "POST",
+            target,
+            version: "HTTP/1.1",
+            host_header: "api.example.com",
+            injected: Some(InjectedHeader {
+                name: "Authorization",
+                value_parts: parts,
+            }),
+            headers,
+            connection_close: close,
+            body_len,
+        }
+    }
+
+    /// The pre-change layout, built from the parts with format!, so the
+    /// rewrite is proven to change memory behaviour only.
+    fn golden(s: &UpstreamRequestSpec<'_>) -> String {
+        let mut out = format!(
+            "{} {} {}\r\nHost: {}\r\n",
+            s.method, s.target, s.version, s.host_header
+        );
+        if let Some(inj) = &s.injected {
+            out.push_str(&format!("{}: {}\r\n", inj.name, inj.value_parts.concat()));
+        }
+        for (n, v) in s.headers {
+            out.push_str(&format!("{}: {}\r\n", n, v));
+        }
+        if s.connection_close {
+            out.push_str("Connection: close\r\n");
+        }
+        if s.body_len > 0 {
+            out.push_str(&format!("Content-Length: {}\r\n", s.body_len));
+        }
+        out.push_str("\r\n");
+        out
+    }
+
+    #[test]
+    fn session_key_zeroize_capacity_stable() {
+        let long_target = format!("/{}?q=1", "a".repeat(3000));
+        let bearer = format!("Bearer {KEY}");
+        let basic = "Basic dXNlcjpwYXNz".to_string();
+        for (mode, value) in [("header", bearer.as_str()), ("basic", basic.as_str())] {
+            for n in [0usize, 1, 20] {
+                for target in ["/v1/x", long_target.as_str()] {
+                    for (close, body) in [(false, 0usize), (true, 12345)] {
+                        let headers = hdrs(n);
+                        let parts = [value];
+                        let s = spec(target, &parts, &headers, close, body);
+                        let total = upstream_request_len(&s).unwrap();
+                        let mut buf = Zeroizing::new(String::with_capacity(total));
+                        let cap0 = buf.capacity();
+                        write_upstream_request(&s, &mut buf);
+                        assert_eq!(buf.capacity(), cap0, "{mode} n={n} reallocated");
+                        assert_eq!(buf.len(), total, "{mode} n={n} estimate not exact");
+                        let assembled = assemble_upstream_request(&s).unwrap();
+                        assert_eq!(assembled.capacity(), total);
+                        assert_eq!(assembled.len(), total);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_key_zeroize_capacity_stable_url_path_and_query_param() {
+        let cred = Zeroizing::new("tok en/with+odd&chars=é".to_string());
+        // url_path
+        let p = transform_url_path("/bot0/getMe", "/bot{}/", "/bot{}/", &cred).unwrap();
+        assert_eq!(p.capacity(), p.len());
+        let p = transform_url_path("/bot0/x/y?z=1", "/bot{}/", "/k/{}/end/", &cred).unwrap();
+        assert_eq!(p.capacity(), p.len());
+        // query_param: no query, appended, replaced (twice present)
+        for path in [
+            "/v1/models",
+            "/v1/models?q=1",
+            "/v1/models?",
+            "/v1/models?api_key=old&q=1&api_key=again",
+        ] {
+            let t = transform_query_param(path, "api_key", &cred).unwrap();
+            assert_eq!(t.capacity(), t.len(), "{path}");
+        }
+        // The credential-bearing target also travels through the assembler.
+        let target = transform_query_param("/v1/models", "api_key", &cred).unwrap();
+        let headers = hdrs(3);
+        let s = UpstreamRequestSpec {
+            method: "GET",
+            target: &target,
+            version: "HTTP/1.1",
+            host_header: "h",
+            injected: None,
+            headers: &headers,
+            connection_close: false,
+            body_len: 0,
+        };
+        let total = upstream_request_len(&s).unwrap();
+        let mut buf = Zeroizing::new(String::with_capacity(total));
+        write_upstream_request(&s, &mut buf);
+        assert_eq!((buf.capacity(), buf.len()), (total, total));
+    }
+
+    #[test]
+    fn session_key_zeroize_capacity_stable_spiffe_builder() {
+        // Site 2: resolved credential format with the token spliced in.
+        let token = "svid-token-value";
+        for format in ["Bearer {}", "{}", "X {} Y {}"] {
+            let mut parts: Vec<&str> = Vec::new();
+            for (i, piece) in format.split("{}").enumerate() {
+                if i > 0 {
+                    parts.push(token);
+                }
+                parts.push(piece);
+            }
+            let headers = hdrs(2);
+            let s = spec("/v1/x", &parts, &headers, true, 7);
+            let total = upstream_request_len(&s).unwrap();
+            let mut buf = Zeroizing::new(String::with_capacity(total));
+            write_upstream_request(&s, &mut buf);
+            assert_eq!((buf.capacity(), buf.len()), (total, total), "{format}");
+            assert!(buf.contains(&format.replace("{}", token)));
+        }
+        // Site 3: "Bearer " + access token.
+        let parts = ["Bearer ", "access-token-value"];
+        let headers = hdrs(0);
+        let s = spec("/v1/x", &parts, &headers, false, 0);
+        let total = upstream_request_len(&s).unwrap();
+        let mut buf = Zeroizing::new(String::with_capacity(total));
+        write_upstream_request(&s, &mut buf);
+        assert_eq!((buf.capacity(), buf.len()), (total, total));
+    }
+
+    #[test]
+    fn session_key_zeroize_bytes_identical() {
+        let bearer = format!("Bearer {KEY}");
+        for n in [0usize, 1, 20] {
+            for (close, body) in [(false, 0usize), (true, 1), (false, 99_999)] {
+                let headers = hdrs(n);
+                let parts = [bearer.as_str()];
+                let s = spec("/v1/x?q=1", &parts, &headers, close, body);
+                assert_eq!(assemble_upstream_request(&s).unwrap().as_str(), golden(&s));
+            }
+        }
+        // Multi-segment value and no injected header.
+        let parts = ["Bearer ", KEY];
+        let headers = hdrs(2);
+        let s = spec("/", &parts, &headers, false, 3);
+        assert_eq!(assemble_upstream_request(&s).unwrap().as_str(), golden(&s));
+        let mut none = spec("/", &parts, &headers, false, 0);
+        none.injected = None;
+        assert_eq!(
+            assemble_upstream_request(&none).unwrap().as_str(),
+            golden(&none)
+        );
+    }
+
+    #[test]
+    fn session_key_zeroize_length_overflow_is_a_refusal() {
+        assert!(checked_total(&[usize::MAX, 1]).is_err());
+        assert_eq!(checked_total(&[1, 2, 3]).unwrap(), 6);
+        for n in [0usize, 9, 10, 99, 100, 123_456_789, usize::MAX] {
+            assert_eq!(decimal_len(n), n.to_string().len());
+            let mut s = String::new();
+            push_decimal(&mut s, n);
+            assert_eq!(s, n.to_string());
+        }
+    }
+
+    #[test]
+    fn session_key_zeroize_percent_encoding_matches_urlencoding() {
+        for value in [
+            "plain",
+            "with space",
+            "a/b?c=d&e",
+            "é日本語",
+            "~-_.",
+            "100%",
+            "",
+        ] {
+            let mut out = String::new();
+            push_percent_encoded(&mut out, value);
+            assert_eq!(out, urlencoding::encode(value).as_ref(), "{value}");
+            assert_eq!(out.len(), percent_encoded_len(value), "{value}");
+        }
+        let every: String = (0x20u8..0x7f).map(char::from).collect();
+        let mut out = String::new();
+        push_percent_encoded(&mut out, &every);
+        assert_eq!(out, urlencoding::encode(&every).as_ref());
+    }
+
+    #[test]
+    fn session_key_zeroize_query_transform_matches_previous_behaviour() {
+        let cred = Zeroizing::new("k e/y".to_string());
+        let enc = urlencoding::encode(cred.as_str()).into_owned();
+        for (path, want) in [
+            ("/p", format!("/p?api_key={enc}")),
+            ("/p?", format!("/p?&api_key={enc}")),
+            ("/p?a=1", format!("/p?a=1&api_key={enc}")),
+            ("/p?api_key=old", format!("/p?api_key={enc}")),
+            (
+                "/p?a=1&api_key=old&api_key=older",
+                format!("/p?a=1&api_key={enc}&api_key={enc}"),
+            ),
+            ("/p?api_key", format!("/p?api_key&api_key={enc}")),
+        ] {
+            let got = transform_query_param(path, "api_key", &cred).unwrap();
+            assert_eq!(got.as_str(), want, "{path}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Structural scan: no format!/to_string/clone/replace around a credential
+    // ------------------------------------------------------------------
+
+    /// Identifiers that carry a credential or the assembled request.
+    const SECRET_TERMS: &[&str] = &[
+        "header_value",
+        "raw_credential",
+        "expose()",
+        "svid_token",
+        "access_token",
+        "transformed_path",
+        "upstream_path_full",
+        "upstream_url",
+        "request",
+    ];
+
+    /// Production source: every top-level `#[cfg(test)]` module is removed,
+    /// comment-only lines are dropped.
+    fn production_region(src: &str) -> String {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let opens_test_mod = lines[i] == "#[cfg(test)]"
+                && lines[i + 1..]
+                    .iter()
+                    .take(3)
+                    .find(|l| !l.starts_with("#["))
+                    .is_some_and(|l| {
+                        l.starts_with("mod ")
+                            || l.starts_with("pub(crate) mod ")
+                            || l.starts_with("pub mod ")
+                    });
+            if opens_test_mod {
+                // `\x7d` is a closing brace, spelled so brace-depth
+                // heuristics over this file stay balanced.
+                while i < lines.len() && lines[i] != "\x7d" {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if !lines[i].trim_start().starts_with("//") {
+                out.push_str(lines[i]);
+                out.push('\n');
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn has_term(text: &str) -> Option<&'static str> {
+        let bytes = text.as_bytes();
+        for term in SECRET_TERMS {
+            let mut from = 0;
+            while let Some(pos) = text[from..].find(term) {
+                let at = from + pos;
+                let before_ok = at == 0 || {
+                    let b = bytes[at - 1];
+                    !(b.is_ascii_alphanumeric() || b == b'_')
+                };
+                let end = at + term.len();
+                let after_ok = term.ends_with(')')
+                    || end >= bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if before_ok && after_ok {
+                    return Some(term);
+                }
+                from = at + term.len();
+            }
+        }
+        None
+    }
+
+    /// Drop the contents of string literals (keeping the quotes) so prose
+    /// that merely names an identifier is not flagged; inline-captured
+    /// identifiers inside a literal are reported separately.
+    fn blank_literals(args: &str) -> (String, Vec<String>) {
+        let mut out = String::new();
+        let mut literals = Vec::new();
+        let mut cur: Option<String> = None;
+        let mut escaped = false;
+        for c in args.chars() {
+            match (&mut cur, c) {
+                (None, '"') => {
+                    cur = Some(String::new());
+                    out.push('"');
+                }
+                (None, _) => out.push(c),
+                (Some(_), _) if escaped => {
+                    escaped = false;
+                    if let Some(l) = cur.as_mut() {
+                        l.push(c);
+                    }
+                }
+                (Some(_), '\\') => {
+                    escaped = true;
+                    if let Some(l) = cur.as_mut() {
+                        l.push(c);
+                    }
+                }
+                (Some(_), '"') => {
+                    literals.push(cur.take().unwrap_or_default());
+                    out.push('"');
+                }
+                (Some(l), _) => l.push(c),
+            }
+        }
+        (out, literals)
+    }
+
+    /// Text between the parenthesis opening at `open` and its match.
+    fn balanced(src: &str, open: usize) -> &str {
+        let bytes = src.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, &b) in bytes.iter().enumerate().skip(open) {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &src[open + 1..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &src[open + 1..]
+    }
+
+    /// Start of the receiver expression that ends at byte `end`: walks back
+    /// over one method-call chain (idents, paths, calls with balanced
+    /// parentheses, `&`, and chain continuations across newlines), stopping
+    /// at a delimiter such as `,`, `;`, `=`, `:`-then-space or an unmatched
+    /// open bracket.
+    fn receiver_start(src: &str, end: usize) -> usize {
+        let bytes = src.as_bytes();
+        let mut i = end;
+        let mut depth = 0usize;
+        while i > 0 {
+            let b = bytes[i - 1];
+            match b {
+                b')' | b']' => depth += 1,
+                b'(' | b'[' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' | b';' | b'=' | b'{' | b'}' if depth == 0 => break,
+                _ if b.is_ascii_whitespace() && depth == 0 => {
+                    // Whitespace ends the receiver unless the chain
+                    // continues on the line above (a leading-dot chain link).
+                    let mut j = i;
+                    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                        j -= 1;
+                    }
+                    if i < end && bytes[i] == b'.' && j > 0 {
+                        i = j;
+                        continue;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            i -= 1;
+        }
+        i
+    }
+
+    /// Findings: every `format!`/`format_args!` whose arguments, and every
+    /// `.to_string()`/`.to_owned()`/`.clone()`/`.replace(` whose receiver,
+    /// mentions a credential-carrying expression.
+    fn secret_copy_findings(file: &str, prod: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let line_of = |at: usize| prod[..at].matches('\n').count() + 1;
+        for mac in ["format!(", "format_args!("] {
+            let mut from = 0;
+            while let Some(pos) = prod[from..].find(mac) {
+                let at = from + pos;
+                let args = balanced(prod, at + mac.len() - 1);
+                let (code, literals) = blank_literals(args);
+                let inline = literals.iter().any(|l| {
+                    SECRET_TERMS
+                        .iter()
+                        .filter(|t| !t.ends_with(')'))
+                        .any(|t| l.contains(["\x7b", t].concat().as_str()))
+                });
+                if let Some(term) = has_term(&code) {
+                    found.push(format!("{file}:{} {mac} mentions `{term}`", line_of(at)));
+                } else if inline {
+                    found.push(format!(
+                        "{file}:{} {mac} inline-captures a secret",
+                        line_of(at)
+                    ));
+                }
+                from = at + mac.len();
+            }
+        }
+        for call in [".to_string()", ".to_owned()", ".clone()", ".replace("] {
+            let mut from = 0;
+            while let Some(pos) = prod[from..].find(call) {
+                let at = from + pos;
+                let start = receiver_start(prod, at);
+                let (receiver, _) = blank_literals(&prod[start..at]);
+                if let Some(term) = has_term(&receiver) {
+                    found.push(format!("{file}:{} `{call}` on `{term}`", line_of(at)));
+                }
+                from = at + call.len();
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn session_key_zeroize_no_format_with_secret() {
+        let mut scanned_lines = 0usize;
+        for (file, src) in [
+            ("reverse.rs", include_str!("reverse.rs")),
+            ("credential.rs", include_str!("credential.rs")),
+            ("session_route.rs", include_str!("session_route.rs")),
+        ] {
+            let prod = production_region(src);
+            let lines = prod.lines().count();
+            assert!(lines > 50, "{file}: production region is empty (vacuous)");
+            scanned_lines += lines;
+            let found = secret_copy_findings(file, &prod);
+            assert!(found.is_empty(), "secret copies in {file}: {found:#?}");
+        }
+        assert!(scanned_lines > 500);
+    }
+
+    #[test]
+    fn session_key_zeroize_scanner_detects_every_shape() {
+        let bad = [
+            "let a = format!(\"{}: {}\", cred.header_name, cred.header_value.as_str());",
+            "let a = format!(\"Bearer {}\", key.expose());",
+            "let a = format!(\"\x7bheader_value\x7d\");",
+            "let a = cred.header_value.to_string();",
+            "let a = cred.raw_credential.clone();",
+            "let a = fmt.replace(\"x\", cred.raw_credential.as_str()); let b = request.clone();",
+            "let a = key.expose().to_owned();",
+            "request.push_str(&format!(\"x{}\", request));",
+        ];
+        for line in bad {
+            let found = secret_copy_findings("probe.rs", line);
+            assert!(!found.is_empty(), "scanner missed: {line}");
+        }
+        let good = [
+            "let a = format!(\"{}\", cred.header_name);",
+            "let msg = \"header_value is hidden\".to_string();",
+            "request_line.clone();",
+        ];
+        for line in good {
+            assert!(
+                secret_copy_findings("probe.rs", line).is_empty(),
+                "scanner flagged innocent: {line}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod session_header_filter_tests {
+    use super::*;
+
+    fn ph(raw: &[u8]) -> crate::http_headers::RequestHeaders {
+        crate::http_headers::parse_request_headers(raw).unwrap()
+    }
+
+    #[test]
+    fn session_header_allowlist_contents_are_exact() {
+        assert_eq!(
+            SESSION_ROUTE_FORWARD_ALLOWLIST,
+            [
+                "accept",
+                "accept-encoding",
+                "accept-language",
+                "content-type",
+                "content-encoding",
+                "user-agent",
+                "x-request-id",
+                "idempotency-key",
+            ]
+        );
+        for name in SESSION_ROUTE_FORWARD_ALLOWLIST {
+            assert_eq!(*name, name.to_ascii_lowercase());
+            assert!(!REQUEST_STRIP_NAMES.contains(name));
+            assert!(!HOP_BY_HOP_HEADER_NAMES.contains(name));
+        }
+    }
+
+    #[test]
+    fn session_header_allowlist_filter_drops_others() {
+        let raw = b"Cookie: c=1\r\nX-Api-Key: k\r\nForwarded: for=1\r\nX-Forwarded-Host: evil\r\n\
+X-Forwarded-For: 1.2.3.4\r\nX-Original-URL: /a\r\nX-Rewrite-URL: /b\r\nX-HTTP-Method-Override: DELETE\r\n\
+X-Foo: bar\r\nAccept: */*\r\nContent-Type: text/plain\r\nHost: h\r\nProxy-Authorization: x\r\n";
+        let kept = filter_headers(&ph(raw), "Authorization", true);
+        let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Accept", "Content-Type"]);
+    }
+
+    #[test]
+    fn session_header_allowlist_non_session_unchanged() {
+        let raw = b"Cookie: c=1\r\nX-Forwarded-Host: h2\r\nX-Foo: bar\r\nHost: h\r\n\
+Content-Length: 0\r\nProxy-Authorization: x\r\nConnection: close\r\n";
+        let kept = filter_headers(&ph(raw), "Authorization", false);
+        let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Cookie", "X-Forwarded-Host", "X-Foo"]);
+    }
+
+    #[test]
+    fn session_header_allowlist_every_allowed_name_passes_mixed_case() {
+        let raw = b"aCcEpT: a\r\nACCEPT-Encoding: b\r\nAccept-LANGUAGE: c\r\nContent-TYPE: d\r\n\
+content-ENCODING: e\r\nUSER-agent: f\r\nX-Request-ID: g\r\nIdempotency-KEY: h\r\n";
+        let kept = filter_headers(&ph(raw), "Authorization", true);
+        let names: Vec<&str> = kept.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "aCcEpT",
+                "ACCEPT-Encoding",
+                "Accept-LANGUAGE",
+                "Content-TYPE",
+                "content-ENCODING",
+                "USER-agent",
+                "X-Request-ID",
+                "Idempotency-KEY"
+            ]
+        );
     }
 }

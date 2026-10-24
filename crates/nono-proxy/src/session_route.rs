@@ -828,6 +828,161 @@ Content-Length: {}
         );
     }
 
+    // ------------------------------------------------------------------
+    // R2-A-WR-04: session routes forward an allowlist of client headers
+    // ------------------------------------------------------------------
+
+    /// Lowercase header names of the request head the upstream received.
+    fn upstream_header_names(raw: &str) -> Vec<String> {
+        let head = raw.split("\r\n\r\n").next().unwrap_or("");
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':').map(|(n, _)| n.to_ascii_lowercase()))
+            .collect()
+    }
+
+    #[test]
+    fn session_header_allowlist_drops_others() {
+        // Runs under a scoped subscriber like the log-sentinel tests so the
+        // tracing callsite interest is stable when tests run in parallel.
+        let _ = capture_logs(async {
+            let up = spawn_upstream().await;
+            let (routes, creds) = stores_for(
+                "127.0.0.1",
+                up.port,
+                &[ServiceId::Hometown],
+                FAR_FUTURE,
+                None,
+            )
+            .await;
+            let body = b"{}";
+            let extra = format!(
+                "Cookie: s=1\r\nX-Api-Key: k\r\nForwarded: for=1.2.3.4\r\n\
+    X-Forwarded-Host: other-tenant.example.com\r\nX-Forwarded-For: 1.2.3.4\r\n\
+    X-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\nX-HTTP-Method-Override: DELETE\r\n\
+    X-Foo: bar\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            let d = drive_full(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                "/svc/hometown/v1/x",
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                &extra,
+                body,
+            )
+            .await;
+            d.result.unwrap();
+            assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+            let reqs = up.requests.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 1);
+            let mut names = upstream_header_names(&reqs[0]);
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "accept",
+                    "authorization",
+                    "content-length",
+                    "content-type",
+                    "host"
+                ],
+                "{}",
+                reqs[0]
+            );
+            assert!(
+                reqs[0].contains(&format!("Authorization: Bearer {AGENT_KEY}\r\n")),
+                "{}",
+                reqs[0]
+            );
+            assert!(!reqs[0].contains(SESSION_TOKEN));
+            assert!(!reqs[0].to_ascii_lowercase().contains("other-tenant"));
+        });
+    }
+
+    #[test]
+    fn session_header_allowlist_every_allowed_name_passes() {
+        // Runs under a scoped subscriber like the log-sentinel tests so the
+        // tracing callsite interest is stable when tests run in parallel.
+        let _ = capture_logs(async {
+            let up = spawn_upstream().await;
+            let (routes, creds) = stores_for(
+                "127.0.0.1",
+                up.port,
+                &[ServiceId::Hometown],
+                FAR_FUTURE,
+                None,
+            )
+            .await;
+            let extra =
+                "aCcEpT: a\r\nACCEPT-Encoding: b\r\nAccept-LANGUAGE: c\r\nContent-TYPE: d\r\n\
+    content-ENCODING: e\r\nUSER-agent: f\r\nX-Request-ID: g\r\nIdempotency-KEY: h\r\n";
+            let d = drive_full(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                "/svc/hometown/v1/x",
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                extra,
+                b"",
+            )
+            .await;
+            d.result.unwrap();
+            let reqs = up.requests.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 1);
+            for line in extra.split("\r\n").filter(|l| !l.is_empty()) {
+                assert!(
+                    reqs[0].contains(&format!("\r\n{line}\r\n")),
+                    "{line:?} must pass with original casing: {}",
+                    reqs[0]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn session_header_allowlist_no_values_logged() {
+        let (_, log) = capture_logs(async {
+            let up = spawn_upstream().await;
+            let (routes, creds) = stores_for(
+                "127.0.0.1",
+                up.port,
+                &[ServiceId::Hometown],
+                FAR_FUTURE,
+                None,
+            )
+            .await;
+            let extra = format!("Cookie: {S_HEADER}\r\nX-Foo: {S_HEADER}\r\nAccept: */*\r\n");
+            let d = drive_full(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                "/svc/hometown/v1/x",
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                &extra,
+                b"",
+            )
+            .await;
+            d.result.unwrap();
+            let reqs = up.requests.lock().unwrap().clone();
+            assert!(!reqs[0].contains(S_HEADER), "{}", reqs[0]);
+        });
+        // Non-vacuous: the debug line exists and names the dropped headers.
+        assert!(log.contains("dropped non-allowlisted"), "{log}");
+        assert!(log.contains("Cookie") && log.contains("X-Foo"), "{log}");
+        assert_eq!(
+            leaked(&log, &LOG_SENTINELS),
+            Vec::<&str>::new(),
+            "header value leaked into a tracing event:\n{log}"
+        );
+    }
     #[tokio::test]
     async fn session_route_olive_carries_the_same_session_key() {
         let up = spawn_upstream().await;
@@ -1532,7 +1687,7 @@ Content-Length: {}
                 SESSION_TOKEN,
                 SESSION_TOKEN,
                 &format!(
-                    "X-Test-Sentinel: {S_HEADER}\r\nContent-Length: {}\r\n",
+                    "X-Request-Id: {S_HEADER}\r\nContent-Length: {}\r\n",
                     S_BODY.len()
                 ),
                 S_BODY.as_bytes(),

@@ -5,6 +5,14 @@
 //! requests via headers, URL paths, query parameters, or Basic Auth.
 //! The sandboxed agent never sees the real credentials.
 //!
+//! Every copy of a credential this crate owns is built in place at its exact
+//! final capacity (no `format!` temporary, no growth), so zeroizing on drop
+//! really clears every heap copy (R2-A-WR-03). The request head that carries
+//! the credential is assembled the same way in `reverse.rs`. Residual copies
+//! outside this crate (the `url` crate's parsed URL in url_path/query_param
+//! modes, hyper and tokio-rustls I/O buffers) are not under this crate's
+//! control.
+//!
 //! Route-level configuration (upstream URL, L7 endpoint rules, custom TLS CA)
 //! is handled by [`crate::route::RouteStore`], which loads independently of
 //! credentials. This module handles only credential-specific concerns.
@@ -21,6 +29,73 @@ use std::sync::Arc;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
+
+/// Exact-capacity `Zeroizing` copy of a secret (no growth, no temporary).
+fn copy_secret_exact(secret: &str) -> Result<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::new());
+    out.try_reserve_exact(secret.len())
+        .map_err(|_| ProxyError::Credential("credential too large to hold".to_string()))?;
+    out.push_str(secret);
+    Ok(out)
+}
+
+/// Build `Bearer <key>` in place at capacity `7 + key.len()` (R2-A-WR-03):
+/// no `format!` temporary and no reallocation, so no unzeroed copy of the
+/// key is left in freed heap.
+fn build_bearer_value(secret: &str) -> Result<Zeroizing<String>> {
+    const PREFIX: &str = "Bearer ";
+    let total = PREFIX
+        .len()
+        .checked_add(secret.len())
+        .ok_or_else(|| ProxyError::Credential("credential too large to hold".to_string()))?;
+    let mut out = Zeroizing::new(String::new());
+    out.try_reserve_exact(total)
+        .map_err(|_| ProxyError::Credential("credential too large to hold".to_string()))?;
+    out.push_str(PREFIX);
+    out.push_str(secret);
+    Ok(out)
+}
+
+/// Substitute `secret` for every `{}` in `format` in place at the exact final
+/// capacity (replaces `str::replace`, whose result grows and leaves freed
+/// copies).
+fn build_header_value(format: &str, secret: &str) -> Result<Zeroizing<String>> {
+    let pieces = format.matches("{}").count();
+    let too_large = || ProxyError::Credential("credential too large to hold".to_string());
+    let total = pieces
+        .checked_mul(secret.len())
+        .and_then(|subst| subst.checked_add(format.len().saturating_sub(pieces.saturating_mul(2))))
+        .ok_or_else(too_large)?;
+    let mut out = Zeroizing::new(String::new());
+    out.try_reserve_exact(total).map_err(|_| too_large())?;
+    for (i, piece) in format.split("{}").enumerate() {
+        if i > 0 {
+            out.push_str(secret);
+        }
+        out.push_str(piece);
+    }
+    Ok(out)
+}
+
+/// Build `Basic <base64(secret)>` in place: the base64 text is encoded into a
+/// `Zeroizing` byte buffer of exact size, never into a plain `String`.
+fn build_basic_auth_value(secret: &str) -> Result<Zeroizing<String>> {
+    const PREFIX: &str = "Basic ";
+    let too_large = || ProxyError::Credential("credential too large to hold".to_string());
+    let enc_len = base64::encoded_len(secret.len(), true).ok_or_else(too_large)?;
+    let total = PREFIX.len().checked_add(enc_len).ok_or_else(too_large)?;
+    let mut encoded = Zeroizing::new(vec![0u8; enc_len]);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(secret.as_bytes(), &mut encoded)
+        .map_err(|_| ProxyError::Credential("credential encoding failed".to_string()))?;
+    let text = std::str::from_utf8(&encoded[..written])
+        .map_err(|_| ProxyError::Credential("credential encoding failed".to_string()))?;
+    let mut out = Zeroizing::new(String::new());
+    out.try_reserve_exact(total).map_err(|_| too_large())?;
+    out.push_str(PREFIX);
+    out.push_str(text);
+    Ok(out)
+}
 
 /// Result of loading credentials at proxy startup.
 #[derive(Debug)]
@@ -359,13 +434,8 @@ impl CredentialStore {
                 }
 
                 let header_value = match route.inject_mode {
-                    InjectMode::Header => Zeroizing::new(effective_format.replace("{}", &secret)),
-                    InjectMode::BasicAuth => {
-                        // Base64 encode the credential for Basic auth
-                        let encoded =
-                            base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
-                        Zeroizing::new(format!("Basic {}", encoded))
-                    }
+                    InjectMode::Header => build_header_value(&effective_format, &secret)?,
+                    InjectMode::BasicAuth => build_basic_auth_value(&secret)?,
                     // For url_path and query_param, header_value is not used
                     InjectMode::UrlPath | InjectMode::QueryParam => Zeroizing::new(String::new()),
                 };
@@ -529,9 +599,9 @@ impl CredentialStore {
             .map_err(|_| ProxyError::Credential("session key failed validation".to_string()))?;
         let cred = LoadedCredential {
             inject_mode: InjectMode::Header,
-            raw_credential: Zeroizing::new(key.expose().to_owned()),
+            raw_credential: copy_secret_exact(key.expose())?,
             header_name: header_name.to_string(),
-            header_value: Zeroizing::new(format!("Bearer {}", key.expose())),
+            header_value: build_bearer_value(key.expose())?,
             path_pattern: None,
             path_replacement: None,
             query_param_name: None,
@@ -1354,5 +1424,57 @@ mod tests {
         let debug = format!("{err:?}");
         assert!(!display.contains("SECRET-CRED") && !debug.contains("SECRET-CRED"));
         assert!(display.contains("route 'tg'") && display.contains("path-shaping"));
+    }
+
+    // ------------------------------------------------------------------
+    // R2-A-WR-03: header values are built in place at exact capacity
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn session_key_zeroize_bearer_in_place() {
+        let key = crate::agent_key::KeyMaterial::new(Zeroizing::new(
+            "agentkey-AAAA-1111-secret".to_string(),
+        ))
+        .unwrap();
+        let mut store = CredentialStore::empty();
+        store
+            .insert_session("svc/hometown", &key, "Authorization", 4_000_000_000)
+            .unwrap();
+        let entry = store.session_credentials.get("svc/hometown").unwrap();
+        let value = &entry.cred.header_value;
+        assert_eq!(value.as_str(), "Bearer agentkey-AAAA-1111-secret");
+        assert_eq!(value.capacity(), 7 + key.expose().len());
+        assert_eq!(value.len(), value.capacity());
+        let raw = &entry.cred.raw_credential;
+        assert_eq!(raw.as_str(), key.expose());
+        assert_eq!(raw.capacity(), key.expose().len());
+    }
+
+    #[test]
+    fn session_key_zeroize_header_value_builders_match_previous_output() {
+        let secret = "s3cr3t/with space+chars";
+        for format in [
+            "Bearer {}",
+            "{}",
+            "Token token={}",
+            "{} and {}",
+            "no placeholder",
+        ] {
+            let got = build_header_value(format, secret).unwrap();
+            assert_eq!(got.as_str(), format.replace("{}", secret), "{format}");
+            assert_eq!(got.capacity(), got.len(), "{format} reallocated");
+        }
+        for plain in ["", "a", "user:pass", "user:paéss", "abcd", "abcde"] {
+            let got = build_basic_auth_value(plain).unwrap();
+            let want = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(plain.as_bytes())
+            );
+            assert_eq!(got.as_str(), want, "{plain:?}");
+            assert_eq!(got.capacity(), got.len(), "{plain:?} reallocated");
+        }
+        let bearer = build_bearer_value(secret).unwrap();
+        assert_eq!(bearer.as_str(), format!("Bearer {secret}"));
+        assert_eq!(bearer.capacity(), 7 + secret.len());
     }
 }
