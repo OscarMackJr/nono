@@ -1551,21 +1551,46 @@ async fn handle_forward_http(
 const REQUEST_TIMEOUT_RESPONSE: &str =
     "HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// Maximum request-line length (8 KiB, terminator included). A line that
+/// reaches this cap without an LF is refused with 414 before anything more
+/// is buffered (R2-A-WR-02).
+const MAX_REQUEST_LINE: usize = 8 * 1024;
+
+/// Response for a request line over [`MAX_REQUEST_LINE`].
+const URI_TOO_LONG_RESPONSE: &str =
+    "HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Response for a header block over [`MAX_HEADER_SIZE`].
+const HEADER_TOO_LARGE_RESPONSE: &str =
+    "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Outcome of reading a request line and header block.
 enum RequestHead {
     /// The client closed the connection before sending a request line.
     Disconnected,
+    /// The request line reached `MAX_REQUEST_LINE` without finishing.
+    LineTooLong,
     /// The header block exceeded `MAX_HEADER_SIZE`.
     TooLarge,
-    /// The request line and the raw header block (without the terminator).
+    /// The raw request line (terminator included) and the raw header block
+    /// (without the terminator). Both are bytes: classification, including
+    /// non-UTF-8, belongs to the strict parsers.
     Complete {
-        first_line: String,
+        first_line: Vec<u8>,
         header_bytes: Vec<u8>,
     },
 }
 
-/// Read the request line and the header block up to the empty line, with a
-/// size limit to prevent OOM. The caller bounds this with the read deadline.
+/// Read the request line and the header block up to the empty line, never
+/// buffering more than the budget. The caller bounds this with the read
+/// deadline.
+///
+/// R2-A-WR-02: every read goes through a `take` cap (the request line at
+/// `MAX_REQUEST_LINE + 1`, each header line at the REMAINING header budget
+/// plus room for the terminator and one detection byte), so an LF-less line
+/// stops at the cap instead of growing without bound. R2-A-IN-01: lines are
+/// read as bytes, so a non-UTF-8 byte reaches the strict classifier (400 +
+/// audit) instead of surfacing as an I/O error with no response.
 ///
 /// Phase 126.1 A-CR-01: only a truly empty line (`\r\n` or `\n`) ends the
 /// block. A whitespace-only line is NOT a terminator: it is kept and refused
@@ -1574,27 +1599,89 @@ enum RequestHead {
 async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> Result<RequestHead> {
-    let mut first_line = String::new();
-    reader.read_line(&mut first_line).await?;
+    let mut first_line = Vec::new();
+    let line_cap = u64::try_from(MAX_REQUEST_LINE.saturating_add(1)).unwrap_or(u64::MAX);
+    (&mut *reader)
+        .take(line_cap)
+        .read_until(b'\n', &mut first_line)
+        .await?;
     if first_line.is_empty() {
         return Ok(RequestHead::Disconnected);
     }
-    let mut header_bytes = Vec::new();
+    if first_line.len() > MAX_REQUEST_LINE {
+        return Ok(RequestHead::LineTooLong);
+    }
+    let mut header_bytes: Vec<u8> = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        // Remaining budget for header content; the terminating empty line
+        // (at most CRLF) is not counted against it, and one extra byte
+        // detects an over-budget line.
+        let remaining = MAX_HEADER_SIZE.saturating_sub(header_bytes.len());
+        let cap = u64::try_from(remaining.saturating_add(3)).unwrap_or(u64::MAX);
+        let mut line = Vec::new();
+        let n = (&mut *reader)
+            .take(cap)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if n == 0 || line == b"\r\n" || line == b"\n" {
             break;
         }
-        header_bytes.extend_from_slice(line.as_bytes());
-        if header_bytes.len() > MAX_HEADER_SIZE {
+        if line.len() > remaining {
             return Ok(RequestHead::TooLarge);
         }
+        header_bytes.extend_from_slice(&line);
     }
     Ok(RequestHead::Complete {
         first_line,
         header_bytes,
     })
+}
+
+/// Maximum bytes drained after an over-cap rejection, and how long to drain.
+const REJECT_DRAIN_BYTES: usize = 256 * 1024;
+const REJECT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Send a final response, half-close, and drain a bounded amount of unread
+/// input so the close does not turn into a TCP reset that destroys the
+/// response in flight. Memory use is a fixed buffer.
+async fn reject_and_drain(stream: &mut tokio::net::TcpStream, response: &str) -> Result<()> {
+    stream.write_all(response.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    let drain = async {
+        let mut sink = [0u8; 4096];
+        let mut total = 0usize;
+        while total < REJECT_DRAIN_BYTES {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total = total.saturating_add(n),
+            }
+        }
+    };
+    let _ = tokio::time::timeout(REJECT_DRAIN_TIMEOUT, drain).await;
+    Ok(())
+}
+
+/// Refuse a request whose line or header block failed the strict parsers:
+/// audit it as `MalformedRequest`, answer 400 and close. Forwards nothing.
+async fn refuse_malformed(
+    stream: &mut tokio::net::TcpStream,
+    state: &ProxyState,
+    mode: audit::ProxyMode,
+    err: &http_headers::HeaderParseError,
+) -> Result<()> {
+    warn!("Refused malformed request: {}", err);
+    audit::log_denied(
+        state.audit_log.as_ref(),
+        mode,
+        nono::undo::NetworkAuditDenialCategory::MalformedRequest,
+        &audit::EventContext::default(),
+        "unknown",
+        0,
+        &err.to_string(),
+    );
+    let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    stream.write_all(response.as_bytes()).await?;
+    Ok(())
 }
 
 /// Handle a single client connection.
@@ -1627,11 +1714,24 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         }
         Ok(read) => match read? {
             RequestHead::Disconnected => return Ok(()),
-            RequestHead::TooLarge => {
+            over @ (RequestHead::LineTooLong | RequestHead::TooLarge) => {
+                let (response, reason) = if matches!(over, RequestHead::LineTooLong) {
+                    (URI_TOO_LONG_RESPONSE, "request line too long")
+                } else {
+                    (HEADER_TOO_LARGE_RESPONSE, "request headers too large")
+                };
                 drop(buf_reader);
-                let response = "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n";
-                stream.write_all(response.as_bytes()).await?;
-                return Ok(());
+                warn!("Refused oversize request head: {}", reason);
+                audit::log_denied(
+                    state.audit_log.as_ref(),
+                    audit::ProxyMode::Reverse,
+                    nono::undo::NetworkAuditDenialCategory::MalformedRequest,
+                    &audit::EventContext::default(),
+                    "unknown",
+                    0,
+                    reason,
+                );
+                return reject_and_drain(&mut stream, response).await;
             }
             RequestHead::Complete {
                 first_line,
@@ -1647,7 +1747,19 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     let buffered = buf_reader.buffer().to_vec();
     drop(buf_reader);
 
-    let first_line = first_line.trim_end();
+    // R2-A-IN-02: the ONE strict request-line gate, before the header gate
+    // and method dispatch, so CONNECT, forward and reverse all see only a
+    // validated line (method all tchar, no control bytes, HTTP/1.0 or 1.1).
+    // Non-UTF-8 request lines (R2-A-IN-01) land here as well.
+    let request_line = match http_headers::parse_request_line_strict(&first_line) {
+        Ok(rl) => rl,
+        Err(e) => return refuse_malformed(&mut stream, state, audit::ProxyMode::Reverse, &e).await,
+    };
+    let first_line = format!(
+        "{} {} {}",
+        request_line.method, request_line.target, request_line.version
+    );
+    let first_line = first_line.as_str();
 
     // A-CR-01 (126.1-REVIEW-part-A.md): the ONE strict parse of the client's
     // header block, before method dispatch, so every entry path (CONNECT,
@@ -1657,25 +1769,12 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     let headers = match http_headers::parse_request_headers(&header_bytes) {
         Ok(h) => h,
         Err(e) => {
-            warn!("Refused malformed request headers: {}", e);
             let mode = if first_line.starts_with("CONNECT ") {
                 audit::ProxyMode::Connect
             } else {
                 audit::ProxyMode::Reverse
             };
-            audit::log_denied(
-                state.audit_log.as_ref(),
-                mode,
-                nono::undo::NetworkAuditDenialCategory::MalformedRequest,
-                &audit::EventContext::default(),
-                "unknown",
-                0,
-                &e.to_string(),
-            );
-            let response =
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            stream.write_all(response.as_bytes()).await?;
-            return Ok(());
+            return refuse_malformed(&mut stream, state, mode, &e).await;
         }
     };
     // Dispatch by method
@@ -4912,6 +5011,163 @@ mod tests {
         ]
     }
 
+    /// Request-head framing defects applied to a matrix path's head.
+    #[derive(Debug, Clone, Copy)]
+    enum FramingDefect {
+        LfLessHeader,
+        LongRequestLine,
+        NonUtf8Header,
+        NonUtf8Target,
+        NulMethod,
+        BadVersion,
+    }
+
+    /// Build the raw bytes for `defect` from a matrix path head
+    /// (`METHOD TARGET HTTP/1.1\r\n<headers>`, no final empty line).
+    fn framing_request(head: &str, defect: FramingDefect) -> Vec<u8> {
+        let (line, rest) = head.split_once("\r\n").unwrap();
+        let mut it = line.splitn(3, ' ');
+        let (method, target, version) =
+            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+        match defect {
+            FramingDefect::LfLessHeader => {
+                let mut v = format!("{line}\r\n{rest}X: ").into_bytes();
+                v.resize(v.len() + (128 * 1024), b'a');
+                v
+            }
+            FramingDefect::LongRequestLine => {
+                let mut v = format!("{method} /").into_bytes();
+                v.resize(v.len() + (16 * 1024), b'a');
+                v
+            }
+            FramingDefect::NonUtf8Header => {
+                let mut v = format!("{line}\r\n{rest}X: ").into_bytes();
+                v.extend_from_slice(b"\xff\r\n\r\n");
+                v
+            }
+            FramingDefect::NonUtf8Target => {
+                let mut v = format!("{method} {target}").into_bytes();
+                v.push(0xff);
+                v.extend_from_slice(format!(" {version}\r\n{rest}\r\n").as_bytes());
+                v
+            }
+            FramingDefect::NulMethod => {
+                format!("{method}\0X {target} {version}\r\n{rest}\r\n").into_bytes()
+            }
+            FramingDefect::BadVersion => {
+                format!("{method} {target} HTTP/2.0\r\n{rest}\r\n").into_bytes()
+            }
+        }
+    }
+
+    /// Like `send_raw`, but tolerant of the proxy closing before the whole
+    /// (deliberately oversize) request is written.
+    async fn send_raw_lenient(port: u16, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let _ = s.write_all(request).await;
+        let mut buf = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(10), s.read_to_end(&mut buf)).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RequestHeadKind {
+        Disconnected,
+        LineTooLong,
+        TooLarge,
+        Complete,
+    }
+
+    /// Run `read_request_head` over an in-memory slice (an exact byte
+    /// counter): returns the outcome kind and the bytes consumed.
+    async fn head_of(data: &[u8]) -> (RequestHeadKind, usize) {
+        let mut r: &[u8] = data;
+        let head = read_request_head(&mut r).await.unwrap();
+        let kind = match head {
+            RequestHead::Disconnected => RequestHeadKind::Disconnected,
+            RequestHead::LineTooLong => RequestHeadKind::LineTooLong,
+            RequestHead::TooLarge => RequestHeadKind::TooLarge,
+            RequestHead::Complete { .. } => RequestHeadKind::Complete,
+        };
+        (kind, data.len() - r.len())
+    }
+
+    #[tokio::test]
+    async fn header_line_bound_lf_less_header() {
+        let mut data = b"GET /svc/x/ HTTP/1.1\r\nX: ".to_vec();
+        let first = data.len();
+        data.resize(data.len() + (1024 * 1024), b'a');
+        let (kind, consumed) = head_of(&data).await;
+        assert_eq!(kind, RequestHeadKind::TooLarge);
+        // request line + header budget + terminator/detection slack.
+        assert!(
+            consumed <= first + MAX_HEADER_SIZE + 3,
+            "consumed {consumed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_line_bound_lf_less_request_line() {
+        let data = vec![b'G'; 1024 * 1024];
+        let (kind, consumed) = head_of(&data).await;
+        assert_eq!(kind, RequestHeadKind::LineTooLong);
+        assert!(consumed <= MAX_REQUEST_LINE + 1, "consumed {consumed}");
+    }
+
+    #[tokio::test]
+    async fn header_line_bound_exact_budget() {
+        // Header lines of 1000 bytes (incl. CRLF) plus one filler line sized
+        // so the block is exactly `total` bytes.
+        let build = |total: usize| {
+            let mut block = Vec::new();
+            while total - block.len() > 1000 {
+                block.extend_from_slice(format!("X: {}\r\n", "a".repeat(1000 - 5)).as_bytes());
+            }
+            let left = total - block.len();
+            block.extend_from_slice(format!("Y: {}\r\n", "b".repeat(left - 5)).as_bytes());
+            assert_eq!(block.len(), total);
+            let mut data = b"GET / HTTP/1.1\r\n".to_vec();
+            data.extend_from_slice(&block);
+            data.extend_from_slice(b"\r\n");
+            data
+        };
+        let (kind, _) = head_of(&build(MAX_HEADER_SIZE)).await;
+        assert_eq!(kind, RequestHeadKind::Complete, "exactly the budget");
+        let (kind, _) = head_of(&build(MAX_HEADER_SIZE + 1)).await;
+        assert_eq!(kind, RequestHeadKind::TooLarge, "one byte over");
+    }
+
+    #[tokio::test]
+    async fn request_line_strict_non_utf8_header_audited() {
+        let up = spawn_tcp_recorder().await;
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let creds = basic_creds(&proxy.token);
+        let mut req = format!(
+            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {creds}\r\nX: ",
+            up.port
+        )
+        .into_bytes();
+        req.extend_from_slice(b"\xff\r\n\r\n");
+        let _ = audit::drain_audit_events(&proxy.audit_log);
+        let resp = send_raw_lenient(proxy.port, &req).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp:?}");
+        let events = audit::drain_audit_events(&proxy.audit_log);
+        let n = events
+            .iter()
+            .filter(|e| {
+                e.denial_category == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)
+            })
+            .count();
+        assert_eq!(n, 1, "{events:?}");
+        assert_eq!(up.accepted.load(Ordering::SeqCst), 0);
+    }
+
     /// Every malformed variant through every entry path: the SAME 400
     /// classification in all four cells, and nothing reaches any upstream.
     #[tokio::test]
@@ -4993,6 +5249,71 @@ mod tests {
             let first = row[0].1.clone();
             if row.iter().any(|(_, c)| *c != first) || first != expected {
                 failures.push(format!("{variant}: {row:?}"));
+            }
+        }
+        // R2-A-WR-02 / IN-01 / IN-02 framing rows: the request line and the
+        // byte-level head, through the same four paths. Each row must give
+        // the SAME status on every path, an audit, and zero upstream bytes.
+        let framing: Vec<(&str, &str, FramingDefect)> = vec![
+            (
+                "LF-less 128 KiB header line",
+                "HTTP/1.1 431",
+                FramingDefect::LfLessHeader,
+            ),
+            (
+                "LF-less 16 KiB request line",
+                "HTTP/1.1 414",
+                FramingDefect::LongRequestLine,
+            ),
+            (
+                "0xFF in a header value",
+                "HTTP/1.1 400",
+                FramingDefect::NonUtf8Header,
+            ),
+            (
+                "0xFF in the target",
+                "HTTP/1.1 400",
+                FramingDefect::NonUtf8Target,
+            ),
+            (
+                "NUL in the method",
+                "HTTP/1.1 400",
+                FramingDefect::NulMethod,
+            ),
+            (
+                "HTTP/2.0 version",
+                "HTTP/1.1 400",
+                FramingDefect::BadVersion,
+            ),
+        ];
+        for (variant, status, defect) in &framing {
+            let expected = Cell {
+                status: (*status).to_string(),
+                upstream_accepts: 0,
+                upstream_bytes: 0,
+                malformed_audit: true,
+            };
+            let mut row = Vec::new();
+            for (path, head, rec) in matrix_paths(&proxy, tcp_up.port) {
+                let (acc, byt) = recorders[rec];
+                let (acc0, byt0) = (acc.load(Ordering::SeqCst), byt.load(Ordering::SeqCst));
+                let _ = audit::drain_audit_events(&proxy.audit_log);
+                let resp = send_raw_lenient(proxy.port, &framing_request(&head, *defect)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let events = audit::drain_audit_events(&proxy.audit_log);
+                let cell = Cell {
+                    status: resp.chars().take(12).collect(),
+                    upstream_accepts: acc.load(Ordering::SeqCst) - acc0,
+                    upstream_bytes: byt.load(Ordering::SeqCst) - byt0,
+                    malformed_audit: events.iter().any(|e| {
+                        e.denial_category
+                            == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)
+                    }),
+                };
+                row.push((path, cell));
+            }
+            if row.iter().any(|(_, c)| *c != expected) {
+                failures.push(format!("framing {variant}: {row:?}"));
             }
         }
         // Nothing reached any upstream across the whole matrix.

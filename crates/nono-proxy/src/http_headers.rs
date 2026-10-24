@@ -146,6 +146,18 @@ pub(crate) enum HeaderParseError {
     InvalidContentLength,
     /// Non-empty content follows the empty line that ends the block.
     DataAfterTerminator,
+    /// The request line is not valid UTF-8.
+    RequestLineNonUtf8,
+    /// The request line has no line terminator (truncated).
+    RequestLineUnterminated,
+    /// The request line is not exactly three single-SP separated tokens.
+    RequestLineShape,
+    /// The method is empty or contains a byte that is not a `tchar`.
+    RequestLineMethod,
+    /// The request target is empty or contains a control byte, SP or DEL.
+    RequestLineTarget,
+    /// The version is not exactly `HTTP/1.0` or `HTTP/1.1`.
+    RequestLineVersion,
 }
 
 impl fmt::Display for HeaderParseError {
@@ -167,6 +179,12 @@ impl fmt::Display for HeaderParseError {
             }
             Self::InvalidContentLength => write!(f, "invalid content-length value"),
             Self::DataAfterTerminator => write!(f, "data after the end of the header block"),
+            Self::RequestLineNonUtf8 => write!(f, "request line is not valid UTF-8"),
+            Self::RequestLineUnterminated => write!(f, "request line is not terminated"),
+            Self::RequestLineShape => write!(f, "malformed request line"),
+            Self::RequestLineMethod => write!(f, "invalid method in request line"),
+            Self::RequestLineTarget => write!(f, "invalid target in request line"),
+            Self::RequestLineVersion => write!(f, "unsupported HTTP version in request line"),
         }
     }
 }
@@ -202,6 +220,59 @@ fn is_forbidden_control(c: char) -> bool {
 
 fn is_ows(c: char) -> bool {
     c == ' ' || c == '\t'
+}
+
+/// A request line that passed [`parse_request_line_strict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequestLine {
+    /// Method token (all `tchar`, case preserved).
+    pub(crate) method: String,
+    /// Request target (no control byte, SP or DEL).
+    pub(crate) target: String,
+    /// Exactly `HTTP/1.0` or `HTTP/1.1`.
+    pub(crate) version: String,
+}
+
+/// Strictly parse a raw request line, including its single trailing CRLF or
+/// LF terminator (RFC 9112 section 3).
+///
+/// The line must be valid UTF-8 and consist of exactly three tokens separated
+/// by single SP: a non-empty `tchar` method, a non-empty target free of bytes
+/// `<= 0x20` and DEL, and a version of exactly `HTTP/1.0` or `HTTP/1.1`.
+/// Anything else is refused rather than normalised, so no control byte or
+/// odd version token is ever re-emitted next to an injected credential.
+/// Errors never carry token text (the target can embed secrets).
+///
+/// # Errors
+///
+/// Returns a request-line [`HeaderParseError`]; the caller must answer 400
+/// and forward nothing.
+pub(crate) fn parse_request_line_strict(raw: &[u8]) -> Result<RequestLine, HeaderParseError> {
+    let body = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .ok_or(HeaderParseError::RequestLineUnterminated)?;
+    let text = std::str::from_utf8(body).map_err(|_| HeaderParseError::RequestLineNonUtf8)?;
+    let mut parts = text.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HeaderParseError::RequestLineShape);
+    };
+    if method.is_empty() || !method.bytes().all(is_tchar) {
+        return Err(HeaderParseError::RequestLineMethod);
+    }
+    if target.is_empty() || target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(HeaderParseError::RequestLineTarget);
+    }
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return Err(HeaderParseError::RequestLineVersion);
+    }
+    Ok(RequestLine {
+        method: method.to_string(),
+        target: target.to_string(),
+        version: version.to_string(),
+    })
 }
 
 /// Parse a raw request header block (the lines after the request line, up to
@@ -474,5 +545,58 @@ mod tests {
                 .content_length(),
             Some(42)
         );
+    }
+
+    #[test]
+    fn request_line_strict_table() {
+        let ok = |l: &[u8]| parse_request_line_strict(l).expect("accepted");
+        let r = ok(b"GET / HTTP/1.1\r\n");
+        assert_eq!((r.method.as_str(), r.target.as_str()), ("GET", "/"));
+        assert_eq!(ok(b"get / HTTP/1.1\n").method, "get");
+        assert_eq!(ok(b"GET /a HTTP/1.0\r\n").version, "HTTP/1.0");
+        assert_eq!(ok("GET /\u{e9} HTTP/1.1\r\n".as_bytes()).target, "/\u{e9}");
+        let bad: &[(&[u8], HeaderParseError)] = &[
+            (b"GET  / HTTP/1.1\r\n", HeaderParseError::RequestLineShape),
+            (b"GET / HTTP/1.1 x\r\n", HeaderParseError::RequestLineShape),
+            (b"GET /\r\n", HeaderParseError::RequestLineShape),
+            (
+                b"G\x00T / HTTP/1.1\r\n",
+                HeaderParseError::RequestLineMethod,
+            ),
+            (b" / HTTP/1.1\r\n", HeaderParseError::RequestLineMethod),
+            (
+                b"GET /\x7f HTTP/1.1\r\n",
+                HeaderParseError::RequestLineTarget,
+            ),
+            (b"GET / HTTP/2.0\r\n", HeaderParseError::RequestLineVersion),
+            (b"GET / http/1.1\r\n", HeaderParseError::RequestLineVersion),
+            (
+                b"GET / HTTP/1.1\r",
+                HeaderParseError::RequestLineUnterminated,
+            ),
+            (
+                b"GET /a\rb HTTP/1.1\r\n",
+                HeaderParseError::RequestLineTarget,
+            ),
+            (
+                b"GET /\xff HTTP/1.1\r\n",
+                HeaderParseError::RequestLineNonUtf8,
+            ),
+            (b"GET\t/ HTTP/1.1\r\n", HeaderParseError::RequestLineShape),
+        ];
+        for (raw, want) in bad {
+            assert_eq!(
+                parse_request_line_strict(raw).expect_err("refused"),
+                *want,
+                "{:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn request_line_strict_error_has_no_token_text() {
+        let e = parse_request_line_strict(b"SECRET-TOKEN /SECRET HTTP/9.9\r\n").expect_err("v");
+        assert!(!e.to_string().contains("SECRET"), "{e}");
     }
 }

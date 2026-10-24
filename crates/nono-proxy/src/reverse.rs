@@ -1451,17 +1451,20 @@ async fn handle_spiffe_assertion_credential(
 }
 
 /// Parse an HTTP request line into (method, path, version).
+///
+/// R2-A-IN-02: delegates to the single strict request-line parser; there is
+/// no second, laxer request-line parser on a request path. The line normally
+/// arrives already validated by `server::handle_connection`.
 fn parse_request_line(line: &str) -> Result<(String, String, String)> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 3 {
-        // The line carries the request target, which can embed secrets.
-        return Err(ProxyError::HttpParse("malformed request line".to_string()));
-    }
-    Ok((
-        parts[0].to_string(),
-        parts[1].to_string(),
-        parts[2].to_string(),
-    ))
+    let terminated = format!(
+        "{line}
+"
+    );
+    // The error carries no token text: the line holds the request target,
+    // which can embed secrets.
+    let rl = crate::http_headers::parse_request_line_strict(terminated.as_bytes())
+        .map_err(|_| ProxyError::HttpParse("malformed request line".to_string()))?;
+    Ok((rl.method, rl.target, rl.version))
 }
 
 /// Phase 126.1 session routes: exactly `svc/<segment>` (literal, lowercase,
