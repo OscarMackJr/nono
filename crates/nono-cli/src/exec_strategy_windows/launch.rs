@@ -8216,6 +8216,14 @@ mod attestation_gate_tests {
         let refuse = body_of("refuse_spawned_child").join("\n");
         assert!(refuse.contains("emit_post_spawn_refusal_in("), "{refuse}");
         assert!(refuse.contains("terminate_suspended_process("), "{refuse}");
+        // Plan 41 (R3-B-WR-01): the handler names the real process on the
+        // session before it reconciles, even if the sink cannot be resolved.
+        let pid_at = refuse.find("set_post_spawn_pid(").unwrap_or(usize::MAX);
+        let emit_at = refuse.find("emit_post_spawn_refusal_in(").unwrap_or(0);
+        assert!(
+            pid_at < emit_at,
+            "refuse_spawned_child must record the pid before any emission: {refuse}"
+        );
         let emit = body_of("emit_post_spawn_refusal_parts").join("\n");
         assert!(emit.contains("emit_pre_gate_refusal_receipt_in("), "{emit}");
         assert!(emit.contains("post_spawn_refusal_owed("), "{emit}");
