@@ -7875,6 +7875,9 @@ mod session_key_zeroize_tests {
         "transformed_path",
         "upstream_path_full",
         "upstream_url",
+        "value_parts",
+        "cred_parts",
+        "bearer_parts",
         "request",
     ];
 
