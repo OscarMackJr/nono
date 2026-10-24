@@ -3792,6 +3792,215 @@ fn merge_implicit_default_groups(profile: &mut Profile) -> Result<()> {
     Ok(())
 }
 
+/// Phase 126.1 plan 35 (R3-B-CR-02, R3-B-WR-04): an agent profile is a single
+/// self-contained file. When the file declares an `agent` block it may not
+/// carry a base (`extends`), a session hook, a `hooks` entry, a `packs`
+/// dependency or a dynamic token (`@<provider>:<query>`), at the top level or
+/// in any `platform_overrides.<os>` block (every OS block is checked, not only
+/// the host's). Each of these either brings host code into a launch whose
+/// supervisor holds the user key, or lets content the user did not author in
+/// this file shape the launch. Called FIRST after the typed deserialize, on
+/// both parse entry points, so it runs before any base is read, before the ACL
+/// read, before capabilities are built and before anything is logged.
+///
+/// `label` names the profile in messages (a path or "bytes"). Messages name
+/// the field path and the rule, never a value.
+fn validate_agent_profile_self_contained(label: &str, profile: &Profile) -> Result<()> {
+    check_self_contained(label, profile, "", profile.agent.is_some())
+}
+
+fn self_contained_refusal(label: &str, field_path: &str) -> NonoError {
+    NonoError::ProfileParse(format!(
+        "profile '{label}': an agent profile must be self-contained: {field_path} is not \
+         allowed in a profile with an agent block (no extends, hooks, packs or dynamic \
+         tokens; fail-secure: not started)"
+    ))
+}
+
+/// Inner walk. `is_agent` is the OUTER file's agent status: an override block
+/// cannot carry its own `agent` (refused at deserialize), so the recursion
+/// validates the override's structure with the file's status.
+fn check_self_contained(
+    label: &str,
+    profile: &Profile,
+    prefix: &str,
+    is_agent: bool,
+) -> Result<()> {
+    if !is_agent {
+        return Ok(());
+    }
+    // IMPORTANT: exhaustive destructure, no `..` rest pattern, so adding a
+    // `Profile` field without classifying it here fails to compile (E0027).
+    // Classes: (a) refused when non-empty, (b) recursed into, (c) scanned for
+    // dynamic tokens, (d) inert for this rule (reason stated).
+    let Profile {
+        // (a) a base profile: content the user did not author in this file.
+        extends,
+        // (d) descriptive metadata.
+        meta: _,
+        // (d) group selection; groups are resolved from the embedded policy.
+        security: _,
+        // (c) path lists scanned below.
+        filesystem,
+        // (c) path lists scanned below.
+        policy,
+        // (d) covered by the allow-all and user-key rules elsewhere.
+        network: _,
+        // (d) diagnostics rendering only.
+        diagnostics: _,
+        // (d) Linux-specific sandbox tuning; no host code.
+        linux: _,
+        // (d) credential references; user-key reuse is refused by its own rule.
+        env_credentials: _,
+        // (d) environment allow-list narrows, never adds host code.
+        environment: _,
+        // (d) workdir access level.
+        workdir: _,
+        // (a) host hook installation into the target application.
+        hooks,
+        // (d) rollback settings.
+        rollback: _,
+        // (d) URL-open delegation is a supervised, per-request, prompted path.
+        open_urls: _,
+        // (d) macOS opt-in gate; needs a CLI flag too.
+        allow_launch_services: _,
+        // (d) deprecated, ignored.
+        interactive: _,
+        // (d) names of directories skipped by scans.
+        skipdirs: _,
+        // (d) AIPC widening tokens are validated by their own parser.
+        capabilities: _,
+        // (a) pack dependencies join the launch.
+        packs,
+        // (d) the sandboxed program itself.
+        binary: _,
+        // (d) arguments of the sandboxed program itself.
+        command_args: _,
+        // (d) macOS-only raw rules; ignored on Windows, the only agent OS.
+        unsafe_macos_seatbelt_rules: _,
+        // (b) recursed into below.
+        platform_overrides,
+        // (d) a token-arm selector for the sandboxed child.
+        windows_low_il_broker: _,
+        // (d) this block is the subject of the rule.
+        agent: _,
+        // (d) resolver-set provenance, never read from JSON.
+        agent_source: _,
+        // (d) interpreter names resolved and coverage-checked at launch.
+        windows_interpreters: _,
+        // (a) host processes run by the supervisor.
+        session_hooks,
+        // (d) command allow/deny lists restrict, never add host code.
+        commands: _,
+        // (d) a strict-by-default relaxation flag with its own checks.
+        allow_parent_of_protected: _,
+    } = profile;
+
+    if extends.is_some() {
+        return Err(self_contained_refusal(label, &format!("{prefix}extends")));
+    }
+    if session_hooks.before.is_some() {
+        return Err(self_contained_refusal(
+            label,
+            &format!("{prefix}session_hooks.before"),
+        ));
+    }
+    if session_hooks.after.is_some() {
+        return Err(self_contained_refusal(
+            label,
+            &format!("{prefix}session_hooks.after"),
+        ));
+    }
+    if !hooks.hooks.is_empty() {
+        return Err(self_contained_refusal(label, &format!("{prefix}hooks")));
+    }
+    if !packs.is_empty() {
+        return Err(self_contained_refusal(label, &format!("{prefix}packs")));
+    }
+
+    // (c) dynamic tokens. Exhaustive over both structs for the same reason.
+    let FilesystemConfig {
+        allow,
+        read,
+        write,
+        allow_file,
+        read_file,
+        write_file,
+        unix_socket,
+        unix_socket_bind,
+        unix_socket_dir,
+        unix_socket_dir_bind,
+        unix_socket_subtree,
+        unix_socket_subtree_bind,
+        deny,
+        bypass_protection: fs_bypass_protection,
+        // names of save-prompt suppressions, not path grants.
+        suppress_save_prompt: _,
+    } = filesystem;
+    let PolicyPatchConfig {
+        // names of embedded groups, not paths.
+        exclude_groups: _,
+        add_allow_read,
+        add_allow_write,
+        add_allow_readwrite,
+        add_deny_access,
+        // command names, not paths.
+        add_deny_commands: _,
+        bypass_protection,
+    } = policy;
+    let token_lists: [(&str, &Vec<String>); 19] = [
+        ("filesystem.allow", allow),
+        ("filesystem.read", read),
+        ("filesystem.write", write),
+        ("filesystem.allow_file", allow_file),
+        ("filesystem.read_file", read_file),
+        ("filesystem.write_file", write_file),
+        ("filesystem.unix_socket", unix_socket),
+        ("filesystem.unix_socket_bind", unix_socket_bind),
+        ("filesystem.unix_socket_dir", unix_socket_dir),
+        ("filesystem.unix_socket_dir_bind", unix_socket_dir_bind),
+        ("filesystem.unix_socket_subtree", unix_socket_subtree),
+        (
+            "filesystem.unix_socket_subtree_bind",
+            unix_socket_subtree_bind,
+        ),
+        ("filesystem.deny", deny),
+        ("filesystem.bypass_protection", fs_bypass_protection),
+        ("policy.add_allow_read", add_allow_read),
+        ("policy.add_allow_write", add_allow_write),
+        ("policy.add_allow_readwrite", add_allow_readwrite),
+        ("policy.add_deny_access", add_deny_access),
+        ("policy.bypass_protection", bypass_protection),
+    ];
+    for (field, entries) in token_lists {
+        if entries
+            .iter()
+            .any(|entry| crate::dynamic_tokens::is_dynamic_token(entry))
+        {
+            return Err(self_contained_refusal(
+                label,
+                &format!("{prefix}{field} (dynamic token)"),
+            ));
+        }
+    }
+
+    // (b) every OS block, not only the host's.
+    if let Some(overrides) = platform_overrides {
+        let PlatformOverrides {
+            macos,
+            linux,
+            windows,
+        } = overrides;
+        for (os, slot) in [("macos", macos), ("linux", linux), ("windows", windows)] {
+            if let Some(block) = slot {
+                let nested = format!("{prefix}platform_overrides.{os}.");
+                check_self_contained(label, &block.0, &nested, is_agent)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse a profile from raw bytes. Performs the same legacy-key fail-closed
 /// check as `parse_profile_file` (WR-01 / Plan 36-04b) — `--strict` mode
 /// rejects raw drafts with both `override_deny` AND `bypass_protection` keys;
@@ -3836,6 +4045,9 @@ pub(crate) fn parse_profile_bytes(bytes: &[u8]) -> Result<Profile> {
     };
     let profile: Profile = jsonc_parser::parse_to_serde_value(content, &parse_options)
         .map_err(|e| NonoError::ProfileParse(e.to_string()))?;
+    // Plan 35 (R3-B-CR-02): the self-contained rule for agent profiles runs
+    // first, before any other validator.
+    validate_agent_profile_self_contained("bytes", &profile)?;
     // Step 5 — post-parse validation (mirrors parse_profile_file).
     validate_profile_custom_credentials(&profile)?;
     validate_env_credential_keys(&profile)?;
@@ -3903,6 +4115,10 @@ fn parse_profile_text(path: &Path, content: String) -> Result<Profile> {
     };
     let profile: Profile = jsonc_parser::parse_to_serde_value(&content, &parse_options)
         .map_err(|e| NonoError::ProfileParse(e.to_string()))?;
+
+    // Plan 35 (R3-B-CR-02): the self-contained rule for agent profiles runs
+    // first, before any other validator (and before any base is read).
+    validate_agent_profile_self_contained(&path.display().to_string(), &profile)?;
 
     // Validate custom credentials for security issues
     validate_profile_custom_credentials(&profile)?;
@@ -6648,6 +6864,11 @@ mod tests {
         ),
         (
             "profile/mod.rs",
+            "agent: _,",
+            "check_self_contained destructure: the field is the subject of the rule and is ignored by the walk",
+        ),
+        (
+            "profile/mod.rs",
             "let kept_agent = profile.agent.take();",
             "apply_platform_overrides: set the profile's own block aside across the override merge",
         ),
@@ -6666,11 +6887,28 @@ mod tests {
     /// Scan every production source file; return the sites and the number of
     /// files scanned.
     fn provenance_scan_sites() -> (Vec<(String, String)>, usize) {
+        let production = provenance_production_lines();
+        let mut sites = Vec::new();
+        for (rel, lines) in &production {
+            for t in lines {
+                if provenance_is_agent_site(t) {
+                    sites.push((rel.clone(), t.clone()));
+                }
+            }
+        }
+        (sites, production.len())
+    }
+
+    /// The one production-region splitter shared by the plan-24 provenance
+    /// scan and the plan-35 hook-site / parse-site discovery tests: every
+    /// non-test-only `.rs` under `crates/nono-cli/src` as `(relative path,
+    /// trimmed code lines)`. A file the scanner cannot split reliably is read
+    /// by RAW lines instead (over-claims, the loud direction; never skipped).
+    pub(crate) fn provenance_production_lines() -> Vec<(String, Vec<String>)> {
         let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         provenance_collect_rs(&src_root, &mut files);
-        let mut sites = Vec::new();
-        let mut scanned = 0usize;
+        let mut out = Vec::new();
         for f in files {
             let rel = f
                 .strip_prefix(&src_root)
@@ -6691,26 +6929,21 @@ mod tests {
                 && scan.unclosed_regions.is_empty()
                 && scan.leaked_test_attributes().is_empty();
             if !healthy {
-                scanned += 1;
-                for line in text.lines() {
-                    if provenance_is_agent_site(line.trim()) {
-                        sites.push((rel.clone(), line.trim().to_string()));
-                    }
-                }
+                out.push((rel, text.lines().map(|l| l.trim().to_string()).collect()));
                 continue;
             }
             if rel == "profile/mod.rs" {
                 scan.assert_split_is_correct(&rel);
             }
-            scanned += 1;
-            for (_, code) in &scan.lines {
-                let t = code.trim();
-                if provenance_is_agent_site(t) {
-                    sites.push((rel.clone(), t.to_string()));
-                }
-            }
+            out.push((
+                rel,
+                scan.lines
+                    .iter()
+                    .map(|(_, code)| code.trim().to_string())
+                    .collect(),
+            ));
         }
-        (sites, scanned)
+        out
     }
 
     /// A new line anywhere in the CLI that sets an agent field must be added
@@ -6774,6 +7007,9 @@ mod tests {
 
     /// A user profile extending A, where A extends B and B's override slot
     /// carries an agent block, is refused; the same chain without it resolves.
+    /// Plan 35: the named file must not itself declare an agent block (an agent
+    /// profile cannot extend anything, refused at parse), so the chain is
+    /// walked from a plain main; the agent-main variant is refused outright.
     #[test]
     fn agent_provenance_depth_two() {
         let dir = tempdir().expect("tmpdir");
@@ -6784,15 +7020,25 @@ mod tests {
         let target = main.to_str().expect("utf8");
         w(
             "main",
-            r#"{"meta":{"name":"main"},"extends":"a","agent":ORIGIN}"#
-                .replace("ORIGIN", ORIGIN_AGENT_BLOCK),
+            r#"{"meta":{"name":"main"},"extends":"a"}"#.to_string(),
         );
         w("a", r#"{"meta":{"name":"a"},"extends":"b"}"#.to_string());
         w("b", origin_profile_json("b", false));
         let ok = load_profile_with_context(target, &run_ctx()).expect("clean chain resolves");
-        assert_eq!(ok.agent, origin_profile(true).agent);
+        assert!(ok.agent.is_none());
         w("b", agent_in_override_json("windows"));
         assert!(load_profile_with_context(target, &run_ctx()).is_err());
+        // An agent main that extends anything is refused at parse (plan 35).
+        w("b", origin_profile_json("b", false));
+        w(
+            "main",
+            r#"{"meta":{"name":"main"},"extends":"a","agent":ORIGIN}"#
+                .replace("ORIGIN", ORIGIN_AGENT_BLOCK),
+        );
+        let err = load_profile_with_context(target, &run_ctx())
+            .expect_err("an agent profile cannot extend")
+            .to_string();
+        assert!(err.contains("self-contained"), "{err}");
     }
 
     /// One rule across both file-backed origins and every placement of the

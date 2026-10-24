@@ -1786,4 +1786,647 @@ mod tests {
         let failures = loader_discovery_failures(&counts);
         assert!(failures.is_empty(), "{failures:#?}");
     }
+
+    // ---- plan 35 (R3-B-CR-02, R3-B-WR-04): agent profiles are self-contained ----
+
+    const SC_AGENT: &str = r#""agent": {
+            "agent_id": "liam",
+            "purpose_source": "launch_arg",
+            "key_ttl_seconds": 3600,
+            "inject_on": ["hometown"],
+            "services": {"gateway": "gateway.example.com", "hometown": "hometown.example.com"},
+            "user_key": "env://NONO_USER_KEY",
+            "profile_version": 1
+        }"#;
+
+    /// An agent profile text with `extra` (a JSON member list) spliced in.
+    fn sc_agent_json(extra: &str) -> String {
+        format!(r#"{{"meta": {{"name": "sc"}}, {SC_AGENT}, {extra}}}"#)
+    }
+
+    /// The same member list WITHOUT an agent block.
+    fn sc_plain_json(extra: &str) -> String {
+        format!(r#"{{"meta": {{"name": "sc"}}, {extra}}}"#)
+    }
+
+    /// Both parse entry points over one text.
+    fn sc_parse_both(text: &str) -> [Result<Profile>; 2] {
+        [
+            crate::profile::parse_profile_text(std::path::Path::new("sc.json"), text.to_string()),
+            crate::profile::parse_profile_bytes(text.as_bytes()),
+        ]
+    }
+
+    const SC_HOOK: &str = r#"{"script": "C:/hooks/h.cmd"}"#;
+    const SC_HOOKS_MAP: &str = r#"{"claude-code": {"event": "PostToolUseFailure", "matcher": "Bash", "script": "nono-hook.sh"}}"#;
+
+    /// (name, member list, field path the refusal must name).
+    fn sc_refusal_rows() -> Vec<(String, String, String)> {
+        let mut rows: Vec<(String, String, String)> = vec![
+            (
+                "extends string".into(),
+                r#""extends": "default""#.into(),
+                "extends".into(),
+            ),
+            (
+                "extends array".into(),
+                r#""extends": ["a", "b"]"#.into(),
+                "extends".into(),
+            ),
+            (
+                "session_hooks.before".into(),
+                format!(r#""session_hooks": {{"before": {SC_HOOK}}}"#),
+                "session_hooks.before".into(),
+            ),
+            (
+                "session_hooks.after".into(),
+                format!(r#""session_hooks": {{"after": {SC_HOOK}}}"#),
+                "session_hooks.after".into(),
+            ),
+            (
+                "hooks map".into(),
+                format!(r#""hooks": {SC_HOOKS_MAP}"#),
+                "hooks".into(),
+            ),
+            (
+                "packs".into(),
+                r#""packs": ["acme/pack"]"#.into(),
+                "packs".into(),
+            ),
+            (
+                "dynamic token filesystem.read".into(),
+                r#""filesystem": {"read": ["@git:config-files"]}"#.into(),
+                "filesystem.read".into(),
+            ),
+            (
+                "dynamic token filesystem.deny".into(),
+                r#""filesystem": {"deny": ["@git:config-files"]}"#.into(),
+                "filesystem.deny".into(),
+            ),
+            (
+                "dynamic token policy.add_allow_write".into(),
+                r#""policy": {"add_allow_write": ["@git:toplevel-parent"]}"#.into(),
+                "policy.add_allow_write".into(),
+            ),
+            (
+                "dynamic token policy.bypass_protection".into(),
+                r#""policy": {"bypass_protection": ["@git:config-files"]}"#.into(),
+                "policy.bypass_protection".into(),
+            ),
+        ];
+        // The same hook-shaped fields inside EVERY override block.
+        for os in ["macos", "linux", "windows"] {
+            for (name, inner, field) in [
+                (
+                    "session_hooks.before",
+                    format!(r#""session_hooks": {{"before": {SC_HOOK}}}"#),
+                    "session_hooks.before",
+                ),
+                (
+                    "session_hooks.after",
+                    format!(r#""session_hooks": {{"after": {SC_HOOK}}}"#),
+                    "session_hooks.after",
+                ),
+                ("hooks map", format!(r#""hooks": {SC_HOOKS_MAP}"#), "hooks"),
+                ("packs", r#""packs": ["acme/pack"]"#.to_string(), "packs"),
+                (
+                    "dynamic token",
+                    r#""filesystem": {"read": ["@git:config-files"]}"#.to_string(),
+                    "filesystem.read",
+                ),
+            ] {
+                rows.push((
+                    format!("platform_overrides.{os} {name}"),
+                    format!(r#""platform_overrides": {{"{os}": {{{inner}}}}}"#),
+                    format!("platform_overrides.{os}.{field}"),
+                ));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn agent_self_contained_both_entry_points() {
+        let rows = sc_refusal_rows();
+        assert!(rows.len() >= 25, "table shrank: {}", rows.len());
+        for (name, extra, field) in rows {
+            let text = sc_agent_json(&extra);
+            for (i, result) in sc_parse_both(&text).into_iter().enumerate() {
+                let entry = ["parse_profile_text", "parse_profile_bytes"][i];
+                let err = match result {
+                    Ok(_) => panic!("{name} via {entry}: expected refusal, was accepted"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    err.contains("self-contained"),
+                    "{name} via {entry}: wrong refusal: {err}"
+                );
+                assert!(
+                    err.contains(&format!("{field} is not allowed"))
+                        || err.contains(&format!("{field} (dynamic token)")),
+                    "{name} via {entry}: must name {field}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_self_contained_extends_refused() {
+        for extra in [r#""extends": "default""#, r#""extends": ["a", "b"]"#] {
+            let err = crate::profile::parse_profile_text(
+                std::path::Path::new("sc.json"),
+                sc_agent_json(extra),
+            )
+            .expect_err("extends must be refused")
+            .to_string();
+            assert!(err.contains("extends"), "{err}");
+            assert!(err.contains("self-contained"), "{err}");
+        }
+    }
+
+    #[test]
+    fn agent_self_contained_session_hooks_refused() {
+        for extra in [
+            format!(r#""session_hooks": {{"before": {SC_HOOK}}}"#),
+            format!(r#""session_hooks": {{"after": {SC_HOOK}}}"#),
+            format!(
+                r#""platform_overrides": {{"windows": {{"session_hooks": {{"before": {SC_HOOK}}}}}}}"#
+            ),
+            format!(
+                r#""platform_overrides": {{"linux": {{"session_hooks": {{"after": {SC_HOOK}}}}}}}"#
+            ),
+        ] {
+            let err = crate::profile::parse_profile_text(
+                std::path::Path::new("sc.json"),
+                sc_agent_json(&extra),
+            )
+            .expect_err("session hook must be refused")
+            .to_string();
+            assert!(err.contains("session_hooks."), "{err}");
+        }
+    }
+
+    #[test]
+    fn agent_self_contained_hooks_map_refused() {
+        let top = sc_agent_json(&format!(r#""hooks": {SC_HOOKS_MAP}"#));
+        let nested = sc_agent_json(&format!(
+            r#""platform_overrides": {{"windows": {{"hooks": {SC_HOOKS_MAP}}}}}"#
+        ));
+        let top_err = crate::profile::parse_profile_text(std::path::Path::new("sc.json"), top)
+            .expect_err("hooks refused")
+            .to_string();
+        assert!(top_err.contains("hooks is not allowed"), "{top_err}");
+        let nested_err =
+            crate::profile::parse_profile_text(std::path::Path::new("sc.json"), nested)
+                .expect_err("nested hooks refused")
+                .to_string();
+        assert!(
+            nested_err.contains("platform_overrides.windows.hooks"),
+            "{nested_err}"
+        );
+    }
+
+    #[test]
+    fn agent_self_contained_packs_refused() {
+        let err = crate::profile::parse_profile_bytes(
+            sc_agent_json(r#""packs": ["acme/pack"]"#).as_bytes(),
+        )
+        .expect_err("packs refused")
+        .to_string();
+        assert!(err.contains("packs"), "{err}");
+    }
+
+    #[test]
+    fn agent_self_contained_dynamic_token_refused() {
+        let err = crate::profile::parse_profile_text(
+            std::path::Path::new("sc.json"),
+            sc_agent_json(r#""filesystem": {"read": ["@git:config-files"]}"#),
+        )
+        .expect_err("dynamic token refused")
+        .to_string();
+        assert!(err.contains("filesystem.read"), "{err}");
+        // A literal path starting with `@` and no `:` is not a token.
+        for r in sc_parse_both(&sc_agent_json(r#""filesystem": {"read": ["@notatoken"]}"#)) {
+            r.expect("a literal @ path is not a dynamic token");
+        }
+    }
+
+    /// The live Liam profile's shape (placeholder values): JSONC comments,
+    /// trailing commas, `$WORKDIR`/`$HOME` only, no extends/hooks/packs.
+    const SC_LIAM_SHAPE: &str = r#"// Draft profile.
+{
+  "meta": {
+    "name": "liam",
+    "description": "single-shot agent",
+  },
+  "agent": {
+    "agent_id": "liam",
+    "purpose_source": "launch_arg",
+    "key_ttl_seconds": 3600,
+    "inject_on": ["hometown", "olive"],
+    // gateway is required but not injected.
+    "services": {
+      "gateway": "gateway.example.com",
+      "hometown": "hometown.example.com",
+      "olive": "olive.example.com",
+    },
+    "user_key": "env://LIAM_USER_KEY",
+    "profile_version": 4,
+  },
+  "network": {
+    "allow_domain": [
+      "hometown.example.com",
+      "olive.example.com",
+    ],
+  },
+  "filesystem": {
+    "read": ["$WORKDIR/target/release"],
+    "read_file": [
+      "$WORKDIR/liam.toml",
+      "$WORKDIR/contracts/catalog-0.4.json",
+    ],
+    "allow": ["$HOME/AppData/Local/Fiskroad/liam/runs"],
+  },
+}"#;
+
+    #[test]
+    fn agent_self_contained_liam_shape_parses() {
+        for r in sc_parse_both(SC_LIAM_SHAPE) {
+            let p = r.expect("the liam shape must parse");
+            assert!(p.agent.is_some());
+            assert!(p.extends.is_none());
+        }
+    }
+
+    #[test]
+    fn agent_self_contained_non_agent_unchanged() {
+        for (name, extra, _) in sc_refusal_rows() {
+            // A `@`-token in a deny list is rejected for ANY profile by the
+            // Windows path-syntax rule (':' outside the drive designator), so
+            // that row says nothing about the agent rule.
+            if name.contains("filesystem.deny") {
+                continue;
+            }
+            // `extends` is only parsed (not resolved) here.
+            for r in sc_parse_both(&sc_plain_json(&extra)) {
+                if let Err(e) = r {
+                    panic!("{name}: a non-agent profile must keep this field: {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn agent_self_contained_no_value_in_message() {
+        let sentinel = "sentinel-9f3a1c";
+        for extra in [
+            format!(r#""session_hooks": {{"before": {{"script": "C:/{sentinel}/h.cmd"}}}}"#),
+            format!(r#""filesystem": {{"read": ["@git:{sentinel}"]}}"#),
+            format!(r#""packs": ["acme/{sentinel}"]"#),
+            format!(r#""extends": "{sentinel}""#),
+            format!(
+                r#""hooks": {{"{sentinel}": {{"event": "e", "matcher": "m", "script": "s"}}}}"#
+            ),
+        ] {
+            for r in sc_parse_both(&sc_agent_json(&extra)) {
+                let err = r.expect_err("refused").to_string();
+                assert!(!err.contains(sentinel), "message echoes a value: {err}");
+            }
+        }
+    }
+
+    // ---- plan 35 discovery: hook-resolution sites and profile parse sites ----
+
+    /// Enclosing `fn` name for each trimmed code line (empty before the first).
+    fn sc_enclosing_fns(lines: &[String]) -> Vec<String> {
+        let mut current = String::new();
+        let mut out = Vec::with_capacity(lines.len());
+        for l in lines {
+            let is_decl = [
+                "fn ",
+                "pub fn ",
+                "pub(crate) fn ",
+                "pub(super) fn ",
+                "async fn ",
+                "pub async fn ",
+                "pub(crate) async fn ",
+                "const fn ",
+                "unsafe fn ",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p));
+            if is_decl {
+                if let Some(rest) = l.split("fn ").nth(1) {
+                    current = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                }
+            }
+            out.push(current.clone());
+        }
+        out
+    }
+
+    /// Every `(file, enclosing fn)` with a production line containing a needle.
+    fn sc_hits(needles: &[String]) -> (usize, BTreeSet<(String, String)>) {
+        let files = crate::profile::tests::provenance_production_lines();
+        let mut hits = BTreeSet::new();
+        for (rel, lines) in &files {
+            let fns = sc_enclosing_fns(lines);
+            for (i, l) in lines.iter().enumerate() {
+                if l.starts_with("//") {
+                    continue;
+                }
+                if needles.iter().any(|n| l.contains(n.as_str())) {
+                    hits.insert((rel.clone(), fns[i].clone()));
+                }
+            }
+        }
+        (files.len(), hits)
+    }
+
+    fn sc_compare(what: &str, hits: &BTreeSet<(String, String)>, allow: &[(&str, &str, &str)]) {
+        let mut allowed = BTreeSet::new();
+        for (f, func, why) in allow {
+            assert!(!why.is_empty(), "{f}::{func}: every entry needs a reason");
+            allowed.insert(((*f).to_string(), (*func).to_string()));
+        }
+        let unlisted: Vec<_> = hits.difference(&allowed).collect();
+        let stale: Vec<_> = allowed.difference(hits).collect();
+        assert!(
+            unlisted.is_empty(),
+            "{what}: unlisted site(s) {unlisted:?}. Decide whether an agent profile can reach \
+             the site with a hook, base or pack, then add it to the allowlist with a reason."
+        );
+        assert!(
+            stale.is_empty(),
+            "{what}: allowlisted site(s) no longer present (the list must track the code): {stale:?}"
+        );
+    }
+
+    /// (file, enclosing fn, why an agent profile cannot reach the site with a hook).
+    const SC_HOOK_SITES: &[(&str, &str, &str)] = &[
+        (
+            "execution_runtime.rs",
+            "execute_sandboxed",
+            "runs the session hooks and pins carried by the prepared flags; an agent profile reaches it with both None because parse_profile_text/bytes refuse any hook, extends or pack before the profile is built",
+        ),
+        (
+            "hook_integrity.rs",
+            "invalid_pin_error",
+            "error text naming the session_hooks field; no profile access",
+        ),
+        (
+            "hook_integrity.rs",
+            "missing_pin_error",
+            "error text naming the session_hooks field; no profile access",
+        ),
+        (
+            "hook_integrity.rs",
+            "prepare_hook_script",
+            "pin check and private copy of one hook script; only called for a hook that exists, and an agent profile has none",
+        ),
+        (
+            "hooks.rs",
+            "install_profile_hooks",
+            "installs the profile hooks map into the target application; the map is empty for an agent profile (refused at parse)",
+        ),
+        (
+            "launch_runtime.rs",
+            "defaults",
+            "LaunchPlan default: SessionHooks::default(), no hook",
+        ),
+        (
+            "launch_runtime.rs",
+            "is_empty",
+            "LaunchPlan field declaration (the last fn seen before it)",
+        ),
+        (
+            "launch_runtime.rs",
+            "prepare_run_launch_plan",
+            "forwards the prepared sandbox's session hooks into the plan; none for an agent profile",
+        ),
+        (
+            "policy.rs",
+            "",
+            "ProfileDef field declaration (built-in policy.json); built-ins cannot carry an agent block (check_agent_block)",
+        ),
+        (
+            "policy.rs",
+            "to_raw_profile",
+            "built-in policy profile forward; BuiltIn origin is refused for agent blocks (check_agent_block)",
+        ),
+        (
+            "profile/mod.rs",
+            "attach_pack_store_provenance",
+            "pack-store profile loader; PackStore origin is refused for agent blocks, and an agent file has no packs or extends",
+        ),
+        (
+            "profile/mod.rs",
+            "check_self_contained",
+            "the self-contained rule itself",
+        ),
+        (
+            "profile/mod.rs",
+            "deserialize_extends",
+            "Profile::session_hooks / hooks field declarations (the last fn seen before them)",
+        ),
+        (
+            "profile/mod.rs",
+            "from",
+            "ProfileDeserialize -> Profile forward of one file's own field",
+        ),
+        (
+            "profile/mod.rs",
+            "load_base_profile_raw",
+            "loads an extends base or pack base; an agent profile cannot extend (refused at parse before any base is read)",
+        ),
+        (
+            "profile/mod.rs",
+            "load_profile_unchecked",
+            "resolver that stamps pack hooks for pack-store origins; PackStore/Registry origins are refused for agent blocks",
+        ),
+        (
+            "profile/mod.rs",
+            "load_registry_profile_with_context",
+            "registry pack loader; Registry origin is refused for agent blocks",
+        ),
+        (
+            "profile/mod.rs",
+            "merge_profiles",
+            "child.or(base) hook merge; an agent profile has no base, so the base side is always the default",
+        ),
+        (
+            "profile/mod.rs",
+            "resolve_store_pack_session_hooks",
+            "stamps pack provenance on a pack's hooks; pack-store origin is refused for agent blocks",
+        ),
+        (
+            "profile_cmd.rs",
+            "cmd_diff",
+            "read-only display of the hooks map of two profiles",
+        ),
+        (
+            "profile_cmd.rs",
+            "diff_to_json",
+            "read-only display of the hooks map of two profiles",
+        ),
+        (
+            "profile_cmd.rs",
+            "profile_to_json",
+            "read-only display of the hooks map",
+        ),
+        (
+            "profile_runtime.rs",
+            "install_profile_hooks",
+            "wrapper that returns early on an empty hooks map; the map is empty for an agent profile",
+        ),
+        (
+            "profile_runtime.rs",
+            "prepare_profile_with_context",
+            "calls the installer wrapper; no hooks to install for an agent profile",
+        ),
+        (
+            "profile_runtime.rs",
+            "verify_profile_packs",
+            "verifies hook scripts of a loaded profile; none for an agent profile",
+        ),
+        (
+            "proxy_runtime.rs",
+            "block_net_overrides_custom_credentials_activation",
+            "test fn (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "proxy_runtime.rs",
+            "deny_domain_with_allow_domain_activates_proxy",
+            "test fn (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "proxy_runtime.rs",
+            "deny_only_state_is_rejected_before_reaching_prepare_proxy_launch_options",
+            "test fn (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "proxy_runtime.rs",
+            "prepared_default",
+            "test helper (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "proxy_runtime.rs",
+            "proxy_activates_with_custom_credentials_only",
+            "test fn (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "proxy_runtime.rs",
+            "resolve_effective_proxy_settings_preserves_with_endpoints",
+            "test fn (file read by raw lines): SessionHooks::default() in a struct literal",
+        ),
+        (
+            "sandbox_prepare.rs",
+            "collect_missing_cli_requested_paths",
+            "PreparedSandbox field declaration (the last fn seen before it)",
+        ),
+        (
+            "sandbox_prepare.rs",
+            "finalize_prepared_sandbox",
+            "pin enforcement for hooks that exist; none for an agent profile",
+        ),
+        (
+            "sandbox_prepare.rs",
+            "prepare_sandbox_with_context",
+            "copies the loaded profile's session hooks into the prepared sandbox; none for an agent profile",
+        ),
+    ];
+
+    #[test]
+    fn agent_self_contained_hook_sites_allowlisted() {
+        let needles: Vec<String> = [
+            concat!("session", "_hooks"),
+            concat!("hooks", ".hooks"),
+            concat!("install_profile", "_hooks("),
+            concat!("resolve_store_pack_session", "_hooks("),
+            concat!("run_session", "_hook"),
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (scanned, hits) = sc_hits(&needles);
+        assert!(scanned >= 50, "scanned only {scanned} production files");
+        assert!(hits.len() >= 5, "found only {} sites: {hits:?}", hits.len());
+        sc_compare("hook sites", &hits, SC_HOOK_SITES);
+    }
+
+    /// (file, enclosing fn, why the site is safe).
+    const SC_PARSE_SITES: &[(&str, &str, &str)] = &[
+        (
+            "package_cmd.rs",
+            "install_manifest_artifact",
+            "install-time shape check of a pack profile artifact; the parsed value is discarded and the file is later loaded only through the pack-store resolver, whose origin is refused for agent blocks",
+        ),
+        (
+            "profile/mod.rs",
+            "deserialize",
+            "the Deserialize impls of Profile and PlatformOverride: the typed shape only; every file-level entry is parse_profile_text/bytes, and an override block is validated through its parent file's check_self_contained recursion",
+        ),
+        (
+            "profile/mod.rs",
+            "parse_profile_bytes",
+            "entry point; its body is asserted below to call the self-contained validator first",
+        ),
+        (
+            "profile/mod.rs",
+            "parse_profile_text",
+            "entry point; its body is asserted below to call the self-contained validator first",
+        ),
+        (
+            "profile/mod.rs",
+            "raw_profile_to_jsonc_value",
+            "parses to a serde_json::Value for the legacy-key pre-check and discards it; never builds a Profile",
+        ),
+    ];
+
+    #[test]
+    fn agent_self_contained_parse_sites_covered() {
+        let needles: Vec<String> = [
+            concat!("parse_to_serde", "_value"),
+            concat!("Profile", ">("),
+            concat!(": Profile = ", "serde"),
+            concat!(": Profile = ", "jsonc"),
+            concat!("Profile", "::deserialize"),
+            concat!("from_value::<", "Profile"),
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (scanned, hits) = sc_hits(&needles);
+        assert!(scanned >= 50, "scanned only {scanned} production files");
+        sc_compare("parse sites", &hits, SC_PARSE_SITES);
+
+        // The two file/bytes parsers must call the validator before any other
+        // validator, inside their own body.
+        let files = crate::profile::tests::provenance_production_lines();
+        let (_, lines) = files
+            .iter()
+            .find(|(rel, _)| rel == "profile/mod.rs")
+            .expect("profile/mod.rs scanned");
+        let fns = sc_enclosing_fns(lines);
+        let call = concat!("validate_agent_profile_self_contained", "(");
+        let first_other = concat!("validate_profile_custom", "_credentials(");
+        for parser in ["parse_profile_text", "parse_profile_bytes"] {
+            let at = |needle: &str| {
+                lines
+                    .iter()
+                    .enumerate()
+                    .position(|(i, l)| fns[i] == parser && l.contains(needle))
+            };
+            let validator = at(call).unwrap_or_else(|| panic!("{parser} must call {call}"));
+            let other = at(first_other)
+                .unwrap_or_else(|| panic!("{parser}: anchor validator not found (stale test)"));
+            assert!(
+                validator < other,
+                "{parser}: the self-contained rule must run before other validators"
+            );
+        }
+    }
 }
