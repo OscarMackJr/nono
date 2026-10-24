@@ -4954,10 +4954,10 @@ mod tests {
         );
         let profile: crate::profile::Profile = serde_json::from_str(&json).expect("typed parse");
         assert!(profile.agent.is_some());
-        let err = CapabilitySet::from_profile(&profile, dir.path(), &sandbox_args())
-            .err()
-            .expect("an agent profile with a non-built-in template must fail")
-            .to_string();
+        let Err(err) = CapabilitySet::from_profile(&profile, dir.path(), &sandbox_args()) else {
+            panic!("an agent profile with a non-built-in template must fail");
+        };
+        let err = err.to_string();
         assert!(!err.contains(R3_UNIT_VALUE), "value in error: {err}");
         assert!(!err.contains(R3_UNIT_VAR), "name in error: {err}");
     }
