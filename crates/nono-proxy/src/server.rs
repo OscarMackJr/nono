@@ -1611,8 +1611,28 @@ async fn handle_forward_http(
         }
     };
 
-    upstream.write_all(&request_bytes).await?;
-    upstream.flush().await?;
+    // R2-A-WR-05 / R3-A-WR-02: the whole exchange, upstream WRITE included, is
+    // bounded by one overall deadline that starts BEFORE the write, and every
+    // upstream read by an idle timeout. An origin that accepts and never reads
+    // therefore cannot pin this task through a blocked write. On expiry both
+    // sockets are closed (by return/drop) and the audit event below records
+    // the status seen so far (502 if nothing arrived). No content is logged.
+    let idle = state.forward_idle_timeout();
+    let relay_deadline = tokio::time::Instant::now() + state.forward_response_deadline();
+
+    let upstream_written = match tokio::time::timeout_at(
+        relay_deadline,
+        write_upstream_request(&mut upstream, &request_bytes),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            debug!("forward-http response deadline reached while writing to upstream");
+            false
+        }
+    };
 
     // Stream the response back to the client without buffering, tracking the
     // upstream status code for the audit record (mirrors the reverse-proxy
@@ -1621,14 +1641,7 @@ async fn handle_forward_http(
     let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
-    // R2-A-WR-05: every upstream read is bounded by an idle timeout and the
-    // whole relay by an overall deadline. On expiry both sockets are closed
-    // (by return/drop) and the audit event below records the status seen so
-    // far. No content is logged.
-    let idle = state.forward_idle_timeout();
-    let relay_deadline = tokio::time::Instant::now() + state.forward_response_deadline();
-
-    loop {
+    while upstream_written {
         let read = tokio::time::timeout_at(
             relay_deadline.min(tokio::time::Instant::now() + idle),
             upstream.read(&mut response_buf),
@@ -1659,7 +1672,12 @@ async fn handle_forward_http(
         .await;
         match write {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.into()),
+            Ok(Err(e)) => {
+                // The client went away mid-response. The request was already
+                // sent upstream, so it must still be audited (R3-A-IN-07).
+                debug!("forward-http client write error: {}", e);
+                break;
+            }
             Err(_) => {
                 debug!("forward-http response deadline reached while writing to client");
                 break;
@@ -1697,6 +1715,23 @@ async fn handle_forward_http(
     Ok(())
 }
 
+/// Largest single write to the upstream. Writing in bounded chunks makes the
+/// relay deadline apply at buffer-full backpressure on every platform (a
+/// single huge `write_all` can be absorbed whole by the OS on Windows).
+const UPSTREAM_WRITE_CHUNK: usize = 64 * 1024;
+
+/// Write the forwarded request (head and body) to the upstream, chunk by
+/// chunk, then flush. The caller bounds this with the relay deadline.
+async fn write_upstream_request<W: tokio::io::AsyncWrite + Unpin>(
+    upstream: &mut W,
+    request_bytes: &[u8],
+) -> std::io::Result<()> {
+    for chunk in request_bytes.chunks(UPSTREAM_WRITE_CHUNK) {
+        upstream.write_all(chunk).await?;
+    }
+    upstream.flush().await
+}
+
 /// Response for a request whose line, headers or body missed the read
 /// deadline (A-WR-04).
 const REQUEST_TIMEOUT_RESPONSE: &str =
@@ -1719,10 +1754,12 @@ const HEADER_TOO_LARGE_RESPONSE: &str =
 enum RequestHead {
     /// The client closed the connection before sending a request line.
     Disconnected,
-    /// The request line reached `MAX_REQUEST_LINE` without finishing.
-    LineTooLong,
-    /// The header block exceeded `MAX_HEADER_SIZE`.
-    TooLarge,
+    /// The request line reached `MAX_REQUEST_LINE` without finishing. Carries
+    /// the audit mode derived from the raw line bytes read so far.
+    LineTooLong(audit::ProxyMode),
+    /// The header block exceeded `MAX_HEADER_SIZE`. Carries the audit mode
+    /// derived from the raw request line.
+    TooLarge(audit::ProxyMode),
     /// The raw request line (terminator included) and the raw header block
     /// (without the terminator). Both are bytes: classification, including
     /// non-UTF-8, belongs to the strict parsers.
@@ -1730,6 +1767,18 @@ enum RequestHead {
         first_line: Vec<u8>,
         header_bytes: Vec<u8>,
     },
+}
+
+/// Audit mode for a request head, derived from the RAW request-line bytes so
+/// it is available for rejections that happen before (or instead of) the
+/// strict parse: `CONNECT ` is a tunnel request, anything else is treated as
+/// reverse/forward HTTP (R3-A-IN-04).
+fn head_mode(first_line: &[u8]) -> audit::ProxyMode {
+    if first_line.starts_with(b"CONNECT ") {
+        audit::ProxyMode::Connect
+    } else {
+        audit::ProxyMode::Reverse
+    }
 }
 
 /// Read the request line and the header block up to the empty line, never
@@ -1760,7 +1809,7 @@ async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
         return Ok(RequestHead::Disconnected);
     }
     if first_line.len() > MAX_REQUEST_LINE {
-        return Ok(RequestHead::LineTooLong);
+        return Ok(RequestHead::LineTooLong(head_mode(&first_line)));
     }
     let mut header_bytes: Vec<u8> = Vec::new();
     loop {
@@ -1778,7 +1827,7 @@ async fn read_request_head<R: tokio::io::AsyncBufRead + Unpin>(
             break;
         }
         if line.len() > remaining {
-            return Ok(RequestHead::TooLarge);
+            return Ok(RequestHead::TooLarge(head_mode(&first_line)));
         }
         header_bytes.extend_from_slice(&line);
     }
@@ -1831,8 +1880,9 @@ async fn refuse_malformed(
         &err.to_string(),
     );
     let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    stream.write_all(response.as_bytes()).await?;
-    Ok(())
+    // Drain unread input so the close cannot become a reset that destroys the
+    // 400 in flight (R3-A-IN-04).
+    reject_and_drain(stream, response).await
 }
 
 /// Handle a single client connection.
@@ -1858,24 +1908,27 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         Err(_elapsed) => {
             drop(buf_reader);
             debug!("Request head not received within the read deadline");
-            stream
-                .write_all(REQUEST_TIMEOUT_RESPONSE.as_bytes())
-                .await?;
-            return Ok(());
+            return reject_and_drain(&mut stream, REQUEST_TIMEOUT_RESPONSE).await;
         }
         Ok(read) => match read? {
             RequestHead::Disconnected => return Ok(()),
-            over @ (RequestHead::LineTooLong | RequestHead::TooLarge) => {
-                let (response, reason) = if matches!(over, RequestHead::LineTooLong) {
-                    (URI_TOO_LONG_RESPONSE, "request line too long")
-                } else {
-                    (HEADER_TOO_LARGE_RESPONSE, "request headers too large")
+            over @ (RequestHead::LineTooLong(_) | RequestHead::TooLarge(_)) => {
+                let (response, reason, mode) = match over {
+                    RequestHead::LineTooLong(mode) => {
+                        (URI_TOO_LONG_RESPONSE, "request line too long", mode)
+                    }
+                    RequestHead::TooLarge(mode) => {
+                        (HEADER_TOO_LARGE_RESPONSE, "request headers too large", mode)
+                    }
+                    RequestHead::Disconnected | RequestHead::Complete { .. } => {
+                        return Ok(());
+                    }
                 };
                 drop(buf_reader);
                 warn!("Refused oversize request head: {}", reason);
                 audit::log_denied(
                     state.audit_log.as_ref(),
-                    audit::ProxyMode::Reverse,
+                    mode,
                     nono::undo::NetworkAuditDenialCategory::MalformedRequest,
                     &audit::EventContext::default(),
                     "unknown",
@@ -1902,9 +1955,10 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     // and method dispatch, so CONNECT, forward and reverse all see only a
     // validated line (method all tchar, no control bytes, HTTP/1.0 or 1.1).
     // Non-UTF-8 request lines (R2-A-IN-01) land here as well.
+    let req_mode = head_mode(&first_line);
     let request_line = match http_headers::parse_request_line_strict(&first_line) {
         Ok(rl) => rl,
-        Err(e) => return refuse_malformed(&mut stream, state, audit::ProxyMode::Reverse, &e).await,
+        Err(e) => return refuse_malformed(&mut stream, state, req_mode, &e).await,
     };
     let first_line = format!(
         "{} {} {}",
@@ -1919,14 +1973,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     // Callees receive only the parsed `RequestHeaders`, never raw lines.
     let headers = match http_headers::parse_request_headers(&header_bytes) {
         Ok(h) => h,
-        Err(e) => {
-            let mode = if first_line.starts_with("CONNECT ") {
-                audit::ProxyMode::Connect
-            } else {
-                audit::ProxyMode::Reverse
-            };
-            return refuse_malformed(&mut stream, state, mode, &e).await;
-        }
+        Err(e) => return refuse_malformed(&mut stream, state, req_mode, &e).await,
     };
     // Dispatch by method
     if first_line.starts_with("CONNECT ") {
@@ -5444,8 +5491,8 @@ mod tests {
         let head = read_request_head(&mut r).await.unwrap();
         let kind = match head {
             RequestHead::Disconnected => RequestHeadKind::Disconnected,
-            RequestHead::LineTooLong => RequestHeadKind::LineTooLong,
-            RequestHead::TooLarge => RequestHeadKind::TooLarge,
+            RequestHead::LineTooLong(_) => RequestHeadKind::LineTooLong,
+            RequestHead::TooLarge(_) => RequestHeadKind::TooLarge,
             RequestHead::Complete { .. } => RequestHeadKind::Complete,
         };
         (kind, data.len() - r.len())
@@ -6048,5 +6095,267 @@ mod tests {
             state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
             "a stalled forward relay must not outlive shutdown"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 126.1 plan 37 task 2: forward write deadline, audited client
+    // write error, mode-correct drained head rejections
+    // ------------------------------------------------------------------
+
+    /// R3-A-WR-02: an origin that accepts and never reads cannot pin the
+    /// forward relay through the upstream WRITE; the deadline covers it.
+    #[tokio::test]
+    async fn forward_close_upstream_never_reads_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Tiny receive buffer so the proxy's write of a large body blocks.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let origin = socket.listen(8).unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = origin.accept().await {
+                // Hold the socket open and never read from it.
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                drop(sock);
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(1),
+        );
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let body_len = 15 * 1024 * 1024;
+        let head = format!(
+            "POST http://127.0.0.1:{origin_port}/w HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let body = vec![b'a'; 64 * 1024];
+        let mut sent = 0usize;
+        let sending = async {
+            while sent < body_len {
+                client.write_all(&body).await?;
+                sent += body.len();
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), sending)
+            .await
+            .expect("client body must be accepted by the proxy")
+            .unwrap();
+        let mut response = Vec::new();
+        let start = std::time::Instant::now();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            client.read_to_end(&mut response),
+        )
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the proxy must close within the relay deadline even though the origin never reads"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "closed too late"
+        );
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.target == "127.0.0.1" && e.status == Some(502)),
+            "the contacted request must be audited: {events:?}"
+        );
+        let state = weak.upgrade().expect("state alive");
+        assert_eq!(
+            state.active_connections.load(Ordering::Relaxed),
+            0,
+            "the connection slot must be released"
+        );
+        drop(state);
+        handle.shutdown();
+    }
+
+    /// R3-A-IN-07: a client that hangs up mid-response still gets exactly one
+    /// audit event for the request, carrying the status seen so far.
+    #[tokio::test]
+    async fn forward_close_client_write_error_audited() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let chunk = vec![b'z'; 64 * 1024];
+                for _ in 0..2000 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/c HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut first = [0u8; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut first))
+            .await
+            .expect("first chunk must arrive")
+            .unwrap();
+        assert!(n > 0);
+        drop(client);
+        let mut matching = 0usize;
+        for _ in 0..100 {
+            let events = handle.drain_audit_events();
+            matching += events
+                .iter()
+                .filter(|e| e.target == "127.0.0.1" && e.status == Some(200))
+                .count();
+            if matching > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        matching += handle
+            .drain_audit_events()
+            .iter()
+            .filter(|e| e.target == "127.0.0.1" && e.status == Some(200))
+            .count();
+        assert_eq!(
+            matching, 1,
+            "exactly one L7 audit event with the status seen so far"
+        );
+        handle.shutdown();
+    }
+
+    /// Send `raw` to a fresh proxy, read the reply to EOF, then prove the
+    /// proxy kept draining (64 KiB of further input is accepted without a
+    /// reset). Returns the reply text and the audit modes of denied events.
+    async fn head_reject_exchange(
+        raw: Vec<u8>,
+        header_timeout: Option<std::time::Duration>,
+    ) -> (String, Vec<nono::undo::NetworkAuditMode>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (handle, _creds) = forward_close_proxy().await;
+        if let Some(t) = header_timeout {
+            handle.set_header_read_timeout_for_test(t);
+        }
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let _ = client.write_all(&raw).await;
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            client.read_to_end(&mut reply),
+        )
+        .await;
+        assert!(read.is_ok(), "the proxy must close after rejecting");
+        assert!(
+            read.unwrap().is_ok(),
+            "the reply must be readable to EOF, not destroyed by a reset: {:?}",
+            String::from_utf8_lossy(&reply)
+        );
+        // The proxy must still be reading: further input is absorbed.
+        let filler = vec![b'f'; 4096];
+        for _ in 0..16 {
+            client
+                .write_all(&filler)
+                .await
+                .expect("the proxy must keep draining after the rejection");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let events = handle.drain_audit_events();
+        handle.shutdown();
+        let modes = events
+            .into_iter()
+            .filter(|e| {
+                e.denial_category == Some(nono::undo::NetworkAuditDenialCategory::MalformedRequest)
+            })
+            .map(|e| e.mode)
+            .collect();
+        (String::from_utf8_lossy(&reply).to_string(), modes)
+    }
+
+    /// R3-A-IN-04: head rejections are audited with the mode derived from the
+    /// raw request bytes.
+    #[tokio::test]
+    async fn head_reject_mode_connect() {
+        use nono::undo::NetworkAuditMode::{Connect, Reverse};
+        let long_target = "a".repeat(9000);
+        let big_header = format!("X-Big: {}\r\n", "b".repeat(70_000));
+        for (verb, mode) in [("CONNECT", Connect), ("GET", Reverse)] {
+            let shapes: Vec<(&str, Vec<u8>)> = vec![
+                (
+                    "414 oversize line",
+                    format!("{verb} {long_target}:443 HTTP/1.1\r\n\r\n").into_bytes(),
+                ),
+                (
+                    "400 bad request line",
+                    format!("{verb} host:443 HTTP/9.9\r\n\r\n").into_bytes(),
+                ),
+                (
+                    "400 bad header block",
+                    format!("{verb} host:443 HTTP/1.1\r\nno colon here\r\n\r\n").into_bytes(),
+                ),
+                (
+                    "431 oversize headers",
+                    format!("{verb} host:443 HTTP/1.1\r\n{big_header}\r\n").into_bytes(),
+                ),
+            ];
+            for (label, raw) in shapes {
+                let (reply, modes) = head_reject_exchange(raw, None).await;
+                assert!(
+                    reply.starts_with("HTTP/1.1 4"),
+                    "{verb} {label}: unexpected reply {reply:?}"
+                );
+                assert_eq!(
+                    modes.len(),
+                    1,
+                    "{verb} {label}: expected one MalformedRequest audit"
+                );
+                assert!(
+                    std::mem::discriminant(&modes[0]) == std::mem::discriminant(&mode),
+                    "{verb} {label}: wrong audit mode {:?}",
+                    modes[0]
+                );
+            }
+        }
+    }
+
+    /// R3-A-IN-04: the 400 and the 408 reach the client intact and the proxy
+    /// drains unread input instead of resetting.
+    #[tokio::test]
+    async fn head_reject_400_and_408_drained() {
+        let mut raw = b"GET / HTTP/9.9\r\n\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        let (reply, _) = head_reject_exchange(raw, None).await;
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply:?}");
+
+        // A head that stalls past the (shortened) deadline.
+        let (reply, _) = head_reject_exchange(
+            b"GET / HTTP/1.1\r\nHost: x\r\n".to_vec(),
+            Some(std::time::Duration::from_millis(300)),
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 408"), "{reply:?}");
     }
 }
