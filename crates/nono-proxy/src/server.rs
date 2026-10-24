@@ -5149,8 +5149,8 @@ mod tests {
         let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
         let creds = basic_creds(&proxy.token);
         let mut req = format!(
-            "GET http://127.0.0.1:{}/x HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {creds}\r\nX: ",
-            up.port
+            "GET http://127.0.0.1:{p}/x HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nProxy-Authorization: Basic {creds}\r\nX: ",
+            p = up.port
         )
         .into_bytes();
         req.extend_from_slice(b"\xff\r\n\r\n");
