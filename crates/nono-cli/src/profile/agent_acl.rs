@@ -799,6 +799,14 @@ mod tests {
         mask
     }
 
+    /// Rights the NON-ELEVATED writer needs on the sink for
+    /// `receipt_sink::ensure_sink_guarded`: create receipt files
+    /// (`FILE_GENERIC_WRITE`, the same constant its deny mask is built from),
+    /// the DENY ACE (`WRITE_DAC`) and the mandatory label (`WRITE_OWNER`,
+    /// not implicit for the Owner).
+    const UNELEVATED_WRITER_REQUIRED_RIGHTS: u32 =
+        windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE | WRITE_DAC | WRITE_OWNER;
+
     const SINK: &str = r"C:\ProgramData\nono\receipts";
 
     /// R3-B-WR-05: a refusal caused by an ancestor names that ancestor and
@@ -849,7 +857,7 @@ mod tests {
             "{hint}"
         );
         let granted = icacls_mask(SINK_USERS_ICACLS);
-        let need = crate::receipt_sink::UNELEVATED_WRITER_REQUIRED_RIGHTS;
+        let need = UNELEVATED_WRITER_REQUIRED_RIGHTS;
         assert_eq!(
             granted & need,
             need,

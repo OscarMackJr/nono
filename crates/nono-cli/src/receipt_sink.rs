@@ -296,18 +296,6 @@ const RECEIPT_SINK_DENY_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FIL
 const RECEIPT_SINK_LABEL_MASK: u32 =
     SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
 
-/// Rights the NON-ELEVATED writer must hold on the sink directory itself for
-/// [`ensure_sink_guarded`] to succeed: create receipt files
-/// (`FILE_GENERIC_WRITE`), apply the per-session DENY ACE (`WRITE_DAC`, see
-/// [`nono::deny_sid_on_path`]) and apply the mandatory label (`WRITE_OWNER`,
-/// which the Owner does not hold implicitly, see
-/// [`nono::try_set_mandatory_label`]). The agent-profile trust rule's remedy
-/// for a user-owned ancestor keeps exactly these rights on the sink (plan
-/// 126.1-43), so re-locking `%ProgramData%\nono` does not break receipts.
-pub(crate) const UNELEVATED_WRITER_REQUIRED_RIGHTS: u32 = FILE_GENERIC_WRITE
-    | windows_sys::Win32::Storage::FileSystem::WRITE_DAC
-    | windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
-
 /// Resolve the receipt sink directory: `%PROGRAMDATA%\nono\receipts`.
 ///
 /// Falls back to the conventional `C:\ProgramData` literal if `%PROGRAMDATA%`
