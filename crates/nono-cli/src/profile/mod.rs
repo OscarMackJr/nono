@@ -6652,7 +6652,8 @@ mod tests {
             )
         };
         // (row label, files by stem, expected_ok)
-        let mut rows: Vec<(String, Vec<(&str, String)>, bool)> = vec![(
+        type Row<'a> = (String, Vec<(&'a str, String)>, bool);
+        let mut rows: Vec<Row<'_>> = vec![(
             "top-level of the named file".into(),
             vec![("main", origin_profile_json("main", true))],
             true,

@@ -402,17 +402,17 @@ mod detach_preflight_tests {
     fn agent_detach_registry_uninstalled_deferred() {
         let args = run_args(&["--detached", "--profile", "acme/tool"]);
         assert!(!args.profile_resolver.no_auto_pull);
-        assert!(detach_preflight(&args, |n| not_found(n)).is_ok());
+        assert!(detach_preflight(&args, not_found).is_ok());
         // The versioned spelling is a registry ref too.
         let versioned = run_args(&["--detached", "--profile", "acme/tool@1.2.3"]);
-        assert!(detach_preflight(&versioned, |n| not_found(n)).is_ok());
+        assert!(detach_preflight(&versioned, not_found).is_ok());
     }
 
     #[test]
     fn agent_detach_registry_no_auto_pull_fails_closed() {
         let args = run_args(&["--detached", "--no-auto-pull", "--profile", "acme/tool"]);
         assert!(args.profile_resolver.no_auto_pull);
-        let r = detach_preflight(&args, |n| not_found(n));
+        let r = detach_preflight(&args, not_found);
         assert!(matches!(r, Err(NonoError::ProfileNotFound(_))), "{r:?}");
     }
 
@@ -420,7 +420,7 @@ mod detach_preflight_tests {
     fn agent_detach_bare_name_not_found_fails_closed() {
         for name in ["unknown", "./p.json", "dir/p.json"] {
             let args = run_args(&["--detached", "--profile", name]);
-            let r = detach_preflight(&args, |n| not_found(n));
+            let r = detach_preflight(&args, not_found);
             assert!(
                 matches!(r, Err(NonoError::ProfileNotFound(_))),
                 "{name}: {r:?}"
