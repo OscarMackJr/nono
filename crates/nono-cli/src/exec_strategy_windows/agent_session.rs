@@ -439,6 +439,12 @@ struct RevokeCtx {
     /// handler and the panic hook read it without a lock. Owned by this
     /// context and closed exactly once in `Drop`, so a handler racing the
     /// main thread's containment drop never uses a closed or reused handle.
+    ///
+    /// Because this duplicate stays open, closing the containment's own
+    /// handle is NOT the last close of the job object: `KILL_ON_JOB_CLOSE`
+    /// fires only once both are closed. The terminate every drain path issues
+    /// first is what ends the processes. The duplicate is deliberately not
+    /// closed early (the handler reads it lock-free), plan 41 / R3-B-IN-02.
     job: AtomicUsize,
 }
 

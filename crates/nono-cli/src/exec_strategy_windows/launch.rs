@@ -118,29 +118,42 @@ pub(crate) fn drain_job(job: HANDLE, bound: Duration, ops: &impl JobOps) -> bool
     }
 }
 
-/// R2-B-CR-02: terminate the job, wait for it to empty, close it, and only
-/// then release `hold`. When the job does not empty within `bound` the hold
-/// is deliberately leaked (`mem::forget`) so its handles stay open until the
-/// supervisor exits, and a `nono_security` warning is emitted; the job handle
-/// is closed either way (KILL_ON_JOB_CLOSE is the kernel backstop).
-pub(crate) fn drain_job_then_release<H>(
+/// R2-B-CR-02 / R3-B-WR-03: terminate the job, wait for it to empty, close
+/// our handle, and only then release the session-lifetime guards: `hold`
+/// first, then `sink` (the receipt-sink DENY ACE revoke). When the job does
+/// not empty within `bound` BOTH guards are deliberately leaked
+/// (`mem::forget`) so the record handles and the sink DENY ACE stay in place
+/// until the supervisor exits (fail closed), and a `nono_security` warning is
+/// emitted.
+///
+/// The terminate issued first is what ends the processes. Closing `job` is
+/// NOT guaranteed to be the last close of the job object: the revoke context
+/// keeps a duplicate handle (`agent_session::attach_job`) so the console
+/// handler can terminate and drain lock-free, so `KILL_ON_JOB_CLOSE` only
+/// fires once both handles are closed. The duplicate is deliberately not
+/// closed early: the console handler reads it without a lock, and an early
+/// close would reopen the closed/reused-handle race that
+/// `agent_hold_job_job_handle_owned` guards.
+pub(crate) fn drain_job_then_release<H, G>(
     job: HANDLE,
     hold: Option<H>,
+    sink: Option<G>,
     bound: Duration,
     ops: &impl JobOps,
 ) {
     let emptied = drain_job(job, bound, ops);
     ops.close(job);
-    match hold {
-        Some(hold) if emptied => drop(hold),
-        Some(hold) => {
-            tracing::warn!(
-                target: "nono_security",
-                "agent job did not empty within the drain bound; the session records stay held until supervisor exit"
-            );
-            std::mem::forget(hold);
-        }
-        None => {}
+    if emptied {
+        // Order matters: the records are released before the sink ACE.
+        drop(hold);
+        drop(sink);
+    } else {
+        tracing::warn!(
+            target: "nono_security",
+            "agent job did not empty within the drain bound; the session records and the receipt sink deny ACE stay held until supervisor exit"
+        );
+        std::mem::forget(hold);
+        std::mem::forget(sink);
     }
 }
 
@@ -150,7 +163,19 @@ impl ProcessContainment {
         Self {
             job,
             record_hold: std::sync::Mutex::new(None),
+            sink_sid_guard: std::sync::Mutex::new(None),
         }
+    }
+
+    /// R3-B-WR-03: hand the receipt-sink `SinkSidGuard` to the containment so
+    /// the sink DENY ACE for the session SID is revoked only after the job is
+    /// empty (every process carrying the session token is gone), never when
+    /// the main child alone is dropped.
+    pub(crate) fn attach_sink_sid_guard(&self, guard: crate::receipt_sink::SinkSidGuard) {
+        *self
+            .sink_sid_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
     }
 
     /// Hand the agent session's record hold to the containment. Called by
@@ -173,19 +198,22 @@ impl ProcessContainment {
     }
 }
 
-/// What `ProcessContainment::drop` does with the job and the hold: drain
-/// then release when a hold is present, otherwise exactly the historical
-/// close-only behaviour (so non-agent sessions are unaffected).
-pub(crate) fn release_containment<H>(
+/// What `ProcessContainment::drop` does with the job and the guards: with a
+/// hold, drain then release (hold, then sink guard); without one, exactly the
+/// historical close-only behaviour followed by the sink guard drop, so
+/// non-agent sessions drain exactly as before.
+pub(crate) fn release_containment<H, G>(
     job: HANDLE,
     hold: Option<H>,
+    sink: Option<G>,
     bound: Duration,
     ops: &impl JobOps,
 ) {
     if hold.is_some() {
-        drain_job_then_release(job, hold, bound, ops);
+        drain_job_then_release(job, hold, sink, bound, ops);
     } else {
         ops.close(job);
+        drop(sink);
     }
 }
 
@@ -196,12 +224,20 @@ impl Drop for ProcessContainment {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let sink = self
+            .sink_sid_guard
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if self.job.is_null() {
+            // No job was ever created: nothing can still be running under it.
+            drop(hold);
+            drop(sink);
             return;
         }
         // `self.job` was returned by CreateJobObjectW and is owned by this
         // struct; `release_containment` closes it exactly once.
-        release_containment(self.job, hold, JOB_DRAIN_BOUND, &Win32JobOps);
+        release_containment(self.job, hold, sink, JOB_DRAIN_BOUND, &Win32JobOps);
     }
 }
 
@@ -3358,9 +3394,9 @@ pub(super) fn spawn_windows_child(
     // model reverts it automatically on EVERY early `return Err(...)` in
     // this function (the confined child never runs, or was already
     // terminated, on every such path — see `SinkSidGuard`'s "session
-    // lifetime, not call lifetime" doc). On the success path at the bottom
-    // of this function it is moved into `WindowsSupervisedChild::Native`,
-    // which keeps it alive for the child's entire run.
+    // lifetime, not call lifetime" doc). Once the process exists it is
+    // moved into the `ProcessContainment` (plan 41, R3-B-WR-03), which keeps
+    // it alive until the job is empty.
     //
     // `None` when no session SID was minted for this launch, or when the
     // sink directory cannot be resolved right now — in the latter case
@@ -4231,6 +4267,14 @@ pub(super) fn spawn_windows_child(
     // `refuse_spawned_child` chains one `Refused` record carrying the REAL
     // pid and token arm of the process that was created, and no `Ran`/never
     // spawned record can be written for it.
+    //
+    // Phase 126.1 plan 41 (R3-B-WR-03): the sink guard moves to the
+    // containment here, before the gate can apply the sink DENY ACE and
+    // before resume, with no fallible statement in between. From now on its
+    // revoke waits for the job to empty.
+    if let Some(guard) = sink_sid_guard {
+        containment.attach_sink_sid_guard(guard);
+    }
     let post_spawn = PostSpawn {
         config,
         containment,
@@ -4251,11 +4295,6 @@ pub(super) fn spawn_windows_child(
         WindowsSupervisedChild::Native {
             process,
             _thread: thread,
-            // Phase 118 review CR-05 gap-closure: transfer ownership so the
-            // sink's DENY ACE for this session's SID is revoked exactly when
-            // the confined child's session ends (this value's Drop), not
-            // when this function returns.
-            _sink_sid_guard: sink_sid_guard,
         },
         detached_stdio,
     ))
@@ -10841,6 +10880,13 @@ mod agent_hold_job_tests {
         }
     }
 
+    struct SinkFlag(Log);
+    impl Drop for SinkFlag {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("sink-dropped");
+        }
+    }
+
     #[test]
     fn agent_hold_job_drain_order() {
         let log: Log = Rc::default();
@@ -10848,6 +10894,7 @@ mod agent_hold_job_tests {
         drain_job_then_release(
             std::ptr::null_mut(),
             Some(DropFlag(Rc::clone(&log))),
+            None::<SinkFlag>,
             Duration::from_secs(5),
             &ops,
         );
@@ -10864,6 +10911,68 @@ mod agent_hold_job_tests {
         );
     }
 
+    /// R3-B-WR-03: terminate -> query (until 0) -> close -> hold -> sink guard.
+    #[test]
+    fn agent_hold_job_drain_order_with_sink_guard() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[2, 1, 0]);
+        release_containment(
+            std::ptr::null_mut(),
+            Some(DropFlag(Rc::clone(&log))),
+            Some(SinkFlag(Rc::clone(&log))),
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "terminate",
+                "query",
+                "query",
+                "query",
+                "close",
+                "hold-dropped",
+                "sink-dropped"
+            ]
+        );
+    }
+
+    /// R3-B-WR-03: a job that never empties keeps BOTH guards (fail closed).
+    #[test]
+    fn agent_hold_job_drain_timeout_keeps_sink_guard() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[3]);
+        release_containment(
+            std::ptr::null_mut(),
+            Some(DropFlag(Rc::clone(&log))),
+            Some(SinkFlag(Rc::clone(&log))),
+            Duration::from_millis(60),
+            &ops,
+        );
+        let log = log.borrow();
+        assert!(
+            !log.contains(&"hold-dropped") && !log.contains(&"sink-dropped"),
+            "a job that never empties must keep the hold and the sink guard: {log:?}"
+        );
+        assert_eq!(log.last(), Some(&"close"), "close still runs: {log:?}");
+    }
+
+    /// R3-B-WR-03: without a hold (non-agent session) the drain is unchanged:
+    /// close, then the sink guard; no terminate, no query.
+    #[test]
+    fn agent_hold_job_no_hold_sink_guard_after_close() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[0]);
+        release_containment::<DropFlag, SinkFlag>(
+            std::ptr::null_mut(),
+            None,
+            Some(SinkFlag(Rc::clone(&log))),
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(*log.borrow(), vec!["close", "sink-dropped"]);
+    }
+
     #[test]
     fn agent_hold_job_drain_timeout_keeps_hold() {
         let log: Log = Rc::default();
@@ -10871,6 +10980,7 @@ mod agent_hold_job_tests {
         drain_job_then_release(
             std::ptr::null_mut(),
             Some(DropFlag(Rc::clone(&log))),
+            None::<SinkFlag>,
             Duration::from_millis(60),
             &ops,
         );
@@ -10886,7 +10996,13 @@ mod agent_hold_job_tests {
     fn agent_hold_job_drain_no_hold_unchanged() {
         let log: Log = Rc::default();
         let ops = FakeOps::new(&log, &[0]);
-        release_containment::<DropFlag>(std::ptr::null_mut(), None, Duration::from_secs(5), &ops);
+        release_containment::<DropFlag, SinkFlag>(
+            std::ptr::null_mut(),
+            None,
+            None,
+            Duration::from_secs(5),
+            &ops,
+        );
         assert_eq!(*log.borrow(), vec!["close"], "close only, no terminate");
     }
 
@@ -10975,16 +11091,85 @@ mod agent_hold_job_tests {
         }
     }
 
-    /// The hold has exactly one production owner after spawn:
-    /// `ProcessContainment` (plus the pre-spawn transient slot in
-    /// `AgentSessionContext`). Panics on a vacuous scan.
+    /// Every session-lifetime guard (`RecordHold`, `SinkSidGuard`) has exactly
+    /// one production owner after spawn: `ProcessContainment` (plus the
+    /// documented pre-spawn transient slots: `AgentSessionContext`'s hold slot
+    /// and the launch.rs local between creation and attach). Panics on a
+    /// vacuous scan.
     #[test]
     fn agent_hold_job_single_owner() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("exec_strategy_windows");
-        let mut matches_by_file: Vec<(String, usize)> = Vec::new();
-        for entry in std::fs::read_dir(&root).unwrap() {
+        // (guard type, needles, files allowed to mention it in production code)
+        let guards: [(&str, &[&str], &[&str]); 2] = [
+            (
+                "RecordHold",
+                &["RecordHold", "record_hold"],
+                &["mod.rs", "launch.rs", "agent_session.rs"],
+            ),
+            (
+                "SinkSidGuard",
+                &["SinkSidGuard", "sink_sid_guard"],
+                &["mod.rs", "launch.rs"],
+            ),
+        ];
+        for (guard, needles, allowed) in guards {
+            let mut matches_by_file: Vec<(String, usize)> = Vec::new();
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let src = std::fs::read_to_string(&path).unwrap();
+                let production = src.split("#[cfg(test)]").next().unwrap();
+                let hits = production
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .filter(|l| needles.iter().any(|n| l.contains(n)))
+                    .count();
+                matches_by_file.push((name, hits));
+            }
+            let total: usize = matches_by_file.iter().map(|(_, n)| n).sum();
+            assert!(total > 0, "vacuous scan: no {guard} found anywhere");
+            for (name, hits) in &matches_by_file {
+                if *hits > 0 {
+                    assert!(
+                        allowed.contains(&name.as_str()),
+                        "{name} holds a {guard} ({hits} lines); only ProcessContainment \
+                         (mod.rs/launch.rs) and the documented transient slots may"
+                    );
+                }
+            }
+            let supervisor = matches_by_file
+                .iter()
+                .find(|(n, _)| n == "supervisor.rs")
+                .unwrap();
+            assert_eq!(
+                supervisor.1, 0,
+                "WindowsSupervisedChild must not own a {guard}"
+            );
+            let mod_rs = std::fs::read_to_string(root.join("mod.rs")).unwrap();
+            let containment_decl = mod_rs
+                .split("pub(crate) struct ProcessContainment")
+                .nth(1)
+                .unwrap()
+                .split("\x7d")
+                .next()
+                .unwrap();
+            assert!(
+                containment_decl.contains(guard),
+                "ProcessContainment must own the {guard}"
+            );
+        }
+
+        // The agent_daemon tenant also stores a SinkSidGuard; daemon tenants
+        // are not agent-key sessions (no record hold, no session job drain),
+        // so it is listed here with that reason and nothing else may.
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut daemon_hits = 0usize;
+        for entry in std::fs::read_dir(src_root.join("agent_daemon")).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
@@ -10995,40 +11180,19 @@ mod agent_hold_job_tests {
             let hits = production
                 .lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
-                .filter(|l| l.contains("RecordHold") || l.contains("record_hold"))
+                .filter(|l| l.contains("SinkSidGuard"))
                 .count();
-            matches_by_file.push((name, hits));
-        }
-        let total: usize = matches_by_file.iter().map(|(_, n)| n).sum();
-        assert!(total > 0, "vacuous scan: no RecordHold found anywhere");
-        for (name, hits) in &matches_by_file {
-            if *hits > 0 {
+            if hits > 0 {
                 assert!(
-                    matches!(name.as_str(), "mod.rs" | "launch.rs" | "agent_session.rs"),
-                    "{name} holds a RecordHold ({hits} lines); only ProcessContainment \
-                     (mod.rs/launch.rs) and the transient AgentSessionContext slot may"
+                    matches!(name.as_str(), "launch.rs" | "reap.rs"),
+                    "{name}: only the daemon tenant (reap.rs) and its launcher may own a SinkSidGuard"
                 );
+                daemon_hits += hits;
             }
         }
-        let supervisor = matches_by_file
-            .iter()
-            .find(|(n, _)| n == "supervisor.rs")
-            .unwrap();
-        assert_eq!(
-            supervisor.1, 0,
-            "WindowsSupervisedChild must not own a hold"
-        );
-        let mod_rs = std::fs::read_to_string(root.join("mod.rs")).unwrap();
-        let containment_decl = mod_rs
-            .split("pub(crate) struct ProcessContainment")
-            .nth(1)
-            .unwrap()
-            .split("\x7d")
-            .next()
-            .unwrap();
         assert!(
-            containment_decl.contains("RecordHold"),
-            "ProcessContainment must own the hold"
+            daemon_hits > 0,
+            "vacuous scan: daemon tenant guard not found"
         );
     }
 }

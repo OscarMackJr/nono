@@ -878,6 +878,15 @@ pub(crate) struct ProcessContainment {
     /// sessions. A `Mutex` so `spawn_windows_child` (which borrows the
     /// containment) can attach it before the child is resumed.
     record_hold: std::sync::Mutex<Option<crate::agent_session_files::RecordHold>>,
+    /// Phase 126.1 plan 41 (R3-B-WR-03): the receipt-sink `SinkSidGuard`
+    /// (the per-session DENY ACE). Same lifetime rule as the hold: every
+    /// process in the job carries the session token, so the ACE is revoked
+    /// only after the job is terminated and reports empty, after the hold.
+    /// On a drain timeout it is leaked with the hold (the ACE stays). For a
+    /// non-agent session it drops after the job handle is closed. The
+    /// `KILL_ON_JOB_CLOSE` backstop is NOT relied on: the revoke context
+    /// keeps a duplicate job handle, so closing ours is not the last close.
+    sink_sid_guard: std::sync::Mutex<Option<crate::receipt_sink::SinkSidGuard>>,
 }
 
 // Phase 31 D-06: `OwnedHandle` lifted into the `nono` crate. Re-exported here
@@ -1177,6 +1186,12 @@ pub fn execute_supervised(
     // empty and only then releases the hold. The child value no longer
     // carries the hold, so the child dropping earlier than the job can no
     // longer expose the records to a surviving grandchild.
+    // Phase 126.1 plan 41 (R3-B-WR-03): the same holds for the receipt sink's
+    // `SinkSidGuard` (the session SID's DENY ACE): it is attached to
+    // `containment` and revoked after the hold, once the job is empty. The
+    // job-handle close is not itself a kill backstop here: the revoke context
+    // keeps a duplicate handle, so the terminate the drain issues first is
+    // what ends the processes.
     let prepared = prepare_live_windows_launch(config, session_id)?;
     let launch_program = prepared.launch_program.as_path();
 
