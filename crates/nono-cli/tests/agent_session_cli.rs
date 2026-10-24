@@ -55,6 +55,7 @@ fn run_nono(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join(".config"))
         .env_remove("NONO_DETACHED_LAUNCH")
         .env_remove(USER_KEY_VAR)
         .stdin(Stdio::null())
@@ -86,6 +87,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     home: PathBuf,
     agent: PathBuf,
+    agent_file: PathBuf,
     plain: PathBuf,
 }
 
@@ -93,11 +95,19 @@ fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(home.join(".config")).unwrap();
-    let (agent, plain) = write_profiles(tmp.path());
+    let (agent_file, plain) = write_profiles(tmp.path());
+    // Plan 126.1-25: an explicit-file agent profile must live in a locked-down
+    // ProgramData directory, which an unelevated test cannot create. The agent
+    // profile is therefore installed in the user profile directory and selected
+    // by name (that origin keeps its own rule).
+    let user_profiles = home.join(".config").join("nono").join("profiles");
+    std::fs::create_dir_all(&user_profiles).unwrap();
+    std::fs::copy(&agent_file, user_profiles.join("agentp.json")).unwrap();
     Fixture {
         _tmp: tmp,
         home,
-        agent,
+        agent: PathBuf::from("agentp"),
+        agent_file,
         plain,
     }
 }
@@ -149,6 +159,28 @@ fn agent_cli_unknown_purpose_is_refused_and_lists_the_vocabulary() {
     let t = text(&out);
     assert!(t.contains("unknown --purpose"), "{t}");
     assert!(t.contains("servicing"), "{t}");
+}
+
+/// Plan 126.1-25 (operator amendment): an explicit-file agent profile outside a
+/// locked-down ProgramData profile directory is refused before anything
+/// is minted, with an instruction the operator can act on.
+#[test]
+fn agent_cli_explicit_file_agent_profile_outside_locked_home_is_refused() {
+    let f = fixture();
+    let out = run_nono(
+        &f.home,
+        &[
+            "--purpose",
+            "servicing",
+            "--profile",
+            f.agent_file.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert!(!out.status.success(), "{}", text(&out));
+    let t = text(&out);
+    assert!(t.contains("locked-down directory"), "{t}");
+    assert!(t.contains("elevated shell"), "{t}");
 }
 
 /// `--dry-run` with a valid agent profile and purpose exits 0 with the user
