@@ -249,6 +249,7 @@ impl ProfileDef {
             // Phase 126.1 plan 21 (B-WR-09): forwarded, then refused for
             // `nono run` by the profile-origin rule (built-in origin).
             agent: self.agent.clone(),
+            agent_source: None,
             // Phase 71 Plan 01 (D-02): forward windows_interpreters from policy.json.
             // Engine profiles (aider, langchain-python) declare interpreter coverage here.
             windows_interpreters: self.windows_interpreters.clone(),

@@ -199,6 +199,14 @@ pub(crate) fn run_sandbox(
             run_args.detached,
             internal_supervisor,
         )?;
+        // Plan 25 (R2-B-WR-04): same location check as the real launch site.
+        crate::profile::agent::validate_agent_profile_location(
+            prepared.loaded_profile.as_ref(),
+            &prepared.caps,
+            &crate::launch_runtime::resolve_requested_workdir(
+                args.workspace.as_ref().or(args.workdir.as_ref()),
+            ),
+        )?;
         if !prepared.secrets.is_empty() && !silent {
             eprintln!(
                 "  Would inject {} credential(s) as environment variables",

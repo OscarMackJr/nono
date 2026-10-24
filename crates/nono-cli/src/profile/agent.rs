@@ -224,6 +224,72 @@ pub(crate) fn resolve_run_agent_launch(
     )
 }
 
+/// Plan 25 (R2-B-WR-04): refuse an agent launch whose authoring profile file
+/// lies where this session's child can write: under the working directory or
+/// under any filesystem capability that grants write access (Write or
+/// ReadWrite; a file capability matches only its exact path). Called at BOTH
+/// launch sites (real and dry-run) right after `resolve_run_agent_launch`,
+/// before anything is minted. A profile without an agent block is never
+/// checked; an agent block with no recorded source never launches.
+///
+/// Paths are compared by component (`Path::starts_with`) after
+/// canonicalization, never as strings.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` on any violation or if the workdir cannot be
+/// canonicalized.
+pub(crate) fn validate_agent_profile_location(
+    profile: Option<&crate::profile::Profile>,
+    caps: &nono::CapabilitySet,
+    workdir: &std::path::Path,
+) -> Result<()> {
+    let Some(profile) = profile.filter(|p| p.agent.is_some()) else {
+        return Ok(());
+    };
+    let Some(source) = profile.agent_source.as_ref() else {
+        return Err(refuse(
+            "the agent block has no recorded source file (fail-secure: not started)",
+        ));
+    };
+    let canonical_workdir = std::fs::canonicalize(workdir).map_err(|e| {
+        refuse(format!(
+            "cannot canonicalize the working directory '{}' to place the agent profile ({e}); fail-secure: not started",
+            workdir.display()
+        ))
+    })?;
+    let hint = "use an absolute path outside the session's writable directories, or place the profile in the user profile directory (fail-secure: not started)";
+    if source.path.starts_with(&canonical_workdir) {
+        return Err(refuse(format!(
+            "profile '{}' declares an agent block but lies under the working directory '{}', which a child can write; {hint}",
+            source.path.display(),
+            canonical_workdir.display()
+        )));
+    }
+    for cap in caps.fs_capabilities() {
+        if !matches!(
+            cap.access,
+            nono::AccessMode::Write | nono::AccessMode::ReadWrite
+        ) {
+            continue;
+        }
+        let grant = std::fs::canonicalize(&cap.resolved).unwrap_or_else(|_| cap.resolved.clone());
+        let covered = if cap.is_file {
+            source.path == grant
+        } else {
+            source.path.starts_with(&grant)
+        };
+        if covered {
+            return Err(refuse(format!(
+                "profile '{}' declares an agent block but lies under '{}', which this session grants write access to; a child could rewrite it before the next run; {hint}",
+                source.path.display(),
+                grant.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Decide the agent launch for `nono run` (pure; no I/O, never mints).
 ///
 /// - no agent block and no `--purpose`: `Ok(None)` (ordinary run);

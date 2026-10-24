@@ -2305,6 +2305,132 @@ pub fn dacl_to_sddl(path: &Path) -> Result<String> {
     Ok(sddl)
 }
 
+/// Render a self-relative security descriptor's owner and DACL as SDDL.
+#[cfg(target_os = "windows")]
+fn owner_dacl_sddl_of_sd(sd: PSECURITY_DESCRIPTOR, what: &Path) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        // SAFETY: `sd` is a valid SD owned by the caller; `sddl_ptr` is a
+        // valid out-pointer; on success the string is LocalAlloc'd and freed
+        // below.
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut sddl_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sddl_ptr.is_null() {
+        let gle = unsafe {
+            // SAFETY: GetLastError has no preconditions.
+            GetLastError()
+        };
+        return Err(NonoError::DaclApplyFailed {
+            path: what.to_path_buf(),
+            hresult: gle,
+            hint: format!(
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW failed (GLE={gle})"
+            ),
+        });
+    }
+    let sddl = unsafe {
+        // SAFETY: `sddl_ptr` is a nul-terminated UTF-16 string allocated by
+        // the call above; we measure to the nul and copy before freeing.
+        let mut len = 0usize;
+        while *sddl_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, len));
+        let _ = LocalFree(sddl_ptr as _);
+        text
+    };
+    Ok(sddl)
+}
+
+/// Returns the OWNER and DACL of `path` as an SDDL string
+/// (`O:BAD:PAI(A;;FA;;;SY)`), for structural trust inspection. Read-only.
+///
+/// # Errors
+///
+/// `NonoError::DaclApplyFailed` if the descriptor cannot be read or converted.
+#[cfg(target_os = "windows")]
+pub fn owner_dacl_sddl(path: &Path) -> Result<String> {
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        // SAFETY: valid nul-terminated path buffer and live out-pointers; the
+        // SD is freed by `_sd_guard`.
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult: status,
+            hint: format!("GetNamedSecurityInfoW returned 0x{status:08X} reading owner and DACL"),
+        });
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+    owner_dacl_sddl_of_sd(sd, path)
+}
+
+/// Returns the OWNER and DACL of the object behind the open file `file` as an
+/// SDDL string, read from the HANDLE (not from a path), so the answer is about
+/// the exact object the caller holds open. Read-only.
+///
+/// # Errors
+///
+/// `NonoError::DaclApplyFailed` if the descriptor cannot be read or converted.
+#[cfg(target_os = "windows")]
+pub fn owner_dacl_sddl_of_file(file: &std::fs::File, label: &Path) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call; out-pointers are live; the SD is freed by `_sd_guard`.
+        GetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(NonoError::DaclApplyFailed {
+            path: label.to_path_buf(),
+            hresult: status,
+            hint: format!("GetSecurityInfo returned 0x{status:08X} reading owner and DACL"),
+        });
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+    owner_dacl_sddl_of_sd(sd, label)
+}
+
 /// Returns the SDDL SID string of the user in the current process token.
 ///
 /// # Errors

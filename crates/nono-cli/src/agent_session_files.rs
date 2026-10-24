@@ -655,16 +655,16 @@ fn trustee_max_mask(
 }
 
 /// One parsed ACE string `type;flags;rights;object;inherit_object;trustee`.
-struct SddlAce<'a> {
-    ace_type: &'a str,
-    flags: &'a str,
-    rights: &'a str,
-    trustee: &'a str,
+pub(crate) struct SddlAce<'a> {
+    pub(crate) ace_type: &'a str,
+    pub(crate) flags: &'a str,
+    pub(crate) rights: &'a str,
+    pub(crate) trustee: &'a str,
 }
 
 /// Parse a DACL-only SDDL string into its control flags and ACEs. Anything
 /// that is not the plain `D:<flags>(..)(..)` shape is an error (fail closed).
-fn parse_dacl_sddl(sddl: &str) -> std::result::Result<(&str, Vec<SddlAce<'_>>), String> {
+pub(crate) fn parse_dacl_sddl(sddl: &str) -> std::result::Result<(&str, Vec<SddlAce<'_>>), String> {
     let body = sddl
         .strip_prefix("D:")
         .ok_or_else(|| format!("not a DACL SDDL: {sddl}"))?;
@@ -788,7 +788,7 @@ fn ensure_direct_child(sink: &Path, candidate: &Path) -> Result<()> {
 
 /// Map one SDDL rights token string (`FA`, `0x1301bf`, `FRFX`, `DCLCRPCR`,
 /// ...) to a mask. Unknown symbols are treated as every right (fail closed).
-fn sddl_rights_to_mask(rights: &str) -> u32 {
+pub(crate) fn sddl_rights_to_mask(rights: &str) -> u32 {
     if let Some(hex) = rights
         .strip_prefix("0x")
         .or_else(|| rights.strip_prefix("0X"))

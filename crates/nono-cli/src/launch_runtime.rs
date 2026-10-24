@@ -412,6 +412,13 @@ pub(crate) fn prepare_run_launch_plan(
         run_args.detached,
         internal_supervisor,
     )?;
+    // Plan 25 (R2-B-WR-04): the agent profile must not lie where this session's
+    // child can write. Same function as the dry-run site; before any mint.
+    crate::profile::agent::validate_agent_profile_location(
+        prepared.loaded_profile.as_ref(),
+        &prepared.caps,
+        &resolve_requested_workdir(args.workspace.as_ref().or(args.workdir.as_ref())),
+    )?;
     // D-17: profile redaction extras widen the run's scrub policy.
     let redaction_policy =
         apply_profile_redaction(redaction_policy, prepared.loaded_profile.as_ref())?;

@@ -5,6 +5,8 @@
 //! into the binary) or user-defined (in `$XDG_CONFIG_HOME/nono/profiles/`).
 
 pub(crate) mod agent;
+#[cfg(target_os = "windows")]
+pub(crate) mod agent_acl;
 pub(crate) mod builtin;
 pub(crate) mod credential_provider;
 
@@ -2798,6 +2800,11 @@ pub struct Profile {
     /// not carry this block (see `resolve_extends`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<agent::AgentConfig>,
+    /// Plan 25 (R2-B-WR-04): where the file that authored `agent` lives
+    /// (canonical path and origin). Set only by the resolver
+    /// (`load_profile_unchecked`); never read from or written to JSON.
+    #[serde(skip)]
+    pub(crate) agent_source: Option<AgentSource>,
     /// Windows-only. Bare exe names of the interpreter(s) this engine's launch
     /// program will spawn (e.g. `python.exe` for a console-script entry point).
     /// Resolved to absolute paths at launch (shebang-of-program ∪ PATH) and
@@ -2939,6 +2946,7 @@ impl From<ProfileDeserialize> for Profile {
             platform_overrides: raw.platform_overrides,
             windows_low_il_broker: raw.windows_low_il_broker,
             agent: raw.agent,
+            agent_source: None,
             // Phase 71 Plan 01 (D-02): forward windows_interpreters verbatim.
             // Deserializes on all platforms; consumed by validate_launch_paths
             // on Windows only. Exhaustively enumerated here so rustc's
@@ -3201,6 +3209,104 @@ impl ProfileOrigin {
     }
 }
 
+/// Plan 25 (R2-B-WR-04): the file that authored a profile's agent block.
+/// Carried on [`Profile`] in a field serde never reads or writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentSource {
+    /// Canonical path of the authoring file.
+    pub(crate) path: PathBuf,
+    /// Which resolver branch found it.
+    pub(crate) origin: ProfileOrigin,
+}
+
+/// True for a symlink or (Windows) any reparse point: junction, mount point,
+/// cloud placeholder. Judged from non-following metadata.
+fn metadata_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Plan 25 (R2-B-WR-04, R2-B-IN-03): the location rule for the file that
+/// authors an agent block. Run by the resolver for the two file-backed
+/// origins when the file declares an agent block and the caller launches.
+///
+/// Checks, in order:
+/// 1. `ExplicitFile`: the value was an absolute path as typed (a relative one
+///    resolves against the working directory, which an agent session can
+///    write);
+/// 2. the named entry itself (leaf), judged without following links, is a
+///    regular file and not a symlink / reparse point;
+/// 3. its immediate parent directory is not a symlink / junction / reparse
+///    point (so a link cannot redirect the lookup). Every further ancestor is
+///    covered by 4 and 5, which compare the fully canonical path;
+/// 4. the canonical path is not under the canonical package store;
+/// 5. no link here resolves into the package store.
+///
+/// The write-grant and workdir containment half runs later, against the
+/// resolved capability set (`agent::validate_agent_profile_location`).
+fn locate_agent_profile_file(
+    name_or_path: &str,
+    origin: ProfileOrigin,
+    requested: &Path,
+    canonical: &Path,
+) -> Result<AgentSource> {
+    let refuse = |why: &str| {
+        NonoError::ProfileParse(format!(
+            "profile '{name_or_path}': {why} (fail-secure: not started)"
+        ))
+    };
+    if origin == ProfileOrigin::ExplicitFile && !Path::new(name_or_path).is_absolute() {
+        return Err(refuse(
+            "a profile with an agent block must be given as an absolute path (a relative path resolves against the working directory, which an agent session can write); pass the full path, or place the profile in the user profile directory and use its name",
+        ));
+    }
+    let leaf = std::fs::symlink_metadata(requested).map_err(|e| NonoError::ProfileRead {
+        path: requested.to_path_buf(),
+        source: e,
+    })?;
+    if metadata_is_link_or_reparse(&leaf) || !leaf.is_file() {
+        return Err(refuse(
+            "a profile with an agent block must be a regular file, not a link (symlink, junction or reparse point); point --profile at the real file",
+        ));
+    }
+    if let Some(parent) = requested.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent_meta =
+            std::fs::symlink_metadata(parent).map_err(|e| NonoError::ProfileRead {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
+        if metadata_is_link_or_reparse(&parent_meta) {
+            return Err(refuse(
+                "the directory holding a profile with an agent block must not be a link (symlink, junction or reparse point); use the real directory path",
+            ));
+        }
+    }
+    let in_store = crate::package::link_points_into_package_store(requested).is_some()
+        || crate::package::package_store_dir()
+            .ok()
+            .and_then(|store| std::fs::canonicalize(store).ok())
+            .is_some_and(|store| canonical.starts_with(store));
+    if in_store {
+        return Err(refuse(
+            "a profile with an agent block must not resolve into the package store (pack content cannot choose where the user key is sent); copy it to the user profile directory instead",
+        ));
+    }
+    Ok(AgentSource {
+        path: canonical.to_path_buf(),
+        origin,
+    })
+}
+
 /// Phase 126.1 D-14 / plan 21 (B-WR-10): the agent-block rule for one
 /// resolved profile. With no agent block every origin is accepted. With one:
 /// refused unless `ctx.allow_agent` (only `nono run` and inspection); then,
@@ -3343,8 +3449,34 @@ fn load_profile_unchecked(
 
     // Direct file path: contains separator or has a recognized profile extension
     if is_file_path_ref(name_or_path) {
-        return load_profile_from_path_authored(Path::new(name_or_path))
-            .map(|(p, authored)| (p, ProfileOrigin::ExplicitFile, authored));
+        let requested = Path::new(name_or_path);
+        // Canonicalize once; the load reads this resolved path.
+        let canonical =
+            std::fs::canonicalize(requested).unwrap_or_else(|_| requested.to_path_buf());
+        let (mut p, authored) = load_profile_from_path_authored(&canonical)?;
+        if authored.is_some() && ctx.allow_agent && !ctx.inspection {
+            let source = locate_agent_profile_file(
+                name_or_path,
+                ProfileOrigin::ExplicitFile,
+                requested,
+                &canonical,
+            )?;
+            // Operator amendment (Task 4): the authoritative parse is of the
+            // text read through the handle the ACL trust test was made on.
+            #[cfg(target_os = "windows")]
+            {
+                let text = agent_acl::read_trusted_profile(name_or_path, &canonical)?;
+                let (raw, authored_again) = load_from_file_authored_with(&canonical, Some(text))?;
+                if authored_again != authored {
+                    return Err(NonoError::ProfileParse(format!(
+                        "profile '{name_or_path}': the agent block changed while the profile was being loaded (fail-secure: not started)"
+                    )));
+                }
+                p = finalize_profile(raw)?;
+            }
+            p.agent_source = Some(source);
+        }
+        return Ok((p, ProfileOrigin::ExplicitFile, authored));
     }
 
     // Validate profile name (alphanumeric + hyphen only)
@@ -3359,8 +3491,19 @@ fn load_profile_unchecked(
     let profile_path = resolve_user_profile_path(name_or_path)?;
     if profile_path.exists() {
         tracing::info!("Loading user profile from: {}", profile_path.display());
-        let (raw, authored) = load_from_file_authored(&profile_path)?;
-        return finalize_profile(raw).map(|p| (p, ProfileOrigin::UserProfileDir, authored));
+        let canonical =
+            std::fs::canonicalize(&profile_path).unwrap_or_else(|_| profile_path.clone());
+        let (raw, authored) = load_from_file_authored(&canonical)?;
+        let mut p = finalize_profile(raw)?;
+        if authored.is_some() && ctx.allow_agent && !ctx.inspection {
+            p.agent_source = Some(locate_agent_profile_file(
+                name_or_path,
+                ProfileOrigin::UserProfileDir,
+                &profile_path,
+                &canonical,
+            )?);
+        }
+        return Ok((p, ProfileOrigin::UserProfileDir, authored));
     }
 
     // 2. Pack-store: any installed pack that declares a profile artifact with
@@ -3725,7 +3868,13 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
         path: path.to_path_buf(),
         source: e,
     })?;
+    parse_profile_text(path, content)
+}
 
+/// [`parse_profile_file`] over text the caller already read (plan 25: an
+/// agent profile is parsed from the bytes read through the handle the trust
+/// test was made on). `path` is only used for messages.
+fn parse_profile_text(path: &Path, content: String) -> Result<Profile> {
     // Plan 34-04b Option C: emit a one-time deprecation warning if this
     // profile uses the legacy `bypass_protection` JSON key (upstream f0abd413
     // renamed it to `bypass_protection`; both continue to deserialize for
@@ -3797,6 +3946,15 @@ fn load_from_file(path: &Path) -> Result<Profile> {
 /// declares (read from the raw parse, before `extends` resolution). The caller
 /// compares it with the final profile's block (`check_agent_provenance`).
 fn load_from_file_authored(path: &Path) -> Result<(Profile, Option<agent::AgentConfig>)> {
+    load_from_file_authored_with(path, None)
+}
+
+/// [`load_from_file_authored`] that parses `trusted_text` (when given) instead
+/// of reading the file again.
+fn load_from_file_authored_with(
+    path: &Path,
+    trusted_text: Option<String>,
+) -> Result<(Profile, Option<agent::AgentConfig>)> {
     // D-13: the context directory is the CANONICAL parent so a link or
     // junction at the profile path resolves siblings from the real directory
     // (#1536 / #1571), and so the allowed-roots check compares canonical paths.
@@ -3804,7 +3962,10 @@ fn load_from_file_authored(path: &Path) -> Result<(Profile, Option<agent::AgentC
         path: path.to_path_buf(),
         source: e,
     })?;
-    let profile = parse_profile_file(&canonical)?;
+    let profile = match trusted_text {
+        Some(text) => parse_profile_text(&canonical, text)?,
+        None => parse_profile_file(&canonical)?,
+    };
     let authored_agent = profile.agent.clone();
     // #1702: a draft profile never supplies or receives sibling context.
     let context_dir = canonical
@@ -4645,6 +4806,8 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         // `check_agent_provenance`, run on the final profile in
         // `load_profile_with_context` (plan 24, R2-B-CR-01).
         agent: child.agent,
+        // Plan 25: only the resolver may record the source of an agent block.
+        agent_source: None,
         // Phase 71 Plan 01 (D-02): child's declared interpreters take precedence;
         // if child is empty, inherit base. This is append-union semantics (same as
         // skipdirs/packs/command_args) so a derived profile can extend the base
@@ -8159,6 +8322,7 @@ mod tests {
             platform_overrides: None,
             windows_low_il_broker: false,
             agent: None,
+            agent_source: None,
             windows_interpreters: Vec::new(),
             session_hooks: SessionHooks::default(),
             packs: Vec::new(),
@@ -8257,6 +8421,7 @@ mod tests {
             platform_overrides: None,
             windows_low_il_broker: false,
             agent: None,
+            agent_source: None,
             windows_interpreters: Vec::new(),
             session_hooks: SessionHooks::default(),
             packs: Vec::new(),
@@ -13891,6 +14056,311 @@ mod platform_overrides_tests {
             // $WORKDIR does not need a home.
             assert!(
                 expand_hook_script_with_home(Path::new("$WORKDIR/h.sh"), tmp.path(), None).is_ok()
+            );
+        }
+    }
+}
+
+/// Plan 126.1-25 (R2-B-WR-04, R2-B-IN-03): where the file that authors an
+/// agent block may live.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod agent_origin_tests {
+    use super::*;
+
+    const AGENT_BLOCK: &str = r#"{
+        "agent_id": "liam",
+        "purpose_source": "launch_arg",
+        "key_ttl_seconds": 3600,
+        "inject_on": ["gateway"],
+        "services": { "gateway": "gateway.example.com" },
+        "user_key": "env://NONO_USER_KEY",
+        "profile_version": 1
+    }"#;
+
+    fn agent_json() -> String {
+        format!(r#"{{"meta":{{"name":"x"}},"agent":{AGENT_BLOCK}}}"#)
+    }
+
+    fn run_ctx() -> ResolveContext {
+        ResolveContext {
+            no_auto_pull: true,
+            allow_agent: true,
+            inspection: false,
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn must_refuse(r: Result<Profile>, needle: &str) {
+        let e = r.map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(needle), "expected {needle:?} in: {e}");
+    }
+
+    #[test]
+    fn agent_origin_relative_explicit_refused() {
+        crate::test_links::with_pack_env(|root| {
+            let real = root.join("liam.json");
+            write(&real, &agent_json());
+            let canonical = std::fs::canonicalize(&real).unwrap();
+            // The path string is passed directly (no chdir): only the value as
+            // typed matters to the rule.
+            for typed in ["liam.json", ".\\liam.json", "./liam.json", "sub/liam.json"] {
+                let e = locate_agent_profile_file(
+                    typed,
+                    ProfileOrigin::ExplicitFile,
+                    &real,
+                    &canonical,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    e.contains("must be given as an absolute path"),
+                    "{typed}: {e}"
+                );
+            }
+            // The absolute spelling passes the same rule.
+            assert!(locate_agent_profile_file(
+                real.to_str().unwrap(),
+                ProfileOrigin::ExplicitFile,
+                &real,
+                &canonical,
+            )
+            .is_ok());
+            // No regression for ordinary profiles: a file without an agent
+            // block loads and never reaches the rule.
+            let plain = root.join("plain.json");
+            write(&plain, r#"{"meta":{"name":"plain"}}"#);
+            let p = load_profile_with_context(plain.to_str().unwrap(), &run_ctx()).unwrap();
+            assert!(p.agent.is_none() && p.agent_source.is_none());
+        });
+    }
+
+    #[test]
+    fn agent_origin_absolute_explicit_accepted() {
+        crate::test_links::with_pack_env(|root| {
+            let real = root.join("abs-liam.json");
+            write(&real, &agent_json());
+            let p = load_profile_with_context(real.to_str().unwrap(), &run_ctx()).unwrap();
+            let src = p.agent_source.expect("source recorded");
+            assert_eq!(src.path, std::fs::canonicalize(&real).unwrap());
+            assert_eq!(src.origin, ProfileOrigin::ExplicitFile);
+            // Inspection and non-agent contexts never record a source.
+            let inspect = load_profile_for_inspection(real.to_str().unwrap()).unwrap();
+            assert!(inspect.agent_source.is_none());
+        });
+    }
+
+    #[test]
+    fn agent_origin_link_refused() {
+        crate::test_links::with_pack_env(|root| {
+            // A junction (Windows) / symlink (Unix) as the DIRECTORY holding
+            // the profile: needs no privilege on either platform.
+            let real_dir = root.join("real");
+            write(&real_dir.join("liam.json"), &agent_json());
+            let link_dir = root.join("linkdir");
+            crate::test_links::make_dir_link(&link_dir, &real_dir);
+            let via_link = link_dir.join("liam.json");
+            must_refuse(
+                load_profile_with_context(via_link.to_str().unwrap(), &run_ctx()),
+                "must not be a link",
+            );
+
+            // The user profile directory itself being a link carrying an agent
+            // block (UserProfileDir origin).
+            let nono_dir = root.join("nono");
+            std::fs::create_dir_all(&nono_dir).unwrap();
+            let user_real = root.join("user-real");
+            write(&user_real.join("linked-user.json"), &agent_json());
+            crate::test_links::make_dir_link(&nono_dir.join("profiles"), &user_real);
+            must_refuse(
+                load_profile_with_context("linked-user", &run_ctx()),
+                "must not be a link",
+            );
+
+            // A file link as the leaf: needs a privilege on Windows, so a
+            // failure to create it is a logged skip of this one row only.
+            let leaf_target = root.join("leaf-target.json");
+            write(&leaf_target, &agent_json());
+            let leaf_link = root.join("leaf-link.json");
+            #[cfg(windows)]
+            let made = std::os::windows::fs::symlink_file(&leaf_target, &leaf_link);
+            #[cfg(not(windows))]
+            let made = std::os::unix::fs::symlink(&leaf_target, &leaf_link);
+            match made {
+                Ok(()) => must_refuse(
+                    load_profile_with_context(leaf_link.to_str().unwrap(), &run_ctx()),
+                    "regular file, not a link",
+                ),
+                Err(e) => eprintln!("SKIP leaf symlink row: cannot create a file symlink ({e})"),
+            }
+        });
+    }
+
+    #[test]
+    fn agent_origin_pack_store_path_refused() {
+        crate::test_links::with_pack_env(|_| {
+            let store = crate::package::package_store_dir().unwrap();
+            let in_store = store.join("acme").join("somepack").join("liam.json");
+            write(&in_store, &agent_json());
+            must_refuse(
+                load_profile_with_context(in_store.to_str().unwrap(), &run_ctx()),
+                "package store",
+            );
+        });
+    }
+
+    #[test]
+    fn agent_origin_source_not_serialized() {
+        let mut p: Profile = serde_json::from_str(&agent_json()).unwrap();
+        p.agent_source = Some(AgentSource {
+            path: PathBuf::from("C:\\x\\liam.json"),
+            origin: ProfileOrigin::ExplicitFile,
+        });
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.get("agent_source").is_none(), "{v}");
+        assert!(!v.to_string().contains("liam.json"));
+        // A JSON document naming the field never populates it.
+        let text = format!(
+            r#"{{"meta":{{"name":"x"}},"agent_source":{{"path":"C:/evil","origin":"ExplicitFile"}},"agent":{AGENT_BLOCK}}}"#
+        );
+        // (an unknown field being refused outright is also "not populated")
+        if let Ok(p) = serde_json::from_str::<Profile>(&text) {
+            assert!(p.agent_source.is_none());
+        }
+    }
+
+    // ---- Task 2: write grants and workdir ----
+
+    fn profile_with_source(path: &Path) -> Profile {
+        let mut p: Profile = serde_json::from_str(&agent_json()).unwrap();
+        p.agent_source = Some(AgentSource {
+            path: std::fs::canonicalize(path).unwrap(),
+            origin: ProfileOrigin::ExplicitFile,
+        });
+        p
+    }
+
+    #[test]
+    fn agent_origin_writable_grant_refused() {
+        use nono::{AccessMode, CapabilitySet};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        let ws_other = base.join("ws-other");
+        let elsewhere = base.join("elsewhere");
+        for d in [&ws, &ws_other, &elsewhere] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = ws.join("liam.json");
+        write(&file, &agent_json());
+        let p = profile_with_source(&file);
+        let wd = elsewhere.as_path();
+        let check =
+            |caps: CapabilitySet| agent::validate_agent_profile_location(Some(&p), &caps, wd);
+        let grant = |dir: &Path, mode| CapabilitySet::new().allow_path(dir, mode).unwrap();
+
+        let e = check(grant(&ws, AccessMode::ReadWrite))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("grants write access") && e.contains("user profile directory"),
+            "{e}"
+        );
+        assert!(
+            check(grant(&base, AccessMode::Write)).is_err(),
+            "ancestor write grant"
+        );
+        assert!(
+            check(grant(&ws, AccessMode::Read)).is_ok(),
+            "read-only grant"
+        );
+        assert!(
+            check(grant(&ws_other, AccessMode::ReadWrite)).is_ok(),
+            "ws-other is a string prefix of nothing and a path prefix of nothing"
+        );
+        // A write grant on a sibling directory named like a string prefix of
+        // the profile directory must not match (component comparison).
+        let wsx = base.join("w");
+        std::fs::create_dir_all(&wsx).unwrap();
+        assert!(
+            check(grant(&wsx, AccessMode::ReadWrite)).is_ok(),
+            "'w' vs 'ws'"
+        );
+        // A file capability matches only its exact path.
+        let other_file = ws.join("other.txt");
+        write(&other_file, "x");
+        let file_cap = CapabilitySet::new()
+            .allow_file(&other_file, AccessMode::ReadWrite)
+            .unwrap();
+        assert!(check(file_cap).is_ok());
+        let exact = CapabilitySet::new()
+            .allow_file(&file, AccessMode::Write)
+            .unwrap();
+        assert!(check(exact).is_err());
+    }
+
+    #[test]
+    fn agent_origin_workdir_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = base.join("ws");
+        write(&ws.join("liam.json"), &agent_json());
+        let p = profile_with_source(&ws.join("liam.json"));
+        let caps = nono::CapabilitySet::new();
+        let e = agent::validate_agent_profile_location(Some(&p), &caps, &ws)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("working directory"), "{e}");
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(agent::validate_agent_profile_location(Some(&p), &caps, &other).is_ok());
+        // A workdir that cannot be canonicalized fails closed.
+        assert!(
+            agent::validate_agent_profile_location(Some(&p), &caps, &base.join("nope")).is_err()
+        );
+        // An agent block with no recorded source never launches.
+        let mut no_src = p.clone();
+        no_src.agent_source = None;
+        assert!(agent::validate_agent_profile_location(Some(&no_src), &caps, &other).is_err());
+    }
+
+    #[test]
+    fn agent_origin_no_agent_no_check() {
+        let plain: Profile = serde_json::from_str(r#"{"meta":{"name":"p"}}"#).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let caps = nono::CapabilitySet::new()
+            .allow_path(tmp.path(), nono::AccessMode::ReadWrite)
+            .unwrap();
+        assert!(agent::validate_agent_profile_location(Some(&plain), &caps, tmp.path()).is_ok());
+        assert!(agent::validate_agent_profile_location(None, &caps, tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn agent_origin_both_sites_call_shared_check() {
+        let split = concat!("#[cfg(te", "st)]");
+        for (label, src) in [
+            ("launch_runtime.rs", include_str!("../launch_runtime.rs")),
+            ("command_runtime.rs", include_str!("../command_runtime.rs")),
+        ] {
+            let prod = src.split(split).next().unwrap();
+            let call = "validate_agent_profile_location(";
+            let resolve = "agent::resolve_run_agent_launch(";
+            assert_eq!(prod.matches(call).count(), 1, "{label}: exactly one call");
+            assert_eq!(
+                prod.matches(resolve).count(),
+                1,
+                "{label}: one resolve call"
+            );
+            let (c, r) = (prod.find(call).unwrap(), prod.find(resolve).unwrap());
+            assert!(
+                c > r,
+                "{label}: the location check follows resolve_run_agent_launch"
             );
         }
     }
