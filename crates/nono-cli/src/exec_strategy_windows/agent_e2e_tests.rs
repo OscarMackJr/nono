@@ -1794,9 +1794,21 @@ mod e2e {
         }
     }
 
+    /// The revoke guard's slot is process-global (one agent session per
+    /// process in production), so two live probes running in parallel would
+    /// attach each other's job object and the grandchild probe's sampler
+    /// would read an empty one. The live probes take this lock for their
+    /// whole run.
+    fn live_probe_serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     #[ignore = "live: spawns a real child; run from a non-elevated PowerShell (plan 12 / 13)"]
     fn agent_files_acl_live() {
+        let _serial = live_probe_serial();
         assert!(
             !crate::exec_strategy::is_admin_process(),
             "agent_files_acl_live must run from a NON-elevated shell: an elevated token holds the \
@@ -1939,6 +1951,90 @@ mod e2e {
     // child cannot delete the records, because the hold is owned by the job
     // ===========================================================================
 
+    /// One run of identical samples of the job's process list: the process
+    /// ids listed and how many consecutive samples showed exactly that list.
+    type JobSample = (Vec<u32>, usize);
+
+    /// Record `pids` as one more sample, merging it into the previous run when
+    /// the list is unchanged (a tight sampling loop would otherwise record
+    /// hundreds of thousands of identical lists).
+    fn record_job_sample(history: &mut Vec<JobSample>, pids: Vec<u32>) {
+        match history.last_mut() {
+            Some((last, n)) if *last == pids => *n = n.saturating_add(1),
+            _ => history.push((pids, 1)),
+        }
+    }
+
+    /// The number of samples that show a process alive in the job AFTER the
+    /// main child (`main_pid`, from the `Ran` receipt) had left it (plan 42,
+    /// R3-B-IN-04). Only samples after the first one that lists the main child
+    /// count, so nothing before the launch can be mistaken for a survivor. A
+    /// grandchild that died with the main child leaves none.
+    ///
+    /// Why the job's process list and not a heartbeat line in a file: the
+    /// supervisor notices the main child's exit by polling every 100 ms, so
+    /// the window between that exit and the drain's terminate is anywhere in
+    /// 0..100 ms. File heartbeats landed in it in only about two runs in
+    /// three (12 live runs), so a heartbeat check was flaky. Sampling the
+    /// process list in a tight loop sees the window however short it is.
+    fn liveness_after_main_exit(history: &[JobSample], main_pid: u32) -> usize {
+        let Some(first) = history
+            .iter()
+            .position(|(pids, _)| pids.contains(&main_pid))
+        else {
+            return 0;
+        };
+        // A survivor must also have run ALONGSIDE the main child: a process
+        // that first shows up after the main child left is not the grandchild.
+        let mut alongside: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut count = 0usize;
+        for (pids, n) in &history[first..] {
+            if pids.contains(&main_pid) {
+                alongside.extend(pids.iter().copied().filter(|p| *p != main_pid));
+            } else if pids.iter().any(|p| alongside.contains(p)) {
+                count = count.saturating_add(*n);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn agent_files_acl_probe_counts_only_liveness_after_main_exit() {
+        let h = |lists: &[&[u32]]| {
+            let mut history = Vec::new();
+            for l in lists {
+                record_job_sample(&mut history, l.to_vec());
+            }
+            history
+        };
+        // The grandchild outlives the main child: samples after the main
+        // child left the list count (repeated lists merge but still count
+        // once per sample).
+        let outlived = h(&[&[], &[10], &[10, 20], &[10, 20, 30], &[20], &[20], &[]]);
+        assert_eq!(outlived.len(), 6, "identical consecutive lists merge");
+        assert_eq!(liveness_after_main_exit(&outlived, 10), 2);
+
+        // The grandchild died with the main child (or before it): the
+        // heartbeats it wrote earlier do not make the probe pass.
+        let died = h(&[&[10], &[10, 20], &[10], &[]]);
+        assert_eq!(liveness_after_main_exit(&died, 10), 0);
+
+        // The wrong main pid (or none ever listed) counts nothing: the probe
+        // fails rather than passes.
+        assert_eq!(liveness_after_main_exit(&outlived, 99), 0);
+        assert_eq!(liveness_after_main_exit(&[], 10), 0);
+        assert_eq!(liveness_after_main_exit(&outlived, 0), 0);
+
+        // A process that first appears after the main child left is not a
+        // survivor of it.
+        let stranger = h(&[&[10], &[10, 20], &[30], &[30]]);
+        assert_eq!(liveness_after_main_exit(&stranger, 10), 0);
+
+        // Samples that precede the main child's first appearance never count.
+        let early = h(&[&[20], &[10], &[]]);
+        assert_eq!(liveness_after_main_exit(&early, 10), 0);
+    }
+
     /// Run from a NON-elevated PowerShell:
     /// `cargo test -p nono-sandbox-cli --bin nono agent_files_acl_live_grandchild -- --ignored --nocapture`
     ///
@@ -1951,6 +2047,7 @@ mod e2e {
     #[test]
     #[ignore = "live: spawns a real child and grandchild; run from a non-elevated PowerShell (plan 29)"]
     fn agent_files_acl_live_grandchild() {
+        let _serial = live_probe_serial();
         assert!(
             !crate::exec_strategy::is_admin_process(),
             "agent_files_acl_live_grandchild must run from a NON-elevated shell"
@@ -2017,6 +2114,9 @@ mod e2e {
         let h = heartbeats.display();
         let r = results.display();
         let p = ctl.join("ping.out");
+        // The main child's last step (R3-B-IN-04): it creates this file just
+        // before it exits.
+        let flag = control_tmp.path().join("main_exit.flag");
         let loop_body = format!(
             "@echo off\r\nfor /L %%i in (1,1,300) do (\r\n\
              del /q %NONO_RECEIPT_PATH%\r\n\
@@ -2045,6 +2145,11 @@ mod e2e {
             ),
             // About one second: the grandchild is demonstrably running.
             format!("ping -n 2 127.0.0.1>>{c}\\wait.out"),
+            // R3-B-IN-04: the last thing the main child does before it exits is
+            // create the `main_exit` marker. The probe requires the marker (the
+            // main child ran its script to the end) AND a process-list sample
+            // that shows the grandchild alive after the main child left the job.
+            format!("echo main_exit>{}", flag.display()),
             "exit /b 0".to_string(),
         ]
         .join(" & ");
@@ -2081,11 +2186,29 @@ mod e2e {
             interpreters: Vec::new(),
             agent_session: Some(context.clone()),
         };
-        let result = crate::exec_strategy::execute_direct(
-            &config,
-            &crate::launch_runtime::ResourceLimits::default(),
-            Some(sid),
-        );
+        // R3-B-IN-04: a sampler thread reads the job's process list through
+        // the revoke guard's job handle while the real launch runs, and counts
+        // the samples that show a process alive after the main child left it.
+        let sampling_done = std::sync::atomic::AtomicBool::new(false);
+        let (result, job_history) = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut history: Vec<JobSample> = Vec::new();
+                while !sampling_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(pids) = guard.job_process_ids() {
+                        record_job_sample(&mut history, pids);
+                    }
+                    std::thread::yield_now();
+                }
+                history
+            });
+            let result = crate::exec_strategy::execute_direct(
+                &config,
+                &crate::launch_runtime::ResourceLimits::default(),
+                Some(sid),
+            );
+            sampling_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            (result, sampler.join().unwrap_or_default())
+        });
         if let Some(h) = proxy.handle.as_ref() {
             h.shutdown();
         }
@@ -2102,6 +2225,11 @@ mod e2e {
         std::thread::sleep(Duration::from_millis(500));
         let second = count(&heartbeats);
         let grandchild_dead = first == second;
+        // The main child ran its script to the end (its last step is the
+        // marker), and the sampler saw the grandchild alive after the main
+        // child left the job. Printed as `heartbeats_after_main_exit` (the
+        // name the UAT row checks): each count is one liveness sample.
+        let main_exit_marker = flag.exists();
 
         let paths = context.paths.clone();
         let receipt_after = std::fs::read(&paths.receipt).ok();
@@ -2122,10 +2250,14 @@ mod e2e {
         let delete_succeeded = result_text.contains("SUCCEEDED");
         let grandchild_delete_denied =
             second >= 3 && !delete_succeeded && result_text.contains("DEL_RECEIPT=denied");
-        let token_arm = receipt_after
+        let receipt_parsed = receipt_after
             .as_deref()
-            .and_then(|b| serde_json::from_slice::<nono::EnforcementReceipt>(b).ok())
-            .and_then(|r| r.token_arm);
+            .and_then(|b| serde_json::from_slice::<nono::EnforcementReceipt>(b).ok());
+        let token_arm = receipt_parsed.as_ref().and_then(|r| r.token_arm);
+        // The main child's pid is the receipt's (0 when the receipt is gone:
+        // nothing is then counted and the probe fails closed).
+        let main_pid = receipt_parsed.as_ref().map_or(0, |r| r.pid);
+        let heartbeats_after_main_exit = liveness_after_main_exit(&job_history, main_pid);
 
         // Drive the session finish exactly as execute_sandboxed does.
         let revoked = guard.finish(0);
@@ -2160,13 +2292,29 @@ mod e2e {
             "agent_files_acl_live_grandchild measurement: token_arm={token_arm:?} heartbeats={second} \
              grandchild_delete_denied={grandchild_delete_denied} records_intact={records_intact} \
              last_chain_outcome={last_outcome} grandchild_dead={grandchild_dead} child_exit={exit} \
-             revoked={revoked} chain_has_refused={any_refused}"
+             revoked={revoked} chain_has_refused={any_refused} \
+             main_exit_marker={main_exit_marker} heartbeats_after_main_exit={heartbeats_after_main_exit}"
         );
         println!("agent_files_acl_live_grandchild results: {result_text:?}");
+        println!(
+            "agent_files_acl_live_grandchild job: main_pid={main_pid} samples={} tail={:?}",
+            job_history.len(),
+            job_history.iter().rev().take(8).rev().collect::<Vec<_>>()
+        );
 
         assert!(
             second >= 3,
             "non-vacuity: the grandchild must have looped (>= 3 heartbeats), got {second}"
+        );
+        assert!(
+            main_exit_marker,
+            "the main child never reached its last step (no main_exit marker)"
+        );
+        assert!(
+            heartbeats_after_main_exit >= 1,
+            "non-vacuity: the grandchild must be alive AFTER the main child left the job (a \
+             grandchild that died with the main child must not pass), got \
+             {heartbeats_after_main_exit} samples"
         );
         assert!(
             !delete_succeeded,

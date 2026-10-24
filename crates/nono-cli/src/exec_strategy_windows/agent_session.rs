@@ -935,6 +935,58 @@ impl AgentKeySession {
     }
 }
 
+#[cfg(test)]
+impl AgentKeySession {
+    /// The ids of the processes currently in the session's job, read through
+    /// the revoke context's duplicate handle (plan 42, R3-B-IN-04: the live
+    /// probe samples this to see a grandchild alive after the main child
+    /// exited). `None` when no job is attached or the query fails.
+    pub(crate) fn job_process_ids(&self) -> Option<Vec<u32>> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        const SLOTS: usize = 64;
+        let job = self.ctx.job_handle()?;
+        // u64 backing keeps the buffer 8-aligned for the struct, whose id list
+        // is an array of pointer-sized values.
+        let mut buf = [0u64; 2 + SLOTS];
+        let len = u32::try_from(std::mem::size_of_val(&buf)).ok()?;
+        // SAFETY: `job` is the live duplicate this context owns (closed only
+        // when the context drops, which `&self` prevents); `buf` is writable
+        // for `len` bytes and aligned for JOBOBJECT_BASIC_PROCESS_ID_LIST; the
+        // return-length pointer is optional (null).
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr().cast(),
+                len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the query succeeded, so the head of `buf` holds an
+        // initialised JOBOBJECT_BASIC_PROCESS_ID_LIST (and `buf` is aligned
+        // for it).
+        let list = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+        let n = usize::try_from(list.NumberOfProcessIdsInList)
+            .ok()?
+            .min(SLOTS);
+        let ids = list.ProcessIdList.as_ptr();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            // SAFETY: the kernel wrote `NumberOfProcessIdsInList` (<= SLOTS)
+            // pointer-sized ids contiguously from `ProcessIdList`, inside
+            // `buf`.
+            let id = unsafe { *ids.add(i) };
+            out.push(u32::try_from(id).ok()?);
+        }
+        Some(out)
+    }
+}
+
 impl Drop for AgentKeySession {
     fn drop(&mut self) {
         if !self.finished {

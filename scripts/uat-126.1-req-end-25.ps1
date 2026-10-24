@@ -248,6 +248,19 @@ $gcBeats = Get-GcField $gcLine 'heartbeats'
 $beatsOk = ($null -ne $gcBeats) -and ([int]$gcBeats -ge 3)
 $allOk = (Write-Check 'Grandchild was running (heartbeats>=3)' $beatsOk $(if ($null -eq $gcBeats) { 'field missing from the measurement line' } else { "heartbeats=$gcBeats" })) -and $allOk
 
+# Plan 126.1-42 (R3-B-IN-04): the grandchild must have OUTLIVED the main child.
+# The main child's last step creates a main_exit marker; the test samples the
+# job's process list while the real launch runs and counts the samples that show
+# a process alive after the main child left the job. A grandchild that died with
+# the main child cannot satisfy this, however many heartbeats it wrote earlier.
+$gcMarker = Get-GcField $gcLine 'main_exit_marker'
+$allOk = (Write-Check 'Main child reached its last step (main_exit_marker=true)' ($gcMarker -eq 'true') $(if ($null -eq $gcMarker) { 'field missing from the measurement line' } else { "main_exit_marker=$gcMarker" })) -and $allOk
+
+$gcAfter = Get-GcField $gcLine 'heartbeats_after_main_exit'
+$afterOk = $false
+if ($null -ne $gcAfter) { $afterParsed = 0; if ([int]::TryParse($gcAfter, [ref]$afterParsed)) { $afterOk = ($afterParsed -ge 1) } }
+$allOk = (Write-Check 'Grandchild outlived the main child (heartbeats_after_main_exit>=1)' $afterOk $(if ($null -eq $gcAfter) { 'field missing from the measurement line' } else { "heartbeats_after_main_exit=$gcAfter" })) -and $allOk
+
 Write-Host ""
 if ($allOk) {
     Write-Host "RESULT: PASS (all checks). Full cargo output: $logPath"
