@@ -101,6 +101,15 @@ pub struct ProxyHandle {
     state_weak: std::sync::Weak<ProxyState>,
 }
 
+impl Drop for ProxyHandle {
+    /// Dropping the handle without calling [`ProxyHandle::shutdown`] is a
+    /// shutdown: the proxy must not keep serving, or keep session credentials
+    /// alive, once nothing owns it.
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
 impl ProxyHandle {
     /// The `NONO_SERVICE_<NAME>_URL` variables for this proxy's session
     /// routes (D-04): one per injected service, nothing else.
@@ -166,7 +175,13 @@ impl ProxyHandle {
         rows
     }
 
-    /// Signal the proxy to shut down gracefully.
+    /// Signal the proxy to shut down.
+    ///
+    /// Stops the accept loop AND cancels every in-flight connection task
+    /// (CONNECT and external-proxy tunnels, forward relays, reverse and
+    /// session routes), dropping their futures and sockets. No session
+    /// credential held by the server state outlives this call beyond the
+    /// cancellation latency, whatever the peers are doing.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -972,9 +987,21 @@ async fn accept_loop(
 
                         debug!("Accepted connection from {}", addr);
                         let state = Arc::clone(&state);
+                        let mut conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, &state).await {
-                                debug!("Connection handler error: {}", e);
+                            // Shutdown cancels this connection on whatever
+                            // path it is on (tunnel, relay, session route):
+                            // the losing future is dropped, which closes its
+                            // sockets and releases this task's `Arc<ProxyState>`.
+                            tokio::select! {
+                                result = handle_connection(stream, &state) => {
+                                    if let Err(e) = result {
+                                        debug!("Connection handler error: {}", e);
+                                    }
+                                }
+                                () = wait_for_shutdown(&mut conn_shutdown) => {
+                                    debug!("Connection cancelled by proxy shutdown");
+                                }
                             }
                             state.active_connections.fetch_sub(1, Ordering::Relaxed);
                         });
@@ -984,12 +1011,25 @@ async fn accept_loop(
                     }
                 }
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("Proxy server shutting down");
-                    return;
-                }
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                info!("Proxy server shutting down");
+                return;
             }
+        }
+    }
+}
+
+/// Resolve when shutdown is signalled: the value is `true`, or the sender is
+/// gone (a dropped `ProxyHandle` is a shutdown). A closed channel must never
+/// be treated as "keep serving": `changed()` then resolves immediately with
+/// `Err` on every poll and the caller would spin.
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -4154,6 +4194,30 @@ mod tests {
         config: ProxyConfig,
         route_store: RouteStore,
     ) -> (std::net::SocketAddr, audit::SharedAuditLog) {
+        let (listener, addr, state, audit_log) = d03_listener_and_state(config, route_store).await;
+        // Hold the sender for the life of the runtime: a closed shutdown
+        // channel is a shutdown (126.1-37), and this helper has no handle.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _keep_alive = shutdown_tx;
+            std::future::pending::<()>().await;
+        });
+        tokio::spawn(accept_loop(listener, state, shutdown_rx));
+
+        (addr, audit_log)
+    }
+
+    /// Build the listener and a production-shaped `ProxyState` without
+    /// starting an accept loop.
+    async fn d03_listener_and_state(
+        config: ProxyConfig,
+        route_store: RouteStore,
+    ) -> (
+        TcpListener,
+        std::net::SocketAddr,
+        Arc<ProxyState>,
+        audit::SharedAuditLog,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -4198,10 +4262,7 @@ mod tests {
             bound_port: addr.port(),
         });
 
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        tokio::spawn(accept_loop(listener, state, shutdown_rx));
-
-        (addr, audit_log)
+        (listener, addr, state, audit_log)
     }
 
     /// Test helper: a `RouteStore` with exactly one `declares_spiffe: true`
@@ -5818,32 +5879,174 @@ mod tests {
         );
     }
 
-    /// A-WR-03 / A-WR-04: an idle client connection pins the state after
-    /// shutdown only until the header-read deadline fires, then the state is
-    /// dropped.
+    /// A-WR-03 / A-WR-04 (updated by 126.1-37): an idle client connection
+    /// pins the state while the proxy runs, but no longer after shutdown: the
+    /// shutdown cancels the connection task instead of waiting for the
+    /// header-read deadline (set here to 30 s so a regression cannot pass by
+    /// the deadline firing inside the bound).
     #[tokio::test]
     async fn proxy_state_dropped_after_idle_connection_deadline() {
         let handle = plan16_session_proxy().await;
-        let timeout = std::time::Duration::from_millis(600);
-        handle.set_header_read_timeout_for_test(timeout);
+        handle.set_header_read_timeout_for_test(std::time::Duration::from_secs(30));
         let weak = handle.state_weak();
         let client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
             .await
             .unwrap();
-        let connected = std::time::Instant::now();
         // Let the accept loop hand the connection to its task.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        handle.shutdown();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(
             weak.upgrade().is_some(),
-            "non-vacuity: the idle connection still pins the state before its deadline"
+            "non-vacuity: the idle connection pins the state while serving"
         );
-        let remaining = timeout.saturating_sub(connected.elapsed());
+        handle.shutdown();
         assert!(
-            state_gone_within(&weak, remaining + std::time::Duration::from_secs(2)).await,
-            "ProxyState must be dropped once the idle connection's header-read deadline fires"
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "ProxyState must be dropped by shutdown, long before the header deadline"
         );
         drop(client);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 126.1 plan 37: shutdown cancels every connection task
+    // ------------------------------------------------------------------
+
+    /// R3-A (planner-found): a closed shutdown channel is a shutdown. The
+    /// accept loop must end when the sender is dropped instead of looping on
+    /// the immediately-ready `changed()` error.
+    #[tokio::test]
+    async fn proxy_lifetime_closed_channel_no_spin() {
+        let (listener, _addr, state, _audit) =
+            d03_listener_and_state(ProxyConfig::default(), RouteStore::empty()).await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut task = tokio::spawn(accept_loop(listener, state, shutdown_rx));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "non-vacuity: loop serves while open");
+        drop(shutdown_tx);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await;
+        if ended.is_err() {
+            task.abort();
+        }
+        assert!(
+            ended.is_ok(),
+            "accept loop must end when the shutdown sender is dropped"
+        );
+    }
+
+    /// R3-A: dropping the handle without `shutdown()` is a shutdown.
+    #[tokio::test]
+    async fn proxy_lifetime_handle_drop_is_shutdown() {
+        let (handle, _creds) = forward_close_proxy().await;
+        let weak = handle.state_weak();
+        let port = handle.port;
+        assert!(weak.upgrade().is_some());
+        drop(handle);
+        assert!(
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "dropping the handle must end the accept loop and release the state"
+        );
+        let mut refused = false;
+        for _ in 0..50 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                refused = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(
+            refused,
+            "the listener must be closed after the handle drops"
+        );
+    }
+
+    /// R3-A: a live CONNECT tunnel does not outlive `shutdown()`.
+    #[tokio::test]
+    async fn proxy_lifetime_shutdown_ends_connect_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo.accept().await {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut byte))
+                .await
+                .expect("CONNECT reply must arrive")
+                .unwrap();
+            assert_eq!(n, 1, "unexpected EOF: {head:?}");
+            head.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+            "{head:?}"
+        );
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert!(weak.upgrade().is_some(), "non-vacuity: tunnel pins state");
+        handle.shutdown();
+        assert!(
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "a live CONNECT tunnel must not outlive shutdown"
+        );
+        let mut rest = Vec::new();
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut rest),
+        )
+        .await;
+        assert!(eof.is_ok(), "client must see the tunnel closed");
+    }
+
+    /// R3-A: a forward request stalled on a silent origin does not outlive
+    /// `shutdown()` (production-length timeouts, no override).
+    #[tokio::test]
+    async fn proxy_lifetime_shutdown_ends_stalled_forward() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/s HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(weak.upgrade().is_some(), "non-vacuity: relay pins state");
+        handle.shutdown();
+        assert!(
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "a stalled forward relay must not outlive shutdown"
+        );
     }
 }
