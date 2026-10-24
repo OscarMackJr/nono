@@ -459,8 +459,20 @@ impl AgentKeyClient {
             .map_err(|_| AgentKeyError::Timeout)?
     }
 
+    /// The revoke timeout this client applies.
+    #[must_use]
+    pub fn revoke_timeout(&self) -> Duration {
+        self.revoke_timeout
+    }
+
     /// Revoke an agent key (idempotent on the popeye side).
     pub async fn revoke(&self, key_id: &str) -> Result<(), AgentKeyError> {
+        self.revoke_within(key_id, self.revoke_timeout).await
+    }
+
+    /// [`Self::revoke`] with an explicit timeout (the quiet teardown paths cap it
+    /// to fit the OS's console-close deadline).
+    async fn revoke_within(&self, key_id: &str, timeout: Duration) -> Result<(), AgentKeyError> {
         if key_id.is_empty()
             || !key_id
                 .bytes()
@@ -478,7 +490,7 @@ impl AgentKeyClient {
                 Err(AgentKeyError::RevokeFailed)
             }
         };
-        tokio::time::timeout(self.revoke_timeout, fut)
+        tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| AgentKeyError::Timeout)?
     }
@@ -492,6 +504,53 @@ impl AgentKeyClient {
             .map_err(|e| AgentKeyError::Transport(e.to_string()))?;
         rt.block_on(self.revoke(key_id))
     }
+
+    /// [`Self::revoke_blocking`] for the teardown paths that must not block on
+    /// a tracing writer (panic hook, console control handler; plan 126.1-42,
+    /// R3-B-WR-02), with the timeout capped at `cap`.
+    ///
+    /// Every thread the revoke can run on emits no tracing event: the calling
+    /// thread (which drives the current-thread runtime) runs under a no-op
+    /// dispatcher, and so does every thread the runtime starts (the blocking
+    /// pool that hyper-util's DNS resolution uses included, through
+    /// `on_thread_start`). This holds whatever the global subscriber is.
+    /// Must NOT be called from inside a tokio runtime thread.
+    pub fn revoke_blocking_quiet(&self, key_id: &str, cap: Duration) -> Result<(), AgentKeyError> {
+        tracing::dispatcher::with_default(&tracing::dispatcher::Dispatch::none(), || {
+            let rt = quiet_runtime()?;
+            rt.block_on(self.revoke_within(key_id, self.revoke_timeout.min(cap)))
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set on the thread that ran [`silence_current_thread`] (tests observe that
+    /// the runtime's own threads run the hook).
+    static THREAD_SILENCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install a no-op tracing dispatcher as this thread's default for the rest
+/// of the thread's life.
+fn silence_current_thread() {
+    // The guard is forgotten on purpose: dropping it would restore the global
+    // dispatcher, and the runtime's blocking-pool threads must stay silent for
+    // as long as they live. The thread-local it sets dies with the thread.
+    std::mem::forget(tracing::dispatcher::set_default(
+        &tracing::dispatcher::Dispatch::none(),
+    ));
+    #[cfg(test)]
+    THREAD_SILENCED.with(|c| c.set(true));
+}
+
+/// A current-thread runtime whose started threads (the blocking pool) run
+/// under a no-op tracing dispatcher.
+fn quiet_runtime() -> Result<tokio::runtime::Runtime, AgentKeyError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(silence_current_thread)
+        .build()
+        .map_err(|e| AgentKeyError::Transport(e.to_string()))
 }
 
 /// Transport error text can embed URLs; strip anything resembling userinfo.
@@ -691,6 +750,88 @@ mod tests {
             let _ = c.mint(&req()).await; // simulated retry
             assert_single_exchange(&stub);
         });
+    }
+
+    // -- Plan 126.1-42 (R3-B-WR-02): quiet revoke --------------------------
+
+    /// The quiet runtime runs the silencing hook on the threads it starts
+    /// (the blocking pool, where hyper-util's DNS resolution runs).
+    #[test]
+    fn agent_key_quiet_runtime_silences_blocking_pool() {
+        let rt = quiet_runtime().unwrap();
+        let silenced = rt.block_on(async {
+            tokio::task::spawn_blocking(|| THREAD_SILENCED.with(std::cell::Cell::get))
+                .await
+                .unwrap()
+        });
+        assert!(silenced, "a blocking-pool thread did not run the hook");
+        // Control: a thread nobody silenced reports false.
+        assert!(
+            !std::thread::spawn(|| THREAD_SILENCED.with(std::cell::Cell::get))
+                .join()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn agent_key_quiet_revoke_reaches_stub_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                tx.send(PopeyeStub::spawn(StubMode::Normal).await).unwrap();
+                while matches!(
+                    stop_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        });
+        let stub = rx.recv().unwrap();
+        let c = client(&stub);
+        c.revoke_blocking_quiet("abc-123", Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(stub.revoke_calls(), 1);
+        let _ = stop_tx.send(());
+    }
+
+    #[test]
+    fn agent_key_quiet_revoke_cap_bounds_the_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                tx.send(PopeyeStub::spawn(StubMode::Timeout).await).unwrap();
+                while matches!(
+                    stop_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        });
+        let stub = rx.recv().unwrap();
+        // The client's own revoke timeout is 30 s; the cap must win.
+        let c = client(&stub).with_timeouts(Duration::from_secs(30), Duration::from_secs(30));
+        let start = std::time::Instant::now();
+        let e = c
+            .revoke_blocking_quiet("abc-123", Duration::from_millis(300))
+            .unwrap_err();
+        assert!(matches!(e, AgentKeyError::Timeout), "{e:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the cap did not bound the revoke"
+        );
+        let _ = stop_tx.send(());
     }
 
     #[tokio::test]

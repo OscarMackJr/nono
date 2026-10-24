@@ -28,11 +28,28 @@
 //! the end record) happen first and then the previous hook prints the panic.
 //! The hook never waits on a lock: it uses `try_lock` on the session slot and on
 //! the revoke serializer and returns at once when the panicking thread (or
-//! any other) holds either. It takes no `tracing` writer lock (its revoke
-//! path is quiet) and its only wait is the job drain, bounded by
-//! [`TEARDOWN_DRAIN_BOUND`] (2 s) plus the 4 s revoke timeout. A double
+//! any other) holds either. It takes no `tracing` writer lock on any
+//! thread it involves (plan 126.1-42, R3-B-WR-02): the whole hook body runs
+//! under a no-op dispatcher, the revoke worker thread installs one inside its
+//! closure, and the revoke's tokio runtime installs one on every thread it
+//! starts (the blocking pool that DNS resolution uses included). This does
+//! not depend on the global subscriber. Its waits are all bounded: the job
+//! drain by [`TEARDOWN_DRAIN_BOUND`] (2 s), then the revoke worker by the
+//! client's revoke timeout (4 s) plus [`REVOKE_JOIN_MARGIN`] (0.5 s) through
+//! a channel `recv_timeout` (never a `join`), so the hook returns within
+//! 6.5 s even when the worker is stuck; the abandoned worker is reported
+//! only as `key_revoked: false` in `.end.json`. A double
 //! panic, a stack overflow (which does not run hooks) or a hard kill still
 //! leaves only the TTL expiry.
+//!
+//! Console close events (plan 126.1-42, R3-B-IN-03): the OS ends the process
+//! about 5 s after a `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT` or
+//! `CTRL_SHUTDOWN_EVENT` handler starts, so those events use
+//! [`CLOSE_EVENT_DRAIN_BOUND`] (0.5 s) and cap the revoke timeout at
+//! [`CLOSE_EVENT_REVOKE_CAP`] (3 s): 0.5 + 3 + 0.5 s (join margin) stays
+//! under 5 s. `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` keep the 2 s + 4 s bounds
+//! (the process is not ended by the OS there). The refusal emitter the
+//! console path runs also logs under the no-op dispatcher.
 //!
 //! Job drain (plan 29, R2-B-CR-02): the console handler and the panic hook
 //! first terminate the session's job through a duplicated job handle owned
@@ -55,7 +72,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nono::{
     AgentId, KeyId, NonoError, PurposeId, Result, ServiceId, SessionEndRecord,
@@ -89,7 +106,63 @@ const LAYER: &str = "AgentKeyInjection";
 /// Bound on the job drain the console handler and the panic hook perform
 /// before they revoke (plan 29). The panic hook therefore waits at most this
 /// long, plus the revoke timeout, and never on a lock.
-pub(crate) const TEARDOWN_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const TEARDOWN_DRAIN_BOUND: Duration = Duration::from_secs(2);
+
+/// Drain bound for `CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` /
+/// `CTRL_SHUTDOWN_EVENT` (plan 126.1-42, R3-B-IN-03): the OS ends the process
+/// about 5 s after the handler starts.
+pub(crate) const CLOSE_EVENT_DRAIN_BOUND: Duration = Duration::from_millis(500);
+
+/// Cap on the revoke timeout for the close events (see
+/// [`CLOSE_EVENT_DRAIN_BOUND`]).
+pub(crate) const CLOSE_EVENT_REVOKE_CAP: Duration = Duration::from_secs(3);
+
+/// The revoke timeout the nono-proxy client applies by default (4 s); the cap
+/// for every teardown that is not a close event.
+const FULL_REVOKE_CAP: Duration = Duration::from_secs(4);
+
+/// Slack on top of the revoke timeout when waiting for the revoke worker.
+pub(crate) const REVOKE_JOIN_MARGIN: Duration = Duration::from_millis(500);
+
+/// The OS's deadline for a console close handler.
+const OS_CLOSE_DEADLINE_MILLIS: u128 = 5_000;
+
+const _: () = assert!(
+    CLOSE_EVENT_DRAIN_BOUND.as_millis()
+        + CLOSE_EVENT_REVOKE_CAP.as_millis()
+        + REVOKE_JOIN_MARGIN.as_millis()
+        < OS_CLOSE_DEADLINE_MILLIS,
+    "drain + revoke + join margin must fit the OS close deadline"
+);
+
+/// How long a teardown path may wait: the job drain and the revoke timeout cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TeardownBudget {
+    drain: Duration,
+    revoke_cap: Duration,
+}
+
+/// The bounds of the panic hook and of `CTRL_C` / `CTRL_BREAK`.
+const FULL_BUDGET: TeardownBudget = TeardownBudget {
+    drain: TEARDOWN_DRAIN_BOUND,
+    revoke_cap: FULL_REVOKE_CAP,
+};
+
+/// The bounds of the console close / logoff / shutdown events.
+const CLOSE_BUDGET: TeardownBudget = TeardownBudget {
+    drain: CLOSE_EVENT_DRAIN_BOUND,
+    revoke_cap: CLOSE_EVENT_REVOKE_CAP,
+};
+
+/// The budget for a console control event; `None` for events that do not
+/// tear the session down.
+fn ctrl_budget(ctrl_type: u32) -> Option<TeardownBudget> {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => Some(FULL_BUDGET),
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => Some(CLOSE_BUDGET),
+        _ => None,
+    }
+}
 
 /// [ASSUMED A10] Slack allowed between the requested lifetime and the expiry
 /// popeye reports (clock skew and rounding), in seconds.
@@ -134,6 +207,50 @@ fn mint_blocking(
 
 fn revoke_blocking(client: &AgentKeyClient, key_id: &str) -> bool {
     run_off_runtime(|| client.revoke_blocking(key_id).is_ok()).unwrap_or(false)
+}
+
+/// Run `f` with every `tracing` event on this thread dropped, whatever the
+/// global subscriber is.
+fn silenced<T>(f: impl FnOnce() -> T) -> T {
+    tracing::dispatcher::with_default(&tracing::dispatcher::Dispatch::none(), f)
+}
+
+/// Run `f` on a plain (non-scoped) thread and wait at most `bound` for its
+/// result through a channel. `None` when the worker did not answer in time,
+/// panicked, or could not be started; a timed-out worker is abandoned (the
+/// process is about to abort or exit), never joined.
+fn run_off_runtime_bounded<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+    bound: Duration,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("nono-agent-revoke".to_string())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(bound).ok()
+}
+
+/// Revoke on a quiet teardown path: the worker thread runs under a no-op
+/// dispatcher and the wait for it is bounded by `wait` (plan 126.1-42). A
+/// stuck or failed worker reads as "not revoked".
+fn revoke_quiet_bounded(revoke: impl FnOnce() -> bool + Send + 'static, wait: Duration) -> bool {
+    run_off_runtime_bounded(move || silenced(revoke), wait).unwrap_or(false)
+}
+
+fn revoke_blocking_quiet(client: &Arc<AgentKeyClient>, key_id: &str, cap: Duration) -> bool {
+    let wait = client
+        .revoke_timeout()
+        .min(cap)
+        .saturating_add(REVOKE_JOIN_MARGIN);
+    let client = Arc::clone(client);
+    let key_id = key_id.to_owned();
+    revoke_quiet_bounded(
+        move || client.revoke_blocking_quiet(&key_id, cap).is_ok(),
+        wait,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -535,9 +652,9 @@ impl RevokeCtx {
 
 /// Terminate the registered job and wait, bounded, for it to empty. A no-op
 /// when no job is attached. Lock-free and log-free by construction.
-fn drain_registered_job(ctx: &RevokeCtx, ops: &impl JobOps) {
+fn drain_registered_job(ctx: &RevokeCtx, ops: &impl JobOps, bound: Duration) {
     if let Some(job) = ctx.job_handle() {
-        let _ = drain_job(job, TEARDOWN_DRAIN_BOUND, ops);
+        let _ = drain_job(job, bound, ops);
     }
 }
 
@@ -593,12 +710,15 @@ fn run_revoke_once(ctx: &RevokeCtx) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verbosity {
     Normal,
-    Quiet,
+    /// No `tracing`; the revoke worker is bounded and its timeout capped.
+    Quiet {
+        revoke_cap: Duration,
+    },
 }
 
 /// The body of [`run_revoke_once`]; the caller holds `ctx.run_lock`.
 fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -> bool {
-    let quiet = verbosity == Verbosity::Quiet;
+    let quiet = matches!(verbosity, Verbosity::Quiet { .. });
     if ctx
         .done
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -606,7 +726,11 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
     {
         return ctx.revoked.load(Ordering::SeqCst);
     }
-    let revoked = revoke_blocking(&ctx.client, &ctx.key_id.to_string());
+    let key_id = ctx.key_id.to_string();
+    let revoked = match verbosity {
+        Verbosity::Normal => revoke_blocking(&ctx.client, &key_id),
+        Verbosity::Quiet { revoke_cap } => revoke_blocking_quiet(&ctx.client, &key_id, revoke_cap),
+    };
     ctx.revoked.store(revoked, Ordering::SeqCst);
     if !quiet {
         if revoked {
@@ -827,43 +951,52 @@ impl Drop for AgentKeySession {
 // Console control handler
 // ---------------------------------------------------------------------------
 
-/// What the console handler runs: terminate and drain the registered
-/// session's job, then revoke whatever session is registered in `registered`
-/// (the process-global slot in production; a private slot in tests, so
-/// parallel tests cannot revoke each other's sessions). Quiet: no `tracing`.
-fn revoke_registered(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
-    revoke_registered_with(registered, &Win32JobOps);
-}
-
-fn revoke_registered_with(registered: &Mutex<Option<Arc<RevokeCtx>>>, ops: &impl JobOps) {
-    let ctx = lock(registered).clone();
-    if let Some(ctx) = ctx {
-        drain_registered_job(&ctx, ops);
-        let _serial = lock(&ctx.run_lock);
-        revoke_once_serialized(&ctx, Acquire::Wait, Verbosity::Quiet);
-    }
+/// What the console handler runs for `ctrl_type`: terminate and drain the
+/// registered session's job, then revoke whatever session is registered in
+/// `registered` (the process-global slot in production; a private slot in
+/// tests, so parallel tests cannot revoke each other's sessions). The whole
+/// body, the refusal emitter included, runs under a no-op tracing dispatcher
+/// (plan 126.1-42, R3-B-WR-02 / R3-B-IN-03) and uses the bounds
+/// [`ctrl_budget`] selects. Returns whether the event is one that tears the
+/// session down.
+fn ctrl_event_body(
+    ctrl_type: u32,
+    registered: &Mutex<Option<Arc<RevokeCtx>>>,
+    ops: &impl JobOps,
+) -> bool {
+    let Some(budget) = ctrl_budget(ctrl_type) else {
+        return false;
+    };
+    silenced(|| {
+        let ctx = lock(registered).clone();
+        if let Some(ctx) = ctx {
+            drain_registered_job(&ctx, ops, budget.drain);
+            let _serial = lock(&ctx.run_lock);
+            revoke_once_serialized(
+                &ctx,
+                Acquire::Wait,
+                Verbosity::Quiet {
+                    revoke_cap: budget.revoke_cap,
+                },
+            );
+        }
+    });
+    true
 }
 
 /// Revokes on console termination events, then returns FALSE so the default
 /// (and any other registered) handler still terminates the process.
 unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> BOOL {
-    if matches!(
-        ctrl_type,
-        CTRL_C_EVENT
-            | CTRL_BREAK_EVENT
-            | CTRL_CLOSE_EVENT
-            | CTRL_LOGOFF_EVENT
-            | CTRL_SHUTDOWN_EVENT
-    ) {
-        revoke_registered(slot());
-    }
+    ctrl_event_body(ctrl_type, slot(), &Win32JobOps);
     0
 }
 
-/// What the panic hook runs (plan 20, B-WR-07; plan 29): terminate and drain
-/// the registered session's job (bounded by [`TEARDOWN_DRAIN_BOUND`]), then
-/// revoke the session registered in `registered` at most once, WITHOUT
-/// waiting on any lock and without `tracing`. When the slot or the session's
+/// What the panic hook runs (plan 20, B-WR-07; plan 29; plan 42): terminate
+/// and drain the registered session's job (bounded by
+/// [`TEARDOWN_DRAIN_BOUND`]), then revoke the session registered in
+/// `registered` at most once, WITHOUT waiting on any lock and without
+/// `tracing` on any thread (the body runs under a no-op dispatcher, and so
+/// does the revoke worker and its runtime). When the slot or the session's
 /// revoke serializer is held (possibly by the panicking thread itself) it
 /// returns at once, without printing.
 fn panic_revoke(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
@@ -871,18 +1004,26 @@ fn panic_revoke(registered: &Mutex<Option<Arc<RevokeCtx>>>) {
 }
 
 fn panic_revoke_with(registered: &Mutex<Option<Arc<RevokeCtx>>>, ops: &impl JobOps) {
-    let ctx = match try_lock_now(registered) {
-        Some(slot_guard) => slot_guard.clone(),
-        None => return,
-    };
-    let Some(ctx) = ctx else {
-        return;
-    };
-    drain_registered_job(&ctx, ops);
-    let Some(_serial) = try_lock_now(&ctx.run_lock) else {
-        return;
-    };
-    revoke_once_serialized(&ctx, Acquire::NoWait, Verbosity::Quiet);
+    silenced(|| {
+        let ctx = match try_lock_now(registered) {
+            Some(slot_guard) => slot_guard.clone(),
+            None => return,
+        };
+        let Some(ctx) = ctx else {
+            return;
+        };
+        drain_registered_job(&ctx, ops, FULL_BUDGET.drain);
+        let Some(_serial) = try_lock_now(&ctx.run_lock) else {
+            return;
+        };
+        revoke_once_serialized(
+            &ctx,
+            Acquire::NoWait,
+            Verbosity::Quiet {
+                revoke_cap: FULL_BUDGET.revoke_cap,
+            },
+        );
+    });
 }
 
 /// Chain the panic hook once per process: revoke first, then the previous
@@ -1896,7 +2037,7 @@ mod tests {
         let guard = guard_for(&stub);
         // Same function the console handler runs, over a private slot.
         let private_slot = Mutex::new(Some(Arc::clone(&guard.ctx)));
-        revoke_registered(&private_slot);
+        assert!(ctrl_event_body(CTRL_C_EVENT, &private_slot, &Win32JobOps));
         assert_eq!(stub.revoke_calls(), 1);
         guard.finish(0);
         assert_eq!(stub.revoke_calls(), 1);
@@ -2121,7 +2262,7 @@ mod tests {
     fn agent_hold_job_ctrl_terminates_first() {
         let (stub, guard, dir, ops) = order_fixture("sess-ctrl-1");
         let slot = Mutex::new(Some(Arc::clone(&guard.ctx)));
-        revoke_registered_with(&slot, &ops);
+        ctrl_event_body(CTRL_C_EVENT, &slot, &ops);
         assert_order(&ops, &stub, &dir);
         guard.ctx.job.store(0, Ordering::SeqCst);
     }
@@ -2159,28 +2300,28 @@ mod tests {
         }
     }
 
-    /// The panic path must not touch the tracing writer: with a writer lock
-    /// held for the whole call (as the panicking thread may hold it), the
-    /// hook body still returns within 2 s, writes the end record (including
-    /// the foreign-record quarantine, which logs in the normal path) and
-    /// logs nothing.
-    #[test]
-    fn agent_hold_job_panic_hook_no_tracing() {
-        // tracing caches per-callsite interest process-wide, so a parallel
-        // test that hits the same callsite first can make this check pass
-        // vacuously. Run the scenario in a fresh single-test process.
-        const CHILD_ENV: &str = "NONO_TEST_QUIET_PANIC_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            quiet_panic_scenario();
+    /// Env var that marks the isolated child run of a quiet-path scenario.
+    const ISOLATED_CHILD_ENV: &str = "NONO_TEST_QUIET_PATH_CHILD";
+
+    /// Run `scenario` in a fresh single-test child process (this test, with the
+    /// marker env var). Two reasons, both about `tracing`: it caches callsite
+    /// interest process-wide, so a parallel test that hits the same callsite
+    /// first can make a "no event reaches the writer" check pass vacuously; and
+    /// the scenarios install a GLOBAL subscriber (`set_global_default`, once
+    /// per process), which a scoped `with_default` cannot stand in for: that
+    /// one only covers the calling thread (plan 126.1-42, R3-B-WR-02).
+    fn run_isolated(test_fn: &str, scenario: fn()) {
+        if std::env::var_os(ISOLATED_CHILD_ENV).is_some() {
+            scenario();
             return;
         }
         let name = format!(
-            "{}::agent_hold_job_panic_hook_no_tracing",
+            "{}::{test_fn}",
             module_path!().split_once("::").map_or("", |(_, rest)| rest)
         );
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--test-threads=1", "--nocapture"])
-            .env(CHILD_ENV, "1")
+            .env(ISOLATED_CHILD_ENV, "1")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2198,8 +2339,48 @@ mod tests {
         };
         assert!(
             status.is_some_and(|s| s.success()),
-            "the isolated quiet-panic scenario failed or hung: {status:?}"
+            "the isolated {test_fn} scenario failed or hung: {status:?}"
         );
+    }
+
+    /// Install the process-global subscriber whose every write blocks on
+    /// `writer_lock`, so an event on ANY thread (the revoke worker, the tokio
+    /// runtime and its blocking pool included) blocks while the test holds it.
+    /// Spawns a control thread that emits one event and reports whether it got
+    /// through: it must still be blocked at the end of the scenario, which
+    /// proves the subscriber really is global and live (non-vacuity).
+    fn install_blocking_global_subscriber(writer_lock: &Arc<Mutex<()>>) -> Arc<AtomicBool> {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(BlockedWriter(Arc::clone(writer_lock)))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        let control_done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&control_done);
+        std::thread::spawn(move || {
+            tracing::debug!("control event from an unprotected thread");
+            flag.store(true, Ordering::SeqCst);
+        });
+        control_done
+    }
+
+    /// The end record's `key_revoked`, read back from disk.
+    fn end_key_revoked(dir: &SessionDir) -> bool {
+        let v =
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&dir.paths().end).unwrap())
+                .unwrap();
+        v["key_revoked"].as_bool().unwrap()
+    }
+
+    /// The panic path must not touch the tracing writer on ANY thread: with a
+    /// GLOBAL subscriber whose writer is held for the whole call (as the
+    /// panicking thread may hold it), the hook body still returns within the
+    /// bound, AND the revoke really completed (the stub saw it and `.end.json`
+    /// says `key_revoked: true`): a bounded return alone would also pass if the
+    /// revoke worker blocked and was abandoned.
+    #[test]
+    fn agent_hold_job_panic_hook_no_tracing() {
+        run_isolated("agent_hold_job_panic_hook_no_tracing", quiet_panic_scenario);
     }
 
     fn quiet_panic_scenario() {
@@ -2213,30 +2394,207 @@ mod tests {
 
         let writer_lock = Arc::new(Mutex::new(()));
         let held = lock(&writer_lock);
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(BlockedWriter(Arc::clone(&writer_lock)))
-            .finish();
+        let control_done = install_blocking_global_subscriber(&writer_lock);
         let (tx, rx) = mpsc::channel();
         let worker_slot = Arc::clone(&slot);
         std::thread::spawn(move || {
-            tracing::subscriber::with_default(subscriber, || panic_revoke(&worker_slot));
+            panic_revoke(&worker_slot);
             let _ = tx.send(());
         });
-        let finished = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        // drain (no job: none) + the client's 1.5 s revoke timeout + the join
+        // margin + 1 s of slack.
+        let bound = Duration::from_millis(1500) + REVOKE_JOIN_MARGIN + Duration::from_secs(1);
+        let finished = rx.recv_timeout(bound).is_ok();
+        std::thread::sleep(Duration::from_millis(100));
+        let control_blocked = !control_done.load(Ordering::SeqCst);
         // Release the writer first so a failing run does not leak a blocked thread.
         drop(held);
         assert!(
             finished,
             "the panic path blocked on the tracing writer lock"
         );
-        assert_eq!(stub.revoke_calls(), 1);
+        assert!(
+            control_blocked,
+            "the global subscriber did not block the control thread"
+        );
+        assert_eq!(stub.revoke_calls(), 1, "the revoke did not reach the stub");
         assert!(dir
             .paths()
             .dir
             .join("sess-quiet-1.end.json.foreign")
             .exists());
+        assert!(
+            end_key_revoked(&dir),
+            "the end record says the key was not revoked"
+        );
         assert!(guard.finish(0));
+    }
+
+    /// The console handler path, refusal emitter included, is quiet on every
+    /// thread too (R3-B-IN-03): the emitter logs, the receipt is absent, the
+    /// global writer is held, and the handler body still returns within the
+    /// close-event bound with the key revoked.
+    #[test]
+    fn agent_hold_job_console_path_quiet() {
+        run_isolated("agent_hold_job_console_path_quiet", console_path_scenario);
+    }
+
+    fn console_path_scenario() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), "sess-console-1").unwrap();
+        let guard = guard_for(&stub);
+        let emitted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&emitted);
+        guard.attach_session(
+            "sess-console-1",
+            dir.clone(),
+            Box::new(move |_, d, _| {
+                // The real emitter logs on failure; this one always does.
+                tracing::warn!("refusal emitter logging on the console path");
+                d.write_receipt_json(b"{\"refused\":true}").unwrap();
+                flag.store(true, Ordering::SeqCst);
+            }),
+        );
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&guard.ctx))));
+
+        let writer_lock = Arc::new(Mutex::new(()));
+        let held = lock(&writer_lock);
+        let control_done = install_blocking_global_subscriber(&writer_lock);
+        let (tx, rx) = mpsc::channel();
+        let worker_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let handled = ctrl_event_body(CTRL_CLOSE_EVENT, &worker_slot, &Win32JobOps);
+            let _ = tx.send(handled);
+        });
+        let bound = Duration::from_millis(1500) + REVOKE_JOIN_MARGIN + Duration::from_secs(1);
+        let handled = rx.recv_timeout(bound);
+        std::thread::sleep(Duration::from_millis(100));
+        let control_blocked = !control_done.load(Ordering::SeqCst);
+        drop(held);
+        assert!(
+            handled == Ok(true),
+            "the console path blocked on the tracing writer lock: {handled:?}"
+        );
+        assert!(
+            control_blocked,
+            "the global subscriber did not block the control thread"
+        );
+        assert!(
+            emitted.load(Ordering::SeqCst),
+            "the refusal emitter did not run"
+        );
+        assert!(dir.paths().receipt.exists());
+        assert_eq!(stub.revoke_calls(), 1, "the revoke did not reach the stub");
+        assert!(
+            end_key_revoked(&dir),
+            "the end record says the key was not revoked"
+        );
+        assert!(guard.finish(0));
+    }
+
+    /// The wait for the revoke worker is bounded: a worker that ignores every
+    /// timeout (an injected blocking revoke) cannot hold the quiet path past
+    /// `wait`, and reads as "not revoked". Run on a guard thread so a
+    /// regression to an unbounded wait fails here instead of hanging the suite.
+    #[test]
+    fn agent_hold_job_quiet_worker_bounded() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stuck = revoke_quiet_bounded(
+                move || {
+                    // Blocked until the test ends: ignores any timeout.
+                    let _ = release_rx.recv();
+                    true
+                },
+                Duration::from_millis(300),
+            );
+            let elapsed = start.elapsed();
+            let ok = revoke_quiet_bounded(|| true, Duration::from_secs(2));
+            let panicked = revoke_quiet_bounded(
+                || -> bool {
+                    // A panicking worker reads as not revoked, at once.
+                    std::panic::resume_unwind(Box::new("revoke worker panic"))
+                },
+                Duration::from_secs(2),
+            );
+            let _ = done_tx.send((stuck, elapsed, ok, panicked));
+        });
+        let (stuck, elapsed, ok, panicked) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the quiet revoke wait is not bounded");
+        let _ = release_tx.send(());
+        assert!(!stuck, "a stuck worker must read as not revoked");
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(ok, "a completed worker is a revoked key");
+        assert!(!panicked);
+    }
+
+    /// Close, logoff and shutdown use the short bounds, Ctrl-C / Ctrl-Break the
+    /// full ones, and the close bounds fit the OS's 5 s deadline.
+    #[test]
+    fn agent_hold_job_close_event_bounds() {
+        for ev in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            let b = ctrl_budget(ev).unwrap();
+            assert_eq!(b.drain, CLOSE_EVENT_DRAIN_BOUND, "event {ev}");
+            assert_eq!(b.revoke_cap, CLOSE_EVENT_REVOKE_CAP, "event {ev}");
+            assert!(
+                b.drain + b.revoke_cap + REVOKE_JOIN_MARGIN < Duration::from_secs(5),
+                "event {ev} does not fit the OS close deadline"
+            );
+        }
+        for ev in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            let b = ctrl_budget(ev).unwrap();
+            assert_eq!(b.drain, TEARDOWN_DRAIN_BOUND, "event {ev}");
+            assert_eq!(b.revoke_cap, FULL_REVOKE_CAP, "event {ev}");
+        }
+        assert_eq!(ctrl_budget(0xFFFF), None, "unknown events do not tear down");
+        assert!(CLOSE_EVENT_DRAIN_BOUND < TEARDOWN_DRAIN_BOUND);
+    }
+
+    /// A job that never empties: the close event gives up after the close
+    /// bound (not the 2 s one) and still revokes and writes the end record.
+    struct StuckOps(std::cell::Cell<u32>);
+
+    impl JobOps for StuckOps {
+        fn terminate(&self, _job: HANDLE) -> bool {
+            self.0.set(self.0.get() + 1);
+            true
+        }
+        fn active_processes(&self, _job: HANDLE) -> Option<u32> {
+            Some(1)
+        }
+        fn close(&self, _job: HANDLE) {}
+    }
+
+    #[test]
+    fn agent_hold_job_close_event_drain_uses_close_bound() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), "sess-closebound-1").unwrap();
+        let guard = guard_for(&stub);
+        guard.attach_session("sess-closebound-1", dir.clone(), noop_emitter());
+        guard.ctx.job.store(0x1000, Ordering::SeqCst);
+        let slot = Mutex::new(Some(Arc::clone(&guard.ctx)));
+        let ops = StuckOps(std::cell::Cell::new(0));
+        let start = std::time::Instant::now();
+        assert!(ctrl_event_body(CTRL_CLOSE_EVENT, &slot, &ops));
+        let elapsed = start.elapsed();
+        guard.ctx.job.store(0, Ordering::SeqCst);
+        assert_eq!(ops.0.get(), 1, "the job was terminated");
+        assert!(
+            elapsed >= CLOSE_EVENT_DRAIN_BOUND,
+            "gave up before the drain bound: {elapsed:?}"
+        );
+        assert!(
+            elapsed < TEARDOWN_DRAIN_BOUND,
+            "a close event waited the full-drain bound: {elapsed:?}"
+        );
+        assert_eq!(stub.revoke_calls(), 1);
+        assert!(end_key_revoked(&dir));
     }
 
     #[test]
