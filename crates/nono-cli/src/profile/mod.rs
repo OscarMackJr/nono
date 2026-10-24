@@ -3037,6 +3037,14 @@ impl<'de> Deserialize<'de> for PlatformOverride {
                 "platform_overrides cannot be nested",
             ));
         }
+        // Phase 126.1 plan 24 (R2-B-CR-01): the agent block chooses where the
+        // user key is sent, so it is top-level only. An override slot would
+        // replace the user's own block in `merge_profiles` (child wins).
+        if profile.agent.is_some() {
+            return Err(serde::de::Error::custom(
+                "agent is not allowed inside platform_overrides (the agent block is top-level only)",
+            ));
+        }
         Ok(PlatformOverride(profile))
     }
 }
@@ -3250,8 +3258,16 @@ pub fn load_profile(name_or_path: &str) -> Result<Profile> {
 /// locally, returns [`NonoError::ProfileNotFound`] verbatim (D-11) instead
 /// of triggering auto-pull.
 pub fn load_profile_with_context(name_or_path: &str, ctx: &ResolveContext) -> Result<Profile> {
-    let (profile, origin) = load_profile_unchecked(name_or_path, ctx)?;
+    let (profile, origin, authored_agent) = load_profile_unchecked(name_or_path, ctx)?;
     check_agent_block(name_or_path, &profile, origin, ctx)?;
+    // Plan 24 (R2-B-CR-01): the end-to-end provenance invariant, on the final
+    // merged profile. Applies to inspection too, so inspection never shows a
+    // block `nono run` would treat differently.
+    check_agent_provenance(
+        name_or_path,
+        profile.agent.as_ref(),
+        authored_agent.as_ref(),
+    )?;
     Ok(profile)
 }
 
@@ -3304,22 +3320,31 @@ fn agent_status_resolve_context() -> ResolveContext {
     }
 }
 
-/// Resolve a profile and report where it came from (plan 21, B-WR-10).
+/// Resolve a profile and report where it came from (plan 21, B-WR-10) and the
+/// agent block the named file itself declares (plan 24, R2-B-CR-01).
+///
+/// For the file-backed origins (`UserProfileDir`, `ExplicitFile`) the third
+/// element is the raw top-level `agent` of the named file. For the other
+/// origins it is the final profile's own block: the provenance comparison is
+/// then trivially equal, and `check_agent_block` already refuses any agent
+/// block from those origins outside inspection.
 fn load_profile_unchecked(
     name_or_path: &str,
     ctx: &ResolveContext,
-) -> Result<(Profile, ProfileOrigin)> {
+) -> Result<(Profile, ProfileOrigin, Option<agent::AgentConfig>)> {
     // Registry reference (namespace/name) — detect before the file path check
     // since the `/` would otherwise be treated as a path separator.
     if is_registry_ref(name_or_path) {
-        return load_registry_profile_with_context(name_or_path, ctx)
-            .map(|p| (p, ProfileOrigin::Registry));
+        return load_registry_profile_with_context(name_or_path, ctx).map(|p| {
+            let own = p.agent.clone();
+            (p, ProfileOrigin::Registry, own)
+        });
     }
 
     // Direct file path: contains separator or has a recognized profile extension
     if is_file_path_ref(name_or_path) {
-        return load_profile_from_path(Path::new(name_or_path))
-            .map(|p| (p, ProfileOrigin::ExplicitFile));
+        return load_profile_from_path_authored(Path::new(name_or_path))
+            .map(|(p, authored)| (p, ProfileOrigin::ExplicitFile, authored));
     }
 
     // Validate profile name (alphanumeric + hyphen only)
@@ -3334,8 +3359,8 @@ fn load_profile_unchecked(
     let profile_path = resolve_user_profile_path(name_or_path)?;
     if profile_path.exists() {
         tracing::info!("Loading user profile from: {}", profile_path.display());
-        return finalize_profile(load_from_file(&profile_path)?)
-            .map(|p| (p, ProfileOrigin::UserProfileDir));
+        let (raw, authored) = load_from_file_authored(&profile_path)?;
+        return finalize_profile(raw).map(|p| (p, ProfileOrigin::UserProfileDir, authored));
     }
 
     // 2. Pack-store: any installed pack that declares a profile artifact with
@@ -3354,13 +3379,15 @@ fn load_profile_unchecked(
         if !profile.packs.contains(&pack_key) {
             profile.packs.push(pack_key);
         }
-        return Ok((profile, ProfileOrigin::PackStore));
+        let own = profile.agent.clone();
+        return Ok((profile, ProfileOrigin::PackStore, own));
     }
 
     // 3. Fall back to built-in profiles
     if let Some(profile) = builtin::get_builtin(name_or_path) {
         tracing::info!("Using built-in profile: {}", name_or_path);
-        return Ok((profile, ProfileOrigin::BuiltIn));
+        let own = profile.agent.clone();
+        return Ok((profile, ProfileOrigin::BuiltIn, own));
     }
 
     Err(NonoError::ProfileNotFound(name_or_path.to_string()))
@@ -3504,6 +3531,11 @@ fn load_registry_profile_with_context(name_or_path: &str, ctx: &ResolveContext) 
 /// The path must exist and point to a valid JSON profile file.
 /// Base groups are merged automatically.
 pub fn load_profile_from_path(path: &Path) -> Result<Profile> {
+    load_profile_from_path_authored(path).map(|(profile, _)| profile)
+}
+
+/// [`load_profile_from_path`] plus the agent block the file itself declares.
+fn load_profile_from_path_authored(path: &Path) -> Result<(Profile, Option<agent::AgentConfig>)> {
     if !path.exists() {
         return Err(NonoError::ProfileRead {
             path: path.to_path_buf(),
@@ -3512,7 +3544,8 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile> {
     }
 
     tracing::info!("Loading profile from path: {}", path.display());
-    finalize_profile(load_from_file(path)?)
+    let (profile, authored_agent) = load_from_file_authored(path)?;
+    Ok((finalize_profile(profile)?, authored_agent))
 }
 
 /// Load a raw profile from a direct file path without resolving inheritance.
@@ -3757,6 +3790,13 @@ fn parse_profile_file(path: &Path) -> Result<Profile> {
 /// Load a profile from a JSON file, resolving inheritance. The parent
 /// directory is passed as context so `extends` can resolve sibling profiles.
 fn load_from_file(path: &Path) -> Result<Profile> {
+    load_from_file_authored(path).map(|(profile, _)| profile)
+}
+
+/// [`load_from_file`] that also returns the agent block the named file itself
+/// declares (read from the raw parse, before `extends` resolution). The caller
+/// compares it with the final profile's block (`check_agent_provenance`).
+fn load_from_file_authored(path: &Path) -> Result<(Profile, Option<agent::AgentConfig>)> {
     // D-13: the context directory is the CANONICAL parent so a link or
     // junction at the profile path resolves siblings from the real directory
     // (#1536 / #1571), and so the allowed-roots check compares canonical paths.
@@ -3765,11 +3805,13 @@ fn load_from_file(path: &Path) -> Result<Profile> {
         source: e,
     })?;
     let profile = parse_profile_file(&canonical)?;
+    let authored_agent = profile.agent.clone();
     // #1702: a draft profile never supplies or receives sibling context.
     let context_dir = canonical
         .parent()
         .filter(|dir| !is_under_user_profile_draft_dir(dir));
-    resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&canonical))
+    let resolved = resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&canonical))?;
+    Ok((resolved, authored_agent))
 }
 
 // ============================================================================
@@ -3866,13 +3908,50 @@ fn resolve_extends(
 /// Phase 126.1: the `agent` block is not inheritable. A base profile that
 /// carries one is an error (RESEARCH Pitfall 8); only the extending profile
 /// may declare it.
+///
+/// Plan 24 (R2-B-CR-01): a resolved base still carries its unapplied
+/// `platform_overrides`, which `merge_profiles` preserves into the child. An
+/// agent block in any OS slot is therefore refused here as well (the
+/// deserializer refuses it at parse time; this covers programmatically built
+/// bases and is the second, independent layer).
 fn reject_agent_in_base(base_name: &str, base: &Profile) -> Result<()> {
     if base.agent.is_some() {
         return Err(NonoError::ProfileInheritance(format!(
             "base profile '{base_name}' carries an `agent` block; the agent block may only be declared by the extending profile (the agent key contract is not inheritable)"
         )));
     }
+    if let Some(overrides) = base.platform_overrides.as_ref() {
+        for (os, slot) in [
+            ("macos", overrides.macos.as_ref()),
+            ("linux", overrides.linux.as_ref()),
+            ("windows", overrides.windows.as_ref()),
+        ] {
+            if slot.is_some_and(|o| o.0.agent.is_some()) {
+                return Err(NonoError::ProfileInheritance(format!(
+                    "base profile '{base_name}' carries an `agent` block inside platform_overrides.{os}; the agent block may only be declared at the top level of the extending profile (the agent key contract is not inheritable)"
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Plan 24 (R2-B-CR-01): the provenance invariant. The agent block on the
+/// FINAL resolved profile (after `extends`, `merge_profiles` and
+/// `apply_platform_overrides`) must be exactly the block declared at the top
+/// level of the one file the user named. A pure function so every spelling of
+/// "some other path set the agent field" is caught by one comparison.
+fn check_agent_provenance(
+    name_or_path: &str,
+    final_agent: Option<&agent::AgentConfig>,
+    authored_agent: Option<&agent::AgentConfig>,
+) -> Result<()> {
+    if final_agent == authored_agent {
+        return Ok(());
+    }
+    Err(NonoError::ProfileParse(format!(
+        "profile '{name_or_path}': the agent block of the resolved profile differs from the block declared in the named file; agent blocks are not inheritable and not overridable (fail-secure: not started)"
+    )))
 }
 
 /// Distinguishes where a base profile was resolved from so `resolve_extends`
@@ -4136,8 +4215,22 @@ fn apply_platform_overrides(mut profile: Profile) -> Result<Profile> {
     else {
         return Ok(profile);
     };
+    // Plan 24 (R2-B-CR-01 / R2-B-WR-01): the agent block is top-level only.
+    // The deserializer already refuses an override agent; refuse a
+    // programmatically built one too, and keep the profile's own block across
+    // the merge (`merge_profiles` takes the child's agent, which for an
+    // override is None and would delete the user's block).
+    if override_profile.agent.is_some() {
+        return Err(NonoError::ProfileParse(
+            "agent is not allowed inside platform_overrides (the agent block is top-level only)"
+                .to_string(),
+        ));
+    }
+    let kept_agent = profile.agent.take();
     override_profile.meta = profile.meta.clone();
-    Ok(merge_profiles(profile, override_profile))
+    let mut merged = merge_profiles(profile, override_profile);
+    merged.agent = kept_agent;
+    Ok(merged)
 }
 
 /// Deep-merge two `platform_overrides` blocks (D-10, upstream `719975cf`
@@ -4548,6 +4641,9 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         windows_low_il_broker: base.windows_low_il_broker || child.windows_low_il_broker,
         // Phase 126.1: the agent block is inherited whole from the child only.
         // A base carrying an agent block is rejected in `resolve_extends`.
+        // This merge is infallible by signature; the end-to-end guarantee is
+        // `check_agent_provenance`, run on the final profile in
+        // `load_profile_with_context` (plan 24, R2-B-CR-01).
         agent: child.agent,
         // Phase 71 Plan 01 (D-02): child's declared interpreters take precedence;
         // if child is empty, inherit base. This is append-union semantics (same as
@@ -5982,7 +6078,7 @@ mod tests {
                 ("origin-pack", ProfileOrigin::PackStore),
                 ("acme/agentpack", ProfileOrigin::Registry),
             ] {
-                let (p, got) = load_profile_unchecked(name, &run_ctx())
+                let (p, got, _) = load_profile_unchecked(name, &run_ctx())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(got, origin, "{name}");
                 assert!(p.agent.is_some(), "{name}: the agent block is kept");
@@ -6000,7 +6096,8 @@ mod tests {
                     "{name}: no agent block is accepted from every origin"
                 );
             }
-            let (_, builtin) = load_profile_unchecked("claude-code", &run_ctx()).expect("built-in");
+            let (_, builtin, _) =
+                load_profile_unchecked("claude-code", &run_ctx()).expect("built-in");
             assert_eq!(builtin, ProfileOrigin::BuiltIn);
         });
     }
@@ -6116,6 +6213,515 @@ mod tests {
         def.agent = None;
         let plain = resolve_and_finalize_profile(def.to_raw_profile()).expect("finalizes");
         assert!(reject_agent_in_base("agent-builtin", &plain).is_ok());
+    }
+
+    // ---- Phase 126.1 plan 24 (R2-B-CR-01 / R2-B-WR-01): agent provenance ----
+
+    const PROVENANCE_OS_KEYS: [&str; 3] = ["macos", "linux", "windows"];
+
+    fn agent_in_override_json(os_key: &str) -> String {
+        format!(
+            r#"{{"meta":{{"name":"o"}},"platform_overrides":{{"{os_key}":{{"agent":{ORIGIN_AGENT_BLOCK}}}}}}}"#
+        )
+    }
+
+    /// An override slot carrying `agent` is a parse error, in every slot.
+    #[test]
+    fn agent_provenance_override_slot_rejected_at_parse() {
+        for os_key in PROVENANCE_OS_KEYS {
+            let err = parse_profile_bytes(agent_in_override_json(os_key).as_bytes())
+                .map(|_| ())
+                .expect_err("an agent block inside platform_overrides must not parse")
+                .to_string();
+            assert!(
+                err.contains("agent is not allowed inside platform_overrides"),
+                "{os_key}: {err}"
+            );
+        }
+        // Non-vacuity: the same override without an agent block parses.
+        let ok = r#"{"meta":{"name":"o"},"platform_overrides":{"windows":{"filesystem":{"allow":["/x"]}}}}"#;
+        assert!(parse_profile_bytes(ok.as_bytes()).is_ok());
+    }
+
+    /// A profile whose every OS slot carries an agent block, built without the
+    /// deserializer (so the parse-time rule cannot be what refuses it).
+    fn profile_with_struct_built_override(os_key: &str) -> Profile {
+        let mut carrier = origin_profile(false);
+        carrier.agent = origin_profile(true).agent;
+        assert!(carrier.agent.is_some());
+        let slot = Some(Box::new(PlatformOverride(carrier)));
+        let mut po = PlatformOverrides::default();
+        match os_key {
+            "macos" => po.macos = slot,
+            "linux" => po.linux = slot,
+            _ => po.windows = slot,
+        }
+        let mut p = origin_profile(false);
+        p.platform_overrides = Some(po);
+        p
+    }
+
+    /// Defense in depth: `reject_agent_in_base` refuses an override-carried
+    /// block on its own, for every slot, naming the slot.
+    #[test]
+    fn agent_provenance_base_override_refused() {
+        for os_key in PROVENANCE_OS_KEYS {
+            let base = profile_with_struct_built_override(os_key);
+            let e = reject_agent_in_base("b", &base)
+                .expect_err("an override-carried agent block in a base is refused")
+                .to_string();
+            assert!(
+                e.contains(&format!("platform_overrides.{os_key}")) && !e.contains("gateway"),
+                "{os_key}: {e}"
+            );
+        }
+        // Non-vacuity: a base whose override has no agent block is accepted.
+        let mut ok = origin_profile(false);
+        ok.platform_overrides = Some(PlatformOverrides {
+            windows: Some(Box::new(PlatformOverride(origin_profile(false)))),
+            ..PlatformOverrides::default()
+        });
+        assert!(reject_agent_in_base("b", &ok).is_ok());
+    }
+
+    /// R2-B-WR-01: an override without an agent block keeps the user's block.
+    #[test]
+    fn agent_provenance_override_keeps_user_block() {
+        let os_key = crate::platform::current_os_name();
+        let dir = tempdir().expect("tmpdir");
+        let path = dir.path().join("keep.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"meta":{{"name":"keep"}},"agent":{ORIGIN_AGENT_BLOCK},
+                "platform_overrides":{{"{os_key}":{{"filesystem":{{"allow":["/from/override"]}}}}}}}}"#
+            ),
+        )
+        .expect("write");
+        let p = load_profile_with_context(path.to_str().expect("utf8"), &run_ctx())
+            .expect("an agent profile with a platform override resolves");
+        let declared = origin_profile(true).agent;
+        assert!(declared.is_some());
+        assert_eq!(
+            p.agent, declared,
+            "the user's agent block survives the override"
+        );
+        assert!(
+            p.filesystem.allow.contains(&"/from/override".to_string()),
+            "the override was applied (non-vacuity)"
+        );
+    }
+
+    /// `apply_platform_overrides` refuses an override-carried block even when
+    /// the deserializer was not the constructor.
+    #[test]
+    fn agent_provenance_programmatic_override_refused() {
+        for os_key in PROVENANCE_OS_KEYS {
+            let p = profile_with_struct_built_override(os_key);
+            let r = apply_platform_overrides(p);
+            if os_key == crate::platform::current_os_name() {
+                let e = r.expect_err("current-OS override with an agent is refused");
+                assert!(
+                    e.to_string().contains("agent is not allowed"),
+                    "{os_key}: {e}"
+                );
+            } else {
+                // Another OS's slot is never selected, so it is dropped unread.
+                assert!(r.expect("other-OS slot is not applied").agent.is_none());
+            }
+        }
+    }
+
+    /// The invariant is a pure function over (final, authored).
+    #[test]
+    fn agent_provenance_final_invariant() {
+        let a = origin_profile(true).agent;
+        let mut b = a.clone();
+        if let Some(cfg) = b.as_mut() {
+            cfg.agent_id = "someone-else".to_string();
+        }
+        assert!(a.is_some() && b.is_some() && a != b);
+        assert!(check_agent_provenance("p", a.as_ref(), a.as_ref()).is_ok());
+        assert!(check_agent_provenance("p", None, None).is_ok());
+        for (fin, authored) in [(&b, &a), (&a, &None), (&None, &a)] {
+            let e = check_agent_provenance("p", fin.as_ref(), authored.as_ref())
+                .expect_err("a differing block is refused")
+                .to_string();
+            assert!(
+                e.contains(
+                    "the agent block of the resolved profile differs from the block declared in the named file"
+                ),
+                "{e}"
+            );
+        }
+        // Structural: the file-backed resolver calls it on the final profile.
+        let src = include_str!("mod.rs");
+        let body = src
+            .split_once("pub fn load_profile_with_context(")
+            .and_then(|(_, rest)| rest.split_once("\n\x7d\n"))
+            .map(|(body, _)| body)
+            .expect("load_profile_with_context found");
+        assert!(
+            body.contains("check_agent_provenance(") && body.contains("authored_agent"),
+            "load_profile_with_context must run the provenance invariant"
+        );
+    }
+
+    // ---- plan 24 discovery: every production site that sets an agent field ----
+
+    fn provenance_collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                provenance_collect_rs(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Files that are compiled only under test (declared behind a test gate in
+    /// their parent) or are test fixtures; their text is not production.
+    fn provenance_is_test_only_file(rel: &str) -> bool {
+        let stem = rel.rsplit('/').next().unwrap_or(rel);
+        let stem = stem.strip_suffix(".rs").unwrap_or(stem);
+        stem.ends_with("_tests")
+            || stem == "tests"
+            || stem == "test_env"
+            || stem == "test_links"
+            || rel.split('/').any(|c| c == "tests")
+    }
+
+    /// Is this production code line a site that sets or declares an agent
+    /// field of the profile family (`Profile`, its raw twin, `ProfileDef`, or
+    /// a launch plan that carries the validated block)?
+    fn provenance_is_agent_site(t: &str) -> bool {
+        let assigns = t
+            .match_indices(".agent =")
+            .any(|(i, m)| t.as_bytes().get(i + m.len()) != Some(&b'='));
+        if assigns
+            || t.contains(".agent.take(")
+            || t.contains(".agent.replace(")
+            || t.contains(".agent.insert(")
+            || t.contains(".agent.get_or_insert")
+            || t.contains(".agent.as_mut(")
+        {
+            return true;
+        }
+        let t = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        let Some(rhs) = t.strip_prefix("agent:") else {
+            return false;
+        };
+        let rhs = rhs.trim().trim_end_matches(',');
+        // A shared borrow (`&AgentConfig`, `&ValidatedAgent`) cannot set the
+        // field it is read from.
+        if rhs.contains('&') {
+            return false;
+        }
+        if rhs.contains("AgentConfig")
+            || rhs.contains(".agent")
+            || rhs == "None"
+            || rhs.starts_with("Some(")
+        {
+            return true;
+        }
+        let type_like = rhs.contains('<')
+            || rhs.starts_with(|c: char| c.is_ascii_uppercase())
+            || rhs.starts_with("crate::")
+            || rhs.starts_with("super::")
+            || rhs == "bool";
+        !type_like
+    }
+
+    /// (file, normalized code line, why the site is safe).
+    const PROVENANCE_REVIEWED_SITES: &[(&str, &str, &str)] = &[
+        (
+            "launch_runtime.rs",
+            "agent: None,",
+            "LaunchPlan default for non-agent runs: carries no block",
+        ),
+        (
+            "launch_runtime.rs",
+            "agent: agent_request,",
+            "LaunchPlan field: the validated request resolved from the final profile by resolve_run_agent_launch",
+        ),
+        (
+            "policy.rs",
+            "agent: self.agent.clone(),",
+            "built-in ProfileDef forward into the raw profile; BuiltIn origin is refused by check_agent_block",
+        ),
+        (
+            "policy.rs",
+            "pub agent: Option<profile::agent::AgentConfig>,",
+            "ProfileDef field declaration (built-in policy.json); forwarded, then refused by origin",
+        ),
+        (
+            "agent_session_files.rs",
+            "agent: dir.join(format!(\"{session_id}.agent.json\")),",
+            "a PathBuf of the session record file, not an AgentConfig",
+        ),
+        (
+            "profile/mod.rs",
+            "pub agent: Option<agent::AgentConfig>,",
+            "Profile field declaration",
+        ),
+        (
+            "profile/mod.rs",
+            "agent: Option<agent::AgentConfig>,",
+            "ProfileDeserialize field declaration",
+        ),
+        (
+            "profile/mod.rs",
+            "agent: raw.agent,",
+            "ProfileDeserialize -> Profile forward of the field as authored in ONE file",
+        ),
+        (
+            "profile/mod.rs",
+            "let kept_agent = profile.agent.take();",
+            "apply_platform_overrides: set the profile's own block aside across the override merge",
+        ),
+        (
+            "profile/mod.rs",
+            "merged.agent = kept_agent;",
+            "apply_platform_overrides: put the profile's own block back (an override never changes it)",
+        ),
+        (
+            "profile/mod.rs",
+            "agent: child.agent,",
+            "merge_profiles: child-only; a base block is refused by reject_agent_in_base and the end state is guarded by check_agent_provenance",
+        ),
+    ];
+
+    /// Scan every production source file; return the sites and the number of
+    /// files scanned.
+    fn provenance_scan_sites() -> (Vec<(String, String)>, usize) {
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        provenance_collect_rs(&src_root, &mut files);
+        let mut sites = Vec::new();
+        let mut scanned = 0usize;
+        for f in files {
+            let rel = f
+                .strip_prefix(&src_root)
+                .expect("under src")
+                .to_str()
+                .expect("utf8")
+                .replace('\\', "/");
+            if provenance_is_test_only_file(&rel) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).expect("read source");
+            let scan = crate::cfg_test_regions::scan_production(&text);
+            // A file the scanner cannot split reliably (comment-shaped text
+            // inside multi-line string literals is its documented limit) is
+            // scanned by RAW lines instead: that over-claims (test code
+            // counts), the loud direction, and never skips a file.
+            let healthy = scan.unterminated_block_comment.is_none()
+                && scan.unclosed_regions.is_empty()
+                && scan.leaked_test_attributes().is_empty();
+            if !healthy {
+                scanned += 1;
+                for line in text.lines() {
+                    if provenance_is_agent_site(line.trim()) {
+                        sites.push((rel.clone(), line.trim().to_string()));
+                    }
+                }
+                continue;
+            }
+            if rel == "profile/mod.rs" {
+                scan.assert_split_is_correct(&rel);
+            }
+            scanned += 1;
+            for (_, code) in &scan.lines {
+                let t = code.trim();
+                if provenance_is_agent_site(t) {
+                    sites.push((rel.clone(), t.to_string()));
+                }
+            }
+        }
+        (sites, scanned)
+    }
+
+    /// A new line anywhere in the CLI that sets an agent field must be added
+    /// to the reviewed list, with a reason, or this fails naming it.
+    #[test]
+    fn agent_provenance_discovery_every_assignment() {
+        let (mut found, _) = provenance_scan_sites();
+        found.sort();
+        let mut reviewed: Vec<(String, String)> = PROVENANCE_REVIEWED_SITES
+            .iter()
+            .map(|(f, l, why)| {
+                assert!(
+                    !why.is_empty(),
+                    "{f}: {l}: every reviewed site needs a reason"
+                );
+                ((*f).to_string(), (*l).to_string())
+            })
+            .collect();
+        reviewed.sort();
+        let unreviewed: Vec<_> = found.iter().filter(|s| !reviewed.contains(s)).collect();
+        let stale: Vec<_> = reviewed.iter().filter(|s| !found.contains(s)).collect();
+        assert!(
+            unreviewed.is_empty(),
+            "new production site(s) that set an agent field, outside the reviewed set: \
+             {unreviewed:?}. Review each against the provenance invariant \
+             (check_agent_provenance) and add it to PROVENANCE_REVIEWED_SITES with a reason."
+        );
+        assert!(
+            stale.is_empty(),
+            "reviewed site(s) no longer present (the allowlist must track the code): {stale:?}"
+        );
+    }
+
+    /// The scan cannot pass by finding nothing.
+    #[test]
+    fn agent_provenance_discovery_non_vacuous() {
+        let (found, scanned) = provenance_scan_sites();
+        assert!(scanned >= 50, "scanned only {scanned} production files");
+        assert!(
+            found.len() >= 4,
+            "found only {} sites: {found:?}",
+            found.len()
+        );
+        for must in [
+            ("profile/mod.rs", "agent: raw.agent,"),
+            ("profile/mod.rs", "agent: child.agent,"),
+            ("profile/mod.rs", "let kept_agent = profile.agent.take();"),
+            ("policy.rs", "agent: self.agent.clone(),"),
+        ] {
+            assert!(
+                found.contains(&(must.0.to_string(), must.1.to_string())),
+                "the scan must find {must:?}; found {found:?}"
+            );
+        }
+        // The predicate itself (non-vacuity of the matcher).
+        assert!(provenance_is_agent_site("profile.agent = None;"));
+        assert!(provenance_is_agent_site("agent: None,"));
+        assert!(!provenance_is_agent_site("if profile.agent == None {"));
+        assert!(!provenance_is_agent_site("agent: &ValidatedAgent,"));
+    }
+
+    /// A user profile extending A, where A extends B and B's override slot
+    /// carries an agent block, is refused; the same chain without it resolves.
+    #[test]
+    fn agent_provenance_depth_two() {
+        let dir = tempdir().expect("tmpdir");
+        let w = |stem: &str, json: String| {
+            std::fs::write(dir.path().join(format!("{stem}.json")), json).expect("write")
+        };
+        let main = dir.path().join("main.json");
+        let target = main.to_str().expect("utf8");
+        w(
+            "main",
+            r#"{"meta":{"name":"main"},"extends":"a","agent":ORIGIN}"#
+                .replace("ORIGIN", ORIGIN_AGENT_BLOCK),
+        );
+        w("a", r#"{"meta":{"name":"a"},"extends":"b"}"#.to_string());
+        w("b", origin_profile_json("b", false));
+        let ok = load_profile_with_context(target, &run_ctx()).expect("clean chain resolves");
+        assert_eq!(ok.agent, origin_profile(true).agent);
+        w("b", agent_in_override_json("windows"));
+        assert!(load_profile_with_context(target, &run_ctx()).is_err());
+    }
+
+    /// One rule across both file-backed origins and every placement of the
+    /// agent field: only the top level of the named file is honoured.
+    #[test]
+    fn agent_provenance_matrix() {
+        let block = ORIGIN_AGENT_BLOCK;
+        let plain = |n: &str, extends: Option<&str>| -> String {
+            match extends {
+                Some(e) => format!(r#"{{"meta":{{"name":"{n}"}},"extends":"{e}"}}"#),
+                None => format!(r#"{{"meta":{{"name":"{n}"}}}}"#),
+            }
+        };
+        let with_override = |n: &str, extends: Option<&str>, os_key: &str| -> String {
+            let ext = extends
+                .map(|e| format!(r#""extends":"{e}","#))
+                .unwrap_or_default();
+            format!(
+                r#"{{"meta":{{"name":"{n}"}},{ext}"platform_overrides":{{"{os_key}":{{"agent":{block}}}}}}}"#
+            )
+        };
+        // (row label, files by stem, expected_ok)
+        let mut rows: Vec<(String, Vec<(&str, String)>, bool)> = vec![(
+            "top-level of the named file".into(),
+            vec![("main", origin_profile_json("main", true))],
+            true,
+        )];
+        rows.push((
+            "top-level of a base".into(),
+            vec![
+                ("main", plain("main", Some("base"))),
+                ("base", origin_profile_json("base", true)),
+            ],
+            false,
+        ));
+        for os_key in PROVENANCE_OS_KEYS {
+            rows.push((
+                format!("base platform_overrides.{os_key}"),
+                vec![
+                    ("main", plain("main", Some("base"))),
+                    ("base", with_override("base", None, os_key)),
+                ],
+                false,
+            ));
+            rows.push((
+                format!("named file platform_overrides.{os_key}"),
+                vec![("main", with_override("main", None, os_key))],
+                false,
+            ));
+            rows.push((
+                format!("depth-2 base platform_overrides.{os_key}"),
+                vec![
+                    ("main", plain("main", Some("mid"))),
+                    ("mid", plain("mid", Some("deep"))),
+                    ("deep", with_override("deep", None, os_key)),
+                ],
+                false,
+            ));
+        }
+        crate::test_links::with_pack_env(|root| {
+            let user_dir = user_profile_dir().expect("user profile dir");
+            for (label, files, expected_ok) in &rows {
+                for origin in [ProfileOrigin::UserProfileDir, ProfileOrigin::ExplicitFile] {
+                    let dir = match origin {
+                        ProfileOrigin::UserProfileDir => user_dir.clone(),
+                        _ => root.join("explicit"),
+                    };
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir_all(&dir).expect("mkdir");
+                    for (stem, json) in files {
+                        std::fs::write(dir.join(format!("{stem}.json")), json).expect("write");
+                    }
+                    let target = match origin {
+                        ProfileOrigin::UserProfileDir => "main".to_string(),
+                        _ => dir.join("main.json").to_str().expect("utf8").to_string(),
+                    };
+                    let got = load_profile_with_context(&target, &run_ctx());
+                    match (expected_ok, got) {
+                        (true, Ok(p)) => assert_eq!(
+                            p.agent,
+                            origin_profile(true).agent,
+                            "{label} / {origin:?}: the declared block is delivered unchanged"
+                        ),
+                        (true, Err(e)) => panic!("{label} / {origin:?}: expected accept, got {e}"),
+                        (false, Ok(_)) => {
+                            panic!("{label} / {origin:?}: expected refusal, was accepted")
+                        }
+                        (false, Err(_)) => {}
+                    }
+                }
+            }
+        });
     }
 
     #[test]
