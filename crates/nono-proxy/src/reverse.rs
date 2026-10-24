@@ -50,6 +50,128 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// server state, never by sleeping this value.
 pub(crate) const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest a reverse route waits for the upstream to produce the next chunk
+/// of a response (R3-A-WR-03). Sized for LLM and SSE streams, which can pause
+/// for minutes between events; the forward path's shorter 30 s bound does not
+/// fit them. Tests shorten it through [`ReverseBounds`], never by sleeping
+/// this value; it is not reachable from production configuration.
+pub const REVERSE_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest one reverse-route exchange (upstream request write plus response
+/// relay) may last overall (R3-A-WR-03), so a trickling upstream cannot pin a
+/// connection slot. On a session route the window is further capped at the
+/// agent key's remaining TTL. Not reachable from production configuration.
+pub const REVERSE_RESPONSE_DEADLINE: Duration = Duration::from_secs(3600);
+
+/// Time bounds for the reverse routes (R3-A-WR-03). Production uses
+/// [`ReverseBounds::PRODUCTION`]; only test code builds anything else.
+#[derive(Debug, Clone, Copy)]
+pub struct ReverseBounds {
+    /// Bound on each upstream TLS handshake.
+    pub connect: Duration,
+    /// Bound on each upstream read between chunks.
+    pub idle: Duration,
+    /// Bound on the whole request write plus response relay.
+    pub response_deadline: Duration,
+}
+
+impl ReverseBounds {
+    /// The production bounds.
+    pub const PRODUCTION: ReverseBounds = ReverseBounds {
+        connect: UPSTREAM_CONNECT_TIMEOUT,
+        idle: REVERSE_UPSTREAM_IDLE_TIMEOUT,
+        response_deadline: REVERSE_RESPONSE_DEADLINE,
+    };
+
+    /// Start one exchange: the absolute deadline is `now + response_deadline`,
+    /// further capped at `session_remaining` (the agent key's remaining TTL)
+    /// when the route is a session route. Checked arithmetic; an
+    /// unrepresentable deadline refuses the exchange (fail closed).
+    fn start_exchange(&self, session_remaining: Option<Duration>) -> Result<ExchangeBounds> {
+        let window = match session_remaining {
+            Some(remaining) => self.response_deadline.min(remaining),
+            None => self.response_deadline,
+        };
+        let deadline = tokio::time::Instant::now()
+            .checked_add(window)
+            .ok_or_else(|| ProxyError::HttpParse("response deadline out of range".to_string()))?;
+        Ok(ExchangeBounds {
+            idle: self.idle,
+            deadline,
+        })
+    }
+}
+
+/// The bounds of one in-flight reverse exchange.
+#[derive(Debug, Clone, Copy)]
+pub struct ExchangeBounds {
+    /// Bound on each upstream read between chunks.
+    pub idle: Duration,
+    /// Absolute end of the exchange.
+    pub deadline: tokio::time::Instant,
+}
+
+impl ExchangeBounds {
+    /// The instant the next wait must end by: now + idle, never past the
+    /// overall deadline.
+    fn next_wake(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now()
+            .checked_add(self.idle)
+            .map_or(self.deadline, |t| t.min(self.deadline))
+    }
+}
+
+/// Write the upstream request (head, then body in 64 KiB chunks so the
+/// deadline applies under backpressure on every platform) under the exchange
+/// deadline. `Ok(true)` when fully written; `Ok(false)` when the deadline
+/// passed first. No content is logged.
+async fn send_upstream_request<W: tokio::io::AsyncWrite + Unpin>(
+    upstream: &mut W,
+    head: &[u8],
+    body: &[u8],
+    bounds: &ExchangeBounds,
+) -> Result<bool> {
+    const CHUNK: usize = 64 * 1024;
+    let write = async {
+        upstream.write_all(head).await?;
+        for chunk in body.chunks(CHUNK) {
+            upstream.write_all(chunk).await?;
+        }
+        upstream.flush().await
+    };
+    match tokio::time::timeout_at(bounds.deadline, write).await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => {
+            debug!("Upstream request write hit the exchange deadline");
+            Ok(false)
+        }
+    }
+}
+
+/// Answer 502 and audit a failed or timed-out upstream request write. The
+/// reason is fixed text; nothing request- or response-derived is recorded.
+async fn deny_upstream_write(
+    stream: &mut TcpStream,
+    audit_log: Option<&audit::SharedAuditLog>,
+    service: &str,
+) -> Result<()> {
+    warn!("Upstream request write timed out for service '{}'", service);
+    audit::log_denied(
+        audit_log,
+        audit::ProxyMode::Reverse,
+        nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+        &audit::EventContext {
+            route_id: Some(service),
+            ..Default::default()
+        },
+        service,
+        0,
+        "upstream request write timed out",
+    );
+    send_error(stream, 502, "Bad Gateway").await
+}
+
 /// Outcome of [`read_request_body`].
 #[derive(Debug)]
 pub(crate) enum BodyRead {
@@ -185,6 +307,8 @@ pub struct ReverseProxyCtx<'a> {
     /// Per-route rate limiter (Phase 122 NETH-05, #1428). Consulted after the
     /// route match and forward-path gate and before `ctx.filter.check_host(`.
     pub rate_limiter: &'a crate::rate_limit::RouteRateLimiter,
+    /// Handshake, idle and overall response bounds (R3-A-WR-03).
+    pub bounds: ReverseBounds,
 }
 
 /// Handle a non-CONNECT HTTP request (reverse proxy mode).
@@ -586,6 +710,7 @@ pub(crate) async fn handle_reverse_proxy(
         upstream_port,
         &check.resolved_addrs,
         connector,
+        ctx.bounds.connect,
     )
     .await;
     let mut tls_stream = match upstream_result {
@@ -628,14 +753,14 @@ pub(crate) async fn handle_reverse_proxy(
     // on drop and no growth leaves a freed copy. The credential's auth header
     // was already stripped by filter_headers().
     //
-    // CR-02 (114-REVIEW.md): a capture-declared route's response is
-    // BUFFERED, not streamed, so the proxy must know where the response
-    // ends. `read_capped_response`'s framing-based termination is the
-    // primary mechanism; asking the upstream to close afterwards is a
-    // belt-and-braces backstop that also stops a keep-alive connection
-    // being pinned for the lifetime of the buffered read. Capture routes
-    // only — every other route keeps the upstream's default connection
-    // reuse, unchanged (D-06).
+    // R3-A-WR-03: every reverse upstream request carries `Connection:
+    // close`. The reverse path opens a fresh upstream connection per request
+    // and never reuses one, so this changes no pooling; it makes the upstream
+    // end the response at its framing instead of holding the socket open
+    // (a keep-alive upstream would otherwise pin the relay, and with it the
+    // agent key's state, until the read bounds fired). For a capture-declared
+    // route (CR-02) it is also the backstop to `read_capped_response`'s
+    // framing-based termination.
     let host_header = format_host_header(upstream_scheme, &upstream_host, upstream_port);
     let cred_parts: [&str; 1] = [cred.map(|c| c.header_value.as_str()).unwrap_or("")];
     let request = assemble_upstream_request(&UpstreamRequestSpec {
@@ -645,15 +770,20 @@ pub(crate) async fn handle_reverse_proxy(
         host_header: &host_header,
         injected: cred.and_then(|c| injected_header_for_mode(c, &cred_parts)),
         headers: &filtered_headers,
-        connection_close: route.capture.is_some(),
         body_len: body.len(),
     })?;
 
-    tls_stream.write_all(request.as_bytes()).await?;
-    if !body.is_empty() {
-        tls_stream.write_all(&body).await?;
+    // R3-A-WR-03: one deadline for the whole exchange, started before the
+    // upstream write. On a session route it is capped at the agent key's
+    // remaining TTL, by the same `seconds_until` the body-read deadline uses.
+    let session_remaining = session_deadline
+        .map(|deadline| Duration::from_secs(ctx.credential_store.seconds_until(deadline)));
+    let exchange = ctx.bounds.start_exchange(session_remaining)?;
+    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
+        drop(tls_stream);
+        deny_upstream_write(stream, ctx.audit_log, &service).await?;
+        return Ok(());
     }
-    tls_stream.flush().await?;
 
     // OAuth capture (SEC-02, D-01r): a route with `capture` configured is
     // buffered and rewritten by `relay_response_with_capture` instead of
@@ -671,13 +801,14 @@ pub(crate) async fn handle_reverse_proxy(
             ctx.capture_store,
             &service,
             ctx.audit_log,
+            exchange,
         )
         .await;
     }
 
     // Stream the response back to the client without buffering.
     // This handles SSE (text/event-stream), chunked transfer, and regular responses.
-    let status_code = relay_response_streaming(&mut tls_stream, stream).await?;
+    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
 
     // A-WR-07: an agent-session route records no path (the path and query
     // are agent traffic content). Other routes keep the redacted path.
@@ -941,6 +1072,7 @@ async fn handle_spiffe_route(
         upstream_port,
         &check.resolved_addrs,
         connector,
+        ctx.bounds.connect,
     )
     .await;
     let mut tls_stream = match upstream_result {
@@ -974,9 +1106,7 @@ async fn handle_spiffe_route(
         }
         value_parts.push(piece);
     }
-    // CR-02: see site 1's identical comment — a buffered (capture-declared)
-    // response asks the upstream to close afterwards as a backstop to
-    // `read_capped_response`'s framing-based termination.
+    // R3-A-WR-03: `Connection: close` on every request; see site 1.
     let host_header = format_host_header(upstream_scheme, &upstream_host, upstream_port);
     let request = assemble_upstream_request(&UpstreamRequestSpec {
         method: &method,
@@ -988,15 +1118,15 @@ async fn handle_spiffe_route(
             value_parts: &value_parts,
         }),
         headers: &filtered_headers,
-        connection_close: route.capture.is_some(),
         body_len: body.len(),
     })?;
 
-    tls_stream.write_all(request.as_bytes()).await?;
-    if !body.is_empty() {
-        tls_stream.write_all(&body).await?;
+    let exchange = ctx.bounds.start_exchange(None)?;
+    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
+        drop(tls_stream);
+        deny_upstream_write(stream, ctx.audit_log, service).await?;
+        return Ok(());
     }
-    tls_stream.flush().await?;
 
     // OAuth capture (SEC-02, D-01r, T-114-18): this route's SPIFFE-bearer
     // auth source must not determine whether its RESPONSE is buffered and
@@ -1013,35 +1143,16 @@ async fn handle_spiffe_route(
         ctx.capture_store,
         service,
         ctx.audit_log,
+        exchange,
     )
     .await
     {
         return result;
     }
 
-    // Stream the response back to the client without buffering.
-    let mut response_buf = [0u8; 8192];
-    let mut status_code: u16 = 502;
-    let mut first_chunk = true;
-
-    loop {
-        let n = match tls_stream.read(&mut response_buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                debug!("Upstream read error: {}", e);
-                break;
-            }
-        };
-
-        if first_chunk {
-            status_code = parse_response_status(&response_buf[..n]);
-            first_chunk = false;
-        }
-
-        stream.write_all(&response_buf[..n]).await?;
-        stream.flush().await?;
-    }
+    // Stream the response back to the client without buffering, under the
+    // same idle and overall bounds as every other reverse route.
+    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
 
     // SC2/D-08: log_l7_request (NOT log_reverse_proxy — the ctx-less function
     // kept untouched per Landmine L3), carrying structured spiffe_context.
@@ -1280,6 +1391,7 @@ async fn handle_spiffe_assertion_credential(
         upstream_port,
         &check.resolved_addrs,
         ctx.tls_connector,
+        ctx.bounds.connect,
     )
     .await;
     let mut tls_stream = match upstream_result {
@@ -1335,15 +1447,15 @@ async fn handle_spiffe_assertion_credential(
             value_parts: &bearer_parts,
         }),
         headers: &filtered_headers,
-        connection_close: route_capture.is_some(),
         body_len: body.len(),
     })?;
 
-    tls_stream.write_all(request.as_bytes()).await?;
-    if !body.is_empty() {
-        tls_stream.write_all(&body).await?;
+    let exchange = ctx.bounds.start_exchange(None)?;
+    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
+        drop(tls_stream);
+        deny_upstream_write(stream, ctx.audit_log, service).await?;
+        return Ok(());
     }
-    tls_stream.flush().await?;
 
     // Unconditional `return` on `Some` so a capture-declared route can
     // never fall through into the unbuffered streaming loop below (D-06 for
@@ -1356,34 +1468,14 @@ async fn handle_spiffe_assertion_credential(
         ctx.capture_store,
         service,
         ctx.audit_log,
+        exchange,
     )
     .await
     {
         return result;
     }
 
-    let mut response_buf = [0u8; 8192];
-    let mut status_code: u16 = 502;
-    let mut first_chunk = true;
-
-    loop {
-        let n = match tls_stream.read(&mut response_buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                debug!("Upstream read error: {}", e);
-                break;
-            }
-        };
-
-        if first_chunk {
-            status_code = parse_response_status(&response_buf[..n]);
-            first_chunk = false;
-        }
-
-        stream.write_all(&response_buf[..n]).await?;
-        stream.flush().await?;
-    }
+    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
 
     // The assertion-cache path has no ManagedUpstreamAuth/UpstreamAuthMaterial
     // chain (Plan 113-03) — build the SpiffeAuditContext inline rather than
@@ -1685,9 +1777,12 @@ struct UpstreamRequestSpec<'a> {
     host_header: &'a str,
     injected: Option<InjectedHeader<'a>>,
     headers: &'a [(String, String)],
-    connection_close: bool,
     body_len: usize,
 }
+
+/// Always-present `Connection: close` line of every reverse upstream request
+/// (R3-A-WR-03).
+const CONNECTION_CLOSE_LINE: &str = "Connection: close\r\n";
 
 /// Exact final length of the request head (R2-A-WR-03). Checked arithmetic:
 /// an overflow refuses the request.
@@ -1713,9 +1808,7 @@ fn upstream_request_len(spec: &UpstreamRequestSpec<'_>) -> Result<usize> {
     for (name, value) in spec.headers {
         total = checked_total(&[total, name.len(), 2, value.len(), 2])?;
     }
-    if spec.connection_close {
-        total = checked_total(&[total, "Connection: close\r\n".len()])?;
-    }
+    total = checked_total(&[total, CONNECTION_CLOSE_LINE.len()])?;
     if spec.body_len > 0 {
         total = checked_total(&[
             total,
@@ -1752,9 +1845,7 @@ fn write_upstream_request(spec: &UpstreamRequestSpec<'_>, buf: &mut Zeroizing<St
         buf.push_str(value);
         buf.push_str("\r\n");
     }
-    if spec.connection_close {
-        buf.push_str("Connection: close\r\n");
-    }
+    buf.push_str(CONNECTION_CLOSE_LINE);
     if spec.body_len > 0 {
         buf.push_str("Content-Length: ");
         push_decimal(buf, spec.body_len);
@@ -2014,10 +2105,13 @@ async fn connect_upstream(
     port: u16,
     resolved_addrs: &[SocketAddr],
     connector: &TlsConnector,
+    handshake_timeout: Duration,
 ) -> Result<UpstreamStream> {
     match scheme {
         UpstreamScheme::Https => {
-            let tls = connect_upstream_tls(host, port, resolved_addrs, connector).await?;
+            let tls =
+                connect_upstream_tls(host, port, resolved_addrs, connector, handshake_timeout)
+                    .await?;
             Ok(UpstreamStream::Tls(Box::new(tls)))
         }
         UpstreamScheme::Http => {
@@ -2268,6 +2362,7 @@ async fn connect_upstream_tls(
     _port: u16,
     resolved_addrs: &[SocketAddr],
     connector: &TlsConnector,
+    handshake_timeout: Duration,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     // D-05: never fall back to an implicit OS lookup of the raw host. Empty
     // `resolved_addrs` is a fail-secure error; the only dial is to addresses
@@ -2287,14 +2382,25 @@ async fn connect_upstream_tls(
         }
     })?;
 
+    // R3-A-WR-03: the handshake is bounded like the TCP connect; an upstream
+    // that accepts and never answers the ClientHello must not pin the task.
+    // The reason is fixed text and carries no peer-supplied content.
     let tls_stream =
-        connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| ProxyError::UpstreamConnect {
-                host: host.to_string(),
-                reason: format!("TLS handshake failed: {}", e),
-            })?;
+        match tokio::time::timeout(handshake_timeout, connector.connect(server_name, tcp)).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(e)) => {
+                return Err(ProxyError::UpstreamConnect {
+                    host: host.to_string(),
+                    reason: format!("TLS handshake failed: {}", e),
+                });
+            }
+            Err(_) => {
+                return Err(ProxyError::UpstreamConnect {
+                    host: host.to_string(),
+                    reason: "TLS handshake timed out".to_string(),
+                });
+            }
+        };
 
     Ok(tls_stream)
 }
@@ -2389,23 +2495,36 @@ async fn send_error(stream: &mut TcpStream, status: u16, reason: &str) -> Result
 /// Returns the parsed HTTP status code (502 if the response never
 /// produced a valid status line — identical to the pre-extraction
 /// behavior).
+///
+/// R3-A-WR-03: every upstream read is bounded by `bounds.idle` and the whole
+/// relay (client writes included) by `bounds.deadline`. On expiry or a client
+/// write failure the relay stops, the caller closes both sides and audits the
+/// status seen so far; nothing relayed is logged.
 async fn relay_response_streaming<R: AsyncRead + Unpin>(
     tls_stream: &mut R,
     stream: &mut TcpStream,
+    bounds: ExchangeBounds,
 ) -> Result<u16> {
     let mut response_buf = [0u8; 8192];
     let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
     loop {
-        let n = match tls_stream.read(&mut response_buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                debug!("Upstream read error: {}", e);
-                break;
-            }
-        };
+        let n =
+            match tokio::time::timeout_at(bounds.next_wake(), tls_stream.read(&mut response_buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    debug!("Upstream read error: {}", e);
+                    break;
+                }
+                Err(_) => {
+                    debug!("Upstream read hit the idle or overall bound");
+                    break;
+                }
+            };
 
         // Parse status from first chunk. The HTTP status line format is:
         // "HTTP/1.1 200 OK\r\n..." — we need the 3-digit code after the
@@ -2415,8 +2534,21 @@ async fn relay_response_streaming<R: AsyncRead + Unpin>(
             first_chunk = false;
         }
 
-        stream.write_all(&response_buf[..n]).await?;
-        stream.flush().await?;
+        let write = async {
+            stream.write_all(&response_buf[..n]).await?;
+            stream.flush().await
+        };
+        match tokio::time::timeout_at(bounds.deadline, write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                debug!("Client write error: {}", e);
+                break;
+            }
+            Err(_) => {
+                debug!("Client write hit the overall bound");
+                break;
+            }
+        }
     }
 
     Ok(status_code)
@@ -2710,6 +2842,7 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     cap: usize,
     read_timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut buf = [0u8; 8192];
@@ -2720,7 +2853,12 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
         if response_framing_complete(&raw) {
             break;
         }
-        let n = match tokio::time::timeout(read_timeout, reader.read(&mut buf)).await {
+        // R3-A-WR-03: per-read idle bound, never past the overall deadline,
+        // so a trickling upstream cannot hold the buffered read open.
+        let wake = tokio::time::Instant::now()
+            .checked_add(read_timeout)
+            .map_or(deadline, |t| t.min(deadline));
+        let n = match tokio::time::timeout_at(wake, reader.read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
@@ -2798,6 +2936,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     capture_store: &crate::capture::CapturePhantomStore,
     route_id: &str,
     audit_log: Option<&audit::SharedAuditLog>,
+    bounds: ExchangeBounds,
 ) -> Result<()> {
     let cap = capture
         .max_response_bytes
@@ -2840,7 +2979,14 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     // Step 1: bounded read (D-05). Cap-exceeded, timeout, and upstream
     // read errors are ALL denied here — never a partial or unrewritten
     // body released.
-    let raw = match read_capped_response(tls_stream, cap, CAPTURE_READ_TIMEOUT).await {
+    let raw = match read_capped_response(
+        tls_stream,
+        cap,
+        CAPTURE_READ_TIMEOUT.min(bounds.idle),
+        bounds.deadline,
+    )
+    .await
+    {
         Ok(raw) => raw,
         Err(e) => {
             // Safe to log: every error `read_capped_response` produces is
@@ -2990,9 +3136,22 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     }
     response.push_str(&format!("Content-Length: {}\r\n\r\n", rewritten_body.len()));
 
-    stream.write_all(response.as_bytes()).await?;
-    stream.write_all(&rewritten_body).await?;
-    stream.flush().await?;
+    // R3-A-WR-03: the client write is bounded by the exchange deadline. A
+    // client that stops reading is dropped without an allow audit event for
+    // a response it never received.
+    let release = async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.write_all(&rewritten_body).await?;
+        stream.flush().await
+    };
+    match tokio::time::timeout_at(bounds.deadline, release).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            debug!("OAuth capture: client write hit the overall bound for route '{route_id}'");
+            return Ok(());
+        }
+    }
 
     // Step 9: audit — reads back the (already-rewritten, phantom) values
     // at each rewritten path for the audit context. Never touches
@@ -3054,6 +3213,7 @@ async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
     capture_store: &crate::capture::CapturePhantomStore,
     route_id: &str,
     audit_log: Option<&audit::SharedAuditLog>,
+    bounds: ExchangeBounds,
 ) -> Option<Result<()>> {
     let capture = capture?;
     Some(
@@ -3064,6 +3224,7 @@ async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
             capture_store,
             route_id,
             audit_log,
+            bounds,
         )
         .await,
     )
@@ -3213,7 +3374,8 @@ mod capture_relay_tests {
             // Close the write half to simulate connection-close-delimited framing.
             drop(client);
         });
-        let result = read_capped_response(&mut server, cap, Duration::from_secs(5)).await;
+        let result =
+            read_capped_response(&mut server, cap, Duration::from_secs(5), far_deadline()).await;
         assert!(
             result.is_err(),
             "response exceeding the cap with no Content-Length must be denied, not released"
@@ -3228,7 +3390,8 @@ mod capture_relay_tests {
             client.write_all(b"short body").await.unwrap();
             drop(client);
         });
-        let result = read_capped_response(&mut server, 4096, Duration::from_secs(5)).await;
+        let result =
+            read_capped_response(&mut server, 4096, Duration::from_secs(5), far_deadline()).await;
         assert_eq!(
             result.expect("within-cap read must succeed").as_slice(),
             b"short body"
@@ -3241,7 +3404,9 @@ mod capture_relay_tests {
         // Never write anything and never close — read_capped_response must
         // deny via the timeout branch rather than hang forever.
         let (client, mut server) = tokio::io::duplex(64);
-        let result = read_capped_response(&mut server, 4096, Duration::from_millis(20)).await;
+        let result =
+            read_capped_response(&mut server, 4096, Duration::from_millis(20), far_deadline())
+                .await;
         assert!(
             result.is_err(),
             "a stalled upstream must be denied via timeout, not hung on forever"
@@ -3340,6 +3505,7 @@ mod capture_relay_tests {
                 store,
                 route_id,
                 audit_log,
+                test_bounds(),
             )
             .await;
             // Close the write half so the client's read_to_end below sees
@@ -3546,6 +3712,7 @@ mod capture_relay_tests {
                     &store,
                     "testroute",
                     None,
+                    test_bounds(),
                 )
                 .await;
                 let _ = server_stream.shutdown().await;
@@ -3754,9 +3921,10 @@ mod capture_relay_tests {
         };
 
         let relay = async {
-            let status = relay_response_streaming(&mut upstream_server, &mut server_stream)
-                .await
-                .unwrap();
+            let status =
+                relay_response_streaming(&mut upstream_server, &mut server_stream, test_bounds())
+                    .await
+                    .unwrap();
             let _ = server_stream.shutdown().await;
             status
         };
@@ -3818,6 +3986,7 @@ mod capture_relay_tests {
                 store,
                 route_id,
                 None,
+                test_bounds(),
             )
             .await;
             let _ = server_stream.shutdown().await;
@@ -4277,6 +4446,7 @@ mod capture_egress_tests {
             // (already independently tested) auth boundary.
             require_auth: false,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5144,6 +5314,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             capture_store: &capture_store,
             require_auth: true,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         // Bind a loopback listener so we have a real TcpStream pair (handle_reverse_proxy
@@ -5282,6 +5453,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             capture_store: &capture_store,
             require_auth: true,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5494,6 +5666,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
             capture_store: &capture_store,
             require_auth: false,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6233,6 +6406,7 @@ mod wr02_tests {
             capture_store: &capture_store,
             require_auth,
             rate_limiter,
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6832,6 +7006,7 @@ mod spiffe_gate_tests {
             capture_store: &capture_store,
             require_auth: true,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7162,7 +7337,14 @@ mod s2p_tests {
             }
         });
 
-        let res = connect_upstream_tls("localhost", port, &[], &empty_connector()).await;
+        let res = connect_upstream_tls(
+            "localhost",
+            port,
+            &[],
+            &empty_connector(),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(
             matches!(res, Err(ProxyError::UpstreamConnect { .. })),
             "empty resolved_addrs must be a fail-secure UpstreamConnect error"
@@ -7351,7 +7533,14 @@ mod s2p_tests {
         let connector = empty_connector();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            connect_upstream(scheme, host, port, addrs, &connector),
+            connect_upstream(
+                scheme,
+                host,
+                port,
+                addrs,
+                &connector,
+                Duration::from_secs(5),
+            ),
         )
         .await
         .expect("connect_upstream must refuse promptly, not dial");
@@ -7488,6 +7677,7 @@ mod s2p_tests {
             capture_store: &capture_store,
             require_auth: false,
             rate_limiter: &crate::rate_limit::RouteRateLimiter::default(),
+            bounds: ReverseBounds::PRODUCTION,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7648,7 +7838,6 @@ mod session_key_zeroize_tests {
         target: &'a str,
         parts: &'a [&'a str],
         headers: &'a [(String, String)],
-        close: bool,
         body_len: usize,
     ) -> UpstreamRequestSpec<'a> {
         UpstreamRequestSpec {
@@ -7661,7 +7850,6 @@ mod session_key_zeroize_tests {
                 value_parts: parts,
             }),
             headers,
-            connection_close: close,
             body_len,
         }
     }
@@ -7679,9 +7867,7 @@ mod session_key_zeroize_tests {
         for (n, v) in s.headers {
             out.push_str(&format!("{}: {}\r\n", n, v));
         }
-        if s.connection_close {
-            out.push_str("Connection: close\r\n");
-        }
+        out.push_str("Connection: close\r\n");
         if s.body_len > 0 {
             out.push_str(&format!("Content-Length: {}\r\n", s.body_len));
         }
@@ -7697,10 +7883,10 @@ mod session_key_zeroize_tests {
         for (mode, value) in [("header", bearer.as_str()), ("basic", basic.as_str())] {
             for n in [0usize, 1, 20] {
                 for target in ["/v1/x", long_target.as_str()] {
-                    for (close, body) in [(false, 0usize), (true, 12345)] {
+                    for body in [0usize, 12345] {
                         let headers = hdrs(n);
                         let parts = [value];
-                        let s = spec(target, &parts, &headers, close, body);
+                        let s = spec(target, &parts, &headers, body);
                         let total = upstream_request_len(&s).unwrap();
                         let mut buf = Zeroizing::new(String::with_capacity(total));
                         let cap0 = buf.capacity();
@@ -7744,7 +7930,6 @@ mod session_key_zeroize_tests {
             host_header: "h",
             injected: None,
             headers: &headers,
-            connection_close: false,
             body_len: 0,
         };
         let total = upstream_request_len(&s).unwrap();
@@ -7766,7 +7951,7 @@ mod session_key_zeroize_tests {
                 parts.push(piece);
             }
             let headers = hdrs(2);
-            let s = spec("/v1/x", &parts, &headers, true, 7);
+            let s = spec("/v1/x", &parts, &headers, 7);
             let total = upstream_request_len(&s).unwrap();
             let mut buf = Zeroizing::new(String::with_capacity(total));
             write_upstream_request(&s, &mut buf);
@@ -7776,7 +7961,7 @@ mod session_key_zeroize_tests {
         // Site 3: "Bearer " + access token.
         let parts = ["Bearer ", "access-token-value"];
         let headers = hdrs(0);
-        let s = spec("/v1/x", &parts, &headers, false, 0);
+        let s = spec("/v1/x", &parts, &headers, 0);
         let total = upstream_request_len(&s).unwrap();
         let mut buf = Zeroizing::new(String::with_capacity(total));
         write_upstream_request(&s, &mut buf);
@@ -7787,19 +7972,19 @@ mod session_key_zeroize_tests {
     fn session_key_zeroize_bytes_identical() {
         let bearer = format!("Bearer {KEY}");
         for n in [0usize, 1, 20] {
-            for (close, body) in [(false, 0usize), (true, 1), (false, 99_999)] {
+            for body in [0usize, 1, 99_999] {
                 let headers = hdrs(n);
                 let parts = [bearer.as_str()];
-                let s = spec("/v1/x?q=1", &parts, &headers, close, body);
+                let s = spec("/v1/x?q=1", &parts, &headers, body);
                 assert_eq!(assemble_upstream_request(&s).unwrap().as_str(), golden(&s));
             }
         }
         // Multi-segment value and no injected header.
         let parts = ["Bearer ", KEY];
         let headers = hdrs(2);
-        let s = spec("/", &parts, &headers, false, 3);
+        let s = spec("/", &parts, &headers, 3);
         assert_eq!(assemble_upstream_request(&s).unwrap().as_str(), golden(&s));
-        let mut none = spec("/", &parts, &headers, false, 0);
+        let mut none = spec("/", &parts, &headers, 0);
         none.injected = None;
         assert_eq!(
             assemble_upstream_request(&none).unwrap().as_str(),
@@ -8209,5 +8394,477 @@ content-ENCODING: e\r\nUSER-agent: f\r\nX-Request-ID: g\r\nIdempotency-KEY: h\r\
                 "Idempotency-KEY"
             ]
         );
+    }
+}
+
+/// Test helper: an overall deadline far enough away never to fire.
+#[cfg(test)]
+fn far_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(3600)
+}
+
+/// Test helper: generous bounds for tests exercising unrelated behaviour.
+#[cfg(test)]
+fn test_bounds() -> ExchangeBounds {
+    ExchangeBounds {
+        idle: Duration::from_secs(60),
+        deadline: far_deadline(),
+    }
+}
+
+/// R3-A-WR-03: every reverse upstream request closes the connection, and every
+/// reverse upstream exchange is bounded in time. The upstreams here never
+/// close their socket (keep-alive, trickling, stalled, or never reading), the
+/// shape the older tests, whose upstream shuts down after responding, hid.
+/// Each handler call runs under a test-level timeout so a regression FAILS in
+/// bounded time instead of hanging.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod reverse_close_tests {
+    use super::*;
+    use crate::config::RouteConfig;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    enum Shape {
+        /// Answer with a Content-Length body, then hold the socket open.
+        KeepAlive,
+        /// Accept TCP and never answer the TLS ClientHello.
+        NoHandshake,
+        /// Send headers promising 1 MB, then one byte every 100 ms forever.
+        Trickle,
+        /// Send a status line only, then stall.
+        StallAfterStatus,
+        /// Complete the handshake and never read the request.
+        NeverRead,
+    }
+
+    struct Up {
+        port: u16,
+        cert: rustls::pki_types::CertificateDer<'static>,
+        heads: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Up {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_up(shape: Shape) -> Up {
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let heads_task = Arc::clone(&heads);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let heads = Arc::clone(&heads_task);
+                tokio::spawn(async move {
+                    if matches!(shape, Shape::NoHandshake) {
+                        let _hold = tcp;
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    if matches!(shape, Shape::NeverRead) {
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    heads
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    match shape {
+                        Shape::KeepAlive => {
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
+                                )
+                                .await;
+                            let _ = tls.flush().await;
+                        }
+                        Shape::Trickle => {
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                                .await;
+                            let _ = tls.flush().await;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                if tls.write_all(b"x").await.is_err() || tls.flush().await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        Shape::StallAfterStatus => {
+                            let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n").await;
+                            let _ = tls.flush().await;
+                        }
+                        Shape::NoHandshake | Shape::NeverRead => {}
+                    }
+                    // Hold the socket open: this is the keep-alive shape.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        Up {
+            port,
+            cert: cert_der,
+            heads,
+            task,
+        }
+    }
+
+    struct Out {
+        elapsed: Duration,
+        response: String,
+        heads: Vec<String>,
+        audit: Vec<nono::undo::NetworkAuditEvent>,
+    }
+
+    /// Drive one request through `handle_reverse_proxy` against `shape`, with
+    /// the given bounds and an optional request body.
+    async fn run(shape: Shape, capture: bool, bounds: ReverseBounds, body: &[u8]) -> Out {
+        let up = spawn_up(shape).await;
+        let routes = vec![RouteConfig {
+            spiffe: None,
+            prefix: "svc".to_string(),
+            upstream: format!("https://127.0.0.1:{}", up.port),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules: vec![],
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+            capture: capture.then(|| crate::config::CaptureConfig {
+                response_fields: vec![crate::config::CaptureResponseField {
+                    path: "access_token".to_string(),
+                    kind: crate::config::CaptureResponseFieldKind::Opaque,
+                }],
+                request_nonce_fields: vec![],
+                max_response_bytes: None,
+            }),
+            endpoint_policy: None,
+        }];
+        let route_store = RouteStore::load(&routes).await.unwrap();
+        let mut credential_store = CredentialStore::empty();
+        credential_store.insert_for_test(
+            "svc".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::Header,
+                raw_credential: Zeroizing::new("closeTestCredential".to_string()),
+                header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new("Bearer closeTestCredential".to_string()),
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+            },
+        );
+        let session_token = Zeroizing::new("closeTestSessionToken".to_string());
+        let filter = ProxyFilter::allow_all();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(up.cert.clone()).unwrap();
+        let tls_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        );
+        let tls_connector = tokio_rustls::TlsConnector::from(Arc::clone(&tls_config));
+        let upstream_pool = crate::pool::UpstreamPool::new(Arc::clone(&tls_config), false);
+        let audit_log = audit::new_audit_log();
+        let capture_store = crate::capture::CapturePhantomStore::new();
+        let limiter = crate::rate_limit::RouteRateLimiter::default();
+        let ctx = ReverseProxyCtx {
+            route_store: &route_store,
+            credential_store: &credential_store,
+            session_token: &session_token,
+            filter: &filter,
+            tls_connector: &tls_connector,
+            default_tls_config: &tls_config,
+            upstream_pool: &upstream_pool,
+            audit_log: Some(&audit_log),
+            capture_store: &capture_store,
+            require_auth: false,
+            rate_limiter: &limiter,
+            bounds,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut server_stream = a.unwrap().0;
+        let mut client = c.unwrap();
+        let (method, header) = if body.is_empty() {
+            ("GET", "Host: localhost\r\n\r\n".to_string())
+        } else {
+            (
+                "POST",
+                format!("Host: localhost\r\nContent-Length: {}\r\n\r\n", body.len()),
+            )
+        };
+        let first_line = format!("{method} /svc/v1/x HTTP/1.1");
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            handle_reverse_proxy(
+                &first_line,
+                &mut server_stream,
+                &crate::http_headers::parse_request_headers(header.as_bytes()).unwrap(),
+                &ctx,
+                body,
+            ),
+        )
+        .await
+        .expect("reverse handler hung past the test-level timeout: exchange is unbounded");
+        let elapsed = start.elapsed();
+        assert!(result.is_ok(), "handler error: {result:?}");
+        drop(server_stream);
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf).await;
+        let heads = up.heads.lock().unwrap().clone();
+        Out {
+            elapsed,
+            response: String::from_utf8_lossy(&buf).into_owned(),
+            heads,
+            audit: audit::drain_audit_events(&audit_log),
+        }
+    }
+
+    fn quick(connect_ms: u64, idle_ms: u64, deadline_ms: u64) -> ReverseBounds {
+        ReverseBounds {
+            connect: Duration::from_millis(connect_ms),
+            idle: Duration::from_millis(idle_ms),
+            response_deadline: Duration::from_millis(deadline_ms),
+        }
+    }
+
+    fn connection_lines(head: &str) -> Vec<&str> {
+        head.split("\r\n")
+            .filter(|l| l.to_ascii_lowercase().starts_with("connection:"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn reverse_close_every_route_sends_connection_close() {
+        // Plain header-credential route and capture route, each against an
+        // upstream that keeps the socket open.
+        for capture in [false, true] {
+            let out = run(Shape::KeepAlive, capture, quick(5_000, 400, 10_000), b"").await;
+            assert_eq!(out.heads.len(), 1, "capture={capture}");
+            assert_eq!(
+                connection_lines(&out.heads[0]),
+                ["Connection: close"],
+                "capture={capture}: {:?}",
+                out.heads[0]
+            );
+            if !capture {
+                assert!(out.response.contains("{\"ok\":true}"), "{:?}", out.response);
+            }
+        }
+        // The SPIFFE request shapes assemble through the same builder.
+        let parts = ["Bearer ", "svid-or-access-token"];
+        let headers: Vec<(String, String)> = vec![("X-A".to_string(), "1".to_string())];
+        let head = assemble_upstream_request(&UpstreamRequestSpec {
+            method: "POST",
+            target: "/v1/x",
+            version: "HTTP/1.1",
+            host_header: "h",
+            injected: Some(InjectedHeader {
+                name: "Authorization",
+                value_parts: &parts,
+            }),
+            headers: &headers,
+            body_len: 5,
+        })
+        .unwrap();
+        assert_eq!(connection_lines(head.as_str()), ["Connection: close"]);
+    }
+
+    #[tokio::test]
+    async fn reverse_close_tls_handshake_bounded() {
+        let out = run(Shape::NoHandshake, false, quick(500, 5_000, 10_000), b"").await;
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert!(
+            out.elapsed < Duration::from_millis(500 + 2_000),
+            "handshake not bounded by the connect timeout: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.audit.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed)),
+            "{:?}",
+            out.audit
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_close_trickle_deadline() {
+        // One byte every 100 ms keeps the idle bound (5 s) satisfied; only the
+        // overall deadline (1 s) can end the relay.
+        let out = run(Shape::Trickle, false, quick(5_000, 5_000, 1_000), b"").await;
+        assert!(
+            out.elapsed >= Duration::from_millis(900),
+            "{:?}",
+            out.elapsed
+        );
+        assert!(
+            out.elapsed < Duration::from_millis(1_000 + 2_000),
+            "relay outlived the overall deadline: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.response.starts_with("HTTP/1.1 200"),
+            "{:?}",
+            out.response
+        );
+        assert!(
+            out.audit.iter().any(|e| e.status == Some(200)),
+            "the status seen so far must be audited: {:?}",
+            out.audit
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_close_idle_bound_ends_stalled_response() {
+        // Headers then silence: only the idle bound (500 ms) can end it.
+        let out = run(
+            Shape::StallAfterStatus,
+            false,
+            quick(5_000, 500, 10_000),
+            b"",
+        )
+        .await;
+        assert!(
+            out.elapsed < Duration::from_millis(500 + 2_000),
+            "idle bound not applied: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.audit.iter().any(|e| e.status == Some(200)),
+            "{:?}",
+            out.audit
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_close_capture_bounded() {
+        let out = run(
+            Shape::StallAfterStatus,
+            true,
+            quick(5_000, 500, 10_000),
+            b"",
+        )
+        .await;
+        assert!(
+            out.elapsed < Duration::from_millis(500 + 2_000),
+            "capture read not bounded: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert!(
+            out.audit.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed)),
+            "{:?}",
+            out.audit
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_close_upstream_write_bounded() {
+        // An upstream that completes the handshake and never reads: a 15 MiB
+        // request body cannot be absorbed, so only the write deadline ends it.
+        let body = vec![b'a'; 15 * 1024 * 1024];
+        let out = run(Shape::NeverRead, false, quick(5_000, 5_000, 1_000), &body).await;
+        assert!(
+            out.elapsed < Duration::from_millis(1_000 + 3_000),
+            "upstream write not bounded: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert!(
+            out.audit.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed)),
+            "{:?}",
+            out.audit
+        );
+    }
+
+    #[test]
+    fn reverse_close_exchange_window_is_capped_and_checked() {
+        let b = ReverseBounds::PRODUCTION;
+        // No session cap -> the full production window.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let full = b.start_exchange(None).unwrap();
+            let capped = b.start_exchange(Some(Duration::from_secs(2))).unwrap();
+            assert!(capped.deadline < full.deadline);
+            assert!(
+                capped.deadline
+                    <= tokio::time::Instant::now()
+                        + Duration::from_secs(2)
+                        + Duration::from_millis(50)
+            );
+            // An unrepresentable window is refused, not wrapped.
+            let huge = ReverseBounds {
+                response_deadline: Duration::MAX,
+                ..b
+            };
+            assert!(huge.start_exchange(None).is_err());
+        });
     }
 }

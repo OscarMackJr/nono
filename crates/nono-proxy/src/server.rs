@@ -2208,6 +2208,9 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             capture_store: &state.capture_store,
             require_auth: state.config.require_auth,
             rate_limiter: &state.rate_limiter,
+            // R3-A-WR-03: the production bounds, fixed. Tests inject
+            // shorter ones by building the context directly.
+            bounds: reverse::ReverseBounds::PRODUCTION,
         };
         reverse::handle_reverse_proxy(first_line, &mut stream, &headers, &ctx, &buffered).await
     } else {

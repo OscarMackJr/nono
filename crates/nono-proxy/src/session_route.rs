@@ -731,6 +731,7 @@ Content-Length: {}
             capture_store: &capture,
             require_auth: true,
             rate_limiter: &limiter,
+            bounds: crate::reverse::ReverseBounds::PRODUCTION,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -886,6 +887,7 @@ Content-Length: {}
                 [
                     "accept",
                     "authorization",
+                    "connection",
                     "content-length",
                     "content-type",
                     "host"
@@ -1225,6 +1227,7 @@ Content-Length: {}
             capture_store: &capture,
             require_auth: false,
             rate_limiter: &limiter,
+            bounds: crate::reverse::ReverseBounds::PRODUCTION,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1845,6 +1848,7 @@ Content-Length: {}
             capture_store: &capture,
             require_auth: true,
             rate_limiter: &limiter,
+            bounds: crate::reverse::ReverseBounds::PRODUCTION,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
