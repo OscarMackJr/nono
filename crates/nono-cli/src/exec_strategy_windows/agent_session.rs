@@ -2050,6 +2050,43 @@ mod tests {
     /// logs nothing.
     #[test]
     fn agent_hold_job_panic_hook_no_tracing() {
+        // tracing caches per-callsite interest process-wide, so a parallel
+        // test that hits the same callsite first can make this check pass
+        // vacuously. Run the scenario in a fresh single-test process.
+        const CHILD_ENV: &str = "NONO_TEST_QUIET_PANIC_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            quiet_panic_scenario();
+            return;
+        }
+        let name = format!(
+            "{}::agent_hold_job_panic_hook_no_tracing",
+            module_path!().split_once("::").map_or("", |(_, rest)| rest)
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break Some(st);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "the isolated quiet-panic scenario failed or hung: {status:?}"
+        );
+    }
+
+    fn quiet_panic_scenario() {
         let stub = spawn_stub(StubMode::Normal);
         let sink = tempfile::tempdir().unwrap();
         let dir = SessionDir::create_in(sink.path(), "sess-quiet-1").unwrap();
