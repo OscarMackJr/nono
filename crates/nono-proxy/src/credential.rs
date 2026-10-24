@@ -1524,26 +1524,34 @@ mod tests {
 
     #[tokio::test]
     async fn credential_load_zeroize_header_capacity_exact() {
-        for (i, len) in LOAD_LENGTHS.iter().enumerate() {
-            let env: &'static str = [
-                "NONO_R3_LOAD_HDR_0",
-                "NONO_R3_LOAD_HDR_1",
-                "NONO_R3_LOAD_HDR_2",
-                "NONO_R3_LOAD_HDR_3",
-                "NONO_R3_LOAD_HDR_4",
-            ][i];
-            let _g = TestEnvGuard::set(env, &"k".repeat(*len));
-            let store = CredentialStore::load(&[load_route(env, InjectMode::Header, "svc")])
-                .await
-                .unwrap_or_else(|e| panic!("len {len} must load: {e}"));
-            let cred = store.get("svc").expect("loaded");
-            assert_eq!(cred.header_value.len(), 7 + *len, "len {len}");
-            assert_eq!(
-                cred.header_value.capacity(),
-                cred.header_value.len(),
-                "header_value over-allocated at secret length {len}"
-            );
-            assert_eq!(cred.raw_credential.len(), *len);
+        // `str::replace` over a two-piece format happens to land on the exact
+        // capacity, so a multi-piece format is what makes a revert visible.
+        let formats: [Option<&str>; 2] = [None, Some("pre-{}-mid-{}-post")];
+        for (f, format) in formats.iter().enumerate() {
+            for (i, len) in LOAD_LENGTHS.iter().enumerate() {
+                let env: &'static str = [
+                    "NONO_R3_LOAD_HDR_0",
+                    "NONO_R3_LOAD_HDR_1",
+                    "NONO_R3_LOAD_HDR_2",
+                    "NONO_R3_LOAD_HDR_3",
+                    "NONO_R3_LOAD_HDR_4",
+                ][i];
+                let _g = TestEnvGuard::set(env, &"k".repeat(*len));
+                let mut route = load_route(env, InjectMode::Header, "svc");
+                route.credential_format = format.map(str::to_string);
+                let store = CredentialStore::load(&[route])
+                    .await
+                    .unwrap_or_else(|e| panic!("len {len} must load: {e}"));
+                let cred = store.get("svc").expect("loaded");
+                let expected = if f == 0 { 7 + *len } else { 14 + 2 * *len };
+                assert_eq!(cred.header_value.len(), expected, "len {len} format {f}");
+                assert_eq!(
+                    cred.header_value.capacity(),
+                    cred.header_value.len(),
+                    "header_value over-allocated at secret length {len}, format {f}"
+                );
+                assert_eq!(cred.raw_credential.len(), *len);
+            }
         }
     }
 
