@@ -294,6 +294,36 @@ pub async fn start_with_session_routes(
     crate::server::start_inner(cfg, Some(setup)).await
 }
 
+/// Test-only: route and credential stores for the single Hometown session
+/// route whose upstream is the loopback `127.0.0.1:{port}` (R3-A-WR-03
+/// lifetime proof in `server::tests`).
+#[cfg(test)]
+pub(crate) async fn session_stores_for_test(
+    port: u16,
+    expires_at_unix: u64,
+) -> (RouteStore, CredentialStore) {
+    let setup = SessionSetup::for_test(
+        KeyMaterial::new(Zeroizing::new("agentkey-LIFETIME-secret".to_string()))
+            .expect("test key material"),
+        expires_at_unix,
+        vec![(
+            ServiceId::Hometown,
+            "127.0.0.1".to_string(),
+            format!("https://127.0.0.1:{port}"),
+        )],
+    );
+    let mut routes = RouteStore::empty();
+    setup
+        .install_routes(&mut routes)
+        .await
+        .expect("install test session routes");
+    let mut creds = CredentialStore::empty();
+    setup
+        .install_credentials(&mut creds)
+        .expect("install test session credential");
+    (routes, creds)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -702,6 +732,35 @@ Content-Length: {}
         extra_headers: &str,
         body: &[u8],
     ) -> Driven {
+        drive_full_bounded(
+            route_store,
+            credential_store,
+            upstream_cert,
+            audit_log,
+            path,
+            session_token,
+            header_token,
+            extra_headers,
+            body,
+            crate::reverse::ReverseBounds::PRODUCTION,
+        )
+        .await
+    }
+
+    /// `drive_full` with caller-chosen reverse time bounds (R3-A-WR-03).
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_full_bounded(
+        route_store: &RouteStore,
+        credential_store: &CredentialStore,
+        upstream_cert: &rustls::pki_types::CertificateDer<'static>,
+        audit_log: Option<&crate::audit::SharedAuditLog>,
+        path: &str,
+        session_token: &str,
+        header_token: &str,
+        extra_headers: &str,
+        body: &[u8],
+        bounds: crate::reverse::ReverseBounds,
+    ) -> Driven {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(upstream_cert.clone()).unwrap();
         let client_cfg = Arc::new(
@@ -731,7 +790,7 @@ Content-Length: {}
             capture_store: &capture,
             require_auth: true,
             rate_limiter: &limiter,
-            bounds: crate::reverse::ReverseBounds::PRODUCTION,
+            bounds,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -826,6 +885,205 @@ Content-Length: {}
         assert!(
             !reqs[0].contains(SESSION_TOKEN),
             "the child's session token must not reach the upstream"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // R3-A-WR-03: keep-alive / trickling upstreams on the agent key's route
+    // ------------------------------------------------------------------
+
+    /// What a held-open upstream does after reading the request head.
+    #[derive(Clone, Copy)]
+    enum Hold {
+        /// Answer in full with a Content-Length body, then keep the socket open.
+        Respond,
+        /// Send headers promising 1 MB, then one byte every 100 ms forever.
+        Trickle,
+    }
+
+    /// Like `spawn_upstream_with_body`, but never closes the TLS stream: the
+    /// keep-alive upstream shape the original helper hides. Records every
+    /// request head. The task ends when the returned `Upstream` is dropped.
+    async fn spawn_keepalive_upstream(hold: Hold) -> Upstream {
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+        );
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (acc, reqs) = (Arc::clone(&accepted), Arc::clone(&requests));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let reqs = Arc::clone(&reqs);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    reqs.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    match hold {
+                        Hold::Respond => {
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await;
+                            let _ = tls.flush().await;
+                            std::future::pending::<()>().await;
+                        }
+                        Hold::Trickle => {
+                            let _ = tls
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+                                .await;
+                            let _ = tls.flush().await;
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                if tls.write_all(b"x").await.is_err() || tls.flush().await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Upstream {
+            port,
+            cert: cert_der,
+            accepted,
+            requests,
+            task,
+        }
+    }
+
+    fn bounds_ms(idle_ms: u64, deadline_ms: u64) -> crate::reverse::ReverseBounds {
+        crate::reverse::ReverseBounds {
+            connect: std::time::Duration::from_secs(5),
+            idle: std::time::Duration::from_millis(idle_ms),
+            response_deadline: std::time::Duration::from_millis(deadline_ms),
+        }
+    }
+
+    /// The upstream answers with Content-Length and never closes. The client
+    /// still gets the full response and EOF, within the idle bound, and the
+    /// upstream was asked to close.
+    #[tokio::test]
+    async fn session_route_keepalive_upstream_closes_at_idle() {
+        let up = spawn_keepalive_upstream(Hold::Respond).await;
+        let (routes, creds) = stores_for(
+            "127.0.0.1",
+            up.port,
+            &[ServiceId::Hometown],
+            FAR_FUTURE,
+            None,
+        )
+        .await;
+        let start = std::time::Instant::now();
+        let d = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            drive_full_bounded(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                "/svc/hometown/v1/x",
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                "",
+                b"",
+                bounds_ms(500, 60_000),
+            ),
+        )
+        .await
+        .expect("session route hung against a keep-alive upstream: exchange is unbounded");
+        let elapsed = start.elapsed();
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+        assert!(
+            d.response.ends_with("ok"),
+            "full body relayed: {}",
+            d.response
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500 + 2_000),
+            "closed long after the idle bound: {elapsed:?}"
+        );
+        let reqs = up.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let closes = reqs[0]
+            .split("\r\n")
+            .filter(|l| l.eq_ignore_ascii_case("connection: close"))
+            .count();
+        assert_eq!(
+            closes, 1,
+            "upstream must see Connection: close: {}",
+            reqs[0]
+        );
+    }
+
+    /// A session credential that expires 2 s from now and an upstream that
+    /// trickles: the relay ends at the key's TTL although the configured
+    /// overall deadline and the idle bound are far longer.
+    #[tokio::test]
+    async fn session_route_deadline_capped_at_key_ttl() {
+        let up = spawn_keepalive_upstream(Hold::Trickle).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (routes, creds) =
+            stores_for("127.0.0.1", up.port, &[ServiceId::Hometown], now + 2, None).await;
+        let start = std::time::Instant::now();
+        let d = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            drive_full_bounded(
+                &routes,
+                &creds,
+                &up.cert,
+                None,
+                "/svc/hometown/v1/x",
+                SESSION_TOKEN,
+                SESSION_TOKEN,
+                "",
+                b"",
+                bounds_ms(60_000, 3_600_000),
+            ),
+        )
+        .await
+        .expect("relay outlived the agent key's TTL: deadline not capped");
+        let elapsed = start.elapsed();
+        d.result.unwrap();
+        assert!(d.response.starts_with("HTTP/1.1 200"), "{}", d.response);
+        assert!(
+            elapsed < std::time::Duration::from_millis(2_000 + 2_000),
+            "relay ran past the key TTL: {elapsed:?}"
         );
     }
 

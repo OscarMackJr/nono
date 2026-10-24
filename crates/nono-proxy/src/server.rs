@@ -5877,6 +5877,70 @@ mod tests {
         weak.upgrade().is_none()
     }
 
+    /// R3-A-WR-03: a session-route request held open by a stalling upstream
+    /// (accepts TCP, never answers the TLS ClientHello; production bounds, no
+    /// override) does not pin the agent key's `ProxyState` past `shutdown()`.
+    #[tokio::test]
+    async fn session_route_keepalive_state_dropped_after_shutdown() {
+        use tokio::io::AsyncWriteExt;
+        let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = stall.accept().await {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                held.push(tcp);
+            }
+        });
+
+        let (routes, creds) =
+            crate::session_route::session_stores_for_test(stall_port, 4_000_000_000).await;
+        let (listener, addr, mut state, _audit) =
+            d03_listener_and_state(ProxyConfig::default(), routes).await;
+        Arc::get_mut(&mut state)
+            .expect("state is not shared yet")
+            .credential_store = creds;
+        let token = state.session_token.to_string();
+        let weak = Arc::downgrade(&state);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(accept_loop(listener, state, shutdown_rx));
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET /svc/hometown/v1/x HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Wait until the proxy has dialled the upstream: the request is now
+        // parked in the TLS handshake.
+        let start = std::time::Instant::now();
+        while accepted.load(Ordering::SeqCst) == 0 && start.elapsed().as_secs() < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the session route must reach the stalling upstream"
+        );
+        assert!(
+            weak.upgrade().is_some(),
+            "non-vacuity: the held request pins the state while serving"
+        );
+        shutdown_tx.send(true).unwrap();
+        assert!(
+            state_gone_within(&weak, std::time::Duration::from_secs(2)).await,
+            "ProxyState must be released by shutdown with a session request in flight"
+        );
+        drop(client);
+        stall_task.abort();
+    }
+
     /// A-WR-04: a client that connects and sends nothing is answered 408 and
     /// closed once the (test-shortened) header-read deadline fires.
     #[tokio::test]
