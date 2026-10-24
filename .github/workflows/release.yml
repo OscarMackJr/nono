@@ -21,8 +21,28 @@ env:
   WIX_VERSION: 7.0.0
 
 jobs:
+  # R3-A-IN-06: the same guard CI runs. Every build job `needs:` it, and release /
+  # publish-crates / update-homebrew-core need `build`, so a tag push or a
+  # workflow_dispatch release cannot build or sign when the release dependency
+  # graph carries nono-sandbox-proxy `test-support`.
+  release-graph-guard:
+    name: Release graph excludes proxy test-support
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+
+      - name: Assert release graph excludes proxy test-support
+        shell: bash
+        run: bash scripts/check-release-graph.sh
+
   build:
     name: Build ${{ matrix.target }}
+    needs: release-graph-guard
     runs-on: ${{ matrix.os }}
     # Environment gives the GitHub OIDC token an `environment:Development` subject claim that
     # matches the Azure Trusted Signing federated credential (subject
