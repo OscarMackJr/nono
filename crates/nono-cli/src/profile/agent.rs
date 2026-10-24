@@ -293,6 +293,147 @@ pub(crate) fn validate_agent_profile_location(
     Ok(())
 }
 
+/// The environment variable a credential reference reads, if it reads one.
+///
+/// Only the `env://` scheme names an environment variable. The scheme is
+/// matched ASCII-case-insensitively and the name is the leading run of
+/// `[A-Za-z0-9_]` after it, so a trailing `=DEST` (the `--env-credential`
+/// spelling) or other suffix never hides the source. A bare reference is a
+/// keyring account (`load_single_secret` in the keystore never reads the
+/// environment), a `keyring://`/`file://`/`op://` reference reads another
+/// store: none of them read an environment variable.
+fn credential_ref_env_name(reference: &str) -> Option<&str> {
+    let reference = reference.trim();
+    let scheme = "env://";
+    let head = reference.get(..scheme.len())?;
+    if !head.eq_ignore_ascii_case(scheme) {
+        return None;
+    }
+    let body = reference.get(scheme.len()..)?;
+    let end = body
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(body.len());
+    let name = body.get(..end)?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// Plan 27 (R2-B-CR-03): does `reference` name the same source as the user key
+/// `user_key_uri`? Both sides are reduced to the environment variable they read
+/// and compared with `eq_ignore_ascii_case` (Windows environment names are
+/// case-insensitive, and an agent session exists only on Windows). A side that
+/// reads no environment variable is never a match. One classifier for every
+/// credential source of the session.
+pub(crate) fn credential_ref_reads_user_key(reference: &str, user_key_uri: &str) -> bool {
+    match (
+        credential_ref_env_name(reference),
+        credential_ref_env_name(user_key_uri),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// True when `text`, or any comma-separated item of it (the `--env-credential`
+/// list spelling), reads the user key's source.
+fn text_reads_user_key(text: &str, user_key_uri: &str) -> bool {
+    credential_ref_reads_user_key(text, user_key_uri)
+        || text
+            .split(',')
+            .any(|item| credential_ref_reads_user_key(item, user_key_uri))
+}
+
+/// Walk `value` schema-free; return the path of the first string (or object
+/// key) that reads the user key's source. `agent.user_key` itself is skipped.
+/// A matching object KEY is reported as `<parent>.<key>` with a placeholder,
+/// because the key text is the reference.
+fn find_user_key_reuse(
+    value: &serde_json::Value,
+    path: &str,
+    user_key_uri: &str,
+) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => (path != "agent.user_key"
+            && text_reads_user_key(s, user_key_uri))
+        .then(|| path.to_string()),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, v)| find_user_key_reuse(v, &format!("{path}[{i}]"), user_key_uri)),
+        serde_json::Value::Object(map) => map.iter().find_map(|(k, v)| {
+            if text_reads_user_key(k, user_key_uri) {
+                return Some(format!("{path}.<key>"));
+            }
+            let child = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            find_user_key_reuse(v, &child, user_key_uri)
+        }),
+        _ => None,
+    }
+}
+
+/// Plan 27 (R2-B-CR-03, reference half): in an agent session no credential
+/// reference other than `agent.user_key` itself may name the user key's
+/// source. Checks (a) every string value and object key of the serialized
+/// resolved profile, which includes `extends` bases already merged in and
+/// every present or future credential field, and (b) the CLI credential
+/// arguments (`--env-credential`, the reference of every
+/// `--env-credential-map` pair) and `--audit-sign-key`. Refuses, never filters.
+/// The message names the field path only, never the reference or a value.
+/// Called at both launch sites after the agent request is resolved and before
+/// any key is minted.
+///
+/// # Errors
+///
+/// `NonoError::ConfigParse` on a match, if the profile is missing, or if it
+/// cannot be serialized (fail closed).
+pub(crate) fn refuse_user_key_reuse(
+    agent: &ValidatedAgent,
+    profile: Option<&crate::profile::Profile>,
+    args: &crate::cli::SandboxArgs,
+    audit_sign_key: Option<&str>,
+) -> Result<()> {
+    let user_key = agent.user_key.as_str();
+    let reuse = |path: &str| {
+        refuse(format!(
+            "{path} names the same source as agent.user_key; the user key may only be read by \
+             the agent-key exchange (the value is not shown)"
+        ))
+    };
+    let profile = profile.ok_or_else(|| {
+        refuse("the agent profile is not available to check credential references (fail-secure: not started)")
+    })?;
+    let json = serde_json::to_value(profile).map_err(|_| {
+        refuse(
+            "the resolved profile cannot be checked for user key reuse (fail-secure: not started)",
+        )
+    })?;
+    if let Some(path) = find_user_key_reuse(&json, "", user_key) {
+        return Err(reuse(&path));
+    }
+    if args
+        .env_credential
+        .as_deref()
+        .is_some_and(|list| text_reads_user_key(list, user_key))
+    {
+        return Err(reuse("--env-credential"));
+    }
+    if args
+        .env_credential_map
+        .chunks(2)
+        .filter_map(|pair| pair.first())
+        .any(|reference| text_reads_user_key(reference, user_key))
+    {
+        return Err(reuse("--env-credential-map"));
+    }
+    if audit_sign_key.is_some_and(|r| text_reads_user_key(r, user_key)) {
+        return Err(reuse("--audit-sign-key"));
+    }
+    Ok(())
+}
+
 /// Decide the agent launch for `nono run` (pure; no I/O, never mints).
 ///
 /// - no agent block and no `--purpose`: `Ok(None)` (ordinary run);
@@ -1288,5 +1429,320 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- plan 27: user-key reference reuse (R2-B-CR-03, reference half) ----
+
+    const UK: &str = "env://NONO_USER_KEY";
+
+    #[test]
+    fn agent_user_key_reuse_classifier() {
+        for (reference, want) in [
+            ("env://NONO_USER_KEY", true),
+            ("env://nono_user_key", true),
+            ("env://Nono_User_Key", true),
+            (" env://NONO_USER_KEY ", true),
+            ("ENV://NONO_USER_KEY", true),
+            ("env://NONO_USER_KEY=TOOL_TOKEN", true),
+            ("env://NONO_USER_KEY_2", false),
+            ("env://OTHER", false),
+            ("env://", false),
+            ("keyring://nono/NONO_USER_KEY", false),
+            ("file:///C:/NONO_USER_KEY", false),
+            // A bare reference is a keyring account: `load_single_secret`
+            // (keystore.rs) never reads the environment, so it is not a match.
+            ("NONO_USER_KEY", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                credential_ref_reads_user_key(reference, UK),
+                want,
+                "reference {reference:?}"
+            );
+        }
+        // A user key that is not an env reference matches nothing.
+        assert!(!credential_ref_reads_user_key(UK, "keyring://x"));
+    }
+
+    fn reuse_agent() -> ValidatedAgent {
+        let mut a = validated();
+        a.user_key = UK.to_string();
+        a
+    }
+
+    /// A profile JSON with `body` spliced into the top level next to a valid
+    /// agent block.
+    fn profile_with(body: &str) -> Profile {
+        let json = format!(
+            r#"{{
+            "meta": {{"name": "agent-test"}},
+            "agent": {{
+                "agent_id": "liam", "purpose_source": "launch_arg",
+                "key_ttl_seconds": 3600, "inject_on": ["gateway"],
+                "services": {{"gateway": "gateway.example.com"}},
+                "user_key": "env://NONO_USER_KEY", "profile_version": 1
+            }}{body}
+        }}"#
+        );
+        serde_json::from_str(&json).expect("profile parses")
+    }
+
+    fn reuse_err(profile: &Profile, args: &crate::cli::SandboxArgs, audit: Option<&str>) -> String {
+        match refuse_user_key_reuse(&reuse_agent(), Some(profile), args, audit) {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn agent_user_key_reuse_profile_walk() {
+        let args = crate::cli::SandboxArgs::default();
+        let cases: [(&str, &str); 6] = [
+            (
+                r#","env_credentials": {"env://nono_user_key": "TOOL_TOKEN"}"#,
+                "env_credentials.<key>",
+            ),
+            (
+                r#","network": {"custom_credentials": {"tool": {"upstream": "https://x.example.com", "credential_key": "env://NONO_USER_KEY"}}}"#,
+                "network.custom_credentials.tool.credential_key",
+            ),
+            (
+                r#","network": {"custom_credentials": {"tool": {"upstream": "https://x.example.com", "env_var": "env://Nono_User_Key"}}}"#,
+                "network.custom_credentials.tool.env_var",
+            ),
+            (
+                r#","network": {"custom_credentials": {"tool": {"upstream": "https://x.example.com", "auth": {"token_url": "https://x.example.com/t", "client_id": "a", "client_secret": "env://NONO_USER_KEY"}}}}"#,
+                "network.custom_credentials.tool.auth.client_secret",
+            ),
+            (
+                r#","network": {"credentials": ["env://NONO_USER_KEY"]}"#,
+                "network.credentials[0]",
+            ),
+            (
+                // A reference in a map VALUE position is covered too.
+                r#","env_credentials": {"keyring_account": "env://NONO_USER_KEY"}"#,
+                "env_credentials.keyring_account",
+            ),
+        ];
+        for (body, path) in cases {
+            let profile = profile_with(body);
+            let msg = reuse_err(&profile, &args, None);
+            assert!(msg.contains(path), "{path}: got {msg:?}");
+            assert!(
+                !msg.contains("NONO_USER_KEY") && !msg.to_lowercase().contains("nono_user_key"),
+                "message must not echo the reference: {msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_user_key_reuse_cli_flags() {
+        let profile = profile_with("");
+        let mut args = crate::cli::SandboxArgs::default();
+        assert_eq!(reuse_err(&profile, &args, None), "");
+
+        args.env_credential_map = vec!["env://NONO_USER_KEY".into(), "TOOL_TOKEN".into()];
+        assert!(reuse_err(&profile, &args, None).contains("--env-credential-map"));
+
+        // The destination of a pair is a variable name, not a reference.
+        args.env_credential_map = vec!["env://OTHER".into(), "NONO_USER_KEY".into()];
+        assert_eq!(reuse_err(&profile, &args, None), "");
+
+        args.env_credential_map.clear();
+        args.env_credential = Some("env://OTHER,env://nono_user_key".into());
+        assert!(reuse_err(&profile, &args, None).contains("--env-credential"));
+
+        args.env_credential = None;
+        assert!(
+            reuse_err(&profile, &args, Some("env://NONO_USER_KEY")).contains("--audit-sign-key")
+        );
+        assert_eq!(reuse_err(&profile, &args, Some("env://OTHER")), "");
+    }
+
+    #[test]
+    fn agent_user_key_reuse_controls() {
+        let args = crate::cli::SandboxArgs::default();
+        let profile = profile_with(
+            r#","env_credentials": {"env://OTHER_TOKEN": "TOOL_TOKEN"},
+               "network": {"credentials": ["env://OTHER_TOKEN"],
+                 "custom_credentials": {"tool": {"upstream": "https://x.example.com", "credential_key": "env://OTHER_TOKEN"}}}"#,
+        );
+        assert_eq!(reuse_err(&profile, &args, None), "");
+        // The agent block's own user_key is the one allowed reference.
+        assert_eq!(reuse_err(&profile_with(""), &args, None), "");
+        // A missing profile is refused (fail closed).
+        assert!(refuse_user_key_reuse(&reuse_agent(), None, &args, None).is_err());
+    }
+
+    /// Production-region lines of a source text, with their indexes.
+    fn production_lines(src: &str, label: &str) -> Vec<(usize, String)> {
+        let scan = crate::cfg_test_regions::scan_production(src);
+        scan.assert_split_is_correct(label);
+        scan.lines
+    }
+
+    #[test]
+    fn agent_user_key_reuse_both_sites() {
+        let call = concat!("refuse_user_key_reuse", "(");
+        let resolve = concat!("resolve_run_agent_launch", "(");
+        let later = [
+            concat!("mint_agent_session", "("),
+            concat!("prepare_agent_launch", "("),
+            concat!("prepare_proxy_launch_options", "("),
+            concat!("start_proxy", "("),
+        ];
+        for (label, src) in [
+            ("launch_runtime.rs", include_str!("../launch_runtime.rs")),
+            ("command_runtime.rs", include_str!("../command_runtime.rs")),
+        ] {
+            let lines = production_lines(src, label);
+            let calls: Vec<usize> = lines
+                .iter()
+                .filter(|(_, l)| l.contains(call))
+                .map(|(i, _)| *i)
+                .collect();
+            assert_eq!(calls.len(), 1, "{label}: exactly one {call}");
+            let resolve_at = lines
+                .iter()
+                .find(|(_, l)| l.contains(resolve))
+                .map(|(i, _)| *i)
+                .unwrap_or(usize::MAX);
+            assert!(calls[0] > resolve_at, "{label}: call after {resolve}");
+            let first_later = lines
+                .iter()
+                .filter(|(i, l)| *i > resolve_at && later.iter().any(|t| l.contains(t)))
+                .map(|(i, _)| *i)
+                .min();
+            if let Some(first_later) = first_later {
+                assert!(
+                    calls[0] < first_later,
+                    "{label}: the refusal must precede mint / proxy start"
+                );
+            }
+        }
+    }
+
+    /// Every production caller of a secret loader, with the half of
+    /// `refuse_user_key_reuse` (or the reason) that covers it. A new caller
+    /// fails `agent_user_key_reuse_loader_discovery` until it is reviewed here.
+    const REVIEWED_LOADERS: &[(&str, usize, &str)] = &[
+        (
+            "nono-cli/src/credential_runtime.rs",
+            1,
+            "env credentials: profile env_credentials keys + --env-credential[-map] (profile walk + CLI half)",
+        ),
+        (
+            "nono-cli/src/exec_strategy_windows/agent_session.rs",
+            1,
+            "the user key itself (agent-key exchange): the one allowed reader",
+        ),
+        (
+            "nono-cli/src/audit_attestation.rs",
+            1,
+            "--audit-sign-key reference (CLI half; supervisor-only consumer)",
+        ),
+        (
+            "nono-proxy/src/credential.rs",
+            2,
+            "route credential_key (profile walk covers custom_credentials/network.credentials); second is a diagnostic probe",
+        ),
+        (
+            "nono-cli/src/trust_cmd.rs",
+            6,
+            "nono trust subcommands: trust key files by path, never a session credential",
+        ),
+        (
+            "nono-cli/src/trust_keystore.rs",
+            2,
+            "trust key file by path, never a session credential",
+        ),
+    ];
+
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Per-file counts of production lines containing a loader needle.
+    fn loader_counts(roots: &[std::path::PathBuf]) -> (usize, BTreeMap<String, usize>) {
+        let needles = [
+            concat!("load_secret_by_ref", "("),
+            concat!("load_secrets", "("),
+            concat!("load_secret_file", "("),
+            concat!("keystore", "::load_"),
+        ];
+        let mut files = Vec::new();
+        for r in roots {
+            rs_files(r, &mut files);
+        }
+        let mut counts = BTreeMap::new();
+        for f in &files {
+            let Ok(src) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let lines = crate::cfg_test_regions::scan_production(&src).lines;
+            let n = lines
+                .iter()
+                .filter(|(_, l)| {
+                    needles.iter().any(|t| l.contains(t))
+                        // A definition is not a caller.
+                        && !l.contains("fn load_secret")
+                })
+                .count();
+            if n > 0 {
+                let rel = f
+                    .components()
+                    .rev()
+                    .take_while(|c| c.as_os_str() != "crates")
+                    .collect::<Vec<_>>();
+                let rel: std::path::PathBuf = rel.into_iter().rev().collect();
+                counts.insert(rel.to_string_lossy().replace('\\', "/"), n);
+            }
+        }
+        (files.len(), counts)
+    }
+
+    fn loader_roots() -> Vec<std::path::PathBuf> {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        vec![manifest.join("src"), manifest.join("../nono-proxy/src")]
+    }
+
+    fn loader_discovery_failures(counts: &BTreeMap<String, usize>) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (file, n) in counts {
+            let reviewed = REVIEWED_LOADERS
+                .iter()
+                .find(|(f, _, _)| file.ends_with(f))
+                .map(|(_, c, _)| *c);
+            match reviewed {
+                Some(c) if c == *n => {}
+                Some(c) => failures.push(format!("{file}: {n} loader call(s), reviewed {c}")),
+                None => failures.push(format!("{file}: {n} unreviewed loader call(s)")),
+            }
+        }
+        for (f, _, _) in REVIEWED_LOADERS {
+            if !counts.keys().any(|k| k.ends_with(f)) {
+                failures.push(format!("{f}: reviewed but no loader call found"));
+            }
+        }
+        failures
+    }
+
+    #[test]
+    fn agent_user_key_reuse_loader_discovery() {
+        let (files, counts) = loader_counts(&loader_roots());
+        assert!(files > 0, "scanned no files (vacuous)");
+        assert!(!counts.is_empty(), "found no loader callers (vacuous)");
+        let failures = loader_discovery_failures(&counts);
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

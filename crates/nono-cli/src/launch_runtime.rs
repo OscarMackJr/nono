@@ -419,6 +419,16 @@ pub(crate) fn prepare_run_launch_plan(
         &prepared.caps,
         &resolve_requested_workdir(args.workspace.as_ref().or(args.workdir.as_ref())),
     )?;
+    // Plan 27 (R2-B-CR-03): no other credential reference may name the user
+    // key's source. Same function as the dry-run site; before any mint.
+    if let Some(request) = agent_request.as_ref() {
+        crate::profile::agent::refuse_user_key_reuse(
+            &request.agent,
+            prepared.loaded_profile.as_ref(),
+            &args,
+            audit_sign_key.as_deref(),
+        )?;
+    }
     // D-17: profile redaction extras widen the run's scrub policy.
     let redaction_policy =
         apply_profile_redaction(redaction_policy, prepared.loaded_profile.as_ref())?;

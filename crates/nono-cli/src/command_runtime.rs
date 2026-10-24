@@ -190,7 +190,7 @@ pub(crate) fn run_sandbox(
         // same pure rules as a real run, and NEVER mints (no client is built).
         // Plan 18: the same `resolve_run_agent_launch` (detached SHAPE) as the
         // real launch site.
-        crate::profile::agent::resolve_run_agent_launch(
+        let agent_request = crate::profile::agent::resolve_run_agent_launch(
             prepared
                 .loaded_profile
                 .as_ref()
@@ -207,6 +207,15 @@ pub(crate) fn run_sandbox(
                 args.workspace.as_ref().or(args.workdir.as_ref()),
             ),
         )?;
+        // Plan 27 (R2-B-CR-03): same reference check as the real launch site.
+        if let Some(request) = agent_request.as_ref() {
+            crate::profile::agent::refuse_user_key_reuse(
+                &request.agent,
+                prepared.loaded_profile.as_ref(),
+                &args,
+                run_args.audit_sign_key.as_deref(),
+            )?;
+        }
         if !prepared.secrets.is_empty() && !silent {
             eprintln!(
                 "  Would inject {} credential(s) as environment variables",
