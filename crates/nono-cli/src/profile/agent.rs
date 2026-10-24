@@ -2706,4 +2706,100 @@ mod tests {
             );
         }
     }
+
+    // ---- plan 36 discovery: callers of the environment/template expanders ----
+
+    /// (file, enclosing fn, why the site cannot read an arbitrary variable, or
+    /// is guarded). Each site is one of: the expander itself, a caller of
+    /// `profile::expand_vars` (substitutes ONLY the built-in names), or the
+    /// one caller of `policy::expand_env_vars` (`expand_profile_path`, which
+    /// is refused-before-lookup for agent profiles).
+    const EXPANSION_SITES: &[(&str, &str, &str)] = &[
+        (
+            "capability_ext.rs",
+            "apply_profile_dir_allows",
+            "profile::expand_vars only: substitutes the built-in names, never reads another variable",
+        ),
+        (
+            "capability_ext.rs",
+            "expand_profile_path",
+            "the ONE caller of policy::expand_env_vars on profile text; an agent profile is refused before the lookup and expanded by expand_vars alone",
+        ),
+        (
+            "capability_ext.rs",
+            "from_profile",
+            "unix-socket path lists via profile::expand_vars only (built-ins only); the env-reading lists go through expand_profile_path",
+        ),
+        (
+            "command_runtime.rs",
+            "run_sandbox",
+            "command_args through profile::expand_vars only (built-ins only)",
+        ),
+        (
+            "dynamic_tokens.rs",
+            "snapshot_root_path",
+            "expands the OUTPUT of a dynamic token (a git config value), not profile text; agent profiles refuse dynamic tokens at parse (plan 35)",
+        ),
+        (
+            "policy.rs",
+            "env_template_names",
+            "the classifier: drives substitute_vars with a recording lookup that returns None, so it never reads the environment",
+        ),
+        (
+            "policy.rs",
+            "expand_env_vars",
+            "the environment expander itself; its only profile-text caller is expand_profile_path",
+        ),
+        (
+            "profile/mod.rs",
+            "expand_vars",
+            "the built-in expander itself: replaces only BUILTIN_TEMPLATE_VARS (set-equality test)",
+        ),
+        (
+            "profile_cmd.rs",
+            "resolve_to_manifest",
+            "profile::expand_vars only (built-ins only); display of a manifest",
+        ),
+        (
+            "profile_runtime.rs",
+            "collect_bypass_protection_paths",
+            "profile::expand_vars only (built-ins only)",
+        ),
+        (
+            "profile_runtime.rs",
+            "expand_bypass_protection_path",
+            "profile::expand_vars only (built-ins only)",
+        ),
+        (
+            "profile_runtime.rs",
+            "expand_profile_set_vars",
+            "environment.set_vars values through profile::expand_vars only (built-ins only); a non-built-in template in an agent profile is refused at parse",
+        ),
+        (
+            "sandbox_prepare.rs",
+            "prepare_sandbox_with_context",
+            "profile::expand_vars only (built-ins only) on grant and deny paths",
+        ),
+        (
+            "why_runtime.rs",
+            "run_why",
+            "profile::expand_vars only (built-ins only); a read-only query",
+        ),
+    ];
+
+    #[test]
+    fn expansion_sites_allowlisted() {
+        let needles: Vec<String> = [
+            concat!("expand_env", "_vars("),
+            concat!("substitute", "_vars("),
+            concat!("expand", "_vars("),
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let (scanned, hits) = sc_hits(&needles);
+        assert!(scanned >= 50, "scanned only {scanned} production files");
+        assert!(hits.len() >= 5, "found only {} sites: {hits:?}", hits.len());
+        sc_compare("expansion sites", &hits, EXPANSION_SITES);
+    }
 }

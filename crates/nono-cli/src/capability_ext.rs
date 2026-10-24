@@ -5,7 +5,7 @@
 
 use crate::cli::SandboxArgs;
 use crate::policy;
-use crate::profile::{expand_vars, Profile};
+use crate::profile::{expand_vars, Profile, BUILTIN_TEMPLATE_VARS};
 use crate::protected_paths::{self, ProtectedRoots};
 use nono::{
     AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, Result, SocketScope,
@@ -71,7 +71,11 @@ fn token_write_scope(
     // entries are resolved by `resolve_write_scope` itself.
     for list in token_write_lists {
         for entry in list.iter().filter(|entry| !is_dynamic_token(entry)) {
-            extra_write_roots.push(expand_profile_path(entry, workdir)?);
+            extra_write_roots.push(expand_profile_path(
+                entry,
+                workdir,
+                profile.agent.is_some(),
+            )?);
         }
     }
     // Profile unix-socket `*-bind` forms grant read-write on the socket path
@@ -82,7 +86,7 @@ fn token_write_scope(
         .chain(&fs.unix_socket_dir_bind)
         .chain(&fs.unix_socket_subtree_bind)
     {
-        let path = expand_profile_path(entry, workdir)?;
+        let path = expand_profile_path(entry, workdir, profile.agent.is_some())?;
         if let Some(parent) = path.parent() {
             extra_write_roots.push(parent.to_path_buf());
         }
@@ -122,24 +126,85 @@ fn token_write_scope(
     Ok(HookWriteScope::from_capabilities(workdir, caps))
 }
 
-/// Expand a profile path template: arbitrary `$VAR` tokens from the process
-/// environment are resolved first, then built-in nono vars (`$HOME`,
+/// Expand a profile path template.
+///
+/// For a profile WITHOUT an agent block, arbitrary `$VAR` tokens from the
+/// process environment are resolved first, then built-in nono vars (`$HOME`,
 /// `$WORKDIR`, `$TMPDIR`, `$XDG_*`, etc.) are applied via `expand_vars`.
+///
+/// For a profile WITH an agent block (`agent_profile`), the environment is
+/// never consulted: a template that names anything outside
+/// [`BUILTIN_TEMPLATE_VARS`] is refused before any lookup (the parse-time rule
+/// in `profile::validate_agent_profile_self_contained` already refused it; this
+/// is the second line), and a built-in-only template is expanded by
+/// `expand_vars` alone. The error names no variable and no value.
+///
 /// Named distinctly from `crate::policy::expand_path` (different module,
 /// different signature, different purpose — see Phase 110 Plan 02 Pitfall 1)
 /// to avoid a same-name footgun.
-fn expand_profile_path(template: &str, workdir: &Path) -> Result<PathBuf> {
+fn expand_profile_path(template: &str, workdir: &Path, agent_profile: bool) -> Result<PathBuf> {
+    if agent_profile {
+        if is_env_sourced_template(template) {
+            return Err(NonoError::ProfileParse(
+                "profile path template rejected: a non-built-in environment template in an \
+                 agent profile (fail-secure: not started)"
+                    .to_string(),
+            ));
+        }
+        return expand_vars(template, workdir);
+    }
     let after_env = policy::expand_env_vars(template);
     expand_vars(&after_env, workdir)
+}
+
+/// True when `template` carries a token outside [`BUILTIN_TEMPLATE_VARS`]:
+/// its expanded value can come from the supervisor's environment.
+fn is_env_sourced_template(template: &str) -> bool {
+    !policy::non_builtin_template_tokens(template, BUILTIN_TEMPLATE_VARS).is_empty()
+}
+
+/// What to print for a profile path in a log line or message: the TEMPLATE
+/// when its value can come from the supervisor's environment (so the value
+/// never reaches a console or a log file), otherwise the expanded path.
+fn profile_path_display(template: &str, expanded: &Path) -> String {
+    if is_env_sourced_template(template) {
+        template.to_string()
+    } else {
+        expanded.display().to_string()
+    }
+}
+
+/// Replace any error about an environment-sourced profile path with one that
+/// names the template only. Errors from path validation and capability
+/// construction embed the expanded path.
+fn shield_env_template<T>(template: &str, result: Result<T>) -> Result<T> {
+    match result {
+        Err(_) if is_env_sourced_template(template) => Err(NonoError::ConfigParse(format!(
+            "Profile path template '{template}' was rejected \
+             (the expanded path is not shown because the template reads the environment)"
+        ))),
+        other => other,
+    }
 }
 
 /// Try to create a directory capability, warning and skipping on PathNotFound.
 /// Propagates all other errors.
 fn try_new_dir(path: &Path, access: AccessMode, label: &str) -> Result<Option<FsCapability>> {
+    try_new_dir_shown(path, access, label, &path.display().to_string())
+}
+
+/// [`try_new_dir`] with the text to print for the path (`shown`), so a path
+/// that came from an environment-sourced template prints as the template.
+fn try_new_dir_shown(
+    path: &Path,
+    access: AccessMode,
+    label: &str,
+    shown: &str,
+) -> Result<Option<FsCapability>> {
     match FsCapability::new_dir(path, access) {
         Ok(cap) => Ok(Some(cap)),
         Err(NonoError::PathNotFound(_)) => {
-            warn!("{}: {}", label, path.display());
+            warn!("{}: {}", label, shown);
             Ok(None)
         }
         Err(e) => Err(e),
@@ -149,9 +214,21 @@ fn try_new_dir(path: &Path, access: AccessMode, label: &str) -> Result<Option<Fs
 /// Try to create a file capability, warning and skipping on PathNotFound.
 /// Propagates all other errors.
 fn try_new_file(path: &Path, access: AccessMode, label: &str) -> Result<Option<FsCapability>> {
+    try_new_file_shown(path, access, label, &path.display().to_string())
+}
+
+/// [`try_new_file`] with the text to print for the path (`shown`).
+fn try_new_file_shown(
+    path: &Path,
+    access: AccessMode,
+    label: &str,
+    shown: &str,
+) -> Result<Option<FsCapability>> {
     match FsCapability::new_file(path, access) {
         Ok(cap) => Ok(Some(cap)),
-        Err(NonoError::PathNotFound(_)) => handle_missing_file_capability(path, access, label),
+        Err(NonoError::PathNotFound(_)) => {
+            handle_missing_file_capability(path, access, label, shown)
+        }
         Err(e) => Err(e),
     }
 }
@@ -376,10 +453,11 @@ fn try_new_profile_exact_path(
     path: &Path,
     access: AccessMode,
     label: &str,
+    shown: &str,
     protected_roots: &ProtectedRoots,
 ) -> Result<Option<FsCapability>> {
     #[cfg(target_os = "macos")]
-    let _ = label;
+    let _ = (label, shown);
 
     if path.exists() && path.is_dir() {
         validate_requested_dir(path, "Profile", protected_roots, false)?;
@@ -391,7 +469,7 @@ fn try_new_profile_exact_path(
         Ok(cap) => Ok(Some(cap)),
         #[cfg(not(target_os = "macos"))]
         Err(NonoError::PathNotFound(_)) => {
-            info!("{}: {}", label, path.display());
+            info!("{}: {}", label, shown);
             Ok(None)
         }
         Err(err) => Err(err),
@@ -425,22 +503,24 @@ fn handle_missing_file_capability(
     path: &Path,
     access: AccessMode,
     _label: &str,
+    shown: &str,
 ) -> Result<Option<FsCapability>> {
     let cap = new_future_file_capability(path, access)?;
     debug!(
         "Granting future exact file capability on macOS for missing path: {}",
-        path.display()
+        shown
     );
     Ok(Some(cap))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn handle_missing_file_capability(
-    path: &Path,
+    _path: &Path,
     _access: AccessMode,
     label: &str,
+    shown: &str,
 ) -> Result<Option<FsCapability>> {
-    warn!("{}: {}", label, path.display());
+    warn!("{}: {}", label, shown);
     Ok(None)
 }
 
@@ -798,20 +878,29 @@ impl CapabilitySetExt for CapabilitySet {
         // the banner but NOT tracked for rollback snapshots (only User-sourced paths
         // representing the project workspace are tracked).
         let fs = &profile.filesystem;
+        // R3-B-CR-01: an agent profile never reaches the environment lookup.
+        let agent_profile = profile.agent.is_some();
 
         // Directories with read+write access
         let allow_expanded =
             expand_dynamic_tokens(&fs.allow, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &allow_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
-            validate_requested_dir(
-                &path,
-                "Profile",
-                &protected_roots,
-                allow_parent_of_protected,
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
+            shield_env_template(
+                path_template,
+                validate_requested_dir(
+                    &path,
+                    "Profile",
+                    &protected_roots,
+                    allow_parent_of_protected,
+                ),
             )?;
             let label = format!("Profile path '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) = try_new_dir(&path, AccessMode::ReadWrite, &label)? {
+            if let Some(mut cap) = shield_env_template(
+                path_template,
+                try_new_dir_shown(&path, AccessMode::ReadWrite, &label, &shown),
+            )? {
                 cap.source = CapabilitySource::Profile;
                 caps.add_fs(cap);
             }
@@ -821,7 +910,8 @@ impl CapabilitySetExt for CapabilitySet {
         let read_expanded =
             expand_dynamic_tokens(&fs.read, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &read_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
             let label = format!("Profile path '{}' does not exist, skipping", path_template);
 
             let reads_file = std::fs::metadata(&path)
@@ -829,21 +919,33 @@ impl CapabilitySetExt for CapabilitySet {
                 .unwrap_or(false);
 
             let maybe_cap = if reads_file {
-                validate_requested_file(
-                    &path,
-                    "Profile",
-                    &protected_roots,
-                    allow_parent_of_protected,
+                shield_env_template(
+                    path_template,
+                    validate_requested_file(
+                        &path,
+                        "Profile",
+                        &protected_roots,
+                        allow_parent_of_protected,
+                    ),
                 )?;
-                try_new_file(&path, AccessMode::Read, &label)?
+                shield_env_template(
+                    path_template,
+                    try_new_file_shown(&path, AccessMode::Read, &label, &shown),
+                )?
             } else {
-                validate_requested_dir(
-                    &path,
-                    "Profile",
-                    &protected_roots,
-                    allow_parent_of_protected,
+                shield_env_template(
+                    path_template,
+                    validate_requested_dir(
+                        &path,
+                        "Profile",
+                        &protected_roots,
+                        allow_parent_of_protected,
+                    ),
                 )?;
-                try_new_dir(&path, AccessMode::Read, &label)?
+                shield_env_template(
+                    path_template,
+                    try_new_dir_shown(&path, AccessMode::Read, &label, &shown),
+                )?
             };
 
             if let Some(mut cap) = maybe_cap {
@@ -856,15 +958,22 @@ impl CapabilitySetExt for CapabilitySet {
         let write_expanded =
             expand_dynamic_tokens(&fs.write, Some(workdir), &token_scope, TokenListKind::Grant)?;
         for path_template in &write_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
-            validate_requested_dir(
-                &path,
-                "Profile",
-                &protected_roots,
-                allow_parent_of_protected,
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
+            shield_env_template(
+                path_template,
+                validate_requested_dir(
+                    &path,
+                    "Profile",
+                    &protected_roots,
+                    allow_parent_of_protected,
+                ),
             )?;
             let label = format!("Profile path '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) = try_new_dir(&path, AccessMode::Write, &label)? {
+            if let Some(mut cap) = shield_env_template(
+                path_template,
+                try_new_dir_shown(&path, AccessMode::Write, &label, &shown),
+            )? {
                 cap.source = CapabilitySource::Profile;
                 caps.add_fs(cap);
             }
@@ -878,11 +987,19 @@ impl CapabilitySetExt for CapabilitySet {
             TokenListKind::Grant,
         )?;
         for path_template in &allow_file_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) =
-                try_new_profile_exact_path(&path, AccessMode::ReadWrite, &label, &protected_roots)?
-            {
+            if let Some(mut cap) = shield_env_template(
+                path_template,
+                try_new_profile_exact_path(
+                    &path,
+                    AccessMode::ReadWrite,
+                    &label,
+                    &shown,
+                    &protected_roots,
+                ),
+            )? {
                 // Also allow atomic-write temp files (e.g. .claude.json.tmp.PID.TS).
                 // Many tools write to a temp file then rename for crash safety.
                 add_atomic_write_rule(&mut caps, &cap)?;
@@ -899,11 +1016,19 @@ impl CapabilitySetExt for CapabilitySet {
             TokenListKind::Grant,
         )?;
         for path_template in &read_file_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) =
-                try_new_profile_exact_path(&path, AccessMode::Read, &label, &protected_roots)?
-            {
+            if let Some(mut cap) = shield_env_template(
+                path_template,
+                try_new_profile_exact_path(
+                    &path,
+                    AccessMode::Read,
+                    &label,
+                    &shown,
+                    &protected_roots,
+                ),
+            )? {
                 cap.source = CapabilitySource::Profile;
                 caps.add_fs(cap);
             }
@@ -917,11 +1042,19 @@ impl CapabilitySetExt for CapabilitySet {
             TokenListKind::Grant,
         )?;
         for path_template in &write_file_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
+            let shown = profile_path_display(path_template, &path);
             let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) =
-                try_new_profile_exact_path(&path, AccessMode::Write, &label, &protected_roots)?
-            {
+            if let Some(mut cap) = shield_env_template(
+                path_template,
+                try_new_profile_exact_path(
+                    &path,
+                    AccessMode::Write,
+                    &label,
+                    &shown,
+                    &protected_roots,
+                ),
+            )? {
                 add_atomic_write_rule(&mut caps, &cap)?;
                 cap.source = CapabilitySource::Profile;
                 caps.add_fs(cap);
@@ -1159,14 +1292,17 @@ impl CapabilitySetExt for CapabilitySet {
                 TokenListKind::Deny,
             )?;
             for path_template in &add_deny_access_expanded {
-                let path = expand_profile_path(path_template, workdir)?;
+                let path = expand_profile_path(path_template, workdir, agent_profile)?;
                 let path_str = path.to_str().ok_or_else(|| {
                     NonoError::ConfigParse(format!(
                         "Profile deny path contains non-UTF-8 bytes: {}",
-                        path.display()
+                        profile_path_display(path_template, &path)
                     ))
                 })?;
-                policy::add_expanded_deny_entry(raw, path_str, &mut caps, &mut resolved.deny)?;
+                shield_env_template(
+                    path_template,
+                    policy::add_expanded_deny_entry(raw, path_str, &mut caps, &mut resolved.deny),
+                )?;
             }
         }
 
@@ -1265,7 +1401,7 @@ impl CapabilitySetExt for CapabilitySet {
             TokenListKind::Grant,
         )?;
         for path_template in &bypass_protection_expanded {
-            let path = expand_profile_path(path_template, workdir)?;
+            let path = expand_profile_path(path_template, workdir, agent_profile)?;
             if path.exists() {
                 profile_overrides.push(path);
             }
@@ -4722,5 +4858,107 @@ mod tests {
             "deny must remain when the bypass value is dropped: {:?}",
             prepared.deny_paths
         );
+    }
+
+    // ---- plan 126.1-36 (R3-B-CR-01): environment-sourced templates ----
+
+    const R3_UNIT_VAR: &str = "NONO_R3_UNIT_SENTINEL";
+    const R3_UNIT_VALUE: &str = "r3-unit-sentinel-value-0123456789abcdef";
+
+    #[test]
+    fn profile_path_display_template_when_env_sourced() {
+        let expanded = Path::new("C:\\v\\a");
+        // A non-built-in token: the template, never the expanded value.
+        for template in [
+            "$NONO_X/a",
+            "$home/a",
+            "$HOMEX/a",
+            "${HOME}/a",
+            "%USERPROFILE%/a",
+            "$1/a",
+        ] {
+            assert_eq!(profile_path_display(template, expanded), template);
+        }
+        // Built-in only (and plain) templates keep the expanded path.
+        for template in ["$WORKDIR/a", "$HOME/a", "~/a", "plain/a", "$TMPDIR/$UID"] {
+            assert_eq!(
+                profile_path_display(template, expanded),
+                expanded.display().to_string(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn shield_env_template_hides_the_expanded_path_only_for_env_templates() {
+        let leaky = || -> Result<()> {
+            Err(NonoError::ConfigParse(format!(
+                "path {R3_UNIT_VALUE} is protected"
+            )))
+        };
+        let err = shield_env_template("$NONO_X/a", leaky())
+            .expect_err("error stays an error")
+            .to_string();
+        assert!(!err.contains(R3_UNIT_VALUE), "{err}");
+        assert!(err.contains("$NONO_X/a"), "names the template: {err}");
+        // A built-in-only template keeps the original, more specific error.
+        let err = shield_env_template("$WORKDIR/a", leaky())
+            .expect_err("error stays an error")
+            .to_string();
+        assert!(err.contains(R3_UNIT_VALUE), "{err}");
+        // Ok passes through untouched.
+        assert!(shield_env_template("$NONO_X/a", Ok(7)).is_ok());
+    }
+
+    #[test]
+    fn expand_profile_path_agent_refuses_without_lookup() {
+        let _lock = crate::test_env::lock_env();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[(R3_UNIT_VAR, R3_UNIT_VALUE)]);
+        let workdir = tempdir().expect("tempdir");
+        let template = format!("${R3_UNIT_VAR}/x");
+
+        let err = expand_profile_path(&template, workdir.path(), true)
+            .expect_err("an agent profile must not expand a non-built-in token")
+            .to_string();
+        assert!(!err.contains(R3_UNIT_VALUE), "value in error: {err}");
+        assert!(!err.contains(R3_UNIT_VAR), "name in error: {err}");
+
+        // The same token for a non-agent profile still expands (unchanged).
+        let ok = expand_profile_path(&template, workdir.path(), false).expect("non-agent expands");
+        assert!(ok.to_string_lossy().contains(R3_UNIT_VALUE));
+
+        // Built-in tokens work for an agent profile.
+        let ok = expand_profile_path("$WORKDIR/x", workdir.path(), true).expect("builtin");
+        assert!(ok.starts_with(workdir.path()));
+    }
+
+    #[test]
+    fn from_profile_agent_env_template_refused_even_without_parse_rule() {
+        let _lock = crate::test_env::lock_env();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[(R3_UNIT_VAR, R3_UNIT_VALUE)]);
+        let dir = tempdir().expect("tempdir");
+        // Built by the typed deserializer, which does NOT run the parse-time
+        // self-contained rule: this is the "rule bypassed" case.
+        let json = format!(
+            r#"{{
+                "meta": {{ "name": "r3-unit" }},
+                "security": {{ "groups": [] }},
+                "agent": {{
+                    "agent_id": "liam", "purpose_source": "launch_arg",
+                    "key_ttl_seconds": 3600, "inject_on": ["hometown"],
+                    "services": {{"gateway": "gateway.example.com", "hometown": "hometown.example.com"}},
+                    "user_key": "env://NONO_USER_KEY", "profile_version": 1
+                }},
+                "filesystem": {{ "read": ["C:\\nono-probe\\${R3_UNIT_VAR}"] }}
+            }}"#
+        );
+        let profile: crate::profile::Profile = serde_json::from_str(&json).expect("typed parse");
+        assert!(profile.agent.is_some());
+        let err = CapabilitySet::from_profile(&profile, dir.path(), &sandbox_args())
+            .err()
+            .expect("an agent profile with a non-built-in template must fail")
+            .to_string();
+        assert!(!err.contains(R3_UNIT_VALUE), "value in error: {err}");
+        assert!(!err.contains(R3_UNIT_VAR), "name in error: {err}");
     }
 }
