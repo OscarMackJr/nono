@@ -28,8 +28,10 @@ Does NOT apply to:
 
 **Question 2 (linux-gnu — MUST run locally):** Run the canonical containerized gate on the dev host:
 ```bash
-cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used
+cross clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used
 ```
+**`--all-targets` is REQUIRED on both cross gates** (CI lints the test code too: `cargo clippy --workspace --all-targets --all-features`; a gate without it left non-Windows test code unlinted and let 3 errors through, fixed in 88b65f2d).
+
 This is the canonical linux-gnu invocation. `cross clippy` runs `cargo clippy` *inside* the pinned Linux container (real `x86_64-linux-gnu-gcc`, so the C-linking crates `aws-lc-sys` / `ring` link cleanly), exercising the real `#[cfg(target_os = "linux")]` branches with the same lints. The bare `cargo clippy --workspace --target x86_64-unknown-linux-gnu ...` is **NOT** independently runnable on this host (no native gnu linker) and must not be presented as the runnable command — use the `cross clippy` form above.
 
 - **Clean exit (0)** → linux-gnu is satisfied; the REQ may flip to VERIFIED at the codebase level for the Linux gate. Proceed to Question 3.
@@ -38,7 +40,7 @@ This is the canonical linux-gnu invocation. `cross clippy` runs `cargo clippy` *
 
 **Question 3 (apple-darwin — MUST run locally):** Run the canonical zig-linked gate on the dev host:
 ```bash
-cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used
+cargo-zigbuild clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used
 ```
 This is the canonical apple-darwin invocation. **Use the direct-binary `cargo-zigbuild clippy …` form, NOT `cargo zigbuild clippy …`** — the cargo external-subcommand form passes `zigbuild` as argv[1], which collides with the binary's own `zigbuild` subcommand and mis-parses `clippy` as a stray arg. cargo-zigbuild 0.23.0 exposes `clippy` as a first-class subcommand on the binary itself, so the direct-binary form above is the working invocation. `SDKROOT` **MUST stay UNSET** (the gate passed clean with it unset in Phase 96 Plan 02; setting it would cross the proprietary-macOS-SDK licensing line and is unnecessary).
 
@@ -99,7 +101,7 @@ Requires `cross` 0.2.5 + a running Docker Linux engine (both installed on this h
 docker info 2>&1 | grep "Server Version"      # must print e.g. "Server Version: 29.5.3"
 
 # 2. Run the gate:
-cross clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used
+cross clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings -D clippy::unwrap_used
 ```
 
 Pinned cross image (recorded Phase 96 Plan 01 — copy this to reproduce the exact base):
@@ -119,7 +121,7 @@ cargo install --locked cargo-zigbuild # -> cargo-zigbuild 0.23.0; lands in %USER
 # Ensure both dirs are on PATH (a fresh shell picks up the winget Links dir automatically).
 
 # 2. Run the gate (SDKROOT MUST stay UNSET; use the direct-binary form):
-cargo-zigbuild clippy --workspace --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used
+cargo-zigbuild clippy --workspace --all-targets --target x86_64-apple-darwin -- -D warnings -D clippy::unwrap_used
 ```
 
 zig's bundled macOS C target support satisfies the `aws-lc-sys` / `ring` build-dep C probes without a macOS SDK, so the gate runs clean with `SDKROOT` unset and no SDK extraction.
