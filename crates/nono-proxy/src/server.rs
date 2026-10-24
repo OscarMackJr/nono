@@ -1641,46 +1641,48 @@ async fn handle_forward_http(
     let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
-    while upstream_written {
-        let read = tokio::time::timeout_at(
-            relay_deadline.min(tokio::time::Instant::now() + idle),
-            upstream.read(&mut response_buf),
-        )
-        .await;
-        let n = match read {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                debug!("forward-http upstream read error: {}", e);
-                break;
-            }
-            Err(_) => {
-                debug!("forward-http upstream idle timeout or response deadline reached");
-                break;
-            }
-        };
+    if upstream_written {
+        loop {
+            let read = tokio::time::timeout_at(
+                relay_deadline.min(tokio::time::Instant::now() + idle),
+                upstream.read(&mut response_buf),
+            )
+            .await;
+            let n = match read {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    debug!("forward-http upstream read error: {}", e);
+                    break;
+                }
+                Err(_) => {
+                    debug!("forward-http upstream idle timeout or response deadline reached");
+                    break;
+                }
+            };
 
-        if first_chunk {
-            status_code = reverse::parse_response_status(&response_buf[..n]);
-            first_chunk = false;
-        }
-
-        let write = tokio::time::timeout_at(relay_deadline, async {
-            stream.write_all(&response_buf[..n]).await?;
-            stream.flush().await
-        })
-        .await;
-        match write {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                // The client went away mid-response. The request was already
-                // sent upstream, so it must still be audited (R3-A-IN-07).
-                debug!("forward-http client write error: {}", e);
-                break;
+            if first_chunk {
+                status_code = reverse::parse_response_status(&response_buf[..n]);
+                first_chunk = false;
             }
-            Err(_) => {
-                debug!("forward-http response deadline reached while writing to client");
-                break;
+
+            let write = tokio::time::timeout_at(relay_deadline, async {
+                stream.write_all(&response_buf[..n]).await?;
+                stream.flush().await
+            })
+            .await;
+            match write {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    // The client went away mid-response. The request was already
+                    // sent upstream, so it must still be audited (R3-A-IN-07).
+                    debug!("forward-http client write error: {}", e);
+                    break;
+                }
+                Err(_) => {
+                    debug!("forward-http response deadline reached while writing to client");
+                    break;
+                }
             }
         }
     }
