@@ -8818,6 +8818,29 @@ mod reverse_close_tests {
     }
 
     #[tokio::test]
+    async fn reverse_close_capture_trickle_deadline() {
+        // A byte every 100 ms satisfies the idle bound; only the overall
+        // deadline can end the buffered capture read.
+        let out = run(Shape::Trickle, true, quick(5_000, 5_000, 1_000), b"").await;
+        assert!(
+            out.elapsed < Duration::from_millis(1_000 + 2_000),
+            "capture read outlived the overall deadline: {:?}",
+            out.elapsed
+        );
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert!(
+            out.audit.iter().any(|e| e.denial_category
+                == Some(nono::undo::NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed)),
+            "{:?}",
+            out.audit
+        );
+    }
+
+    #[tokio::test]
     async fn reverse_close_upstream_write_bounded() {
         // An upstream that completes the handshake and never reads: a 15 MiB
         // request body cannot be absorbed, so only the write deadline ends it.
