@@ -655,7 +655,7 @@ suspended child before it runs. `ConfigParse` errors print as `Configuration par
 `LayerAttestationFailed` as `Startup self-attestation failed for layer AgentKeyInjection: <reason>`,
 `PolicyLoadFailed` as `Machine policy load failed: <reason>` (`crates/nono/src/error.rs:77`, `:140`,
 `:158`, `:275`, `:411`). Agent-profile messages carry the prefix `agent profile: ` (`refuse`,
-`profile/agent.rs:283`). No message embeds a run of spaces, with the one exception marked in the table
+`profile/agent.rs:493`). No message embeds a run of spaces, with the one exception marked in the table
 (the proxy's user-key route credential refusal): they are single-spaced text, so a
 substring match on any phrase quoted below works (plan 126.1-22; tests `agent_msg_*`).
 
@@ -839,9 +839,9 @@ creation and to the directory at the seal so that no supervisor re-grant is need
 ### 6.3 `agent.services.gateway` is required, and checked when it is injected (A6, B-IN-03)
 
 The exchange endpoint is derived from the gateway FQDN, so every agent profile needs a
-`services.gateway` entry, even when `gateway` is not in `inject_on` (`profile/agent.rs:361`). The
+`services.gateway` entry, even when `gateway` is not in `inject_on` (`profile/agent.rs:571`). The
 gateway is checked against the network allowlist **whenever it is in `inject_on`**, like every other
-injected service (`validate_inject_allowlist`, `profile/agent.rs:405`; test
+injected service (`validate_inject_allowlist`, `profile/agent.rs:616`; test
 `agent_profile_allowlist_gateway_in_inject_on_checked`). When it is not in `inject_on` it is only the
 exchange endpoint, contacted by the supervisor's own client, and is not checked
 (`agent_profile_allowlist_gateway_not_in_inject_on_unchecked`). The earlier behaviour (a gateway in
