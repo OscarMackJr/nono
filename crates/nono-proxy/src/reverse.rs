@@ -2854,7 +2854,8 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
     deadline: tokio::time::Instant,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
-    let mut buf = [0u8; 8192];
+    // The read buffer holds response bytes that may carry a token: zeroize it.
+    let mut buf = Zeroizing::new([0u8; 8192]);
     loop {
         // Framing-based termination is checked BEFORE each read, so a
         // response delivered in a single read never issues a second,
@@ -2867,7 +2868,7 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
         let wake = tokio::time::Instant::now()
             .checked_add(read_timeout)
             .map_or(deadline, |t| t.min(deadline));
-        let n = match tokio::time::timeout_at(wake, reader.read(&mut buf)).await {
+        let n = match tokio::time::timeout_at(wake, reader.read(&mut buf[..])).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
@@ -2882,7 +2883,7 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
                 ));
             }
         };
-        raw.extend_from_slice(&buf[..n]);
+        append_zeroizing(&mut raw, &buf[..n])?;
         if raw.len() > cap {
             return Err(ProxyError::HttpParse(format!(
                 "response exceeded {cap}-byte OAuth capture buffer cap; denying rather than \
@@ -2891,6 +2892,24 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
         }
     }
     Ok(raw)
+}
+
+/// Append `chunk` to a zeroizing byte buffer, growing by allocating a NEW
+/// zeroizing buffer and dropping (zeroizing) the old one. A plain
+/// `Vec::extend_from_slice` growth would free the old allocation unzeroed,
+/// leaving a copy of the buffered response (which may carry a token).
+fn append_zeroizing(raw: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) -> Result<()> {
+    let too_large = || ProxyError::HttpParse("response too large to buffer".to_string());
+    let needed = raw.len().checked_add(chunk.len()).ok_or_else(too_large)?;
+    if needed > raw.capacity() {
+        let target = needed.max(raw.capacity().saturating_mul(2));
+        let mut grown: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        grown.try_reserve_exact(target).map_err(|_| too_large())?;
+        grown.extend_from_slice(raw);
+        *raw = grown;
+    }
+    raw.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Read a dot-separated JSON path's string value out of an ALREADY
@@ -8002,6 +8021,18 @@ mod session_key_zeroize_tests {
     }
 
     #[test]
+    fn session_key_zeroize_append_zeroizing_matches_concatenation() {
+        let mut raw: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+        let mut want = Vec::new();
+        for n in [1usize, 7, 8192, 3, 20_000] {
+            let chunk: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            append_zeroizing(&mut raw, &chunk).unwrap();
+            want.extend_from_slice(&chunk);
+            assert_eq!(&raw[..], &want[..]);
+        }
+    }
+
+    #[test]
     fn session_key_zeroize_length_overflow_is_a_refusal() {
         assert!(checked_total(&[usize::MAX, 1]).is_err());
         assert_eq!(checked_total(&[1, 2, 3]).unwrap(), 6);
@@ -8056,7 +8087,32 @@ mod session_key_zeroize_tests {
     }
 
     // ------------------------------------------------------------------
-    // Structural scan: no format!/to_string/clone/replace around a credential
+    // Structural scan (R3-A-WR-05): no copy of a credential outside an
+    // exact-size builder.
+    //
+    // This scanner is a SECONDARY guard. A scan can never prove the absence
+    // of copies (a binding can be renamed through a path it does not follow);
+    // the behavioural capacity tests (`credential_load_zeroize_*`,
+    // `session_key_zeroize_capacity_*`) are the primary guard. The scan is
+    // built to the property rather than to field names:
+    //
+    // * terms: a fixed set of credential-carrying names, plus, per function,
+    //   every binding initialised from a term (renames), every binding whose
+    //   declaration mentions `Zeroizing<`/`KeyMaterial`/`load_secret(`, and
+    //   every binding and parameter of a function that RETURNS `Zeroizing`
+    //   memory (so a plain copy made while building a zeroizing buffer is seen
+    //   whatever it is called);
+    // * forms: format!/format_args!, the receiver AND arguments of
+    //   .replace/.replacen/.join, the receiver of .to_string/.to_owned/
+    //   .clone/.to_vec/.into/.into_owned/.concat, String::from/Vec::from/
+    //   urlencoding::encode arguments, and push_str/extend_from_slice/extend/
+    //   insert_str with a term as argument or receiver, which is a finding
+    //   unless the enclosing fn is an allowlisted exact-size builder.
+    //
+    // Enclosing fn = the innermost fn whose `fn` header line starts at a lower
+    // indent than the finding and whose closing brace line (same indent as the
+    // header) comes after it. Limit: code that is not rustfmt-shaped (a
+    // one-line closing brace on a body line) can be attributed to the wrong fn.
     // ------------------------------------------------------------------
 
     /// Identifiers that carry a credential or the assembled request.
@@ -8073,33 +8129,97 @@ mod session_key_zeroize_tests {
         "cred_parts",
         "bearer_parts",
         "request",
+        "secret",
+        "encoded",
+        "credential",
+        "token",
+        "probe",
     ];
 
-    /// Production source: every top-level `#[cfg(test)]` module is removed,
+    /// Declaration text that makes the bound name a term.
+    const SECRET_DECLS: &[&str] = &["Zeroizing<", "KeyMaterial", "load_secret("];
+
+    /// Reviewed sites. Each entry is `(file, fn, form, count, reason)`. A
+    /// finding group `(file, fn, form)` is allowed only when its size equals
+    /// `count` exactly, so one more copy in an allowlisted fn still fails, and
+    /// an entry that matches nothing fails the test (stale).
+    ///
+    /// Exact-size builders (`push_str` etc. into a `Zeroizing` buffer
+    /// reserved at its final length first; the capacity tests prove it):
+    /// `build_*`/`copy_secret_exact` (credential.rs), `exact_string` and
+    /// `write_upstream_request` and `transform_query_param` (reverse.rs),
+    /// `normalize_path_zeroizing` (config.rs), `read_ahead_copy` (server.rs),
+    /// `request` (agent_key.rs).
+    const COPY_ALLOWLIST: &[Allow] = &[
+        ("credential.rs", "copy_secret_exact", ".push_str(", 1, "exact-size Zeroizing copy"),
+        ("credential.rs", "build_bearer_value", ".push_str(", 2, "exact-size Zeroizing builder"),
+        ("credential.rs", "build_header_value", ".push_str(", 2, "exact-size Zeroizing builder"),
+        ("credential.rs", "build_basic_auth_value", ".push_str(", 2, "exact-size Zeroizing builder"),
+        ("config.rs", "normalize_path_zeroizing", ".push_str(", 2, "exact-size Zeroizing builder"),
+        ("reverse.rs", "exact_string", ".push_str(", 1, "exact-size Zeroizing builder"),
+        ("reverse.rs", "write_upstream_request", ".push_str(", 18, "request head assembled into a buffer reserved at upstream_request_len"),
+        ("reverse.rs", "transform_query_param", ".push_str(", 6, "exact-size Zeroizing builder (total precomputed)"),
+        ("reverse.rs", "append_zeroizing", ".extend_from_slice(", 2, "growth by a NEW Zeroizing buffer; the old one is zeroized on drop"),
+        ("reverse.rs", "validate_phantom_token_in_query", ".into()", 1, "&str into Cow::Borrowed: no allocation"),
+        ("reverse.rs", "transform_url_path", "format!(", 4, "error text formats the path_pattern/replacement TEMPLATES, never the credential"),
+        ("reverse.rs", "read_capped_response", "format!(", 1, "error text formats the integer cap"),
+        ("agent_key.rs", "request", ".extend_from_slice(", 2, "Authorization value built in a Zeroizing buffer reserved at scheme+1+key"),
+        ("agent_key.rs", "send", ".to_vec()", 1, "exact-size Zeroizing copy of the mint response body; the hyper Bytes it is copied from is the T-126.1-144 residual"),
+        ("server.rs", "read_ahead_copy", ".extend_from_slice(", 1, "exact-size Zeroizing copy (capacity == read_ahead.len())"),
+        ("server.rs", "handle_connection", "format!(", 2, "host:443 built from the CONNECT authority (host text), not the Proxy-Authorization credential"),
+        ("server.rs", "start_inner", ".clone()", 1, "Zeroizing<String> clone of the proxy session token into shared state: exact-size, zeroizing"),
+        ("server.rs", "env_vars", "format!(", 1, "proxy session token delivered to the sandboxed child in HTTP_PROXY: the child's own credential, plain String by design (residual)"),
+        ("server.rs", "env_vars", ".clone()", 3, "copies of the proxy URL (carries the session token) for the child's env: by design (residual)"),
+        ("server.rs", "env_vars", ".to_string()", 1, "session token value for NONO_PROXY_TOKEN in the child's env: by design (residual)"),
+        ("server.rs", "credential_env_vars", ".clone()", 1, "env var NAME clone (not a value)"),
+        ("server.rs", "credential_env_vars", ".to_string()", 2, "session token value placed in the child's env: by design (residual)"),
+    ];
+
+    type Allow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        usize,
+        &'static str,
+    );
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Finding {
+        file: String,
+        func: String,
+        form: String,
+        line: usize,
+    }
+
+    /// Production source: every top-level `#[cfg(test)]` item is removed,
     /// comment-only lines are dropped.
     fn production_region(src: &str) -> String {
         let lines: Vec<&str> = src.lines().collect();
         let mut out = String::new();
         let mut i = 0;
         while i < lines.len() {
-            let opens_test_mod = lines[i] == "#[cfg(test)]"
-                && lines[i + 1..]
-                    .iter()
-                    .take(3)
-                    .find(|l| !l.starts_with("#["))
-                    .is_some_and(|l| {
-                        l.starts_with("mod ")
-                            || l.starts_with("pub(crate) mod ")
-                            || l.starts_with("pub mod ")
-                    });
-            if opens_test_mod {
-                // `\x7d` is a closing brace, spelled so brace-depth
-                // heuristics over this file stay balanced.
-                while i < lines.len() && lines[i] != "\x7d" {
-                    i += 1;
+            if lines[i] == "#[cfg(test)]" {
+                // Skip further attributes, then the item itself: through the
+                // line ending in `;` / the one-line item, or to the closing
+                // brace in column 0.
+                let mut j = i + 1;
+                while j < lines.len() && lines[j].starts_with("#[") {
+                    j += 1;
                 }
-                i += 1;
-                continue;
+                if j < lines.len() {
+                    let head = lines[j].trim_end();
+                    if head.ends_with(';') || head.ends_with('\x7d') {
+                        i = j + 1;
+                    } else {
+                        // `\x7d` is a closing brace, spelled so brace-depth
+                        // heuristics over this file stay balanced.
+                        while j < lines.len() && lines[j] != "\x7d" {
+                            j += 1;
+                        }
+                        i = j + 1;
+                    }
+                    continue;
+                }
             }
             if !lines[i].trim_start().starts_with("//") {
                 out.push_str(lines[i]);
@@ -8110,20 +8230,23 @@ mod session_key_zeroize_tests {
         out
     }
 
-    fn has_term(text: &str) -> Option<&'static str> {
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// First term of `terms` (fixed plus extra) that occurs in `text` with
+    /// word boundaries.
+    fn has_term(text: &str, extra: &[String]) -> Option<String> {
         let bytes = text.as_bytes();
-        for term in SECRET_TERMS {
+        let fixed = SECRET_TERMS.iter().map(|t| (*t).to_string());
+        for term in fixed.chain(extra.iter().cloned()) {
             let mut from = 0;
-            while let Some(pos) = text[from..].find(term) {
+            while let Some(pos) = text[from..].find(term.as_str()) {
                 let at = from + pos;
-                let before_ok = at == 0 || {
-                    let b = bytes[at - 1];
-                    !(b.is_ascii_alphanumeric() || b == b'_')
-                };
+                let before_ok = at == 0 || !is_ident_byte(bytes[at - 1]);
                 let end = at + term.len();
-                let after_ok = term.ends_with(')')
-                    || end >= bytes.len()
-                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                let after_ok =
+                    term.ends_with(')') || end >= bytes.len() || !is_ident_byte(bytes[end]);
                 if before_ok && after_ok {
                     return Some(term);
                 }
@@ -8191,7 +8314,7 @@ mod session_key_zeroize_tests {
                 b'"' => in_str = true,
                 b'(' => depth += 1,
                 b')' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         return &src[open + 1..i];
                     }
@@ -8214,6 +8337,16 @@ mod session_key_zeroize_tests {
         while i > 0 {
             let b = bytes[i - 1];
             match b {
+                // A string literal is one atom: skip back to its opening
+                // quote so the words inside it are never read as receiver.
+                b'"' => {
+                    let mut j = i - 1;
+                    while j > 0 && !(bytes[j - 1] == b'"' && (j < 2 || bytes[j - 2] != b'\\')) {
+                        j -= 1;
+                    }
+                    i = j.saturating_sub(1);
+                    continue;
+                }
                 b')' | b']' => depth += 1,
                 b'(' | b'[' => {
                     if depth == 0 {
@@ -8242,95 +8375,553 @@ mod session_key_zeroize_tests {
         i
     }
 
-    /// Findings: every `format!`/`format_args!` whose arguments, and every
-    /// `.to_string()`/`.to_owned()`/`.clone()`/`.replace(` whose receiver,
-    /// mentions a credential-carrying expression.
-    fn secret_copy_findings(file: &str, prod: &str) -> Vec<String> {
+    struct FnInfo {
+        name: String,
+        start: usize,
+        end: usize,
+        indent: usize,
+        terms: Vec<String>,
+    }
+
+    /// Identifiers (lowercase-initial) in a pattern or parameter name text.
+    fn pattern_idents(pat: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for c in pat.chars().chain(std::iter::once(' ')) {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                cur.push(c);
+            } else {
+                let ok = cur
+                    .chars()
+                    .next()
+                    .is_some_and(|f| f.is_ascii_lowercase() || f == '_');
+                if ok && cur != "mut" && cur != "ref" && cur != "self" && cur != "_" {
+                    out.push(cur.clone());
+                }
+                cur.clear();
+            }
+        }
+        out
+    }
+
+    /// End of the statement starting at `from` (the byte of its `;` at
+    /// bracket depth zero), or the end of `text`.
+    fn statement_end(text: &str, from: usize) -> usize {
+        let bytes = text.as_bytes();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for (i, &b) in bytes.iter().enumerate().skip(from) {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' if depth <= 0 => return i,
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    fn collect_fns(prod: &str) -> Vec<FnInfo> {
+        let mut fns = Vec::new();
+        let mut off = 0usize;
+        let lines: Vec<&str> = prod.split_inclusive('\n').collect();
+        for (li, line) in lines.iter().enumerate() {
+            let line_off = off;
+            off += line.len();
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            let mut rest = trimmed;
+            loop {
+                let mut changed = false;
+                for p in [
+                    "pub(crate) ",
+                    "pub(super) ",
+                    "pub ",
+                    "async ",
+                    "const ",
+                    "unsafe ",
+                ] {
+                    if let Some(r) = rest.strip_prefix(p) {
+                        rest = r;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let Some(after_fn) = rest.strip_prefix("fn ") else {
+                continue;
+            };
+            let name: String = after_fn
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            // Body: from the first `{` after the header to the closing line.
+            // First `{` or `;` at bracket depth zero (a `;` inside `[u8; 32]`
+            // is not a bodyless fn).
+            let mut depth = 0i32;
+            let mut open_rel = None;
+            for (k, b) in prod.as_bytes()[line_off..].iter().enumerate() {
+                match b {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => depth -= 1,
+                    b'{' if depth <= 0 => {
+                        open_rel = Some(k);
+                        break;
+                    }
+                    b';' if depth <= 0 => break,
+                    _ => {}
+                }
+            }
+            let Some(open_rel) = open_rel else {
+                continue;
+            };
+            let header = &prod[line_off..line_off + open_rel];
+            let one_line = line.trim_end().ends_with('}');
+            let end = if one_line {
+                off
+            } else {
+                let closer = format!("{}{}", " ".repeat(indent), '\x7d');
+                let mut e = prod.len();
+                let mut o2 = off;
+                for l in &lines[li + 1..] {
+                    o2 += l.len();
+                    if l.trim_end() == closer {
+                        e = o2;
+                        break;
+                    }
+                }
+                e
+            };
+            let text = &prod[line_off..end];
+            // A fn that RETURNS zeroizing memory builds a credential-bearing
+            // buffer: every one of its parameters and bindings is held to the
+            // property, whatever it is called.
+            let zero_fn = header
+                .split_once("->")
+                .is_some_and(|(_, ret)| ret.contains("Zeroizing") || ret.contains("KeyMaterial"));
+            let mut terms: Vec<String> = Vec::new();
+            // Parameters.
+            if let (Some(po), Some(_)) = (header.find('('), header.rfind(')')) {
+                let params = balanced(header, po);
+                let mut depth = 0i32;
+                let mut cur = String::new();
+                let mut parts = Vec::new();
+                for c in params.chars() {
+                    match c {
+                        '<' | '(' | '[' => depth += 1,
+                        '>' | ')' | ']' => depth -= 1,
+                        ',' if depth <= 0 => {
+                            parts.push(std::mem::take(&mut cur));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    cur.push(c);
+                }
+                parts.push(cur);
+                for part in parts {
+                    if let Some((n, ty)) = part.split_once(':') {
+                        if zero_fn || SECRET_DECLS.iter().any(|d| ty.contains(d)) {
+                            terms.extend(pattern_idents(n));
+                        }
+                    }
+                }
+            }
+            // Let bindings, two passes so rename chains resolve.
+            for _ in 0..2 {
+                let mut from = 0;
+                while let Some(pos) = text[from..].find("let ") {
+                    let at = from + pos;
+                    from = at + 4;
+                    if at > 0 && is_ident_byte(text.as_bytes()[at - 1]) {
+                        continue;
+                    }
+                    let stmt_end = statement_end(text, at);
+                    let stmt = &text[at..stmt_end];
+                    let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
+                    let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
+                    let (rhs_code, _) = blank_literals(rhs);
+                    // Propagation runs from STRONG terms only (`request` is the
+                    // whole parsed request; a binding derived from it is not
+                    // thereby a credential), and a refutable `Err(..)` pattern
+                    // binds an error, not the value.
+                    let strong = |t: &str| t != "request";
+                    let derived = has_term(&rhs_code, &terms).is_some_and(|t| strong(&t));
+                    let tainted = !pat.contains("Err(")
+                        && (zero_fn
+                            || SECRET_DECLS
+                                .iter()
+                                .any(|d| stmt.contains(d) || ty.contains(d))
+                            || derived);
+                    if tainted {
+                        terms.extend(pattern_idents(pat));
+                    }
+                }
+            }
+            terms.sort();
+            terms.dedup();
+            fns.push(FnInfo {
+                name,
+                start: line_off,
+                end,
+                indent,
+                terms,
+            });
+        }
+        fns
+    }
+
+    /// Innermost fn containing `at` whose header indent is below the
+    /// indent of the line holding `at`.
+    fn enclosing_fn(fns: &[FnInfo], prod: &str, at: usize) -> Option<usize> {
+        let line_start = prod[..at].rfind('\n').map_or(0, |p| p + 1);
+        let indent = prod[line_start..].len() - prod[line_start..].trim_start().len();
+        fns.iter()
+            .enumerate()
+            .filter(|(_, f)| f.start <= at && at < f.end && f.indent < indent.max(1))
+            .max_by_key(|(_, f)| f.start)
+            .map(|(i, _)| i)
+    }
+
+    /// Every credential copy form in `prod`, before the allowlist.
+    fn secret_copy_findings(file: &str, prod: &str) -> Vec<Finding> {
+        let fns = collect_fns(prod);
         let mut found = Vec::new();
         let line_of = |at: usize| prod[..at].matches('\n').count() + 1;
+        let mut push = |at: usize, form: &str| {
+            let func =
+                enclosing_fn(&fns, prod, at).map_or("<item>".to_string(), |i| fns[i].name.clone());
+            found.push(Finding {
+                file: file.to_string(),
+                func,
+                form: form.to_string(),
+                line: line_of(at),
+            });
+        };
+        let terms_at = |at: usize| -> Vec<String> {
+            enclosing_fn(&fns, prod, at).map_or_else(Vec::new, |i| fns[i].terms.clone())
+        };
+        // format! / format_args!: arguments and inline captures.
         for mac in ["format!(", "format_args!("] {
             let mut from = 0;
             while let Some(pos) = prod[from..].find(mac) {
                 let at = from + pos;
+                from = at + mac.len();
+                let terms = terms_at(at);
                 let args = balanced(prod, at + mac.len() - 1);
                 let (code, literals) = blank_literals(args);
                 let inline = literals.iter().any(|l| {
                     SECRET_TERMS
                         .iter()
+                        .map(|t| (*t).to_string())
+                        .chain(terms.iter().cloned())
                         .filter(|t| !t.ends_with(')'))
-                        .any(|t| l.contains(["\x7b", t].concat().as_str()))
+                        .any(|t| {
+                            l.contains(["\x7b", t.as_str(), "\x7d"].concat().as_str())
+                                || l.contains(["\x7b", t.as_str(), ":"].concat().as_str())
+                        })
                 });
-                if let Some(term) = has_term(&code) {
-                    found.push(format!("{file}:{} {mac} mentions `{term}`", line_of(at)));
-                } else if inline {
-                    found.push(format!(
-                        "{file}:{} {mac} inline-captures a secret",
-                        line_of(at)
-                    ));
+                if has_term(&code, &terms).is_some() || inline {
+                    push(at, mac);
                 }
-                from = at + mac.len();
             }
         }
-        for call in [".to_string()", ".to_owned()", ".clone()", ".replace("] {
+        // Receiver-only methods.
+        for call in [
+            ".to_string()",
+            ".to_owned()",
+            ".clone()",
+            ".to_vec()",
+            ".into()",
+            ".into_owned()",
+            ".concat()",
+        ] {
             let mut from = 0;
             while let Some(pos) = prod[from..].find(call) {
                 let at = from + pos;
+                from = at + call.len();
                 let start = receiver_start(prod, at);
                 let (receiver, _) = blank_literals(&prod[start..at]);
-                if let Some(term) = has_term(&receiver) {
-                    found.push(format!("{file}:{} `{call}` on `{term}`", line_of(at)));
+                if has_term(&receiver, &terms_at(at)).is_some() {
+                    push(at, call);
                 }
-                from = at + call.len();
             }
         }
+        // Receiver and arguments.
+        for call in [".replace(", ".replacen(", ".join("] {
+            let mut from = 0;
+            while let Some(pos) = prod[from..].find(call) {
+                let at = from + pos;
+                from = at + call.len();
+                let terms = terms_at(at);
+                let start = receiver_start(prod, at);
+                let (receiver, _) = blank_literals(&prod[start..at]);
+                if has_term(&receiver, &terms).is_some() {
+                    push(at, &format!("{call} receiver"));
+                }
+                let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
+                if has_term(&args, &terms).is_some() {
+                    push(at, &format!("{call} argument"));
+                }
+            }
+        }
+        // Free functions copying their argument.
+        for call in [
+            "String::from(",
+            "Vec::from(",
+            "Box::from(",
+            "urlencoding::encode(",
+        ] {
+            let mut from = 0;
+            while let Some(pos) = prod[from..].find(call) {
+                let at = from + pos;
+                from = at + call.len();
+                let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
+                if has_term(&args, &terms_at(at)).is_some() {
+                    push(at, call);
+                }
+            }
+        }
+        // Appends: a term as the argument OR the receiver (a credential
+        // buffer that may grow) is a finding outside an allowlisted builder.
+        for call in [
+            ".push_str(",
+            ".extend_from_slice(",
+            ".extend(",
+            ".insert_str(",
+        ] {
+            let mut from = 0;
+            while let Some(pos) = prod[from..].find(call) {
+                let at = from + pos;
+                from = at + call.len();
+                let terms = terms_at(at);
+                let start = receiver_start(prod, at);
+                let (receiver, _) = blank_literals(&prod[start..at]);
+                let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
+                if has_term(&receiver, &terms).is_some() || has_term(&args, &terms).is_some() {
+                    push(at, call);
+                }
+            }
+        }
+        found.sort_by(|a, b| (a.line, &a.form).cmp(&(b.line, &b.form)));
+        found.dedup();
         found
     }
+
+    /// Problems of `found` against `list`: a group `(file, fn, form)` that is
+    /// not allowed, or allowed with a different count.
+    fn allowlist_problems(found: &[Finding], list: &[Allow]) -> Vec<String> {
+        let mut groups: Vec<(&Finding, usize)> = Vec::new();
+        for f in found {
+            match groups
+                .iter_mut()
+                .find(|(g, _)| g.file == f.file && g.func == f.func && g.form == f.form)
+            {
+                Some((_, n)) => *n += 1,
+                None => groups.push((f, 1)),
+            }
+        }
+        let mut problems = Vec::new();
+        for (g, n) in groups {
+            let allowed = list.iter().find(|(file, func, form, _, _)| {
+                *file == g.file && *func == g.func && *form == g.form
+            });
+            match allowed {
+                None => problems.push(format!(
+                    "unallowed: {} fn {} {} x{n} (first at prod line {})",
+                    g.file, g.func, g.form, g.line
+                )),
+                Some((_, _, _, count, _)) if *count != n => problems.push(format!(
+                    "count changed: {} fn {} {} allowed {count}, found {n}",
+                    g.file, g.func, g.form
+                )),
+                Some(_) => {}
+            }
+        }
+        problems
+    }
+
+    /// Allowlist entries that no finding matches (or without a reason).
+    fn stale_entries(found: &[Finding], list: &[Allow]) -> Vec<String> {
+        list.iter()
+            .filter(|(file, func, form, _, reason)| {
+                reason.is_empty()
+                    || !found
+                        .iter()
+                        .any(|f| f.file == *file && f.func == *func && f.form == *form)
+            })
+            .map(|(file, func, form, _, _)| {
+                format!("stale or unexplained ({file}, {func}, {form})")
+            })
+            .collect()
+    }
+
+    /// Wrap one or more probe lines in a fn named `name`.
+    fn probe_src(name: &str, lines: &[&str]) -> String {
+        let mut s = ["fn ", name, "() \x7b\n"].concat();
+        for l in lines {
+            s.push_str("    ");
+            s.push_str(l);
+            s.push('\n');
+        }
+        s.push_str("\x7d\n");
+        s
+    }
+
+    const SCANNED: &[(&str, &str)] = &[
+        ("reverse.rs", include_str!("reverse.rs")),
+        ("credential.rs", include_str!("credential.rs")),
+        ("session_route.rs", include_str!("session_route.rs")),
+        ("config.rs", include_str!("config.rs")),
+        ("agent_key.rs", include_str!("agent_key.rs")),
+        ("server.rs", include_str!("server.rs")),
+    ];
 
     #[test]
     fn session_key_zeroize_no_format_with_secret() {
         let mut scanned_lines = 0usize;
-        for (file, src) in [
-            ("reverse.rs", include_str!("reverse.rs")),
-            ("credential.rs", include_str!("credential.rs")),
-            ("session_route.rs", include_str!("session_route.rs")),
-        ] {
+        let mut all = Vec::new();
+        for (file, src) in SCANNED {
             let prod = production_region(src);
             let lines = prod.lines().count();
             assert!(lines > 50, "{file}: production region is empty (vacuous)");
             scanned_lines += lines;
-            let found = secret_copy_findings(file, &prod);
-            assert!(found.is_empty(), "secret copies in {file}: {found:#?}");
+            all.extend(secret_copy_findings(file, &prod));
         }
-        assert!(scanned_lines > 500);
+        assert!(scanned_lines > 3000);
+        let problems = allowlist_problems(&all, COPY_ALLOWLIST);
+        assert!(problems.is_empty(), "secret copies: {problems:#?}");
+        let stale = stale_entries(&all, COPY_ALLOWLIST);
+        assert!(stale.is_empty(), "{stale:#?}");
     }
 
     #[test]
     fn session_key_zeroize_scanner_detects_every_shape() {
-        let bad = [
-            "let a = format!(\"{}: {}\", cred.header_name, cred.header_value.as_str());",
-            "let a = format!(\"Bearer {}\", key.expose());",
-            "let a = format!(\"\x7bheader_value\x7d\");",
-            "let a = cred.header_value.to_string();",
-            "let a = cred.raw_credential.clone();",
-            "let a = fmt.replace(\"x\", cred.raw_credential.as_str()); let b = request.clone();",
-            "let a = key.expose().to_owned();",
-            "request.push_str(&format!(\"x{}\", request));",
+        // One probe per entry, each on its own line (a shared line let the
+        // earlier self-test pass vacuously). Each must yield exactly ONE
+        // finding, of the expected form.
+        let probes: &[(&[&str], &str)] = &[
+            (
+                &["let a = fmt.replace(\"\x7b\x7d\", secret);"],
+                ".replace( argument",
+            ),
+            (
+                &["let a = secret.replace(\"a\", \"b\");"],
+                ".replace( receiver",
+            ),
+            (
+                &[
+                    "let v = cred.header_value.as_str();",
+                    "let w = format!(\"\x7bv\x7d\");",
+                ],
+                "format!(",
+            ),
+            (&["let a = format!(\"\x7b\x7d\", secret);"], "format!("),
+            (&["let a = String::from(secret);"], "String::from("),
+            (&["let a: String = secret.into();"], ".into()"),
+            (&["let a = secret.as_bytes().to_vec();"], ".to_vec()"),
+            (&["let a = [x, secret].concat();"], ".concat()"),
+            (&["let a = parts.join(secret);"], ".join( argument"),
+            (
+                &["let a = urlencoding::encode(secret);"],
+                "urlencoding::encode(",
+            ),
+            (&["buf.push_str(secret);"], ".push_str("),
+            (
+                &["buf.extend_from_slice(secret.as_bytes());"],
+                ".extend_from_slice(",
+            ),
+            (&["buf.extend(secret.bytes());"], ".extend("),
+            (
+                &["let p: Zeroizing<String> = make();", "let a = p.clone();"],
+                ".clone()",
+            ),
+            (
+                &["let renamed = secret;", "let a = renamed.to_string();"],
+                ".to_string()",
+            ),
+            (&["let b = probe.to_owned();"], ".to_owned()"),
+            (&["let a = secret.into_owned();"], ".into_owned()"),
+            (
+                &["let a = fmt.replacen(\"x\", secret, 1);"],
+                ".replacen( argument",
+            ),
         ];
-        for line in bad {
-            let found = secret_copy_findings("probe.rs", line);
-            assert!(!found.is_empty(), "scanner missed: {line}");
+        for (lines, form) in probes {
+            let src = probe_src("not_a_builder", lines);
+            let found = secret_copy_findings("probe.rs", &src);
+            assert_eq!(
+                found.len(),
+                1,
+                "expected exactly one finding for {lines:?}, got {found:#?}"
+            );
+            assert_eq!(found[0].form, *form, "{lines:?}");
+            assert_eq!(found[0].func, "not_a_builder");
         }
-        let good = [
-            "let a = format!(\"{}\", cred.header_name);",
-            "let msg = \"header_value is hidden\".to_string();",
-            "request_line.clone();",
+        let good: &[&[&str]] = &[
+            &["let a = format!(\"\x7b\x7d\", cred.header_name);"],
+            &["let msg = \"header_value is hidden\".to_string();"],
+            &["request_line.clone();"],
+            &["let a = path.split('?').next();"],
         ];
-        for line in good {
+        for lines in good {
+            let src = probe_src("not_a_builder", lines);
             assert!(
-                secret_copy_findings("probe.rs", line).is_empty(),
-                "scanner flagged innocent: {line}"
+                secret_copy_findings("probe.rs", &src).is_empty(),
+                "scanner flagged innocent: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn session_key_zeroize_builders_allowlisted() {
+        let list: &[Allow] = &[(
+            "credential.rs",
+            "build_header_value",
+            ".push_str(",
+            1,
+            "test builder",
+        )];
+        // An allowlisted (file, fn, form, count) is clean.
+        let src = probe_src("build_header_value", &["out.push_str(secret);"]);
+        let found = secret_copy_findings("credential.rs", &src);
+        assert_eq!(found.len(), 1);
+        assert!(allowlist_problems(&found, list).is_empty());
+        assert!(stale_entries(&found, list).is_empty());
+        // Another fn name, another file, another form, a second copy: all fail.
+        let other = probe_src("build_header_value_copy", &["out.push_str(secret);"]);
+        let found = secret_copy_findings("credential.rs", &other);
+        assert_eq!(allowlist_problems(&found, list).len(), 1);
+        assert_eq!(stale_entries(&found, list).len(), 1);
+        let found = secret_copy_findings("config.rs", &src);
+        assert_eq!(allowlist_problems(&found, list).len(), 1);
+        let clone = probe_src("build_header_value", &["let a = secret.clone();"]);
+        let found = secret_copy_findings("credential.rs", &clone);
+        assert_eq!(allowlist_problems(&found, list).len(), 1);
+        let two = probe_src(
+            "build_header_value",
+            &["out.push_str(secret);", "out.push_str(secret);"],
+        );
+        let found = secret_copy_findings("credential.rs", &two);
+        assert_eq!(found.len(), 2);
+        assert_eq!(allowlist_problems(&found, list).len(), 1);
     }
 }
 
