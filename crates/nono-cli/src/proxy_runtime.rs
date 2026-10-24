@@ -729,9 +729,11 @@ pub(crate) fn start_proxy_runtime_with_session(
     caps: &mut CapabilitySet,
     key: nono_proxy::agent_key::KeyMaterial,
     expires_at_unix: u64,
+    user_key_digest: &[u8; 32],
     routes: Vec<nono_proxy::session_route::SessionRouteSpec>,
 ) -> Result<ActiveProxyRuntime> {
     let services: Vec<nono::ServiceId> = routes.iter().map(|r| r.service).collect();
+    let user_key_digest = *user_key_digest;
     start_proxy_runtime_with(
         intent,
         caps,
@@ -741,6 +743,7 @@ pub(crate) fn start_proxy_runtime_with_session(
                     cfg,
                     key,
                     expires_at_unix,
+                    &user_key_digest,
                     routes,
                 )
                 .await
@@ -2182,6 +2185,7 @@ mod agent_proxy_tests {
             &mut caps,
             key(),
             4_000_000_000,
+            &[0u8; 32],
             routes,
         )
         .expect("session proxy starts");

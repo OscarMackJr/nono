@@ -156,6 +156,53 @@ pub(crate) fn denied_env_for(user_key_uri: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
+// User-key digest (R2-B-CR-03, value half)
+// ---------------------------------------------------------------------------
+
+/// SHA-256 of the user key, taken once at mint. The supervisor compares it
+/// with every value it is about to give the child (environment) or the
+/// session proxy (route credentials), so the user key cannot reach either
+/// under another name or through another reference. Zeroizing, redacted
+/// `Debug`, never logged or written. SHA-256 of a high-entropy key is not
+/// invertible.
+#[derive(Clone)]
+pub(crate) struct UserKeyDigest(zeroize::Zeroizing<[u8; 32]>);
+
+impl UserKeyDigest {
+    /// Digest of a user key value.
+    pub(crate) fn of(user_key: &str) -> Self {
+        Self(zeroize::Zeroizing::new(digest_bytes(user_key)))
+    }
+
+    /// Whether `value` is the user key (by digest).
+    pub(crate) fn matches(&self, value: &str) -> bool {
+        digest_bytes(value) == *self.0
+    }
+
+    /// The raw digest, for the proxy's credential comparison.
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A digest of a fixed throwaway value that equals no value the tests load.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::of("agent-test-user-key-never-used-as-a-value")
+    }
+}
+
+impl std::fmt::Debug for UserKeyDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserKeyDigest(<redacted>)")
+    }
+}
+
+fn digest_bytes(value: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    <[u8; 32]>::from(Sha256::digest(value.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------
 // Mint gate
 // ---------------------------------------------------------------------------
 
@@ -169,6 +216,8 @@ pub(crate) struct MintedSession {
     pub(crate) key_expires_at_unix: u64,
     /// Revocation guard; the user key lives only inside it.
     pub(crate) guard: AgentKeySession,
+    /// Digest of the user key this session was minted from (redacted Debug).
+    pub(crate) user_key_digest: UserKeyDigest,
 }
 
 impl std::fmt::Debug for MintedSession {
@@ -262,11 +311,22 @@ pub(crate) fn mint_agent_session(
     base_url_override: Option<String>,
 ) -> Result<MintedSession> {
     let user_key = load_user_key(user_key_uri)?;
+    let user_key_digest = UserKeyDigest::of(&user_key);
     let base = exchange_base_url(&req.agent, base_url_override.as_deref())?;
     let client = AgentKeyClient::new(base, user_key).map_err(|e| mint_failed(&e))?;
-    let minted = mint_with_client(&Arc::new(client), req, system_now_unix)?;
+    let minted = mint_with_client(&Arc::new(client), req, user_key_digest, system_now_unix)?;
     install_ctrl_handler();
     Ok(minted)
+}
+
+/// Test seam: `mint_with_client` with a throwaway unrelated user-key digest.
+#[cfg(test)]
+pub(crate) fn mint_for_test(
+    client: &Arc<AgentKeyClient>,
+    req: &AgentLaunchRequest,
+    now_fn: impl Fn() -> u64,
+) -> Result<MintedSession> {
+    mint_with_client(client, req, UserKeyDigest::for_test(), now_fn)
 }
 
 /// All post-construction mint logic; the seam used by unit tests and the
@@ -285,6 +345,7 @@ pub(crate) fn mint_agent_session(
 pub(crate) fn mint_with_client(
     client: &Arc<AgentKeyClient>,
     req: &AgentLaunchRequest,
+    user_key_digest: UserKeyDigest,
     now_fn: impl Fn() -> u64,
 ) -> Result<MintedSession> {
     let ttl_secs = req.agent.ttl.as_secs();
@@ -304,6 +365,7 @@ pub(crate) fn mint_with_client(
                 key_id,
                 key_expires_at_unix,
                 guard,
+                user_key_digest,
             })
         }
         Err(e) => {
@@ -674,6 +736,9 @@ pub(crate) struct AgentSessionContext {
     pub(crate) dir: SessionDir,
     /// Env var names the child must not inherit (`env://` user-key source).
     pub(crate) denied_env: Vec<String>,
+    /// Digest of the user key (redacted Debug). The child environment builder
+    /// refuses any value with this digest, under any name (R2-B-CR-03).
+    pub(crate) user_key_digest: UserKeyDigest,
     /// Phase 126.1 plan 19 (operator decision): the supervisor's
     /// delete-excluding handles on the two child-readable records. Set by the
     /// gate after the seal, moved into the supervised child for the child's
@@ -706,6 +771,7 @@ impl AgentSessionContext {
             paths: dir.paths().clone(),
             dir,
             denied_env,
+            user_key_digest: minted.user_key_digest.clone(),
             record_hold: Arc::new(Mutex::new(None)),
         }
     }
@@ -747,8 +813,15 @@ impl AgentSessionContext {
             paths: dir.paths().clone(),
             dir,
             denied_env,
+            user_key_digest: UserKeyDigest::for_test(),
             record_hold: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Replace the user-key digest with the digest of `user_key`.
+    pub(crate) fn with_user_key(mut self, user_key: &str) -> Self {
+        self.user_key_digest = UserKeyDigest::of(user_key);
+        self
     }
 }
 
@@ -769,6 +842,7 @@ pub(crate) trait AgentLaunchSteps {
         &mut self,
         key: KeyMaterial,
         expires_at_unix: u64,
+        user_key_digest: &UserKeyDigest,
         routes: Vec<SessionRouteSpec>,
     ) -> Result<ActiveProxyRuntime>;
     /// Write the pre-spawn `Refused` receipt after a refused mint (best effort).
@@ -854,9 +928,14 @@ pub(crate) fn prepare_agent_launch(
     let denied_env = denied_env_for(&req.agent.user_key);
     let key_id = minted.key_id;
     let expires = minted.key_expires_at_unix;
-    let MintedSession { key, guard, .. } = minted;
+    let MintedSession {
+        key,
+        guard,
+        user_key_digest,
+        ..
+    } = minted;
 
-    let proxy = steps.start_proxy(key, expires, routes)?;
+    let proxy = steps.start_proxy(key, expires, &user_key_digest, routes)?;
     let (port, routes_registered) = proxy
         .handle
         .as_ref()
@@ -885,6 +964,7 @@ pub(crate) fn prepare_agent_launch(
         paths,
         dir,
         denied_env,
+        user_key_digest,
         record_hold: Arc::new(Mutex::new(None)),
     };
     Ok(PreparedAgentLaunch {
@@ -933,6 +1013,7 @@ pub(crate) fn start_session_proxy(
     network: &crate::launch_runtime::NetworkIntent,
     key: KeyMaterial,
     expires_at_unix: u64,
+    user_key_digest: &UserKeyDigest,
     routes: Vec<SessionRouteSpec>,
 ) -> Result<ActiveProxyRuntime> {
     let mut slot = None;
@@ -942,6 +1023,7 @@ pub(crate) fn start_session_proxy(
             c,
             key,
             expires_at_unix,
+            user_key_digest.as_bytes(),
             routes,
         )?);
         Ok(())
@@ -992,9 +1074,17 @@ impl AgentLaunchSteps for ProductionSteps<'_> {
         &mut self,
         key: KeyMaterial,
         expires_at_unix: u64,
+        user_key_digest: &UserKeyDigest,
         routes: Vec<SessionRouteSpec>,
     ) -> Result<ActiveProxyRuntime> {
-        start_session_proxy(self.caps, self.network, key, expires_at_unix, routes)
+        start_session_proxy(
+            self.caps,
+            self.network,
+            key,
+            expires_at_unix,
+            user_key_digest,
+            routes,
+        )
     }
 
     fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>) {
@@ -1093,7 +1183,7 @@ mod tests {
     fn assert_refused(mode: StubMode) -> NonoError {
         let stub = spawn_stub(mode);
         let client = client_for(&stub);
-        let err = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now)
+        let err = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now)
             .map(|_| ())
             .unwrap_err();
         assert_eq!(stub.exchange_calls(), 1, "exactly one exchange attempt");
@@ -1120,7 +1210,7 @@ mod tests {
         let stub = spawn_stub(StubMode::Normal);
         let client = client_for(&stub);
         let before = real_now();
-        let minted = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
+        let minted = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
         assert!(minted.key_expires_at_unix > before);
         assert!(minted.key_expires_at_unix <= before + 3600 + EXPIRY_SLACK_SECS + 5);
         assert_eq!(
@@ -1144,8 +1234,8 @@ mod tests {
     fn agent_refusal_direct_gateway_follows_inject_on() {
         let stub = spawn_stub(StubMode::Normal);
         let client = client_for(&stub);
-        let m1 = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
-        let m2 = mint_with_client(
+        let m1 = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
+        let m2 = mint_for_test(
             &client,
             &launch_req(3600, &["gateway", "hometown"]),
             real_now,
@@ -1179,7 +1269,7 @@ mod tests {
             .with_extra_root(stub.cert_der.clone())
             .with_timeouts(Duration::from_millis(300), Duration::from_millis(300)),
         );
-        let err = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now)
+        let err = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now)
             .map(|_| ())
             .unwrap_err();
         assert!(matches!(err, NonoError::LayerAttestationFailed { .. }));
@@ -1244,7 +1334,7 @@ mod tests {
         let stub = spawn_stub(StubMode::Normal);
         let client = client_for(&stub);
         // Clock two hours ahead: the stub's now+3600 expiry is already past.
-        let err = mint_with_client(&client, &launch_req(3600, &["hometown"]), || {
+        let err = mint_for_test(&client, &launch_req(3600, &["hometown"]), || {
             real_now() + 7200
         })
         .map(|_| ())
@@ -1262,7 +1352,7 @@ mod tests {
         let stub = spawn_stub(StubMode::Normal);
         let client = client_for(&stub);
         // ttl 60 s => bound now+120 s; the stub answers now+3600.
-        let err = mint_with_client(&client, &launch_req(60, &["hometown"]), real_now)
+        let err = mint_for_test(&client, &launch_req(60, &["hometown"]), real_now)
             .map(|_| ())
             .unwrap_err();
         assert!(
@@ -1393,7 +1483,7 @@ mod tests {
     fn agent_refusal_user_key_only_in_authorization_header() {
         let stub = spawn_stub(StubMode::Sentinel);
         let client = client_for(&stub);
-        let minted = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
+        let minted = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
         let finished = minted.guard.finish(0);
         assert!(finished);
         for r in stub.recorded_requests() {
@@ -1588,7 +1678,7 @@ mod tests {
     fn agent_end_record_debug_never_leaks_keys() {
         let stub = spawn_stub(StubMode::Sentinel);
         let client = client_for(&stub);
-        let minted = mint_with_client(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
+        let minted = mint_for_test(&client, &launch_req(3600, &["hometown"]), real_now).unwrap();
         let dbg = format!("{:?} {:?} {:?}", minted, minted.guard, client);
         assert!(!dbg.contains(SENTINEL_AGENT_KEY));
         assert!(!dbg.contains(SENTINEL_USER_KEY));
@@ -1822,20 +1912,28 @@ mod tests {
 
         fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession> {
             self.log.push("mint");
-            mint_with_client(&self.client, req, real_now)
+            mint_for_test(&self.client, req, real_now)
         }
 
         fn start_proxy(
             &mut self,
             key: KeyMaterial,
             expires_at_unix: u64,
+            user_key_digest: &UserKeyDigest,
             routes: Vec<SessionRouteSpec>,
         ) -> Result<ActiveProxyRuntime> {
             self.log.push("proxy");
             if self.fail_proxy {
                 return Err(refuse("test: proxy start refused"));
             }
-            start_session_proxy(&mut self.caps, &self.network, key, expires_at_unix, routes)
+            start_session_proxy(
+                &mut self.caps,
+                &self.network,
+                key,
+                expires_at_unix,
+                user_key_digest,
+                routes,
+            )
         }
 
         fn emit_refusal(&mut self, _session_id: &str, dir: Option<&SessionDir>) {

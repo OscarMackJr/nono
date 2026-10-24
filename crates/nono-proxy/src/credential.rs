@@ -546,6 +546,22 @@ impl CredentialStore {
         Ok(())
     }
 
+    /// Whether any credential loaded from a credential source (the static
+    /// map; never the session-key map) has a raw value whose SHA-256 equals
+    /// `digest`. Used to refuse an agent session whose profile routes carry
+    /// the user key under another reference (R2-B-CR-03). Nothing is
+    /// returned about WHICH credential matched.
+    #[must_use]
+    pub(crate) fn any_loaded_credential_has_digest(&self, digest: &[u8; 32]) -> bool {
+        use sha2::{Digest, Sha256};
+        self.credentials.values().any(|c| {
+            let d = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
+                c.raw_credential.as_bytes(),
+            )));
+            *d == *digest
+        })
+    }
+
     /// Tri-state credential lookup covering static AND session credentials.
     ///
     /// A session credential whose deadline has passed (`now >= expires_at`)

@@ -1622,6 +1622,47 @@ mod tests {
         }
     }
 
+    /// R2-B-CR-03 ordering note (plan 28). `prepare_sandbox` loads
+    /// `env_credentials` before the reference refusal can run (the refusal
+    /// needs the loaded profile). DECISION: keep the order and guarantee the
+    /// loaded values are zeroized and dropped on refusal, rather than moving
+    /// the refusal ahead of the load. This test pins the three facts that make
+    /// that sound: the value type zeroizes on drop, the container is the owned
+    /// `PreparedSandbox.secrets`, and both refusal call sites propagate with
+    /// `?` so `prepared` is dropped (and with it every secret) on refusal.
+    #[test]
+    fn agent_user_key_value_loaded_secrets_zeroized_on_refusal() {
+        fn takes_zeroizing(_: &zeroize::Zeroizing<String>) {}
+        let secret = nono::LoadedSecret {
+            env_var: "X".to_string(),
+            value: zeroize::Zeroizing::new("throwaway".to_string()),
+        };
+        takes_zeroizing(&secret.value);
+
+        let prep = include_str!("../sandbox_prepare.rs");
+        assert!(
+            prep.contains(concat!("pub(crate) secrets: Vec<nono::", "LoadedSecret>")),
+            "PreparedSandbox.secrets must stay an owned Vec<LoadedSecret>"
+        );
+
+        let call = concat!("refuse_user_key_reuse", "(");
+        for (label, src) in [
+            ("launch_runtime.rs", include_str!("../launch_runtime.rs")),
+            ("command_runtime.rs", include_str!("../command_runtime.rs")),
+        ] {
+            let lines = production_lines(src, label);
+            let at = lines
+                .iter()
+                .position(|(_, l)| l.contains(call))
+                .unwrap_or(usize::MAX);
+            assert!(at != usize::MAX, "{label}: refusal call present");
+            let propagates = lines[at..lines.len().min(at + 8)]
+                .iter()
+                .any(|(_, l)| l.trim() == ")?;");
+            assert!(propagates, "{label}: the refusal must propagate with `?`");
+        }
+    }
+
     /// Every production caller of a secret loader, with the half of
     /// `refuse_user_key_reuse` (or the reason) that covers it. A new caller
     /// fails `agent_user_key_reuse_loader_discovery` until it is reviewed here.

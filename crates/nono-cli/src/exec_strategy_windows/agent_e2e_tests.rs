@@ -35,8 +35,8 @@ mod e2e {
     use super::super::*;
     use crate::agent_session_files::{check_record_dacls, SessionDir};
     use crate::exec_strategy::agent_session::{
-        mint_with_client, prepare_agent_launch, start_session_proxy, AgentLaunchSteps,
-        MintedSession, PreparedAgentLaunch, RefusalEmitter,
+        mint_for_test, prepare_agent_launch, start_session_proxy, AgentLaunchSteps, MintedSession,
+        PreparedAgentLaunch, RefusalEmitter,
     };
     use crate::launch_runtime::{NetworkIntent, ProxyLaunchOptions};
     use crate::profile::agent::{validate_agent_config, AgentConfig, AgentLaunchRequest};
@@ -191,13 +191,14 @@ mod e2e {
         fn mint(&mut self, req: &AgentLaunchRequest) -> nono::Result<MintedSession> {
             self.log.push("mint");
             let skew = self.clock_skew_secs;
-            mint_with_client(&self.client, req, move || real_now() + skew)
+            mint_for_test(&self.client, req, move || real_now() + skew)
         }
 
         fn start_proxy(
             &mut self,
             key: KeyMaterial,
             expires_at_unix: u64,
+            user_key_digest: &crate::exec_strategy::agent_session::UserKeyDigest,
             routes: Vec<SessionRouteSpec>,
         ) -> nono::Result<ActiveProxyRuntime> {
             self.log.push("proxy");
@@ -206,7 +207,14 @@ mod e2e {
                     "e2e: session proxy start refused".to_string(),
                 ));
             }
-            start_session_proxy(&mut self.caps, &self.network, key, expires_at_unix, routes)
+            start_session_proxy(
+                &mut self.caps,
+                &self.network,
+                key,
+                expires_at_unix,
+                user_key_digest,
+                routes,
+            )
         }
 
         fn emit_refusal(&mut self, session_id: &str, dir: Option<&SessionDir>) {
@@ -425,7 +433,7 @@ mod e2e {
             interpreters: Vec::new(),
             agent_session: if agent { Some(p.context.clone()) } else { None },
         };
-        build_child_env_from(inherited_with_user_key(), &config)
+        build_child_env_from(inherited_with_user_key(), &config).unwrap()
     }
 
     fn env_get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {

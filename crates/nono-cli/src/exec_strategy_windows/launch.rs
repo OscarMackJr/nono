@@ -730,8 +730,67 @@ pub(super) fn prepare_runtime_hardened_args(
     }
 }
 
-pub(super) fn build_child_env(config: &ExecConfig<'_>) -> Vec<(String, String)> {
+pub(super) fn build_child_env(config: &ExecConfig<'_>) -> Result<Vec<(String, String)>> {
     build_child_env_from(std::env::vars_os(), config)
+}
+
+/// Refusal text for the user-key environment rule (R2-B-CR-03, value half).
+/// Names no variable and shows no value or hash.
+const AGENT_ENV_USER_KEY_REFUSAL: &str = concat!(
+    "agent session: a child environment variable carries the user key ",
+    "or names its source; refusing to start (the value is not shown)"
+);
+
+/// The one check every pair of an agent child's environment passes.
+///
+/// For an agent session, refuse when the value's SHA-256 equals the user-key
+/// digest (whatever the name, inherited or appended), or when `appended` and
+/// the name is one the user key is read from (`denied_env`, ASCII
+/// case-insensitive). The comparison is by digest of the whole value, made
+/// supervisor-side before any process exists, so the child cannot observe its
+/// timing. A non-agent config (`agent` is `None`) is never inspected.
+///
+/// # Errors
+///
+/// `NonoError::SandboxInit` with [`AGENT_ENV_USER_KEY_REFUSAL`].
+fn check_agent_env_pair(
+    agent: Option<&super::agent_session::AgentSessionContext>,
+    name: &str,
+    value: &str,
+    appended: bool,
+) -> Result<()> {
+    let Some(agent) = agent else {
+        return Ok(());
+    };
+    let named = appended
+        && agent
+            .denied_env
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name));
+    if named || agent.user_key_digest.matches(value) {
+        return Err(NonoError::SandboxInit(
+            AGENT_ENV_USER_KEY_REFUSAL.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Value sweep over a COMPLETE environment vector, run at the last point
+/// before an environment block is built. It covers every push regardless of
+/// which function made it (runtime env, cwd finalisation, broker env), so a
+/// new push site cannot bypass the value rule.
+///
+/// # Errors
+///
+/// The first refusal from [`check_agent_env_pair`].
+fn check_agent_env_final(
+    agent: Option<&super::agent_session::AgentSessionContext>,
+    pairs: &[(String, String)],
+) -> Result<()> {
+    for (name, value) in pairs {
+        check_agent_env_pair(agent, name, value, false)?;
+    }
+    Ok(())
 }
 
 /// Whether an inherited environment variable must be removed from an agent
@@ -778,7 +837,7 @@ fn unicode_env_pair(
 pub(super) fn build_child_env_from<I>(
     inherited: I,
     config: &ExecConfig<'_>,
-) -> Vec<(String, String)>
+) -> Result<Vec<(String, String)>>
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
@@ -903,18 +962,24 @@ where
                     continue;
                 }
             }
+            check_agent_env_pair(config.agent_session.as_ref(), &key, &value, false)?;
             env_pairs.push((key, value));
         }
     }
 
     if let Some(cap_file) = config.cap_file {
-        env_pairs.push((
-            "NONO_CAP_FILE".to_string(),
-            cap_file.to_string_lossy().into_owned(),
-        ));
+        let cap_file = cap_file.to_string_lossy().into_owned();
+        check_agent_env_pair(
+            config.agent_session.as_ref(),
+            "NONO_CAP_FILE",
+            &cap_file,
+            true,
+        )?;
+        env_pairs.push(("NONO_CAP_FILE".to_string(), cap_file));
     }
 
     for (key, value) in &config.env_vars {
+        check_agent_env_pair(config.agent_session.as_ref(), key, value, true)?;
         env_pairs.push(((*key).to_string(), (*value).to_string()));
     }
 
@@ -924,7 +989,8 @@ where
     // describe the granted workdir, not the (possibly MSYS) parent's.
     crate::child_env::finalize_child_cwd_env(&mut env_pairs, config.current_dir);
 
-    env_pairs
+    check_agent_env_final(config.agent_session.as_ref(), &env_pairs)?;
+    Ok(env_pairs)
 }
 
 fn append_windows_runtime_env(env_pairs: &mut Vec<(String, String)>, config: &ExecConfig<'_>) {
@@ -3011,7 +3077,7 @@ pub(super) fn spawn_windows_child(
     applied_layers: layer_registry::AppliedLayers,
 ) -> Result<(WindowsSupervisedChild, Option<DetachedStdioPipes>)> {
     let mut applied_layers = applied_layers;
-    let env_pairs = build_child_env(config);
+    let env_pairs = build_child_env(config)?;
     let mut environment_block = build_windows_environment_block(&env_pairs);
 
     // Phase 117-27 WR-16: record this launch's own granted filesystem paths
@@ -3132,6 +3198,7 @@ pub(super) fn spawn_windows_child(
         if let Some(id) = session_id {
             broker_env_pairs.push(("NONO_SESSION_ID".to_string(), id.to_string()));
         }
+        check_agent_env_final(config.agent_session.as_ref(), &broker_env_pairs)?;
         environment_block = build_windows_environment_block(&broker_env_pairs);
     }
 
@@ -8389,7 +8456,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         // The runtime allowlist (PATH, SystemRoot, etc.) and
         // append_windows_runtime_env both bypass the new allow/deny filter,
@@ -8436,7 +8503,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
         let path = env_pairs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
@@ -8496,7 +8563,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         assert!(
             !env_pairs
@@ -8528,7 +8595,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         assert!(
             !env_pairs
@@ -8559,7 +8626,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         assert!(
             env_pairs
@@ -8593,7 +8660,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         assert!(
             env_pairs
@@ -8633,7 +8700,7 @@ mod env_filter_tests {
             /* env_vars */ vec![("NONO_INJECTED_CRED", "secret")],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
 
         assert!(
             env_pairs
@@ -8689,7 +8756,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
         let redirected = env_pairs
             .iter()
             .rev()
@@ -8804,7 +8871,7 @@ mod env_filter_tests {
              grant must not resolve a writable runtime root"
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
         let localappdata: Vec<&String> = env_pairs
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("LOCALAPPDATA"))
@@ -8870,7 +8937,7 @@ mod env_filter_tests {
         // sentinel could be pre-created by an unrestricted Medium-IL sibling,
         // silently turning "grants nothing" into a real directory the confined
         // child's %LOCALAPPDATA% names. Two launches must never collide.
-        let second = build_child_env(&config);
+        let second = build_child_env(&config).unwrap();
         let second_sentinel = second
             .iter()
             .rev()
@@ -8940,7 +9007,7 @@ mod env_filter_tests {
             /* env_vars */ vec![],
         );
 
-        let env_pairs = build_child_env(&config);
+        let env_pairs = build_child_env(&config).unwrap();
         let system_drive = env_pairs
             .iter()
             .rev()
@@ -9003,7 +9070,7 @@ mod env_filter_tests {
             (os("=D:"), os(r"D:\x")),
             (os("NONO_TEST_KEEP"), os("kept")),
         ];
-        let env_pairs = super::build_child_env_from(inherited, &config);
+        let env_pairs = super::build_child_env_from(inherited, &config).unwrap();
         let get = |k: &str| {
             env_pairs
                 .iter()
@@ -9024,7 +9091,7 @@ mod env_filter_tests {
         let caps = CapabilitySet::new();
         let dir = Path::new(r"C:\workspace");
         let config = cwd_config(&command, program, &caps, dir);
-        let env_pairs = super::build_child_env_from(vec![(os("A"), os("b"))], &config);
+        let env_pairs = super::build_child_env_from(vec![(os("A"), os("b"))], &config).unwrap();
         assert!(env_pairs
             .iter()
             .all(|(k, _)| !k.eq_ignore_ascii_case("PWD")));
@@ -9045,7 +9112,7 @@ mod env_filter_tests {
             (bad, os("v")),
             (os("NONO_TEST_GOOD"), os("ok")),
         ];
-        let env_pairs = super::build_child_env_from(inherited, &config);
+        let env_pairs = super::build_child_env_from(inherited, &config).unwrap();
         assert!(env_pairs.iter().all(|(k, _)| k != "NONO_TEST_BADVAL"));
         assert!(env_pairs
             .iter()
@@ -9104,7 +9171,242 @@ mod env_filter_tests {
         if agent {
             config.agent_session = Some(ctx);
         }
-        super::build_child_env_from(spoofed_inherited(), &config)
+        super::build_child_env_from(spoofed_inherited(), &config).unwrap()
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 126.1 plan 28 (R2-B-CR-03, value half): the user key never reaches
+    // the child under any name
+    // -----------------------------------------------------------------------
+
+    const THROWAWAY_USER_KEY: &str = "throwaway-user-key-0xA1B2C3";
+
+    /// Build an agent child env whose user key is `THROWAWAY_USER_KEY`, with
+    /// the given inherited and appended pairs and denied names.
+    fn user_key_env(
+        inherited: &[(&str, &str)],
+        appended: Vec<(&str, &str)>,
+        denied: &[&str],
+    ) -> nono::Result<Vec<(String, String)>> {
+        let sink = tempfile::tempdir().unwrap();
+        let dir =
+            crate::agent_session_files::SessionDir::create_in(sink.path(), "126-28-env").unwrap();
+        let ctx = super::super::agent_session::AgentSessionContext::for_test(
+            dir,
+            "126-28-env",
+            denied.iter().map(|d| (*d).to_string()).collect(),
+        )
+        .with_user_key(THROWAWAY_USER_KEY);
+        let command: Vec<std::ffi::OsString> = Vec::new();
+        let program = std::path::PathBuf::from("stub.exe");
+        let caps = CapabilitySet::new();
+        let cwd = std::env::temp_dir();
+        let mut config =
+            make_minimal_exec_config(&command, &program, &caps, &cwd, None, None, appended);
+        config.agent_session = Some(ctx);
+        super::build_child_env_from(os_pairs(inherited), &config)
+    }
+
+    fn assert_user_key_refusal(res: nono::Result<Vec<(String, String)>>) {
+        match res {
+            Err(nono::NonoError::SandboxInit(m)) => {
+                assert!(m.contains("user key"), "{m}");
+                assert!(!m.contains(THROWAWAY_USER_KEY), "value shown: {m}");
+                assert!(!m.contains("TOOL_TOKEN"), "name shown: {m}");
+            }
+            other => panic!("expected the user-key refusal, got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn agent_user_key_value_appended_refused() {
+        assert_user_key_refusal(user_key_env(
+            &[],
+            vec![("TOOL_TOKEN", THROWAWAY_USER_KEY)],
+            &["NONO_USER_KEY"],
+        ));
+    }
+
+    #[test]
+    fn agent_user_key_value_inherited_refused() {
+        assert_user_key_refusal(user_key_env(
+            &[("SOME_PASSTHROUGH", THROWAWAY_USER_KEY)],
+            vec![],
+            &["NONO_USER_KEY"],
+        ));
+    }
+
+    #[test]
+    fn agent_user_key_value_denied_name_appended_refused() {
+        assert_user_key_refusal(user_key_env(
+            &[],
+            vec![("nono_user_key", "anything")],
+            &["NONO_USER_KEY"],
+        ));
+    }
+
+    #[test]
+    fn agent_user_key_value_inherited_denied_name_still_scrubbed() {
+        let env = user_key_env(
+            &[("NONO_USER_KEY", "anything"), ("KEPT", "ok")],
+            vec![],
+            &["NONO_USER_KEY"],
+        )
+        .unwrap();
+        assert_eq!(count_ci(&env, "NONO_USER_KEY"), 0);
+        assert!(env.iter().any(|(k, v)| k == "KEPT" && v == "ok"));
+    }
+
+    #[test]
+    fn agent_user_key_value_controls() {
+        // Unrelated values (including a near miss) succeed.
+        let env = user_key_env(
+            &[("A", "x")],
+            vec![("TOOL_TOKEN", "throwaway-user-key-0xA1B2C4")],
+            &["NONO_USER_KEY"],
+        )
+        .unwrap();
+        assert!(env.iter().any(|(k, _)| k == "TOOL_TOKEN"));
+        // A non-agent config never refuses, even for the same value.
+        let command: Vec<std::ffi::OsString> = Vec::new();
+        let program = std::path::PathBuf::from("stub.exe");
+        let caps = CapabilitySet::new();
+        let cwd = std::env::temp_dir();
+        let config = make_minimal_exec_config(
+            &command,
+            &program,
+            &caps,
+            &cwd,
+            None,
+            None,
+            vec![("TOOL_TOKEN", THROWAWAY_USER_KEY)],
+        );
+        assert!(super::build_child_env_from(Vec::new(), &config).is_ok());
+    }
+
+    /// The final sweep covers pushes made outside the three guarded sites
+    /// (runtime env, cwd finalisation, broker env).
+    #[test]
+    fn agent_user_key_value_final_sweep_refuses_any_pushed_pair() {
+        let sink = tempfile::tempdir().unwrap();
+        let dir =
+            crate::agent_session_files::SessionDir::create_in(sink.path(), "126-28-sweep").unwrap();
+        let ctx = super::super::agent_session::AgentSessionContext::for_test(
+            dir,
+            "126-28-sweep",
+            Vec::new(),
+        )
+        .with_user_key(THROWAWAY_USER_KEY);
+        let ok = vec![("A".to_string(), "b".to_string())];
+        assert!(super::check_agent_env_final(Some(&ctx), &ok).is_ok());
+        let bad = vec![
+            ("A".to_string(), "b".to_string()),
+            ("LATE_PUSH".to_string(), THROWAWAY_USER_KEY.to_string()),
+        ];
+        assert!(super::check_agent_env_final(Some(&ctx), &bad).is_err());
+        assert!(super::check_agent_env_final(None, &bad).is_ok());
+    }
+
+    /// DISCOVERY: every push into a child environment vector in production
+    /// code is accounted for. A new push site changes a count and fails here;
+    /// a guarded site loses its guard and fails here; the block builder must
+    /// only ever see a vector that passed the final sweep.
+    #[test]
+    fn agent_user_key_value_push_discovery() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let push = concat!("env_pairs", ".push(");
+        let extend = concat!("env_pairs", ".extend(");
+        let block = concat!("build_windows_environment_block", "(");
+        let guard = concat!("check_agent_env_pair", "(");
+        let sweep = concat!("check_agent_env_final", "(");
+        let lines: Vec<&str> = scan.lines.iter().map(|(_, l)| l.as_str()).collect();
+        let mut current_fn = String::new();
+        let mut pushes: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut block_calls: Vec<usize> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            for prefix in ["pub(super) fn ", "pub(crate) fn ", "pub fn ", "fn "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    current_fn = rest
+                        .split(['(', '<'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                }
+            }
+            if line.contains(push) || line.contains(extend) {
+                *pushes.entry(current_fn.clone()).or_insert(0) += 1;
+            }
+            if line.contains(block)
+                && !line.contains(concat!("fn ", "build_windows_environment_block"))
+            {
+                block_calls.push(idx);
+            }
+        }
+        // Reviewed production push sites per function. A change here is a
+        // new way to put a value into the child environment: it must be
+        // reviewed against the user-key rule (the final sweep covers it, but
+        // the reviewer must confirm that, then update this list).
+        let reviewed: std::collections::BTreeMap<String, usize> = [
+            ("build_child_env_from", 3usize),
+            ("append_windows_runtime_env", 9),
+            ("spawn_windows_child", 3),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert!(!pushes.is_empty(), "non-vacuity: the scan found no pushes");
+        assert_eq!(pushes, reviewed, "unreviewed child-environment push site");
+
+        // Guard placement: each push in build_child_env_from follows a
+        // `check_agent_env_pair(` call within 8 lines.
+        let mut in_fn = false;
+        let mut last_guard: Option<usize> = None;
+        let mut guarded = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if line.starts_with("pub(super) fn build_child_env_from") {
+                in_fn = true;
+            } else if in_fn && line.starts_with("fn ") {
+                in_fn = false;
+            }
+            if !in_fn {
+                continue;
+            }
+            if line.contains(guard) {
+                last_guard = Some(idx);
+            }
+            if line.contains(push) {
+                assert!(
+                    last_guard.is_some_and(|g| idx - g <= 8),
+                    "unguarded push in build_child_env_from at scan line {idx}"
+                );
+                guarded += 1;
+            }
+        }
+        assert_eq!(guarded, 3, "all three pushes must be guarded");
+
+        // The block builder only sees `build_child_env(config)?` output or a
+        // vector that just passed the final sweep.
+        assert_eq!(block_calls.len(), 2, "reviewed block-builder call sites");
+        for idx in &block_calls {
+            let window = lines[idx.saturating_sub(3)..=*idx].join("\n");
+            assert!(
+                window.contains(sweep) || window.contains(concat!("build_child_env", "(config)?")),
+                "environment block built from a vector that skipped the sweep: {window}"
+            );
+        }
+
+        // The builder's tail runs the sweep right before returning.
+        let tail = lines
+            .iter()
+            .position(|l| l.contains(concat!("Ok(", "env_pairs)")))
+            .expect("build_child_env_from tail");
+        assert!(
+            lines[tail.saturating_sub(2)..tail]
+                .iter()
+                .any(|l| l.contains(sweep)),
+            "the final sweep must immediately precede the return"
+        );
     }
 
     fn count_ci(env: &[(String, String)], name: &str) -> usize {

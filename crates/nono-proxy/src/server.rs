@@ -701,6 +701,10 @@ pub(crate) async fn start_inner(
         CredentialStore::load(&config.routes).await?
     };
     if let Some(sess) = session {
+        // R2-B-CR-03 (value half): refuse BEFORE the session key is installed
+        // and before the accept loop starts. Only credentials loaded from a
+        // source are compared; the agent-key route is added right after.
+        sess.refuse_user_key_credentials(&credential_store)?;
         sess.install_credentials(&mut credential_store)?;
     }
     // WR-01: `loaded_prefixes()` now includes routes that declare a direct
@@ -5120,6 +5124,7 @@ mod tests {
             ))
             .unwrap(),
             4_000_000_000,
+            &[0u8; 32],
             vec![crate::session_route::SessionRouteSpec {
                 service: nono::ServiceId::Hometown,
                 fqdn: "hometown.example.com".to_string(),

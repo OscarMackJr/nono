@@ -25,6 +25,8 @@ use std::collections::HashSet;
 use nono::net_filter::{normalize_host, NormalizedHost};
 use nono::ServiceId;
 
+use zeroize::Zeroizing;
+
 use crate::agent_key::KeyMaterial;
 use crate::config::{InjectMode, ProxyConfig, RouteConfig};
 use crate::credential::CredentialStore;
@@ -34,6 +36,11 @@ use crate::server::ProxyHandle;
 
 /// Header the agent key is injected under.
 const INJECT_HEADER: &str = "Authorization";
+
+/// Digest used by hermetic tests that have no user key: it equals no real
+/// SHA-256 output of a credential the tests load.
+#[cfg(test)]
+const TEST_UNRELATED_DIGEST: [u8; 32] = [0u8; 32];
 
 /// One injected service: which service, and the FQDN its upstream lives at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +103,10 @@ pub fn session_service_env_vars(port: u16, services: &[ServiceId]) -> Vec<(Strin
 pub(crate) struct SessionSetup {
     key: KeyMaterial,
     expires_at_unix: u64,
+    /// SHA-256 of the user key the session was minted from. Every route
+    /// credential the proxy loaded is compared against it and a match refuses
+    /// the start (R2-B-CR-03, value half). Never logged.
+    user_key_digest: Zeroizing<[u8; 32]>,
     /// `(service, normalised host, upstream URL)`
     routes: Vec<(ServiceId, String, String)>,
 }
@@ -104,6 +115,7 @@ impl SessionSetup {
     fn from_specs(
         key: KeyMaterial,
         expires_at_unix: u64,
+        user_key_digest: &[u8; 32],
         specs: &[SessionRouteSpec],
     ) -> Result<Self> {
         let mut routes = Vec::with_capacity(specs.len());
@@ -142,6 +154,7 @@ impl SessionSetup {
         Ok(Self {
             key,
             expires_at_unix,
+            user_key_digest: Zeroizing::new(*user_key_digest),
             routes,
         })
     }
@@ -157,8 +170,24 @@ impl SessionSetup {
         Self {
             key,
             expires_at_unix,
+            user_key_digest: Zeroizing::new(TEST_UNRELATED_DIGEST),
             routes,
         }
+    }
+
+    /// Refuse when any route credential the proxy loaded from a credential
+    /// source carries the session's user key (the agent-key route is the only
+    /// route allowed to send an agent key, and it is installed AFTER this
+    /// check from the minted key, never from a source). Reports no value,
+    /// hash or route name.
+    pub(crate) fn refuse_user_key_credentials(&self, store: &CredentialStore) -> Result<()> {
+        if store.any_loaded_credential_has_digest(&self.user_key_digest) {
+            return Err(ProxyError::Config(
+                "a route credential carries the agent session's user key; refusing to start                  the session proxy (the value is not shown)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn services(&self) -> Vec<ServiceId> {
@@ -235,7 +264,9 @@ pub fn validate_session_allowlist(allowed_hosts: &[String]) -> Result<()> {
 /// `key` is validated agent-key material; it is duplicated internally per
 /// route so the caller holds exactly one. `expires_at_unix` is the key's
 /// deadline (seconds since the epoch); once reached, requests on the session
-/// routes are answered 401 and never forwarded.
+/// routes are answered 401 and never forwarded. `user_key_digest` is the
+/// SHA-256 of the user key the session was minted from: the start is refused
+/// when any route credential the proxy loads has that digest.
 ///
 /// # Errors
 ///
@@ -254,11 +285,12 @@ pub async fn start_with_session_routes(
     mut cfg: ProxyConfig,
     key: KeyMaterial,
     expires_at_unix: u64,
+    user_key_digest: &[u8; 32],
     routes: Vec<SessionRouteSpec>,
 ) -> Result<ProxyHandle> {
     validate_session_allowlist(&cfg.allowed_hosts)?;
     cfg.strict_filter = true;
-    let setup = SessionSetup::from_specs(key, expires_at_unix, &routes)?;
+    let setup = SessionSetup::from_specs(key, expires_at_unix, user_key_digest, &routes)?;
     crate::server::start_inner(cfg, Some(setup)).await
 }
 
@@ -412,6 +444,7 @@ mod tests {
                 session_cfg(),
                 key(),
                 FAR_FUTURE,
+                &TEST_UNRELATED_DIGEST,
                 vec![spec(ServiceId::Hometown, bad)],
             )
             .await;
@@ -425,6 +458,7 @@ mod tests {
             session_cfg(),
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![
                 spec(ServiceId::Hometown, "a.example.com"),
                 spec(ServiceId::Hometown, "b.example.com"),
@@ -440,6 +474,7 @@ mod tests {
             session_cfg(),
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![
                 spec(ServiceId::Hometown, "hometown.example.com"),
                 spec(ServiceId::Olive, "olive.example.com"),
@@ -1137,6 +1172,7 @@ Content-Length: {}
             session_cfg(),
             key(),
             1, // long expired
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, "hometown.example.com")],
         )
         .await
@@ -1191,6 +1227,7 @@ Content-Length: {}
             session_cfg(),
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, fqdn)],
         )
         .await
@@ -1844,7 +1881,12 @@ Content-Length: {}
 
     async fn install_next_to(existing: &[RouteConfig], fqdn: &str) -> Result<RouteStore> {
         let mut store = RouteStore::load(existing).await?;
-        let setup = SessionSetup::from_specs(key(), FAR_FUTURE, &[spec(ServiceId::Gateway, fqdn)])?;
+        let setup = SessionSetup::from_specs(
+            key(),
+            FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
+            &[spec(ServiceId::Gateway, fqdn)],
+        )?;
         setup.install_routes(&mut store).await?;
         Ok(store)
     }
@@ -1897,6 +1939,7 @@ Content-Length: {}
             let setup = SessionSetup::from_specs(
                 key(),
                 FAR_FUTURE,
+                &TEST_UNRELATED_DIGEST,
                 &[spec(ServiceId::Hometown, "hometown.example.com")],
             )
             .unwrap();
@@ -1943,6 +1986,7 @@ Content-Length: {}
             },
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, "hometown.example.com")],
         )
         .await;
@@ -1970,6 +2014,7 @@ Content-Length: {}
             },
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, "hometown.example.com")],
         )
         .await
@@ -2044,6 +2089,7 @@ Content-Length: {}
             },
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, "hometown.example.com")],
         )
         .await;
@@ -2062,6 +2108,7 @@ Content-Length: {}
             },
             key(),
             FAR_FUTURE,
+            &TEST_UNRELATED_DIGEST,
             vec![spec(ServiceId::Hometown, "allowed.example")],
         )
         .await
@@ -2300,5 +2347,110 @@ Content-Length: {}
             "non-session routes keep today's path field: {plain_events:?}"
         );
         assert!(!audit_leaks(&plain_events).is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // R2-B-CR-03 (value half): a route credential equal to the user key
+    // ------------------------------------------------------------------
+
+    fn digest_of(v: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        <[u8; 32]>::from(Sha256::digest(v.as_bytes()))
+    }
+
+    /// A profile route whose credential is read from `env://<var>`.
+    fn cred_route(var: &str) -> RouteConfig {
+        RouteConfig {
+            prefix: "cred".to_string(),
+            credential_key: Some(format!("env://{var}")),
+            ..session_route_config(ServiceId::Hometown, "https://cred.example.com".to_string())
+        }
+    }
+
+    /// Env-var save/restore guard (CLAUDE.md pattern; nono-proxy cannot use
+    /// nono-cli's `EnvVarGuard`). The variable names are unique to this
+    /// module's tests, so parallel tests never read them.
+    struct UkEnvGuard {
+        key: &'static str,
+        prior: Option<std::ffi::OsString>,
+    }
+
+    #[allow(clippy::disallowed_methods, unsafe_code)]
+    impl UkEnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var_os(key);
+            // SAFETY: test-only; the name is unique to these tests and the
+            // value is restored in Drop.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prior }
+        }
+    }
+
+    #[allow(clippy::disallowed_methods, unsafe_code)]
+    impl Drop for UkEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: symmetric restore of the set above.
+            unsafe {
+                match &self.prior {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    const UK_VALUE: &str = "user-key-throwaway-0001";
+
+    async fn start_with_cred_route(var: &str, digest: &[u8; 32]) -> Result<ProxyHandle> {
+        let mut cfg = session_cfg();
+        cfg.routes = vec![cred_route(var)];
+        start_with_session_routes(
+            cfg,
+            key(),
+            FAR_FUTURE,
+            digest,
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn session_user_key_value_route_credential_refused() {
+        let var = "NONO_PROXY_TEST_UK_REFUSED";
+        let _g = UkEnvGuard::set(var, UK_VALUE);
+        let r = start_with_cred_route(var, &digest_of(UK_VALUE)).await;
+        match r {
+            Err(ProxyError::Config(m)) => {
+                assert!(m.contains("user key"), "{m}");
+                assert!(!m.contains(UK_VALUE), "value must not be shown: {m}");
+                assert!(!m.contains(var), "variable name must not be shown: {m}");
+            }
+            other => panic!("expected refusal, got {:?}", other.err()),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_user_key_value_unrelated_credential_ok() {
+        let var = "NONO_PROXY_TEST_UK_UNRELATED";
+        let _g = UkEnvGuard::set(var, "some-other-secret-0002");
+        let r = start_with_cred_route(var, &digest_of(UK_VALUE)).await;
+        let handle = r.expect("an unrelated credential must not refuse");
+        assert_eq!(handle.session_route_count(), 1);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_user_key_value_no_routes_ok() {
+        let handle = start_with_session_routes(
+            session_cfg(),
+            key(),
+            FAR_FUTURE,
+            &digest_of(UK_VALUE),
+            vec![spec(ServiceId::Hometown, "hometown.example.com")],
+        )
+        .await
+        .expect("no profile routes must not refuse");
+        assert_eq!(handle.session_route_count(), 1);
+        handle.shutdown();
     }
 }
