@@ -2152,6 +2152,7 @@ mod tests {
     fn tpl_spellings() -> Vec<(&'static str, String)> {
         vec![
             ("bare", format!("C:/p/${TPL_SENTINEL}/x")),
+            ("user-key-name", "C:/p/$NONO_USER_KEY/x".to_string()),
             ("lowercase", "C:/p/$nono_user_key/x".to_string()),
             ("prefix-of-builtin", "C:/p/$HOMEX/x".to_string()),
             ("braced", format!("C:/p/${{{TPL_SENTINEL}}}/x")),
@@ -2252,7 +2253,8 @@ mod tests {
                     };
                     checked += 1;
                     assert!(
-                        !err.contains(TPL_SENTINEL) && !err.contains("nono_user_key"),
+                        !err.contains(TPL_SENTINEL)
+                            && !err.to_lowercase().contains("nono_user_key"),
                         "{spelling} in {place} via {entry}: message echoes the template: {err}"
                     );
                     assert!(
@@ -2283,7 +2285,8 @@ mod tests {
                         .to_string();
                     checked += 1;
                     assert!(
-                        !err.contains(TPL_SENTINEL) && !err.contains("nono_user_key"),
+                        !err.contains(TPL_SENTINEL)
+                            && !err.to_lowercase().contains("nono_user_key"),
                         "{spelling} in {place}: message echoes the template: {err}"
                     );
                     assert!(
