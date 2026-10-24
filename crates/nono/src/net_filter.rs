@@ -1656,12 +1656,7 @@ mod tests {
 
     #[test]
     fn allow_all_classify_table() {
-        for entry in ["*"] {
-            assert!(
-                matches!(allow_entry_is_allow_all(entry), Ok(true)),
-                "{entry:?}"
-            );
-        }
+        assert!(matches!(allow_entry_is_allow_all("*"), Ok(true)));
         for entry in ["example.com", "*.example.com", "[::1]", "10.0.0.1"] {
             assert!(
                 matches!(allow_entry_is_allow_all(entry), Ok(false)),
