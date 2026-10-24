@@ -622,7 +622,7 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
                 if ctx.refused_chained.load(Ordering::SeqCst) {
                     if !quiet {
                         tracing::warn!(
-                            "a refused record is already chained for this session but its                              receipt projection is missing; not emitting a second record"
+                            "a refused record is already chained for this session but its receipt projection is missing; not emitting a second record"
                         );
                     }
                 } else if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {

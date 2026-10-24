@@ -59,9 +59,8 @@
 6. **AppContainer and `BrokerLaunchNoPty` arms are unmeasured for agent sessions** and refused
    (`AGENT_SESSION_MEASURED_ARMS = [WriteRestricted]`). The credential-manager and grandchild probes measured
    `WriteRestricted` only.
-7. **Message cosmetics found while writing the contract.** Two string literals added in this round embed a long
-   run of spaces from a line-continuation slip: the proxy refusal `"a route credential carries the agent session's
-   user key; refusing to start                  the session proxy ..."` (`crates/nono-proxy/src/session_route.rs`,
-   `refuse_user_key_credentials`) and a `warn!` text in `launch.rs` ("its                              receipt
-   projection is missing"). The contract states the exception; fix is to replace the literal gap with a single
-   space (or `concat!`). No test pins either text.
+7. **Message cosmetics found while writing the contract — RESOLVED in plan 126.1-34.** Two string literals added
+   in this round embedded a long run of spaces from a line-continuation slip: the proxy refusal in
+   `crates/nono-proxy/src/session_route.rs` (`refuse_user_key_credentials`) and a `warn!` text in
+   `exec_strategy_windows/agent_session.rs` ("...but its receipt projection is missing..."). Both are now
+   single-spaced and the contract's exception note is removed.

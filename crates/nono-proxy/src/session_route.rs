@@ -183,7 +183,7 @@ impl SessionSetup {
     pub(crate) fn refuse_user_key_credentials(&self, store: &CredentialStore) -> Result<()> {
         if store.any_loaded_credential_has_digest(&self.user_key_digest) {
             return Err(ProxyError::Config(
-                "a route credential carries the agent session's user key; refusing to start                  the session proxy (the value is not shown)"
+                "a route credential carries the agent session's user key; refusing to start the session proxy (the value is not shown)"
                     .to_string(),
             ));
         }
