@@ -6,6 +6,7 @@
 use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use zeroize::Zeroizing;
 
 /// Credential injection mode determining how credentials are inserted into requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1610,7 +1611,17 @@ fn endpoint_allowed(rules: &[EndpointRule], method: &str, path: &str) -> bool {
 /// root (`escaped_root`). Single source of truth for dot-segment handling:
 /// `normalize_path` uses the segments, `path_is_ambiguous` uses the flag.
 fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
-    let mut stack: Vec<String> = Vec::new();
+    let (stack, escaped_root) = resolve_dot_segments_borrowed(decoded_no_query);
+    (
+        stack.into_iter().map(str::to_string).collect(),
+        escaped_root,
+    )
+}
+
+/// Borrowing form of [`resolve_dot_segments`]: the segments are slices of the
+/// input, so no owned copy of a credential-bearing path is made.
+fn resolve_dot_segments_borrowed(decoded_no_query: &str) -> (Vec<&str>, bool) {
+    let mut stack: Vec<&str> = Vec::new();
     let mut escaped_root = false;
     for seg in decoded_no_query.split('/') {
         match seg {
@@ -1620,10 +1631,78 @@ fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
                     escaped_root = true;
                 }
             }
-            other => stack.push(other.to_string()),
+            other => stack.push(other),
         }
     }
     (stack, escaped_root)
+}
+
+/// [`normalize_path`] for a path that carries a credential (the post-splice
+/// wire path in `url_path` mode). Every buffer that holds path text is a
+/// `Zeroizing` buffer of exact size and the segments are borrowed `&str`s, so
+/// no plain-heap copy of the credential is made (R3-A-WR-04).
+///
+/// Returns `None` only when a buffer cannot be allocated or its size
+/// overflows; the caller treats that as a mismatch (fail closed). The result
+/// equals `normalize_path` for every input.
+pub(crate) fn normalize_path_zeroizing(path: &str) -> Option<Zeroizing<String>> {
+    let path = path.split('?').next().unwrap_or(path);
+
+    // Percent-decode. `Borrowed` means nothing was decoded (no copy needed);
+    // `Owned` is urlencoding's single exact-capacity buffer, now zeroizing.
+    let binary = urlencoding::decode_binary(path.as_bytes());
+    let owned_bytes;
+    let bytes: &[u8] = match binary {
+        std::borrow::Cow::Borrowed(b) => b,
+        std::borrow::Cow::Owned(v) => {
+            owned_bytes = Zeroizing::new(v);
+            &owned_bytes
+        }
+    };
+
+    // Lossy UTF-8 (invalid sequences become U+FFFD, as `from_utf8_lossy`),
+    // built into an exact-size zeroizing String only when invalid bytes exist.
+    let lossy;
+    let text: &str = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let mut total = 0usize;
+            for chunk in bytes.utf8_chunks() {
+                total = total.checked_add(chunk.valid().len())?;
+                if !chunk.invalid().is_empty() {
+                    total = total.checked_add('\u{FFFD}'.len_utf8())?;
+                }
+            }
+            let mut buf = Zeroizing::new(String::new());
+            buf.try_reserve_exact(total).ok()?;
+            for chunk in bytes.utf8_chunks() {
+                buf.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    buf.push('\u{FFFD}');
+                }
+            }
+            lossy = buf;
+            lossy.as_str()
+        }
+    };
+
+    let (segments, _escaped_root) = resolve_dot_segments_borrowed(text);
+    let mut out = Zeroizing::new(String::new());
+    if segments.is_empty() {
+        out.try_reserve_exact(1).ok()?;
+        out.push('/');
+        return Some(out);
+    }
+    let mut total = 0usize;
+    for seg in &segments {
+        total = total.checked_add(seg.len())?.checked_add(1)?;
+    }
+    out.try_reserve_exact(total).ok()?;
+    for seg in &segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    Some(out)
 }
 
 /// Normalize a URL path for matching: percent-decode, strip query string,
@@ -1761,7 +1840,16 @@ pub(crate) fn forward_path_matches_policy(
         return false;
     }
     let remainder = if remainder.is_empty() { "/" } else { remainder };
-    normalize_path(remainder) == normalize_path(request_path)
+    // The wire path and the post-transform request path carry the spliced
+    // credential in `url_path` mode, so both go through the zeroizing
+    // normalizer; a failed allocation is a mismatch (fail closed).
+    match (
+        normalize_path_zeroizing(remainder),
+        normalize_path_zeroizing(request_path),
+    ) {
+        (Some(wire), Some(request)) => *wire == *request,
+        _ => false,
+    }
 }
 
 fn default_inject_header() -> String {
@@ -1956,6 +2044,62 @@ mod host_regression;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_path_zeroizing_matches_normalize_path() {
+        let paths = [
+            "/",
+            "",
+            "/a",
+            "/a/",
+            "/a/b/c",
+            "//",
+            "///a//b",
+            "/a/./b",
+            "/a/../b",
+            "/../a",
+            "/a/b/../../c",
+            "/a/b/../../../c",
+            "/a/..",
+            "/./",
+            "/a?x=1",
+            "/a/b?x=/../c",
+            "?q",
+            "/api/%70rojects",
+            "/a%2Fb",
+            "/a%2fb",
+            "/%2e%2e/a",
+            "/a/%2E/b",
+            "/%FF",
+            "/a%FFb/c",
+            "/%C3%A9/x",
+            "/\u{e9}/x",
+            "/\u{1F600}/..//x",
+            "/a%",
+            "/a%2",
+            "/a%zz/b",
+            "/%80%80/..",
+            "/bot123:abc_def-ghi==/getMe",
+            "/bot%C3/x",
+            "/%E2%82/y",
+            "/%F0%9F%98/z",
+            "/a b/c",
+            "/a;b/../c",
+            "/a\\b",
+            "/%00/a",
+            "/a/b/c/d/e/f/g/h",
+            "/a//b//c//",
+            "/.hidden/..x/...",
+            "/%FF%FE%FD",
+            "/a/%C0%AF/b",
+        ];
+        assert!(paths.len() >= 40);
+        for p in paths {
+            let got = normalize_path_zeroizing(p).expect("allocation");
+            assert_eq!(got.as_str(), normalize_path(p), "{p:?}");
+            assert_eq!(got.capacity(), got.len(), "{p:?} not exact size");
+        }
+    }
 
     /// CR-01 / IN-01: the no_proxy metadata check collapses IPv4-mapped IPv6.
     #[test]

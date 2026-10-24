@@ -5,13 +5,26 @@
 //! requests via headers, URL paths, query parameters, or Basic Auth.
 //! The sandboxed agent never sees the real credentials.
 //!
-//! Every copy of a credential this crate owns is built in place at its exact
-//! final capacity (no `format!` temporary, no growth), so zeroizing on drop
-//! really clears every heap copy (R2-A-WR-03). The request head that carries
-//! the credential is assembled the same way in `reverse.rs`. Residual copies
-//! outside this crate (the `url` crate's parsed URL in url_path/query_param
-//! modes, hyper and tokio-rustls I/O buffers) are not under this crate's
-//! control.
+//! Every copy of a credential this crate builds is created in place at its
+//! exact final capacity (no `format!` temporary, no growth), so zeroizing on
+//! drop really clears every heap copy (R2-A-WR-03, R3-A-WR-04). The request
+//! head that carries the credential is assembled the same way in `reverse.rs`,
+//! and the per-request forward-path check normalizes through
+//! `config::normalize_path_zeroizing`.
+//!
+//! The copies that remain, exactly:
+//! - `KeyMaterial::duplicate_for_route` (`agent_key.rs`): `str::to_owned` into
+//!   a `Zeroizing<String>`. `to_owned` allocates exactly `len`, so this is an
+//!   exact-size zeroizing copy, one per injecting route.
+//! - `parse_mint` (`agent_key.rs`): `serde_json` deserializes the key straight
+//!   into a `Zeroizing<String>`; for a key containing JSON escapes serde_json
+//!   uses an internal scratch buffer that this crate cannot zeroize.
+//! - T-126.1-144: copies inside the `url` crate's parsed URL (url_path /
+//!   query_param modes), hyper and tokio-rustls I/O buffers, and the HTTP
+//!   response body of a mint call. Outside this crate's control.
+//!
+//! The capacity tests (`credential_load_zeroize_*`) are the primary guard on
+//! this property; the structural scanner in `reverse.rs` is a secondary one.
 //!
 //! Route-level configuration (upstream URL, L7 endpoint rules, custom TLS CA)
 //! is handled by [`crate::route::RouteStore`], which loads independently of
@@ -628,7 +641,8 @@ impl CredentialStore {
             let d = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
                 c.raw_credential.as_bytes(),
             )));
-            *d == *digest
+            // Constant time: the digest is derived from a user key.
+            crate::token::constant_time_eq(&d[..], &digest[..])
         })
     }
 
@@ -817,8 +831,10 @@ fn validate_substituted_url_path(
     let Some(replacement) = replacement else {
         return Ok(());
     };
-    let baseline = Zeroizing::new(replacement.replace("{}", "x"));
-    let probe = Zeroizing::new(replacement.replace("{}", secret));
+    // Exact-size in-place builders: `str::replace` would grow its result and
+    // leave freed, unzeroed copies of the credential (R3-A-WR-04).
+    let baseline = build_header_value(replacement, "x")?;
+    let probe = build_header_value(replacement, secret)?;
     let shaped = secret.contains('?')
         || secret.contains('@')
         || path_is_ambiguous(&probe)
@@ -1476,5 +1492,164 @@ mod tests {
         let bearer = build_bearer_value(secret).unwrap();
         assert_eq!(bearer.as_str(), format!("Bearer {secret}"));
         assert_eq!(bearer.capacity(), 7 + secret.len());
+    }
+
+    // ------------------------------------------------------------------
+    // R3-A-WR-05: behavioural capacity guards on `CredentialStore::load`
+    // ------------------------------------------------------------------
+
+    fn load_route(env: &str, mode: InjectMode, prefix: &str) -> RouteConfig {
+        RouteConfig {
+            spiffe: None,
+            prefix: prefix.to_string(),
+            upstream: "https://api.example.com".to_string(),
+            credential_key: Some(format!("env://{env}")),
+            inject_mode: mode,
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            env_var: None,
+            endpoint_rules: vec![],
+            tls_ca: None,
+            oauth2: None,
+            aws_auth: None,
+            capture: None,
+            endpoint_policy: None,
+        }
+    }
+
+    const LOAD_LENGTHS: [usize; 5] = [1, 31, 32, 100, 1000];
+
+    #[tokio::test]
+    async fn credential_load_zeroize_header_capacity_exact() {
+        for (i, len) in LOAD_LENGTHS.iter().enumerate() {
+            let env: &'static str = [
+                "NONO_R3_LOAD_HDR_0",
+                "NONO_R3_LOAD_HDR_1",
+                "NONO_R3_LOAD_HDR_2",
+                "NONO_R3_LOAD_HDR_3",
+                "NONO_R3_LOAD_HDR_4",
+            ][i];
+            let _g = TestEnvGuard::set(env, &"k".repeat(*len));
+            let store = CredentialStore::load(&[load_route(env, InjectMode::Header, "svc")])
+                .await
+                .unwrap_or_else(|e| panic!("len {len} must load: {e}"));
+            let cred = store.get("svc").expect("loaded");
+            assert_eq!(cred.header_value.len(), 7 + *len, "len {len}");
+            assert_eq!(
+                cred.header_value.capacity(),
+                cred.header_value.len(),
+                "header_value over-allocated at secret length {len}"
+            );
+            assert_eq!(cred.raw_credential.len(), *len);
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_load_zeroize_basic_auth_capacity_exact() {
+        for (i, len) in LOAD_LENGTHS.iter().enumerate() {
+            let env: &'static str = [
+                "NONO_R3_LOAD_BASIC_0",
+                "NONO_R3_LOAD_BASIC_1",
+                "NONO_R3_LOAD_BASIC_2",
+                "NONO_R3_LOAD_BASIC_3",
+                "NONO_R3_LOAD_BASIC_4",
+            ][i];
+            let _g = TestEnvGuard::set(env, &"k".repeat(*len));
+            let store = CredentialStore::load(&[load_route(env, InjectMode::BasicAuth, "svc")])
+                .await
+                .unwrap_or_else(|e| panic!("len {len} must load: {e}"));
+            let cred = store.get("svc").expect("loaded");
+            assert!(cred.header_value.starts_with("Basic "), "len {len}");
+            assert_eq!(
+                cred.header_value.capacity(),
+                cred.header_value.len(),
+                "header_value over-allocated at secret length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_load_zeroize_url_path_probe_in_place() {
+        // (replacement template, secret, loads?) - accept/refuse results are
+        // those of the previous `str::replace` implementation.
+        let table: [(&str, &str, bool); 18] = [
+            ("/bot{}/getMe", "abc123", true),
+            ("/bot{}/getMe", "123456:abc_def-ghi==", true),
+            ("/bot{}/getMe", "abc/def", false),
+            ("/bot{}/getMe", "abc?x", false),
+            ("/bot{}/getMe", "abc@host", false),
+            ("/{}/x", "..", false),
+            ("/{}/x", ".", false),
+            ("/bot{}", "%2e%2e", false),
+            ("/bot{}", "a%2fb", false),
+            ("/bot{}", "a%5cb", false),
+            ("/bot{}", "a;b", false),
+            ("/bot{}/", "x", true),
+            ("/{}/x", "", false),
+            ("/a/{}/b", "tok", true),
+            ("/a/{}/{}/b", "tok", true),
+            ("/a//{}", "tok", false),
+            ("/a/{}", "t%25k", false),
+            ("/no/placeholder", "tok", true),
+        ];
+        // Reference: the previous `str::replace` implementation.
+        let reference = |template: &str, secret: &str| -> bool {
+            if secret.contains('/') {
+                return false;
+            }
+            let baseline = template.replace("{}", "x");
+            let probe = template.replace("{}", secret);
+            !(secret.contains('?')
+                || secret.contains('@')
+                || path_is_ambiguous(&probe)
+                || url_path_has_dot_segment(&probe)
+                || url_path_empty_segments(&probe) > url_path_empty_segments(&baseline))
+        };
+        let mut refusals = 0;
+        for (template, secret, _) in table {
+            let got = validate_substituted_url_path("r", Some(template), secret);
+            assert_eq!(
+                got.is_ok(),
+                reference(template, secret),
+                "{template:?} / {secret:?}"
+            );
+            if let Err(e) = got {
+                refusals += 1;
+                assert!(secret.is_empty() || !e.to_string().contains(secret));
+            }
+        }
+        assert!(
+            refusals >= 6,
+            "table must exercise refusals, got {refusals}"
+        );
+        assert!(validate_substituted_url_path("r", None, "abc").is_ok());
+    }
+
+    #[test]
+    fn user_key_digest_constant_time() {
+        use sha2::{Digest, Sha256};
+        let mut store = CredentialStore::empty();
+        store.insert_for_test(
+            "svc".to_string(),
+            LoadedCredential {
+                inject_mode: InjectMode::Header,
+                raw_credential: Zeroizing::new("user-key-value".to_string()),
+                header_name: "Authorization".to_string(),
+                header_value: Zeroizing::new("Bearer user-key-value".to_string()),
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+            },
+        );
+        let matching = <[u8; 32]>::from(Sha256::digest(b"user-key-value"));
+        let other = <[u8; 32]>::from(Sha256::digest(b"another"));
+        let mut one_bit = matching;
+        one_bit[31] ^= 1;
+        assert!(store.any_loaded_credential_has_digest(&matching));
+        assert!(!store.any_loaded_credential_has_digest(&other));
+        assert!(!store.any_loaded_credential_has_digest(&one_bit));
     }
 }

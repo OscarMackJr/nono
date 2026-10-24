@@ -733,7 +733,8 @@ pub(crate) fn start_proxy_runtime_with_session(
     routes: Vec<nono_proxy::session_route::SessionRouteSpec>,
 ) -> Result<ActiveProxyRuntime> {
     let services: Vec<nono::ServiceId> = routes.iter().map(|r| r.service).collect();
-    let user_key_digest = *user_key_digest;
+    // Held in zeroizing memory; compared in constant time downstream.
+    let user_key_digest = zeroize::Zeroizing::new(*user_key_digest);
     start_proxy_runtime_with(
         intent,
         caps,
