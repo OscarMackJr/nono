@@ -64,3 +64,49 @@
    `crates/nono-proxy/src/session_route.rs` (`refuse_user_key_credentials`) and a `warn!` text in
    `exec_strategy_windows/agent_session.rs` ("...but its receipt projection is missing..."). Both are now
    single-spaced and the contract's exception note is removed.
+
+## From plan 126.1-44 (2026-10-24)
+
+Residuals left by the round-3 gap closure (plans 126.1-35 to 126.1-43). Each is stated, with the same reason, in
+`proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 1, 3, 6.4 and 8).
+
+1. **The tokio `BufReader` internal buffer is not zeroized (plan 39, T-126.1-173; accepted).** The proxy reads the
+   request head through `tokio::io::BufReader`, whose internal buffer can hold `Proxy-Authorization` bytes and which
+   exposes no mutable access to zero. The head buffers and the read-ahead copy are `Zeroizing`; this buffer is not.
+   Reason: the bytes are the proxy SESSION token, which the child knows by design, so the class is the same as item 2.
+   Follow-up, only if the class matters: replace the `BufReader` with a hand-rolled zeroizing reader.
+2. **Credential copies inside `url`, hyper and tokio-rustls (T-126.1-144; accepted).** The `url::Url` parsed from a
+   credential-bearing upstream URL (`url_path` and `query_param` modes only), hyper's `HeaderValue` and I/O buffers and
+   tokio-rustls record buffers are not zeroizable from this crate. The other plan 40 residuals are listed in contract
+   section 3 (e): `KeyMaterial::duplicate_for_route`, `parse_mint` (serde_json scratch buffer on an escaped key; hyper's
+   un-zeroized response `Bytes`), the proxy session token in plain `String`s, and the fact that a scanner cannot prove
+   absence of copies (the capacity tests are the primary guard). Follow-up: none in this repository.
+3. **Broker-spawn reachability for a `WriteRestricted` child is unmeasured (plan 42, T-126.1-184; accepted).** Whether
+   the child can ask COM, WMI or the Task Scheduler to start a process outside the job is not known. Such a process is
+   not in the job, so the job drain neither waits for nor ends it. Follow-up: a live probe on the dev host, before any
+   claim that covers "everything the child can start".
+4. **The revoke context keeps a duplicate of the job handle (plan 41, R3-B-IN-02; kept on purpose).** The console
+   handler and the panic hook read it lock-free, so it is not closed early; therefore `KILL_ON_JOB_CLOSE` is a backstop
+   (hard kill, non-agent session) and the explicit terminate is the guarantee. Follow-up: only if those handlers start
+   taking a lock, close the duplicate after the drain.
+5. **Reverse-route bound sizing (plan 38, T-126.1-168; accepted).** 300 s idle and 3600 s overall (and the key's
+   remaining TTL on a session route) were chosen for LLM and SSE streams and were not measured against the real
+   services. The TTL cap has whole-second granularity (it can exceed the true remaining TTL by under 1 s), and the
+   `send_error` calls on capture-deny paths are small client writes with no bound of their own. No end-to-end test drives
+   a started `ProxyHandle` with a shortened bound (the session FQDN cannot be loopback). Follow-up: measure with the real
+   services during Liam gate 1.
+6. **Teardown residuals (plan 42; accepted).** The console handler waits on `run_lock` outside the 4 s close-event budget;
+   the refusal emitter on the console path has no bound of its own (it runs before `.end.json`, after the revoke); an
+   abandoned revoke worker may still complete and `.end.json` then says `key_revoked: false`.
+7. **The supervisor-side user-key digest compare is not constant time (plan 40).** `UserKeyDigest::matches` uses `==` on
+   two `[u8; 32]`; only the proxy-side compare is constant time. The compared value is launch-supplied and no child exists
+   while it runs. Follow-up for the round-4 review: decide whether to move it to `token::constant_time_eq` (a one-line
+   change in `nono-sandbox-cli`).
+8. **Template-rule residuals (plan 36; accepted).** A literal `%NAME%` anywhere in an agent profile is refused; the
+   capability banner of a NON-agent profile still shows the expanded path of a granted environment-sourced path; paths
+   given by CLI flags are not shielded.
+9. **Plan 21 item 3 is still open.** `nono::keystore::load_from_env` still debug-logs the `env://` variable name on a
+   successful load. The template rule (plan 36) and the self-contained rule (plan 35) do not change it.
+10. **Operator-side, not code:** `C:\ProgramData\nono` must be owned by Administrators for any explicit agent profile to
+    load (R3-B-WR-05). The remedy is printed by the refusal and written in contract section 6.4; its live effect on a
+    scratch tree is the plan 126.1-44 operator UAT.
