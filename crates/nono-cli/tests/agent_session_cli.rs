@@ -259,3 +259,220 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
         );
     }
 }
+
+// ---- plan 126.1-36 (R3-B-CR-01): environment templates, end to end ----
+
+/// [`run_nono`] with extra environment variables set on the child process.
+fn run_nono_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nono"));
+    cmd.arg("run")
+        .args(args)
+        .args(["--", "cmd", "/c", "exit", "0"])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join(".config"))
+        .env_remove("NONO_DETACHED_LAUNCH")
+        .env_remove(USER_KEY_VAR)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("nono did not exit within 60s for args {args:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const TPL_VAR: &str = "NONO_R3_SENTINEL_VAR";
+
+/// A per-run sentinel of at least 24 characters (pid plus nanos).
+fn unique_sentinel() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let s = format!("r3sentinel-{}-{nanos}", std::process::id());
+    assert!(s.len() >= 24);
+    s
+}
+
+/// The agent block shared by the template tests.
+fn agent_block() -> String {
+    format!(
+        r#""agent": {{
+            "agent_id": "liam",
+            "purpose_source": "launch_arg",
+            "key_ttl_seconds": 3600,
+            "inject_on": ["hometown"],
+            "services": {{ "gateway": "gateway.nono-e2e.invalid", "hometown": "{HOMETOWN}" }},
+            "user_key": "env://{USER_KEY_VAR}",
+            "profile_version": 1
+        }}"#
+    )
+}
+
+/// Install `json` as the user profile `name` in the fixture home.
+fn install_profile(f: &Fixture, name: &str, json: &str) {
+    let dir = f.home.join(".config").join("nono").join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+}
+
+/// Run `nono run --dry-run --profile <name> ...` with `--log-file` and return
+/// the output plus the full text of stdout, stderr and the log file.
+fn run_with_log(
+    f: &Fixture,
+    name: &str,
+    purpose: bool,
+    extra_env: &[(&str, &str)],
+) -> (Output, String) {
+    let log = f.home.join("run.log");
+    let _ = std::fs::remove_file(&log);
+    let mut args = vec!["--log-file", log.to_str().unwrap()];
+    if purpose {
+        args.extend(["--purpose", "servicing"]);
+    }
+    args.extend(["--profile", name, "--dry-run"]);
+    let out = run_nono_with_env(&f.home, &args, extra_env);
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    let all = format!("{}\n--- log file ---\n{logged}", text(&out));
+    (out, all)
+}
+
+#[test]
+fn agent_cli_template_sentinel_refused_without_output() {
+    let f = fixture();
+    let sentinel = unique_sentinel();
+    install_profile(
+        &f,
+        "tplagent",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "tplagent" }},
+                "security": {{ "groups": ["node_runtime"] }},
+                {agent},
+                "filesystem": {{ "read": ["C:\\nono-probe\\${TPL_VAR}"] }}
+            }}"#,
+            agent = agent_block()
+        ),
+    );
+    let (out, all) = run_with_log(&f, "tplagent", true, &[(TPL_VAR, &sentinel)]);
+    assert!(!out.status.success(), "must be refused: {all}");
+    assert!(all.contains("self-contained"), "{all}");
+    assert!(all.contains("filesystem.read"), "{all}");
+    assert!(!all.contains(&sentinel), "the sentinel value leaked: {all}");
+    assert!(!all.contains(TPL_VAR), "the variable name leaked: {all}");
+}
+
+#[test]
+fn agent_cli_template_extends_and_hook_refused() {
+    let f = fixture();
+    // extends
+    install_profile(
+        &f,
+        "extagent",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "extagent" }},
+                "extends": "default",
+                {agent}
+            }}"#,
+            agent = agent_block()
+        ),
+    );
+    let (out, all) = run_with_log(&f, "extagent", true, &[]);
+    assert!(!out.status.success(), "{all}");
+    assert!(all.contains("self-contained"), "{all}");
+    assert!(all.contains("extends"), "{all}");
+
+    // session hook: a .cmd that would drop a marker file if it ever ran.
+    let marker = f.home.join("hook-ran.marker");
+    let hook = f.home.join("hook.cmd");
+    std::fs::write(
+        &hook,
+        format!("@echo off\r\necho x> \"{}\"\r\n", marker.display()),
+    )
+    .unwrap();
+    install_profile(
+        &f,
+        "hookagent",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "hookagent" }},
+                {agent},
+                "session_hooks": {{ "before": {{ "script": "{script}" }} }}
+            }}"#,
+            agent = agent_block(),
+            script = hook.display().to_string().replace('\\', "\\\\")
+        ),
+    );
+    let (out, all) = run_with_log(&f, "hookagent", true, &[]);
+    assert!(!out.status.success(), "{all}");
+    assert!(all.contains("self-contained"), "{all}");
+    assert!(all.contains("session_hooks.before"), "{all}");
+    assert!(!marker.exists(), "the hook ran: {all}");
+}
+
+#[test]
+fn agent_cli_template_liam_shape_dry_runs() {
+    let f = fixture();
+    install_profile(
+        &f,
+        "liamshape",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "liamshape" }},
+                "security": {{ "groups": ["node_runtime"] }},
+                {agent},
+                "network": {{ "allow_domain": ["{HOMETOWN}"] }},
+                "filesystem": {{
+                    "read": ["$WORKDIR"],
+                    "allow": ["$HOME/AppData/Local/Fiskroad/liam/runs"]
+                }}
+            }}"#,
+            agent = agent_block()
+        ),
+    );
+    let (out, all) = run_with_log(&f, "liamshape", true, &[]);
+    assert!(out.status.success(), "liam shape must dry-run: {all}");
+    assert!(all.contains("dry-run"), "{all}");
+}
+
+#[test]
+fn agent_cli_template_non_agent_prints_template() {
+    let f = fixture();
+    let sentinel = unique_sentinel();
+    install_profile(
+        &f,
+        "tplplain",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "tplplain" }},
+                "security": {{ "groups": ["node_runtime"] }},
+                "filesystem": {{
+                    "read": ["C:\\nono-probe\\${TPL_VAR}"],
+                    "read_file": ["C:\\nono-probe\\${TPL_VAR}.txt"]
+                }}
+            }}"#
+        ),
+    );
+    let (out, all) = run_with_log(&f, "tplplain", false, &[(TPL_VAR, &sentinel)]);
+    assert!(out.status.success(), "non-agent dry-run must pass: {all}");
+    assert!(
+        all.contains("does not exist, skipping"),
+        "the skip warning must be emitted (else this test proves nothing): {all}"
+    );
+    assert!(all.contains(&format!("${TPL_VAR}")), "{all}");
+    assert!(!all.contains(&sentinel), "the sentinel value leaked: {all}");
+}
