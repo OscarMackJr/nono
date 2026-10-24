@@ -7335,7 +7335,7 @@ mod tests {
         assert!(!deny
             .paths()
             .iter()
-            .any(|p| p.starts_with(&secrets.join("link"))));
+            .any(|p| p.starts_with(secrets.join("link"))));
         assert!(glob_deny_has(&deny, &z), "{:?}", deny.paths());
         assert!(deny
             .glob_roots()

@@ -656,6 +656,8 @@ pub fn validate_inject_allowlist(agent: &ValidatedAgent, allowed_hosts: &[String
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    use std::collections::BTreeSet;
 
     fn cfg() -> AgentConfig {
         AgentConfig {

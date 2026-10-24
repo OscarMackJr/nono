@@ -33,12 +33,15 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(target_os = "windows")]
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
 fn nono_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_nono"))
 }
 
+#[cfg(target_os = "windows")]
 /// Combine stdout + stderr for assertion checking (nono writes UX to stderr).
 fn combined_output(output: &std::process::Output) -> String {
     let mut s = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -46,6 +49,7 @@ fn combined_output(output: &std::process::Output) -> String {
     s
 }
 
+#[cfg(target_os = "windows")]
 const POINTER_TEXT: &str =
     "security model & limits: https://nono.sh/docs/cli/internals/security-boundary";
 
