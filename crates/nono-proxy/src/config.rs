@@ -2045,6 +2045,33 @@ mod host_regression;
 mod tests {
     use super::*;
 
+    /// Structural guard (R3-A-WR-04): the forward-path gate normalizes both
+    /// credential-bearing paths through the zeroizing normalizer, never the
+    /// plain-String `normalize_path`.
+    #[test]
+    fn forward_path_gate_uses_zeroizing_normalizer() {
+        let src = include_str!("config.rs");
+        let start = src
+            .find(concat!("pub(crate) fn forward_path_matches_", "policy("))
+            .expect("fn present");
+        let rest = &src[start..];
+        let end = rest
+            .find(
+                "
+}
+",
+            )
+            .expect("fn end");
+        let body = &rest[..end];
+        assert_eq!(
+            body.matches("normalize_path_zeroizing(").count(),
+            2,
+            "{body}"
+        );
+        let plain = body.replace("normalize_path_zeroizing(", "");
+        assert!(!plain.contains("normalize_path("), "{body}");
+    }
+
     #[test]
     fn normalize_path_zeroizing_matches_normalize_path() {
         let paths = [

@@ -1660,4 +1660,25 @@ mod tests {
         assert!(!store.any_loaded_credential_has_digest(&other));
         assert!(!store.any_loaded_credential_has_digest(&one_bit));
     }
+
+    /// Structural guard: the digest compare is `token::constant_time_eq`, not a
+    /// short-circuiting `==`/`!=` (R3-A-IN-05).
+    #[test]
+    fn user_key_digest_compare_is_constant_time_structurally() {
+        let src = include_str!("credential.rs");
+        let start = src
+            .find(concat!("fn any_loaded_credential_has_", "digest("))
+            .expect("fn present");
+        let rest = &src[start..];
+        let end = rest
+            .find(
+                "
+    }
+",
+            )
+            .expect("fn end");
+        let body = &rest[..end];
+        assert!(body.contains("constant_time_eq("), "{body}");
+        assert!(!body.contains(" == ") && !body.contains(" != "), "{body}");
+    }
 }
