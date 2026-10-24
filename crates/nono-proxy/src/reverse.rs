@@ -1672,12 +1672,20 @@ const REQUEST_STRIP_NAMES: &[&str] = &[
 /// an ALLOWLIST: only [`SESSION_ROUTE_FORWARD_ALLOWLIST`] names survive
 /// (R2-A-WR-04). The strip and hop-by-hop lists still apply on top of it as
 /// defence in depth. Dropped header NAMES are logged at debug; values never.
+///
+/// On every route the headers the client's `Connection` header nominates are
+/// dropped too, through the same shared filter the forward path uses
+/// ([`crate::http_headers::connection_nominated_names`], R3-A-IN-03). This
+/// only ever removes client headers: the proxy-written `Host`,
+/// `Content-Length`, injected credential header and `Connection` are added by
+/// the callers after this function, so a nomination cannot reach them.
 fn filter_headers(
     headers: &RequestHeaders,
     cred_header: &str,
     session_route: bool,
 ) -> Vec<(String, String)> {
     let cred_header_lower = cred_header.to_ascii_lowercase();
+    let nominated = crate::http_headers::connection_nominated_names(headers);
     let mut dropped: Vec<&str> = Vec::new();
     let kept: Vec<(String, String)> = headers
         .iter()
@@ -1685,6 +1693,7 @@ fn filter_headers(
             let name = f.name_lower();
             let base = !REQUEST_STRIP_NAMES.contains(&name)
                 && !HOP_BY_HOP_HEADER_NAMES.contains(&name)
+                && !nominated.iter().any(|n| n == name)
                 && (cred_header_lower.is_empty() || name != cred_header_lower);
             let keep = base && (!session_route || SESSION_ROUTE_FORWARD_ALLOWLIST.contains(&name));
             if session_route && !keep && !REQUEST_STRIP_NAMES.contains(&name) {

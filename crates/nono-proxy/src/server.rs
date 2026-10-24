@@ -1204,27 +1204,31 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
 /// - `Transfer-Encoding` (refused at parse time; listed for defence in
 ///   depth).
 ///
-/// `Host` is kept (the caller has already pinned it to the request-target
-/// authority); when the client sent none, `Host: <authority>` is added.
+/// `Host` is ALWAYS written by the proxy, first, from `authority` (the value
+/// the caller pinned against the request-target), and the client's own
+/// `Host` is always dropped. A `Connection: host` nomination, an absent Host
+/// or any other spelling therefore cannot remove or replace it (R3-A-WR-01).
+/// Nominated names are only ever dropped from the client's set (shared
+/// [`http_headers::connection_nominated_names`]); the proxy-written `Host`
+/// and `Connection: close` are emitted outside that filter, so a nomination
+/// cannot reach them.
 /// A single `Connection: close` is appended so the upstream ends the
 /// exchange instead of holding the connection open.
 fn forward_headers(headers: &RequestHeaders, authority: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    if headers.get("host").is_none() {
-        out.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
-    }
-    let nominated: Vec<String> = headers
-        .iter()
-        .filter(|f| f.name_lower() == "connection")
-        .flat_map(|f| f.value().split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    out.extend_from_slice(b"Host: ");
+    out.extend_from_slice(authority.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    let nominated = http_headers::connection_nominated_names(headers);
     for field in headers.iter() {
         let name = field.name_lower();
         if matches!(
             name,
-            "proxy-authorization" | "proxy-connection" | "content-length" | "transfer-encoding"
+            "host"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "content-length"
+                | "transfer-encoding"
         ) || reverse::HOP_BY_HOP_HEADER_NAMES.contains(&name)
             || nominated.iter().any(|n| n == name)
         {
@@ -2576,6 +2580,89 @@ mod tests {
             .collect();
         assert_eq!(conn, vec![&"connection: close"], "{received:?}");
         handle.shutdown();
+    }
+
+    /// Send `request` through a forward proxy to the echo origin and return
+    /// what the origin received (lowercase-insensitive callers split lines).
+    async fn forward_pin_roundtrip(build: impl FnOnce(u16, &str) -> String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (origin_addr, origin_rx) = spawn_echo_origin().await;
+        let (handle, creds) = forward_close_proxy().await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = build(origin_addr.port(), &creds);
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("client read must finish")
+        .unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), origin_rx)
+            .await
+            .expect("origin must see the request")
+            .unwrap();
+        handle.shutdown();
+        received
+    }
+
+    fn lines_named(received: &str, name_lower: &str) -> Vec<String> {
+        received
+            .split("\r\n")
+            .filter(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix(name_lower)
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// R3-A-WR-01: `Connection: host` cannot remove the pinned Host on the
+    /// forward path (HTTP/1.0 included).
+    #[tokio::test]
+    async fn forward_close_connection_host_nominated() {
+        let received = forward_pin_roundtrip(|port, creds| {
+            format!(
+                "GET http://127.0.0.1:{port}/n HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: host\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+            )
+        })
+        .await;
+        let hosts = lines_named(&received, "host");
+        assert_eq!(hosts.len(), 1, "{received:?}");
+        assert!(hosts[0].starts_with("Host: 127.0.0.1:"), "{received:?}");
+        assert!(received.starts_with("GET /n HTTP/1.0"), "{received:?}");
+    }
+
+    /// R3-A-WR-01: an absent Host and any case/list spelling of a nomination
+    /// still give exactly one pinned Host and correct framing.
+    #[tokio::test]
+    async fn forward_close_host_absent_and_case() {
+        let received = forward_pin_roundtrip(|port, creds| {
+            format!(
+                "POST http://127.0.0.1:{port}/a HTTP/1.1\r\nConnection: HOST, Content-Length\r\nProxy-Authorization: Basic {creds}\r\nContent-Length: 3\r\n\r\nabc"
+            )
+        })
+        .await;
+        let hosts = lines_named(&received, "host");
+        assert_eq!(hosts.len(), 1, "{received:?}");
+        assert!(hosts[0].starts_with("Host: 127.0.0.1:"), "{received:?}");
+        assert_eq!(
+            lines_named(&received, "content-length"),
+            vec!["Content-Length: 3".to_string()],
+            "{received:?}"
+        );
+
+        let received = forward_pin_roundtrip(|port, creds| {
+            format!(
+                "GET http://127.0.0.1:{port}/b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCONNECTION: hOsT\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+            )
+        })
+        .await;
+        assert_eq!(lines_named(&received, "host").len(), 1, "{received:?}");
     }
 
     /// Spawn an origin that answers with a Content-Length body and then keeps
@@ -5832,6 +5919,72 @@ mod tests {
         assert_eq!(tcp_up.accepted.load(Ordering::SeqCst), 2);
         let seen = tcp_up.requests.lock().unwrap().clone();
         assert!(seen[1].starts_with("GET /tunnelled"), "{seen:?}");
+    }
+
+    /// R3-A-WR-01 / R3-A-IN-03: a `Connection` nomination never removes a
+    /// header the proxy writes itself, on the session route (injected
+    /// Authorization) and on a plain reverse route.
+    #[tokio::test]
+    async fn header_pin_nomination_never_removes_proxy_owned() {
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let tcp_up = spawn_tcp_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let paths = matrix_paths(&proxy, tcp_up.port);
+        let extra = "Connection: authorization, host, content-length\r\nContent-Length: 3\r\n";
+        let post = |head: &str| {
+            format!("{}{extra}\r\nabc", head.replacen("GET ", "POST ", 1)).into_bytes()
+        };
+
+        let resp = send_raw(proxy.port, &post(&paths[0].1)).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = session_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            lines_named(&seen[0], "authorization"),
+            vec![format!("Authorization: Bearer {MATRIX_AGENT_KEY}")],
+            "{seen:?}"
+        );
+        assert_eq!(lines_named(&seen[0], "host").len(), 1, "{seen:?}");
+        assert_eq!(
+            lines_named(&seen[0], "content-length"),
+            vec!["Content-Length: 3".to_string()],
+            "{seen:?}"
+        );
+        assert!(!seen[0].contains(&proxy.token), "token leaked upstream");
+
+        let resp = send_raw(proxy.port, &post(&paths[1].1)).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = plain_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(lines_named(&seen[0], "host").len(), 1, "{seen:?}");
+        assert_eq!(
+            lines_named(&seen[0], "content-length"),
+            vec!["Content-Length: 3".to_string()],
+            "{seen:?}"
+        );
+    }
+
+    /// R3-A-IN-03: on a non-session reverse route a header the client's
+    /// `Connection` header nominates is dropped; other headers pass.
+    #[tokio::test]
+    async fn header_pin_reverse_drops_nominated() {
+        let session_up = spawn_tls_recorder().await;
+        let plain_up = spawn_tls_recorder().await;
+        let tcp_up = spawn_tcp_recorder().await;
+        let proxy = spawn_matrix_proxy(&session_up, &plain_up).await;
+        let paths = matrix_paths(&proxy, tcp_up.port);
+        let extra = "Connection: x-secret-hop\r\nX-Secret-Hop: 1\r\nX-Normal: 1\r\n";
+        let resp = send_raw(proxy.port, format!("{}{extra}\r\n", paths[1].1).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = plain_up.requests.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(lines_named(&seen[0], "x-secret-hop").is_empty(), "{seen:?}");
+        assert_eq!(
+            lines_named(&seen[0], "x-normal"),
+            vec!["X-Normal: 1".to_string()],
+            "{seen:?}"
+        );
     }
 
     // ------------------------------------------------------------------

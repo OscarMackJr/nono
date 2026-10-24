@@ -117,6 +117,25 @@ impl RequestHeaders {
     }
 }
 
+/// The lowercase header names the client's `Connection` header(s) nominate
+/// (RFC 9110 7.6.1): comma lists, optional whitespace, any case, empty items
+/// ignored, every `Connection` line contributing.
+///
+/// This is the ONE shared nomination filter for the forward and reverse
+/// paths (R3-A-IN-03). Callers only ever use it to DROP names from the
+/// client's forwarded set. Headers the proxy writes itself (`Host`,
+/// `Content-Length`, the injected credential header, `Connection`) are added
+/// after that filtering, so a nomination can never remove them (R3-A-WR-01).
+pub(crate) fn connection_nominated_names(headers: &RequestHeaders) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|f| f.name_lower() == "connection")
+        .flat_map(|f| f.value().split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// Why a request header block was refused. `Display` carries the reason and
 /// at most a lowercased header NAME the parser itself recognised, never a
 /// header value (values carry credentials).
@@ -369,6 +388,20 @@ mod tests {
             Ok(_) => panic!("expected rejection of {:?}", String::from_utf8_lossy(raw)),
             Err(e) => e,
         }
+    }
+
+    #[test]
+    fn connection_nominated_names_unit() {
+        let h = parse_request_headers(
+            b"Host: a\r\nConnection:  Foo ,BAR,, \tbaz\r\nX: 1\r\nconnection: Host\r\nConnection: ,\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            connection_nominated_names(&h),
+            vec!["foo", "bar", "baz", "host"]
+        );
+        let none = parse_request_headers(b"Host: a\r\n").unwrap();
+        assert!(connection_nominated_names(&none).is_empty());
     }
 
     #[test]
