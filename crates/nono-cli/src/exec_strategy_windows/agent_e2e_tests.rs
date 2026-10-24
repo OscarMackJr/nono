@@ -227,8 +227,8 @@ mod e2e {
         fn refusal_emitter(&self) -> RefusalEmitter {
             // The real post-mint producer, pointed at the test sink.
             let sink = self.sink.path().to_path_buf();
-            Box::new(move |session_id, dir| {
-                emit_unspawned_refusal_receipt_after_mint_in(&sink, session_id, Some(dir));
+            Box::new(move |session_id, dir, pid| {
+                emit_unspawned_refusal_receipt_after_mint_in(&sink, session_id, Some(dir), pid);
             })
         }
     }

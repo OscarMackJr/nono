@@ -2888,7 +2888,21 @@ fn reconcile_agent_projections(
                 tracing::warn!("refused receipt projection could not be written: {e}");
             }
         }
-        None => tracing::warn!("no refused receipt bytes available for the projection"),
+        None => {
+            // Plan 41 (R3-B-WR-01): no `Ran` projection may outlive a refusal.
+            // The corrective record could not be chained, so the `Ran` bytes
+            // written before the failure are false; remove them (the guard's
+            // fallback re-emits a Refused record and projection if the sink
+            // recovers). An already-absent file is fine.
+            match std::fs::remove_file(&ctx.dir.paths().receipt) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    "stale receipt projection could not be removed after a refused launch: {e}"
+                ),
+            }
+            tracing::warn!("no refused receipt bytes available for the projection");
+        }
     }
 }
 
@@ -3146,6 +3160,11 @@ fn emit_pre_gate_refusal_receipt_in(
     // valid `HANDLE` value (see the identical call's SAFETY comment in
     // `apply_startup_attestation_gate_with_sink_dir`, above).
     let pid = unsafe { GetProcessId(process) };
+    // Plan 41 (R3-B-WR-01): a process exists for this refusal; if the chain
+    // write below fails, the guard's fallback must name it.
+    if let Some(ctx) = agent {
+        ctx.set_post_spawn_pid(pid);
+    }
     let refused_bytes = emit_enforcement_receipt_bytes(
         sink_dir,
         census,
@@ -3193,7 +3212,7 @@ fn emit_pre_gate_refusal_receipt_in(
 /// Classification: the mint was refused, so the row is expected but its
 /// evidence never existed: `Unconfirmed`, never `NotApplicable`.
 fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt {
-    build_unspawned_receipt_with(session_id, Some(false))
+    build_unspawned_receipt_with(session_id, Some(false), 0)
 }
 
 /// Phase 126.1 plan 20 (B-WR-05): the receipt for an agent session whose key
@@ -3210,13 +3229,17 @@ fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt
 /// (`agent_key_injection: Some(true)`, `agent_key_confirmed: false`), never
 /// `NotApplicable`. Same null handles, `pid == 0` and `Refused` outcome as
 /// [`build_unspawned_refusal_receipt`].
-fn build_unspawned_refusal_receipt_after_mint(session_id: &str) -> nono::EnforcementReceipt {
-    build_unspawned_receipt_with(session_id, Some(true))
+fn build_unspawned_refusal_receipt_after_mint(
+    session_id: &str,
+    post_spawn_pid: Option<u32>,
+) -> nono::EnforcementReceipt {
+    build_unspawned_receipt_with(session_id, Some(true), post_spawn_pid.unwrap_or(0))
 }
 
 fn build_unspawned_receipt_with(
     session_id: &str,
     agent_key_injection: Option<bool>,
+    pid: u32,
 ) -> nono::EnforcementReceipt {
     let entry_path = layer_registry::EntryPath::DirectCli;
     let applied = layer_registry::AppliedLayers {
@@ -3236,7 +3259,7 @@ fn build_unspawned_receipt_with(
     attestation::build_enforcement_receipt(
         census,
         session_id.to_string(),
-        0,
+        pid,
         entry_path,
         None,
         nono::SessionOutcome::Refused,
@@ -3284,6 +3307,7 @@ fn emit_unspawned_refusal_receipt_in(
 pub(super) fn emit_unspawned_refusal_receipt_after_mint(
     session_id: &str,
     session_dir: Option<&SessionDir>,
+    post_spawn_pid: Option<u32>,
 ) {
     let Ok(sink_dir) = crate::receipt_sink::resolve_sink_dir() else {
         tracing::warn!(
@@ -3292,19 +3316,28 @@ pub(super) fn emit_unspawned_refusal_receipt_after_mint(
         );
         return;
     };
-    emit_unspawned_refusal_receipt_after_mint_in(&sink_dir, session_id, session_dir);
+    emit_unspawned_refusal_receipt_after_mint_in(
+        &sink_dir,
+        session_id,
+        session_dir,
+        post_spawn_pid,
+    );
 }
 
+/// `post_spawn_pid`: `Some(pid)` when a process existed (plan 41,
+/// R3-B-WR-01): the record is then a post-spawn refusal naming that pid
+/// instead of the pid-0 never-spawned record.
 fn emit_unspawned_refusal_receipt_after_mint_in(
     sink_dir: &Path,
     session_id: &str,
     session_dir: Option<&SessionDir>,
+    post_spawn_pid: Option<u32>,
 ) {
     write_unspawned_receipt(
         sink_dir,
         session_id,
         session_dir,
-        &build_unspawned_refusal_receipt_after_mint(session_id),
+        &build_unspawned_refusal_receipt_after_mint(session_id, post_spawn_pid),
     );
 }
 
@@ -4416,6 +4449,15 @@ fn finish_spawned_child(
 /// hold (the corrective reconcile deletes and rewrites), chain the `Refused`
 /// record with the real pid when one is owed, then terminate the process.
 fn refuse_spawned_child(p: &PostSpawn<'_, '_>, stage: PostSpawnStage, err: &NonoError) {
+    // Plan 41 (R3-B-WR-01): the process exists; name it on the session so the
+    // guard's fallback (if the corrective chain write fails) records a
+    // post-spawn refusal with this pid, not a pid-0 "never spawned" one.
+    if let Some(ctx) = p.config.agent_session.as_ref() {
+        // SAFETY: `GetProcessId` only needs a valid process `HANDLE` value;
+        // `p.process` is the live handle of the process just created.
+        let pid = unsafe { GetProcessId(p.process.raw()) };
+        ctx.set_post_spawn_pid(pid);
+    }
     // Release before any reconcile: the hold was attached to the containment.
     drop(p.containment.take_record_hold());
     match crate::receipt_sink::resolve_sink_dir() {
@@ -7935,6 +7977,7 @@ mod attestation_gate_tests {
             sink.path(),
             "126-30-never-spawned",
             Some(&dir),
+            None,
         );
         let records = chain_records(sink.path(), "126-30-never-spawned");
         assert_eq!(records.len(), 1, "{records:?}");
@@ -7978,6 +8021,102 @@ mod attestation_gate_tests {
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["receipt"]["outcome"], "Refused");
         assert_ne!(records[0]["receipt"]["pid"], 0);
+    }
+
+    /// Plan 41 (R3-B-WR-01): a gate that wrote the `Ran` projections, then a
+    /// refusal whose corrective chain write fails (the sink is unusable).
+    /// Returns the run and the (suspended) process the refusal is about.
+    fn refused_with_sink_down() -> (AgentRun, SuspendedTestProcess) {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert!(run.ctx.paths.receipt.exists(), "Ran projection written");
+        assert!(run.ctx.paths.agent.exists(), "agent record written");
+        assert_eq!(
+            read_receipt_json(&run.ctx).outcome,
+            nono::SessionOutcome::Ran
+        );
+        let child = spawn_suspended_cmd_write_restricted(AGENT_RESTRICTING_SID);
+        let broken = blocked_sink(run.sink.path());
+        emit_post_spawn_refusal_parts(
+            &broken,
+            child.process,
+            std::ptr::null_mut(),
+            WindowsTokenArm::WriteRestricted,
+            false,
+            fully_applied_layers(),
+            Some(AGENT_RESTRICTING_SID),
+            Some(AGENT_SID),
+            Some(&run.ctx),
+            PostSpawnStage::Resume,
+        );
+        (run, child)
+    }
+
+    /// R3-B-WR-01: the corrective chain write failed, so no `Ran` projection
+    /// may outlive the refusal.
+    #[test]
+    fn agent_refusal_no_stale_ran_projection() {
+        let (run, _child) = refused_with_sink_down();
+        assert!(!run.ctx.refused_chained(), "no Refused record was chained");
+        assert!(
+            !run.ctx.paths.receipt.exists(),
+            "a stale Ran receipt projection survived the refusal"
+        );
+        assert!(!run.ctx.paths.agent.exists(), "the agent record survived");
+    }
+
+    /// R3-B-WR-01: the sink recovers before the guard's finish. The fallback
+    /// record names the real pid of the process that existed.
+    #[test]
+    fn agent_refusal_fallback_carries_real_pid() {
+        let (run, child) = refused_with_sink_down();
+        // SAFETY: `child.process` is a live process handle this test owns.
+        let pid = unsafe { GetProcessId(child.process) };
+        assert_ne!(pid, 0);
+        assert_eq!(run.ctx.post_spawn_pid(), Some(pid), "the pid was recorded");
+
+        // The guard's fallback (receipt absent): emits through the working sink.
+        emit_unspawned_refusal_receipt_after_mint_in(
+            run.sink.path(),
+            AGENT_SID,
+            Some(&run.ctx.dir),
+            run.ctx.post_spawn_pid(),
+        );
+        let records = chain_records(run.sink.path(), AGENT_SID);
+        let refused: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| r["receipt"]["outcome"] == "Refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "exactly one Refused record: {records:?}");
+        assert_eq!(refused[0]["receipt"]["pid"], pid, "the real pid, not 0");
+        let projection = read_receipt_json(&run.ctx);
+        assert_eq!(projection.outcome, nono::SessionOutcome::Refused);
+        assert_eq!(projection.pid, pid);
+    }
+
+    /// R3-B-WR-01: the sink is still down at finish. No projection claims
+    /// anything; the last chain record is the (earlier) Ran record, which
+    /// plan 126.1-44 states in the contract table.
+    #[test]
+    fn agent_refusal_fallback_sink_still_down() {
+        let (run, _child) = refused_with_sink_down();
+        let broken = run.sink.path().join("sink-is-a-file");
+        emit_unspawned_refusal_receipt_after_mint_in(
+            &broken,
+            AGENT_SID,
+            Some(&run.ctx.dir),
+            run.ctx.post_spawn_pid(),
+        );
+        assert!(
+            !run.ctx.paths.receipt.exists(),
+            "a failed chain write must leave no projection"
+        );
+        let records = chain_records(run.sink.path(), AGENT_SID);
+        assert_eq!(
+            records.last().unwrap()["receipt"]["outcome"],
+            "Ran",
+            "the Ran record stays the last chain record: {records:?}"
+        );
     }
 
     /// R2-B-IN-05: the gate's grants and seal are visible through the
@@ -8263,7 +8402,7 @@ mod attestation_gate_tests {
         // The two unspawned builders: Unconfirmed, never NotApplicable.
         for r in [
             build_unspawned_refusal_receipt("126-20-a"),
-            build_unspawned_refusal_receipt_after_mint("126-20-b"),
+            build_unspawned_refusal_receipt_after_mint("126-20-b", None),
         ] {
             assert_eq!(
                 agent_row_status(&r),

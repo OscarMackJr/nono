@@ -53,7 +53,7 @@
 //! error, which names the variable, account or path, is dropped.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -414,7 +414,12 @@ struct EndTarget {
 /// `<sid>.receipt.json` projection) for a session that is ending without one
 /// (plan 20, B-WR-05). Supplied by the launch steps so production writes to
 /// the machine sink and the tests to their own sink.
-pub(crate) type RefusalEmitter = Box<dyn Fn(&str, &SessionDir) + Send + Sync>;
+///
+/// The third argument is the pid of the process that existed when the session
+/// was refused after `CreateProcess` (plan 41, R3-B-WR-01): `Some(pid)` makes
+/// the record a post-spawn refusal naming that process, `None` is the
+/// never-spawned record (`pid == 0`).
+pub(crate) type RefusalEmitter = Box<dyn Fn(&str, &SessionDir, Option<u32>) + Send + Sync>;
 
 /// State shared by `finish`, `Drop`, the console control handler and the
 /// panic hook.
@@ -429,6 +434,11 @@ struct RevokeCtx {
     /// its never-spawned refusal only while this is still `false` (plan 30,
     /// R2-B-IN-06). Shared with the session context.
     refused_chained: Arc<AtomicBool>,
+    /// Plan 41 (R3-B-WR-01): the pid of the process created for this session
+    /// when it was refused after `CreateProcess` (0 = none). Shared with the
+    /// session context; the guard's fallback emits a post-spawn `Refused`
+    /// record naming this pid instead of a pid-0 "never spawned" record.
+    post_spawn_pid: Arc<AtomicU32>,
     /// Serialises concurrent triggers so a late caller observes the outcome.
     run_lock: Mutex<()>,
     /// Set by the first trigger; later triggers never revoke again.
@@ -633,7 +643,8 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
                     }
                 } else if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {
                     if let Some(emit) = emitter.as_ref() {
-                        emit(&target.session_id, &target.dir);
+                        let pid = ctx.post_spawn_pid.load(Ordering::SeqCst);
+                        emit(&target.session_id, &target.dir, (pid != 0).then_some(pid));
                     }
                 }
             }
@@ -747,6 +758,7 @@ impl AgentKeySession {
             target: Mutex::new(None),
             refusal_emitter: Mutex::new(None),
             refused_chained: Arc::new(AtomicBool::new(false)),
+            post_spawn_pid: Arc::new(AtomicU32::new(0)),
             run_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -763,6 +775,12 @@ impl AgentKeySession {
     /// (shared, so the guard's finish sees it).
     pub(crate) fn refused_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.ctx.refused_chained)
+    }
+
+    /// The cell the session context stores the post-spawn pid in (shared, so
+    /// the guard's fallback emitter sees it).
+    pub(crate) fn post_spawn_pid_cell(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.ctx.post_spawn_pid)
     }
 
     /// Tell the guard where to write `.end.json`, and how to record a
@@ -936,6 +954,10 @@ pub(crate) struct AgentSessionContext {
     /// this session. Shared with the revoke guard (see
     /// [`AgentKeySession::refused_flag`]) and by clones of the context.
     refused_chained: Arc<AtomicBool>,
+    /// Plan 41 (R3-B-WR-01): pid of the process created for this session when
+    /// it was refused after `CreateProcess` (0 = none). Shared with the revoke
+    /// guard so its fallback record names the process that existed.
+    post_spawn_pid: Arc<AtomicU32>,
 }
 
 impl AgentSessionContext {
@@ -965,7 +987,15 @@ impl AgentSessionContext {
             user_key_digest: minted.user_key_digest.clone(),
             record_hold: Arc::new(Mutex::new(None)),
             refused_chained: minted.guard.refused_flag(),
+            post_spawn_pid: minted.guard.post_spawn_pid_cell(),
         }
+    }
+
+    /// Record the pid of the process that was created for this session and
+    /// then refused (called by the post-spawn refusal handler before it
+    /// reconciles the projections).
+    pub(crate) fn set_post_spawn_pid(&self, pid: u32) {
+        self.post_spawn_pid.store(pid, Ordering::SeqCst);
     }
 
     /// Record that a `Refused` record is now in the chain for this session.
@@ -997,6 +1027,14 @@ impl AgentSessionContext {
 
 #[cfg(test)]
 impl AgentSessionContext {
+    /// The post-spawn pid, `None` when no process was created.
+    pub(crate) fn post_spawn_pid(&self) -> Option<u32> {
+        match self.post_spawn_pid.load(Ordering::SeqCst) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
     /// Deterministic context for gate and env-scrub tests (plan 126.1-11).
     #[allow(clippy::unwrap_used)]
     pub(crate) fn for_test(dir: SessionDir, session_id: &str, denied_env: Vec<String>) -> Self {
@@ -1018,6 +1056,7 @@ impl AgentSessionContext {
             user_key_digest: UserKeyDigest::for_test(),
             record_hold: Arc::new(Mutex::new(None)),
             refused_chained: Arc::new(AtomicBool::new(false)),
+            post_spawn_pid: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -1139,6 +1178,7 @@ pub(crate) fn prepare_agent_launch(
     } = minted;
 
     let refused_chained = guard.refused_flag();
+    let post_spawn_pid = guard.post_spawn_pid_cell();
     let proxy = steps.start_proxy(key, expires, &user_key_digest, routes)?;
     let (port, routes_registered) = proxy
         .handle
@@ -1171,6 +1211,7 @@ pub(crate) fn prepare_agent_launch(
         user_key_digest,
         record_hold: Arc::new(Mutex::new(None)),
         refused_chained,
+        post_spawn_pid,
     };
     Ok(PreparedAgentLaunch {
         context,
@@ -1297,8 +1338,8 @@ impl AgentLaunchSteps for ProductionSteps<'_> {
     }
 
     fn refusal_emitter(&self) -> RefusalEmitter {
-        Box::new(|session_id, dir| {
-            super::emit_unspawned_refusal_receipt_after_mint(session_id, Some(dir));
+        Box::new(|session_id, dir, pid| {
+            super::emit_unspawned_refusal_receipt_after_mint(session_id, Some(dir), pid);
         })
     }
 }
@@ -1710,14 +1751,14 @@ mod tests {
     }
 
     fn noop_emitter() -> RefusalEmitter {
-        Box::new(|_, _| {})
+        Box::new(|_, _, _| {})
     }
 
     /// An emitter that counts its calls and writes a marker receipt, so the
     /// tests can see both "was it called" and "what did it write".
     fn counting_emitter(calls: &Arc<std::sync::atomic::AtomicUsize>) -> RefusalEmitter {
         let calls = Arc::clone(calls);
-        Box::new(move |_, dir| {
+        Box::new(move |_, dir, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             dir.write_receipt_json(b"{\"refused\":true}").unwrap();
         })
@@ -1937,6 +1978,35 @@ mod tests {
             std::fs::read(&dir2.paths().receipt).unwrap(),
             b"{\"ran\":true}"
         );
+    }
+
+    /// Plan 41 (R3-B-WR-01): the guard's fallback passes the post-spawn pid
+    /// the session recorded to the emitter (`None` when no process existed).
+    #[test]
+    fn agent_refusal_guard_passes_post_spawn_pid() {
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        let seen: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+        let recorder = |seen: &Arc<Mutex<Vec<Option<u32>>>>| -> RefusalEmitter {
+            let seen = Arc::clone(seen);
+            Box::new(move |_, dir, pid| {
+                seen.lock().unwrap().push(pid);
+                dir.write_receipt_json(b"{\"refused\":true}").unwrap();
+            })
+        };
+
+        let dir = SessionDir::create_in(sink.path(), "sess-pid-1").unwrap();
+        let guard = guard_for(&stub);
+        guard.post_spawn_pid_cell().store(4242, Ordering::SeqCst);
+        guard.attach_session("sess-pid-1", dir.clone(), recorder(&seen));
+        assert!(guard.finish(0));
+        assert!(dir.paths().end.exists(), "the end record is still written");
+
+        let dir2 = SessionDir::create_in(sink.path(), "sess-pid-2").unwrap();
+        let guard2 = guard_for(&stub);
+        guard2.attach_session("sess-pid-2", dir2.clone(), recorder(&seen));
+        assert!(guard2.finish(0));
+        assert_eq!(*seen.lock().unwrap(), vec![Some(4242), None]);
     }
 
     /// Run `f` on a worker and wait at most 5 s: a blocking lock in the panic
