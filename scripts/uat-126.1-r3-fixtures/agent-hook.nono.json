@@ -1,0 +1,44 @@
+{
+  "meta": {
+    "name": "liam",
+    "description": "UAT negative control (placeholder values only)"
+  },
+  "agent": {
+    "agent_id": "liam",
+    "purpose_source": "launch_arg",
+    "key_ttl_seconds": 3600,
+    "inject_on": [
+      "hometown",
+      "olive"
+    ],
+    "services": {
+      "gateway": "gateway.placeholder.invalid",
+      "hometown": "hometown.placeholder.invalid",
+      "olive": "olive.placeholder.invalid"
+    },
+    "user_key": "env://LIAM_USER_KEY",
+    "profile_version": 4
+  },
+  "network": {
+    "allow_domain": [
+      "hometown.placeholder.invalid",
+      "olive.placeholder.invalid"
+    ]
+  },
+  "filesystem": {
+    "read": [
+      "$WORKDIR/target/release"
+    ],
+    "read_file": [
+      "$WORKDIR/liam.toml"
+    ],
+    "allow": [
+      "$HOME/AppData/Local/Fiskroad/liam/runs"
+    ]
+  },
+  "session_hooks": {
+    "before": {
+      "script": "C:\\Windows\\System32\\cmd.exe"
+    }
+  }
+}
