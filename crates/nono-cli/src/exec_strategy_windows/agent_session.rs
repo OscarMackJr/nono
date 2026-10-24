@@ -424,6 +424,11 @@ struct RevokeCtx {
     target: Mutex<Option<EndTarget>>,
     /// Set together with `target` by [`AgentKeySession::attach_session`].
     refusal_emitter: Mutex<Option<RefusalEmitter>>,
+    /// Set (through [`AgentSessionContext::mark_refused_chained`]) once a
+    /// `Refused` record has been chained for this session. The guard emits
+    /// its never-spawned refusal only while this is still `false` (plan 30,
+    /// R2-B-IN-06). Shared with the session context.
+    refused_chained: Arc<AtomicBool>,
     /// Serialises concurrent triggers so a late caller observes the outcome.
     run_lock: Mutex<()>,
     /// Set by the first trigger; later triggers never revoke again.
@@ -610,7 +615,17 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
             // the writer lock. The end record below is still written.
             let may_emit = !(quiet && how == Acquire::NoWait);
             if may_emit && receipt_absent(&target.dir.paths().receipt) {
-                if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {
+                // Plan 30 (R2-B-IN-06): a Refused record already chained for
+                // this session (whose projection rewrite then failed) is the
+                // record of what happened; a second one would be a duplicate
+                // that also claims the process never existed.
+                if ctx.refused_chained.load(Ordering::SeqCst) {
+                    if !quiet {
+                        tracing::warn!(
+                            "a refused record is already chained for this session but its                              receipt projection is missing; not emitting a second record"
+                        );
+                    }
+                } else if let Some(emitter) = acquire(&ctx.refusal_emitter, how) {
                     if let Some(emit) = emitter.as_ref() {
                         emit(&target.session_id, &target.dir);
                     }
@@ -725,6 +740,7 @@ impl AgentKeySession {
             key_id,
             target: Mutex::new(None),
             refusal_emitter: Mutex::new(None),
+            refused_chained: Arc::new(AtomicBool::new(false)),
             run_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -735,6 +751,12 @@ impl AgentKeySession {
             ctx,
             finished: false,
         }
+    }
+
+    /// The flag the session context sets once a `Refused` record is chained
+    /// (shared, so the guard's finish sees it).
+    pub(crate) fn refused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ctx.refused_chained)
     }
 
     /// Tell the guard where to write `.end.json`, and how to record a
@@ -904,6 +926,10 @@ pub(crate) struct AgentSessionContext {
     /// lifetime, and released before any reconcile or rewrite. Shared by
     /// clones so every copy of the context sees one hold.
     pub(crate) record_hold: Arc<Mutex<Option<RecordHold>>>,
+    /// Plan 30 (R2-B-IN-06): whether a `Refused` record has been chained for
+    /// this session. Shared with the revoke guard (see
+    /// [`AgentKeySession::refused_flag`]) and by clones of the context.
+    refused_chained: Arc<AtomicBool>,
 }
 
 impl AgentSessionContext {
@@ -932,7 +958,18 @@ impl AgentSessionContext {
             denied_env,
             user_key_digest: minted.user_key_digest.clone(),
             record_hold: Arc::new(Mutex::new(None)),
+            refused_chained: minted.guard.refused_flag(),
         }
+    }
+
+    /// Record that a `Refused` record is now in the chain for this session.
+    pub(crate) fn mark_refused_chained(&self) {
+        self.refused_chained.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a `Refused` record has been chained for this session.
+    pub(crate) fn refused_chained(&self) -> bool {
+        self.refused_chained.load(Ordering::SeqCst)
     }
 
     /// Store the gate's record hold (replacing, and so releasing, any earlier one).
@@ -974,6 +1011,7 @@ impl AgentSessionContext {
             denied_env,
             user_key_digest: UserKeyDigest::for_test(),
             record_hold: Arc::new(Mutex::new(None)),
+            refused_chained: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1094,6 +1132,7 @@ pub(crate) fn prepare_agent_launch(
         ..
     } = minted;
 
+    let refused_chained = guard.refused_flag();
     let proxy = steps.start_proxy(key, expires, &user_key_digest, routes)?;
     let (port, routes_registered) = proxy
         .handle
@@ -1125,6 +1164,7 @@ pub(crate) fn prepare_agent_launch(
         denied_env,
         user_key_digest,
         record_hold: Arc::new(Mutex::new(None)),
+        refused_chained,
     };
     Ok(PreparedAgentLaunch {
         context,
@@ -2360,6 +2400,41 @@ mod tests {
         assert_eq!(stub.exchange_calls(), 1);
         assert!(prepared.guard.finish(0));
         assert_eq!(stub.revoke_calls(), 1);
+    }
+
+    /// Plan 30 (R2-B-IN-06), guard half: the context built by
+    /// `prepare_agent_launch` shares its "a Refused record is chained" flag
+    /// with the revoke guard. With the flag set and no receipt projection
+    /// (the rewrite failed) the guard emits no second record; without it the
+    /// guard still emits its never-spawned refusal.
+    #[test]
+    fn agent_refusal_truth_rewrite_fail_no_second_record() {
+        let stub = spawn_stub(StubMode::Normal);
+        for (chained, expected_emissions) in [(true, 0usize), (false, 1usize)] {
+            let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+            let allowed = steps.allowed();
+            let sid = if chained {
+                "sess-truth-chained"
+            } else {
+                "sess-truth-unchained"
+            };
+            let prepared =
+                prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                    .unwrap();
+            if chained {
+                prepared.context.mark_refused_chained();
+            }
+            assert!(
+                receipt_absent(&prepared.context.paths.receipt),
+                "no projection exists (the rewrite failed)"
+            );
+            assert!(prepared.guard.finish(0));
+            assert_eq!(
+                steps.after_mint_refusals.load(Ordering::SeqCst),
+                expected_emissions,
+                "chained={chained}"
+            );
+        }
     }
 
     #[test]

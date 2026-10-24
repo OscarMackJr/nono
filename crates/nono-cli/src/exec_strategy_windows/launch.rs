@@ -2336,6 +2336,41 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
     require_receipts_override: Option<bool>,
     agent: Option<&AgentGate<'_>>,
 ) -> Result<()> {
+    apply_startup_attestation_gate_with_decider(
+        process,
+        containment_job,
+        entry_path,
+        token_arm,
+        wfp_preconfirmed,
+        applied,
+        expected_session_sid,
+        session_id,
+        sink_dir,
+        require_receipts_override,
+        agent,
+        attestation::attest_and_decide,
+    )
+}
+
+/// The gate body with the attestation decision injected (plan 30: the test
+/// seam that lets a test drive the `attest_and_decide(..)` `Err` exit, which
+/// production reaches only through a malformed required-layer name). The
+/// production wrapper above always passes [`attestation::attest_and_decide`].
+#[allow(clippy::too_many_arguments)]
+fn apply_startup_attestation_gate_with_decider(
+    process: HANDLE,
+    containment_job: HANDLE,
+    entry_path: layer_registry::EntryPath,
+    token_arm: Option<WindowsTokenArm>,
+    wfp_preconfirmed: bool,
+    applied: layer_registry::AppliedLayers,
+    expected_session_sid: Option<&str>,
+    session_id: Option<&str>,
+    sink_dir: &Path,
+    require_receipts_override: Option<bool>,
+    agent: Option<&AgentGate<'_>>,
+    decide: impl FnOnce(attestation::AttestationInput<'_>) -> Result<attestation::AttestationDecision>,
+) -> Result<()> {
     let mut applied = applied;
     if agent.is_some() {
         applied.agent_key_injection = Some(true);
@@ -2412,7 +2447,7 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
     // file's own null-handle gate tests).
     let pid = unsafe { GetProcessId(process) };
 
-    match attestation::attest_and_decide(input)? {
+    match decide(input)? {
         attestation::AttestationDecision::Proceed => {
             let ran_bytes = emit_enforcement_receipt_bytes(
                 sink_dir,
@@ -2475,6 +2510,11 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
             .ok()
             .flatten();
             if let Some(agent) = agent {
+                // Plan 30 (R2-B-IN-06): the chain now holds this session's
+                // Refused record (bytes are returned only after a chain write).
+                if refused_bytes.is_some() {
+                    agent.ctx.mark_refused_chained();
+                }
                 // REQ-END-20: the Refused projection only; never an agent record.
                 reconcile_agent_projections(agent.ctx, refused_bytes.as_deref());
             }
@@ -2772,7 +2812,10 @@ fn write_agent_projections(
     // file is created once with its final DACL (OWNER RIGHTS read-only), then
     // the directory is sealed with an OWNER RIGHTS ACE as the last DACL
     // operation before resume. No re-ACL happens after the seal (spike A14).
-    let mut dir = ctx.dir.clone();
+    // Plan 30 (R2-B-IN-05): ONE directory state per session. The grants and
+    // the seal are applied to the context's own directory (clones share the
+    // state), so a reconcile after the seal sees them.
+    let dir = &ctx.dir;
     for sid in &agent.child_read_sids {
         dir.grant_child_read(sid)?;
     }
@@ -2826,6 +2869,9 @@ fn publish_agent_projections_or_refuse(
         Ok(()) => Ok(()),
         Err(e) => {
             let refused = emit_refused();
+            if refused.is_some() {
+                agent.ctx.mark_refused_chained();
+            }
             reconcile_agent_projections(agent.ctx, refused.as_deref());
             Err(agent_gate_error(format!(
                 "could not publish the agent session files: {e}"
@@ -3007,6 +3053,49 @@ fn emit_pre_gate_refusal_receipt(
     session_id: Option<&str>,
     agent: Option<&super::agent_session::AgentSessionContext>,
 ) {
+    // Phase 118 review CR-04: `resolve_sink_dir` is now fallible. This whole
+    // function is already best-effort (see its own doc), so a resolution
+    // failure here degrades to a visible warning and no receipt — never a
+    // panic, never a fabricated path — rather than reaching for `?` (this
+    // function returns nothing to propagate to).
+    let Ok(sink_dir) = crate::receipt_sink::resolve_sink_dir() else {
+        tracing::warn!(
+            "receipt_sink: could not resolve a trustworthy sink directory — skipping this \
+             best-effort corrective refusal receipt"
+        );
+        return;
+    };
+    emit_pre_gate_refusal_receipt_in(
+        &sink_dir,
+        process,
+        containment_job,
+        entry_path,
+        token_arm,
+        wfp_preconfirmed,
+        applied,
+        expected_session_sid,
+        session_id,
+        agent,
+    );
+}
+
+/// [`emit_pre_gate_refusal_receipt`] with the sink directory supplied (the
+/// seam the plan 30 tests use). Records the REAL pid of `process` and the
+/// run's token arm; marks the session context as having chained a `Refused`
+/// record when the chain write succeeded.
+#[allow(clippy::too_many_arguments)]
+fn emit_pre_gate_refusal_receipt_in(
+    sink_dir: &Path,
+    process: HANDLE,
+    containment_job: HANDLE,
+    entry_path: layer_registry::EntryPath,
+    token_arm: Option<WindowsTokenArm>,
+    wfp_preconfirmed: bool,
+    applied: layer_registry::AppliedLayers,
+    expected_session_sid: Option<&str>,
+    session_id: Option<&str>,
+    agent: Option<&super::agent_session::AgentSessionContext>,
+) {
     let census = census_for_pre_gate_refusal(
         process,
         containment_job,
@@ -3021,20 +3110,8 @@ fn emit_pre_gate_refusal_receipt(
     // valid `HANDLE` value (see the identical call's SAFETY comment in
     // `apply_startup_attestation_gate_with_sink_dir`, above).
     let pid = unsafe { GetProcessId(process) };
-    // Phase 118 review CR-04: `resolve_sink_dir` is now fallible. This whole
-    // function is already best-effort (see its own doc), so a resolution
-    // failure here degrades to a visible warning and no receipt — never a
-    // panic, never a fabricated path — rather than reaching for `?` (this
-    // function returns nothing to propagate to).
-    let Ok(sink_dir) = crate::receipt_sink::resolve_sink_dir() else {
-        tracing::warn!(
-            "receipt_sink: could not resolve a trustworthy sink directory — skipping this \
-             best-effort corrective refusal receipt"
-        );
-        return;
-    };
     let refused_bytes = emit_enforcement_receipt_bytes(
-        &sink_dir,
+        sink_dir,
         census,
         session_id,
         expected_session_sid,
@@ -3056,12 +3133,19 @@ fn emit_pre_gate_refusal_receipt(
     // Phase 126.1 REQ-END-20: an agent session that did not resume leaves no
     // agent record and a `Refused` (never `Ran`) receipt projection.
     if let Some(ctx) = agent {
+        // Plan 30 (R2-B-IN-06): the chain holds a Refused record from here on,
+        // whether or not the projection rewrite below succeeds.
+        if refused_bytes.is_some() {
+            ctx.mark_refused_chained();
+        }
         reconcile_agent_projections(ctx, refused_bytes.as_deref());
     }
 }
 
 /// Phase 126.1 D-07: the receipt for an agent session whose key mint was
-/// refused BEFORE any process existed.
+/// refused BEFORE any process existed. No process was created, so this is
+/// the only refusal receipt that may carry `pid == 0`; a refusal after
+/// `CreateProcess` records the real pid (plan 30, R2-B-WR-02).
 ///
 /// There is no child and no job, so both handles are null (every live probe
 /// then classifies `Unconfirmed`, the honest answer), `pid` is 0, the entry
@@ -3080,6 +3164,10 @@ fn build_unspawned_refusal_receipt(session_id: &str) -> nono::EnforcementReceipt
 /// WAS minted but that was refused before any child was spawned (session
 /// proxy start failure, a record path that is not UTF-8, any error in
 /// `execute_sandboxed` before the spawn, the plan-18 arm refusal).
+///
+/// "Never spawned" is literal: no process was created. A refusal after a
+/// process exists is recorded with its real pid and token arm by
+/// [`emit_pre_gate_refusal_receipt`] (plan 30, R2-B-WR-02).
 ///
 /// Classification: minted, never spawned, injection never observed by any
 /// enforcing component for a running child: `Unconfirmed`
@@ -4137,143 +4225,25 @@ pub(super) fn spawn_windows_child(
     // two exits above it to use).
     let wfp_preconfirmed = derive_wfp_preconfirmed(network_enforcement);
 
-    if let Err(err) = apply_process_handle_to_containment(containment, process.raw()) {
-        // Phase 118 review CR-01 gap-closure: this confined child EXISTS
-        // (CreateProcess{AsUser}W already returned a real suspended process)
-        // and is about to be terminated with no receipt ever emitted for it
-        // — RCPT-01 requires every confined session to emit one. Best-effort
-        // (D-04 `let _ =` inside the helper): this branch's own fail-closed
-        // decision (terminate + propagate `err`) is unaffected either way.
-        emit_pre_gate_refusal_receipt(
-            process.raw(),
-            containment.job,
-            layer_registry::EntryPath::DirectCli,
-            Some(arm),
-            wfp_preconfirmed,
-            applied_layers,
-            config.session_sid.as_deref(),
-            session_id,
-            config.agent_session.as_ref(),
-        );
-        terminate_suspended_process(process.raw(), "AssignProcessToJobObject failed");
-        return Err(err);
-    }
-    // Phase 16 RESL-01/02/04: apply the four resource-limit info classes BEFORE
-    // ResumeThread so the child never runs with an uncapped Job Object. Any
-    // failure here is fail-closed — terminate the suspended child and propagate.
-    if let Err(err) = apply_resource_limits(containment, limits) {
-        // Phase 118 review CR-01 gap-closure: same reasoning as the
-        // containment-assignment branch immediately above — the child is
-        // already assigned to the Job Object at this point, so
-        // `JobObjectContainment`'s live probe genuinely confirms here,
-        // unlike the branch above.
-        emit_pre_gate_refusal_receipt(
-            process.raw(),
-            containment.job,
-            layer_registry::EntryPath::DirectCli,
-            Some(arm),
-            wfp_preconfirmed,
-            applied_layers,
-            config.session_sid.as_deref(),
-            session_id,
-            config.agent_session.as_ref(),
-        );
-        terminate_suspended_process(process.raw(), "apply_resource_limits failed");
-        return Err(err);
-    }
-
-    // Phase 126.1 plan 11: the agent inputs to the gate. The child read grants
-    // go to the SIDs the child's access check can present: the AppContainer
-    // package SID and the WRITE_RESTRICTED restricting SID (plan 08 spike).
-    // `None` for every non-agent session. TokenArm selection is unchanged (D-15).
-    let agent_gate = config.agent_session.as_ref().map(|ctx| AgentGate {
-        ctx,
-        child_read_sids: config
-            .package_sid
-            .iter()
-            .chain(config.session_sid.iter())
-            .cloned()
-            .collect(),
-        now_unix: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
-
-    // Phase 117 D-21 (CINT-02): startup self-attestation gate — attest the
-    // real suspended child's token/job state before it ever resumes. Same
-    // idiom as the two gates immediately above.
-    if let Err(err) = apply_startup_attestation_gate(
-        process.raw(),
-        containment.job,
-        layer_registry::EntryPath::DirectCli,
-        Some(arm),
+    // Phase 126.1 plan 30 (R2-B-WR-02): every step between "the process
+    // exists" and "the thread is resumed" lives in `finish_spawned_child`,
+    // and this is the ONLY place its failure is handled. For an agent session
+    // `refuse_spawned_child` chains one `Refused` record carrying the REAL
+    // pid and token arm of the process that was created, and no `Ran`/never
+    // spawned record can be written for it.
+    let post_spawn = PostSpawn {
+        config,
+        containment,
+        process: &process,
+        thread: &thread,
+        arm,
         wfp_preconfirmed,
         applied_layers,
-        config.session_sid.as_deref(),
         session_id,
-        agent_gate.as_ref(),
-    ) {
-        terminate_suspended_process(
-            process.raw(),
-            &format!("startup self-attestation failed: {err}"),
-        );
-        return Err(err);
-    }
-
-    // Phase 118 review CR-01: the gate immediately above already wrote a
-    // `Ran` receipt (`receipt.rs` documents `Ran` as "the session's confined
-    // child was resumed (`ResumeThread`)"). `resume_contained_process` itself
-    // fails closed (terminates the suspended child) on a `ResumeThread`
-    // failure, but a failed resume means the child executed ZERO
-    // instructions — the `Ran` receipt already on disk is therefore false.
-    // This can no longer be a bare `?`: it must append a corrective `Refused`
-    // record to the SAME per-session chain before propagating the error,
-    // mirroring the broker's (`nono-shell-broker/src/main.rs`, the
-    // `resumed == u32::MAX` branch) and the daemon's own established
-    // pattern — a governance consumer reading receipts for this session_id
-    // takes the LAST record as authoritative.
-    // Phase 126.1 plan 19: hand the gate's record hold on BEFORE resume. An
-    // agent session without a hold is refused (fail closed).
-    // Phase 126.1 plan 29 (R2-B-CR-02): the hold is attached to the
-    // CONTAINMENT, not the child, so it outlives every process in the job.
-    if let Some(ctx) = config.agent_session.as_ref() {
-        match ctx.take_record_hold() {
-            Some(hold) => containment.attach_record_hold(hold),
-            None => {
-                terminate_suspended_process(process.raw(), "agent record hold missing");
-                emit_pre_gate_refusal_receipt(
-                    process.raw(),
-                    containment.job,
-                    layer_registry::EntryPath::DirectCli,
-                    Some(arm),
-                    wfp_preconfirmed,
-                    applied_layers,
-                    config.session_sid.as_deref(),
-                    session_id,
-                    config.agent_session.as_ref(),
-                );
-                return Err(agent_gate_error(
-                    "the supervisor does not hold the agent session records",
-                ));
-            }
-        }
-    }
-
-    if let Err(err) = resume_contained_process(process.raw(), thread.raw()) {
-        // Release before the corrective reconcile deletes and rewrites.
-        drop(containment.take_record_hold());
-        emit_pre_gate_refusal_receipt(
-            process.raw(),
-            containment.job,
-            layer_registry::EntryPath::DirectCli,
-            Some(arm),
-            wfp_preconfirmed,
-            applied_layers,
-            config.session_sid.as_deref(),
-            session_id,
-            config.agent_session.as_ref(),
-        );
+        limits,
+    };
+    if let Err((stage, err)) = finish_spawned_child(&post_spawn) {
+        refuse_spawned_child(&post_spawn, stage, &err);
         return Err(err);
     }
 
@@ -4289,6 +4259,202 @@ pub(super) fn spawn_windows_child(
         },
         detached_stdio,
     ))
+}
+
+/// Everything the post-`CreateProcess` steps of [`spawn_windows_child`] need.
+struct PostSpawn<'a, 'c> {
+    config: &'a ExecConfig<'c>,
+    containment: &'a ProcessContainment,
+    process: &'a OwnedHandle,
+    thread: &'a OwnedHandle,
+    arm: WindowsTokenArm,
+    wfp_preconfirmed: bool,
+    applied_layers: layer_registry::AppliedLayers,
+    session_id: Option<&'a str>,
+    limits: &'a crate::launch_runtime::ResourceLimits,
+}
+
+/// Which post-spawn step failed (decides the refusal wording and whether a
+/// non-agent session gets a corrective record).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PostSpawnStage {
+    Containment,
+    Limits,
+    Gate,
+    HoldMissing,
+    Resume,
+}
+
+impl PostSpawnStage {
+    fn terminate_reason(self, err: &NonoError) -> String {
+        match self {
+            Self::Containment => "AssignProcessToJobObject failed".to_string(),
+            Self::Limits => "apply_resource_limits failed".to_string(),
+            Self::Gate => format!("startup self-attestation failed: {err}"),
+            Self::HoldMissing => "agent record hold missing".to_string(),
+            Self::Resume => "ResumeThread failed".to_string(),
+        }
+    }
+}
+
+/// The steps from "the suspended process exists" to "it is resumed": job
+/// assignment, resource limits, the attestation gate (which publishes the
+/// agent projections), the record hold hand-off and `ResumeThread`.
+///
+/// Plan 30 contract: every exit of this function is an `Err((stage, error))`
+/// built by `map_err` or `ok_or_else` and propagated with `?`; nothing in it
+/// emits a record or terminates the process. The caller's single `Err` arm
+/// ([`refuse_spawned_child`]) does both, so a new `?` added here cannot skip
+/// the real-pid refusal record (`agent_refusal_truth_exit_discovery`).
+fn finish_spawned_child(
+    p: &PostSpawn<'_, '_>,
+) -> std::result::Result<(), (PostSpawnStage, NonoError)> {
+    apply_process_handle_to_containment(p.containment, p.process.raw())
+        .map_err(|e| (PostSpawnStage::Containment, e))?;
+    // Phase 16 RESL-01/02/04: apply the four resource-limit info classes BEFORE
+    // ResumeThread so the child never runs with an uncapped Job Object.
+    apply_resource_limits(p.containment, p.limits).map_err(|e| (PostSpawnStage::Limits, e))?;
+
+    // Phase 126.1 plan 11: the agent inputs to the gate. The child read grants
+    // go to the SIDs the child's access check can present: the AppContainer
+    // package SID and the WRITE_RESTRICTED restricting SID (plan 08 spike).
+    // `None` for every non-agent session. TokenArm selection is unchanged (D-15).
+    let agent_gate = p.config.agent_session.as_ref().map(|ctx| AgentGate {
+        ctx,
+        child_read_sids: p
+            .config
+            .package_sid
+            .iter()
+            .chain(p.config.session_sid.iter())
+            .cloned()
+            .collect(),
+        now_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+
+    // Phase 117 D-21 (CINT-02): startup self-attestation gate — attest the
+    // real suspended child's token/job state before it ever resumes.
+    apply_startup_attestation_gate(
+        p.process.raw(),
+        p.containment.job,
+        layer_registry::EntryPath::DirectCli,
+        Some(p.arm),
+        p.wfp_preconfirmed,
+        p.applied_layers,
+        p.config.session_sid.as_deref(),
+        p.session_id,
+        agent_gate.as_ref(),
+    )
+    .map_err(|e| (PostSpawnStage::Gate, e))?;
+
+    // Phase 126.1 plan 19: hand the gate's record hold on BEFORE resume. An
+    // agent session without a hold is refused (fail closed).
+    // Phase 126.1 plan 29 (R2-B-CR-02): the hold is attached to the
+    // CONTAINMENT, not the child, so it outlives every process in the job.
+    if let Some(ctx) = p.config.agent_session.as_ref() {
+        let hold = ctx.take_record_hold().ok_or_else(|| {
+            (
+                PostSpawnStage::HoldMissing,
+                agent_gate_error("the supervisor does not hold the agent session records"),
+            )
+        })?;
+        p.containment.attach_record_hold(hold);
+    }
+
+    // Phase 118 review CR-01: the gate above already wrote a `Ran` receipt.
+    // `resume_contained_process` fails closed on a `ResumeThread` failure, but
+    // a failed resume means the child executed ZERO instructions, so the
+    // `Ran` record on disk is false; the caller's Err arm appends a corrective
+    // `Refused` record to the SAME per-session chain.
+    resume_contained_process(p.process.raw(), p.thread.raw())
+        .map_err(|e| (PostSpawnStage::Resume, e))?;
+    Ok(())
+}
+
+/// The single failure handler for [`finish_spawned_child`]: release the record
+/// hold (the corrective reconcile deletes and rewrites), chain the `Refused`
+/// record with the real pid when one is owed, then terminate the process.
+fn refuse_spawned_child(p: &PostSpawn<'_, '_>, stage: PostSpawnStage, err: &NonoError) {
+    // Release before any reconcile: the hold was attached to the containment.
+    drop(p.containment.take_record_hold());
+    match crate::receipt_sink::resolve_sink_dir() {
+        Ok(sink_dir) => emit_post_spawn_refusal_in(&sink_dir, p, stage),
+        Err(_) => tracing::warn!(
+            "receipt_sink: could not resolve a trustworthy sink directory — skipping this \
+             best-effort corrective refusal receipt"
+        ),
+    }
+    // `resume_contained_process` already terminated the child itself.
+    if stage != PostSpawnStage::Resume {
+        terminate_suspended_process(p.process.raw(), &stage.terminate_reason(err));
+    }
+}
+
+/// Whether `stage` owes a corrective `Refused` record. An agent session
+/// always does (unless one is already chained); a non-agent session keeps the
+/// pre-plan-30 behavior: every stage except the gate, which wrote its own.
+fn post_spawn_refusal_owed(
+    agent_session: bool,
+    refused_chained: bool,
+    stage: PostSpawnStage,
+) -> bool {
+    if agent_session {
+        !refused_chained
+    } else {
+        stage != PostSpawnStage::Gate
+    }
+}
+
+/// Chain the corrective `Refused` record for a process that exists, carrying
+/// its real pid and token arm, when one is owed ([`post_spawn_refusal_owed`]).
+fn emit_post_spawn_refusal_in(sink_dir: &Path, p: &PostSpawn<'_, '_>, stage: PostSpawnStage) {
+    emit_post_spawn_refusal_parts(
+        sink_dir,
+        p.process.raw(),
+        p.containment.job,
+        p.arm,
+        p.wfp_preconfirmed,
+        p.applied_layers,
+        p.config.session_sid.as_deref(),
+        p.session_id,
+        p.config.agent_session.as_ref(),
+        stage,
+    );
+}
+
+/// [`emit_post_spawn_refusal_in`] over plain values (the seam the plan 30
+/// tests drive without an `ExecConfig`).
+#[allow(clippy::too_many_arguments)]
+fn emit_post_spawn_refusal_parts(
+    sink_dir: &Path,
+    process: HANDLE,
+    containment_job: HANDLE,
+    arm: WindowsTokenArm,
+    wfp_preconfirmed: bool,
+    applied: layer_registry::AppliedLayers,
+    expected_session_sid: Option<&str>,
+    session_id: Option<&str>,
+    agent: Option<&super::agent_session::AgentSessionContext>,
+    stage: PostSpawnStage,
+) {
+    let chained = agent.is_some_and(|ctx| ctx.refused_chained());
+    if !post_spawn_refusal_owed(agent.is_some(), chained, stage) {
+        return;
+    }
+    emit_pre_gate_refusal_receipt_in(
+        sink_dir,
+        process,
+        containment_job,
+        layer_registry::EntryPath::DirectCli,
+        Some(arm),
+        wfp_preconfirmed,
+        applied,
+        expected_session_sid,
+        session_id,
+        agent,
+    );
 }
 
 /// The compile-time-baked absolute path of THIS build's Cargo target directory
@@ -7513,6 +7679,399 @@ mod attestation_gate_tests {
             empty.result
         );
         assert!(agent_record_absent(&empty.ctx));
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 126.1 plan 30: refusal records state what actually happened,
+    // exactly once (R2-B-WR-02, R2-B-IN-05, R2-B-IN-06)
+    // -----------------------------------------------------------------------
+
+    /// What `run_post_spawn_refusal` leaves behind.
+    struct RefusedRun {
+        ctx: super::super::agent_session::AgentSessionContext,
+        sink: tempfile::TempDir,
+        result: Result<()>,
+        pid: u32,
+    }
+
+    /// Drive the real gate (with the attestation decision injected) against a
+    /// real suspended WriteRestricted child, then do exactly what
+    /// `refuse_spawned_child` does on an `Err`: the stage-aware real-pid
+    /// refusal emission, into the test sink.
+    fn run_post_spawn_refusal(
+        decide: impl FnOnce(
+            attestation::AttestationInput<'_>,
+        ) -> Result<attestation::AttestationDecision>,
+        gate_sink: impl FnOnce(&Path) -> std::path::PathBuf,
+        stage: PostSpawnStage,
+    ) -> RefusedRun {
+        let child = spawn_suspended_cmd_write_restricted(AGENT_RESTRICTING_SID);
+        let job: HANDLE = unsafe {
+            // SAFETY: CreateJobObjectW with null name + attributes.
+            CreateJobObjectW(std::ptr::null(), std::ptr::null())
+        };
+        assert!(!job.is_null(), "CreateJobObjectW failed");
+        let assigned = unsafe {
+            // SAFETY: both handles are owned by this test.
+            AssignProcessToJobObject(job, child.process)
+        };
+        assert_ne!(assigned, 0, "AssignProcessToJobObject failed");
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), AGENT_SID).unwrap();
+        let ctx = super::super::agent_session::AgentSessionContext::for_test(
+            dir,
+            AGENT_SID,
+            vec!["USERKEY_VAR".to_string()],
+        );
+        let gate_sink_dir = gate_sink(sink.path());
+        let gate = AgentGate {
+            ctx: &ctx,
+            child_read_sids: gate_sids(),
+            now_unix: NOW,
+        };
+        let result = apply_startup_attestation_gate_with_decider(
+            child.process,
+            job,
+            layer_registry::EntryPath::DirectCli,
+            Some(WindowsTokenArm::WriteRestricted),
+            false,
+            fully_applied_layers(),
+            Some(AGENT_RESTRICTING_SID),
+            Some(AGENT_SID),
+            &gate_sink_dir,
+            None,
+            Some(&gate),
+            decide,
+        );
+        // SAFETY: `child.process` is a live process handle this test owns.
+        let pid = unsafe { GetProcessId(child.process) };
+        if result.is_err() {
+            emit_post_spawn_refusal_parts(
+                sink.path(),
+                child.process,
+                job,
+                WindowsTokenArm::WriteRestricted,
+                false,
+                fully_applied_layers(),
+                Some(AGENT_RESTRICTING_SID),
+                Some(AGENT_SID),
+                Some(&ctx),
+                stage,
+            );
+        }
+        unsafe {
+            // SAFETY: `job` is a valid HANDLE this test owns.
+            CloseHandle(job);
+        }
+        RefusedRun {
+            ctx,
+            sink,
+            result,
+            pid,
+        }
+    }
+
+    fn refused_records(run: &RefusedRun) -> Vec<serde_json::Value> {
+        chain_records(run.sink.path(), AGENT_SID)
+    }
+
+    fn assert_one_refused_with_real_pid(run: &RefusedRun) {
+        assert_ne!(run.pid, 0, "the test process has a real pid");
+        let records = refused_records(run);
+        let refused: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| r["receipt"]["outcome"] == "Refused")
+            .collect();
+        assert_eq!(refused.len(), 1, "exactly one Refused record: {records:?}");
+        assert_eq!(
+            records.len(),
+            1,
+            "no Ran or second record in the chain: {records:?}"
+        );
+        let receipt = &refused[0]["receipt"];
+        assert_eq!(receipt["pid"], run.pid, "the REAL pid, never 0");
+        assert_eq!(receipt["token_arm"], "WriteRestricted");
+        // The projection is the same record.
+        let projection = read_receipt_json(&run.ctx);
+        assert_eq!(projection.outcome, nono::SessionOutcome::Refused);
+        assert_eq!(projection.pid, run.pid);
+        assert!(run.ctx.refused_chained(), "the context records the chain");
+    }
+
+    #[test]
+    fn agent_refusal_truth_attest_err_real_pid() {
+        let run = run_post_spawn_refusal(
+            |_| {
+                Err(NonoError::LayerAttestationFailed {
+                    layer: "InjectedLayer".to_string(),
+                    reason: "injected attest_and_decide failure".to_string(),
+                })
+            },
+            |sink| sink.to_path_buf(),
+            PostSpawnStage::Gate,
+        );
+        assert!(
+            matches!(&run.result, Err(NonoError::LayerAttestationFailed { layer, .. }) if layer == "InjectedLayer"),
+            "{:?}",
+            run.result
+        );
+        assert_one_refused_with_real_pid(&run);
+        assert!(
+            !run.ctx.paths.agent.exists(),
+            "no agent record (REQ-END-20)"
+        );
+    }
+
+    #[test]
+    fn agent_refusal_truth_ran_write_err_real_pid() {
+        // The gate's chain write fails (the sink is a file) after the real
+        // decision said Proceed; the refusal then goes to the working sink.
+        let run = run_post_spawn_refusal(
+            attestation::attest_and_decide,
+            blocked_sink,
+            PostSpawnStage::Gate,
+        );
+        assert!(
+            matches!(&run.result, Err(NonoError::LayerAttestationFailed { layer, .. }) if layer == "EnforcementReceiptEmitter"),
+            "{:?}",
+            run.result
+        );
+        assert_one_refused_with_real_pid(&run);
+        assert!(!run.ctx.paths.agent.exists());
+    }
+
+    #[test]
+    fn agent_refusal_truth_gate_abort_not_duplicated() {
+        // The gate's own Abort arm already chained a Refused record with the
+        // real pid; the post-spawn handler must add nothing.
+        let mut applied = fully_applied_layers();
+        applied.mandatory_integrity_label = layer_registry::LayerApplication::NotApplied;
+        let run = run_agent_gate(applied, gate_sids(), AGENT_SID, |_| {});
+        assert!(run.result.is_err());
+        assert!(run.ctx.refused_chained(), "the Abort arm marks the chain");
+        let records = chain_records(run.sink.path(), AGENT_SID);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_ne!(records[0]["receipt"]["pid"], 0);
+        assert!(!post_spawn_refusal_owed(
+            true,
+            run.ctx.refused_chained(),
+            PostSpawnStage::Gate
+        ));
+    }
+
+    #[test]
+    fn agent_refusal_truth_owed_rule() {
+        // Agent session: owed unless already chained, whatever the stage.
+        for stage in [
+            PostSpawnStage::Containment,
+            PostSpawnStage::Limits,
+            PostSpawnStage::Gate,
+            PostSpawnStage::HoldMissing,
+            PostSpawnStage::Resume,
+        ] {
+            assert!(post_spawn_refusal_owed(true, false, stage), "{stage:?}");
+            assert!(!post_spawn_refusal_owed(true, true, stage), "{stage:?}");
+        }
+        // Non-agent session: unchanged (the gate wrote its own record).
+        assert!(post_spawn_refusal_owed(
+            false,
+            false,
+            PostSpawnStage::Resume
+        ));
+        assert!(post_spawn_refusal_owed(
+            false,
+            false,
+            PostSpawnStage::Containment
+        ));
+        assert!(!post_spawn_refusal_owed(false, false, PostSpawnStage::Gate));
+    }
+
+    #[test]
+    fn agent_refusal_truth_never_spawned_stays_pid0() {
+        // No process was created: the unspawned writer is the right record,
+        // and it is the only one that may carry pid 0.
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), "126-30-never-spawned").unwrap();
+        emit_unspawned_refusal_receipt_after_mint_in(
+            sink.path(),
+            "126-30-never-spawned",
+            Some(&dir),
+        );
+        let records = chain_records(sink.path(), "126-30-never-spawned");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["receipt"]["outcome"], "Refused");
+        assert_eq!(records[0]["receipt"]["pid"], 0);
+        assert!(records[0]["receipt"]["token_arm"].is_null());
+        assert!(!dir.paths().agent.exists());
+    }
+
+    #[test]
+    fn agent_refusal_truth_rewrite_fail_no_second_record() {
+        // The chain write of the Refused record succeeds; the projection
+        // rewrite fails (a pre-created temp file blocks `create_new`). The
+        // context must still record that a Refused record is chained, so the
+        // guard (agent_session.rs half of this test) emits no second one.
+        let child = spawn_suspended_cmd_write_restricted(AGENT_RESTRICTING_SID);
+        let sink = tempfile::tempdir().unwrap();
+        let dir = SessionDir::create_in(sink.path(), AGENT_SID).unwrap();
+        let ctx =
+            super::super::agent_session::AgentSessionContext::for_test(dir, AGENT_SID, Vec::new());
+        std::fs::write(
+            ctx.paths.dir.join(format!("{AGENT_SID}.receipt.json.tmp")),
+            b"blocker",
+        )
+        .unwrap();
+        emit_pre_gate_refusal_receipt_in(
+            sink.path(),
+            child.process,
+            std::ptr::null_mut(),
+            layer_registry::EntryPath::DirectCli,
+            Some(WindowsTokenArm::WriteRestricted),
+            false,
+            fully_applied_layers(),
+            Some(AGENT_RESTRICTING_SID),
+            Some(AGENT_SID),
+            Some(&ctx),
+        );
+        assert!(!ctx.paths.receipt.exists(), "the projection rewrite failed");
+        assert!(ctx.refused_chained());
+        let records = chain_records(sink.path(), AGENT_SID);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["receipt"]["outcome"], "Refused");
+        assert_ne!(records[0]["receipt"]["pid"], 0);
+    }
+
+    /// R2-B-IN-05: the gate's grants and seal are visible through the
+    /// context's own directory, and a reconcile after the seal rewrites the
+    /// projection with the final DACL.
+    #[test]
+    fn agent_refusal_truth_single_dir_state() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert!(
+            run.ctx.dir.is_sealed(),
+            "the seal reached the context's dir"
+        );
+        assert_eq!(
+            run.ctx.dir.granted_child_sids(),
+            vec![AGENT_RESTRICTING_SID.to_string()]
+        );
+
+        let mut refused_receipt = read_receipt_json(&run.ctx);
+        refused_receipt.outcome = nono::SessionOutcome::Refused;
+        let refused = serde_json::to_vec(&refused_receipt).unwrap();
+        reconcile_agent_projections(&run.ctx, Some(&refused));
+        assert_eq!(
+            read_receipt_json(&run.ctx).outcome,
+            nono::SessionOutcome::Refused
+        );
+        // The rewritten projection passes the structural check against the
+        // SAME directory state, and still carries the child's read ACE.
+        run.ctx.dir.verify_record_dacls().unwrap();
+        let sddl = nono::dacl_to_sddl(&run.ctx.paths.receipt).unwrap();
+        assert!(sddl.contains(AGENT_RESTRICTING_SID), "{sddl}");
+        assert!(sddl.contains("(A;;FR;;;OW)"), "{sddl}");
+    }
+
+    /// DISCOVERY (R2-B-WR-02): every exit of the post-`CreateProcess` span of
+    /// `spawn_windows_child` goes through ONE handler. The span's steps live in
+    /// `finish_spawned_child`, whose every `?` carries a stage and which has no
+    /// bare `return Err`; `spawn_windows_child` itself has no `?` or
+    /// `return Err` after the process handle is wrapped except the handler arm.
+    #[test]
+    fn agent_refusal_truth_exit_discovery() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let lines: Vec<&str> = scan.lines.iter().map(|(_, l)| l.as_str()).collect();
+
+        let body_of = |name: &str| -> Vec<String> {
+            let header = format!("fn {name}(");
+            let start = lines
+                .iter()
+                .position(|l| {
+                    let t = l.trim_start();
+                    (t.starts_with("fn ") || t.starts_with("pub(super) fn ")) && t.contains(&header)
+                })
+                .unwrap_or_else(|| panic!("vacuous scan: fn {name} not found"));
+            let mut body = Vec::new();
+            for l in &lines[start + 1..] {
+                if l.starts_with('\x7d') {
+                    break;
+                }
+                body.push((*l).to_string());
+            }
+            assert!(!body.is_empty(), "vacuous scan: empty body for {name}");
+            body
+        };
+
+        // (1) the span's steps: every `?` is on a statement that tags a stage.
+        let finish = body_of("finish_spawned_child");
+        let joined = finish.join("\n");
+        assert!(
+            !joined.contains(concat!("return ", "Err")),
+            "finish_spawned_child must not return early with a bare Err"
+        );
+        let statements: Vec<&str> = joined.split(';').collect();
+        let mut question_marks = 0usize;
+        for stmt in &statements {
+            let n = stmt.matches('?').count();
+            if n > 0 {
+                question_marks += n;
+                assert!(
+                    stmt.contains("PostSpawnStage::"),
+                    "a `?` in finish_spawned_child without a stage: {stmt}"
+                );
+            }
+        }
+        assert!(
+            question_marks >= 5,
+            "non-vacuity: expected the five stage exits, found {question_marks}"
+        );
+        for stage in ["Containment", "Limits", "Gate", "HoldMissing", "Resume"] {
+            assert!(
+                joined.contains(&format!("PostSpawnStage::{stage}")),
+                "stage {stage} must be tagged"
+            );
+        }
+
+        // (2) the handler is the only consumer and does the real-pid emit.
+        let refuse = body_of("refuse_spawned_child").join("\n");
+        assert!(refuse.contains("emit_post_spawn_refusal_in("), "{refuse}");
+        assert!(refuse.contains("terminate_suspended_process("), "{refuse}");
+        let emit = body_of("emit_post_spawn_refusal_parts").join("\n");
+        assert!(emit.contains("emit_pre_gate_refusal_receipt_in("), "{emit}");
+        assert!(emit.contains("post_spawn_refusal_owed("), "{emit}");
+
+        // (3) spawn_windows_child after the process handle is wrapped: no `?`,
+        // no `return Err` except the single handler arm.
+        let spawn = body_of("spawn_windows_child");
+        let wrapped_at = spawn
+            .iter()
+            .position(|l| l.contains("let process = OwnedHandle(process_info.hProcess)"))
+            .expect("the process handle wrap is in the scan");
+        let after: Vec<&String> = spawn[wrapped_at..].iter().collect();
+        let early: Vec<&&String> = after
+            .iter()
+            .filter(|l| l.contains(concat!("return ", "Err")) || l.contains('?'))
+            .collect();
+        assert_eq!(
+            early.len(),
+            1,
+            "only the handler arm may exit after the process exists: {early:?}"
+        );
+        assert!(early[0].contains("return Err(err)"), "{early:?}");
+        let call_at = after
+            .iter()
+            .position(|l| l.contains("finish_spawned_child(&post_spawn)"))
+            .expect("the span is wrapped by finish_spawned_child");
+        assert!(
+            after[call_at].contains("refuse_spawned_child") || {
+                after[call_at + 1..call_at + 3]
+                    .iter()
+                    .any(|l| l.contains("refuse_spawned_child("))
+            },
+            "the Err arm must call refuse_spawned_child"
+        );
     }
 
     // -----------------------------------------------------------------------

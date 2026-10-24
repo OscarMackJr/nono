@@ -51,6 +51,7 @@ use nono::{
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Environment variable carrying the receipt file path to the child.
 pub const NONO_RECEIPT_PATH_ENV: &str = "NONO_RECEIPT_PATH";
@@ -147,14 +148,27 @@ impl WriteNewFailure {
     }
 }
 
+/// The mutable part of a [`SessionDir`]: the child grants made so far and
+/// whether the directory is sealed.
+#[derive(Debug, Default)]
+struct DirState {
+    child_sids: Vec<String>,
+    /// Set by [`SessionDir::seal`]; afterwards no DACL change is made.
+    sealed: bool,
+}
+
 /// A freshly created, ACL-protected per-session directory.
+///
+/// Phase 126.1 plan 30 (R2-B-IN-05): there is ONE directory state per
+/// session. Clones share the grants and the seal (`Arc<Mutex<..>>`), so the
+/// gate's grants and seal are visible to the launch context's copy, to the
+/// revoke guard's copy and to a later reconcile, and a projection rewritten
+/// after the seal carries the final DACL (child read ACEs included).
 #[derive(Debug, Clone)]
 pub struct SessionDir {
     paths: SessionPaths,
     user_sid: String,
-    child_sids: Vec<String>,
-    /// Set by [`SessionDir::seal`]; afterwards no DACL change is made.
-    sealed: bool,
+    state: Arc<Mutex<DirState>>,
 }
 
 impl SessionDir {
@@ -189,8 +203,7 @@ impl SessionDir {
         let mut this = Self {
             paths,
             user_sid,
-            child_sids: Vec::new(),
-            sealed: false,
+            state: Arc::new(Mutex::new(DirState::default())),
         };
 
         // Atomic create with the protected DACL. A pre-existing (possibly
@@ -236,6 +249,19 @@ impl SessionDir {
         &self.paths
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, DirState> {
+        // The state is two plain fields; a poisoned lock still holds a
+        // consistent value (every mutation is a single assignment).
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The child SIDs granted so far (a snapshot).
+    fn child_sids_snapshot(&self) -> Vec<String> {
+        self.lock_state().child_sids.clone()
+    }
+
     fn system_and_admin_entries() -> Vec<ProtectedAce> {
         vec![
             ProtectedAce {
@@ -270,7 +296,7 @@ impl SessionDir {
 
     fn child_readable_entries(&self) -> Vec<ProtectedAce> {
         let mut entries = self.base_file_entries();
-        for sid in &self.child_sids {
+        for sid in &self.child_sids_snapshot() {
             entries.push(ProtectedAce {
                 sid: sid.clone(),
                 mask: PROTECTED_ACE_READ,
@@ -284,13 +310,19 @@ impl SessionDir {
     /// child, recorded deviation A7), child traverse. No `OW` yet, so the
     /// supervisor keeps implicit WRITE_DAC for the grants.
     fn dir_entries(&self) -> Vec<ProtectedAce> {
+        self.dir_entries_for(&self.child_sids_snapshot())
+    }
+
+    /// [`SessionDir::dir_entries`] for an explicit child list (callers that
+    /// already hold the state lock must not re-lock it).
+    fn dir_entries_for(&self, child_sids: &[String]) -> Vec<ProtectedAce> {
         let mut entries = Self::system_and_admin_entries();
         entries.push(ProtectedAce {
             sid: self.user_sid.clone(),
             mask: DIR_SUPERVISOR_MASK,
             inherit: false,
         });
-        for sid in &self.child_sids {
+        for sid in child_sids {
             entries.push(ProtectedAce {
                 sid: sid.clone(),
                 mask: DIR_CHILD_TRAVERSE,
@@ -444,8 +476,9 @@ impl SessionDir {
     /// `Err` if the directory is sealed, if `.receipt.json` or `.agent.json`
     /// already exists (grants must precede every record file), if the SID does
     /// not parse, or if the directory ACL cannot be applied.
-    pub fn grant_child_read(&mut self, sid: &str) -> Result<()> {
-        if self.sealed {
+    pub fn grant_child_read(&self, sid: &str) -> Result<()> {
+        let mut state = self.lock_state();
+        if state.sealed {
             return Err(err(
                 "session directory is sealed: no DACL change after the seal",
             ));
@@ -455,13 +488,14 @@ impl SessionDir {
                 "child read grants must precede every record file (a record already exists)",
             ));
         }
-        if self.child_sids.iter().any(|s| s == sid) {
+        if state.child_sids.iter().any(|s| s == sid) {
             return Ok(());
         }
-        self.child_sids.push(sid.to_string());
-        let outcome = apply_protected_dacl(&self.paths.dir, &self.dir_entries());
-        if outcome.is_err() {
-            self.child_sids.pop();
+        let mut wanted = state.child_sids.clone();
+        wanted.push(sid.to_string());
+        let outcome = apply_protected_dacl(&self.paths.dir, &self.dir_entries_for(&wanted));
+        if outcome.is_ok() {
+            state.child_sids = wanted;
         }
         outcome
     }
@@ -475,18 +509,19 @@ impl SessionDir {
     /// # Errors
     ///
     /// `Err` if already sealed or the ACL cannot be applied.
-    pub fn seal(&mut self) -> Result<()> {
-        if self.sealed {
+    pub fn seal(&self) -> Result<()> {
+        let mut state = self.lock_state();
+        if state.sealed {
             return Err(err("session directory is already sealed"));
         }
-        let mut entries = self.dir_entries();
+        let mut entries = self.dir_entries_for(&state.child_sids);
         entries.push(ProtectedAce {
             sid: OWNER_RIGHTS_SID.to_string(),
             mask: DIR_SUPERVISOR_MASK,
             inherit: false,
         });
         apply_protected_dacl(&self.paths.dir, &entries)?;
-        self.sealed = true;
+        state.sealed = true;
         Ok(())
     }
 
@@ -521,7 +556,25 @@ impl SessionDir {
     ///
     /// `Err` naming the offending object and rule.
     pub fn verify_record_dacls(&self) -> Result<()> {
-        check_record_dacls(&self.paths, &self.user_sid, &self.child_sids, self.sealed)
+        let (child_sids, sealed) = {
+            let state = self.lock_state();
+            (state.child_sids.clone(), state.sealed)
+        };
+        check_record_dacls(&self.paths, &self.user_sid, &child_sids, sealed)
+    }
+
+    /// Whether the directory has been sealed (shared by every clone).
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.lock_state().sealed
+    }
+
+    /// The child SIDs granted so far (shared by every clone).
+    #[cfg(test)]
+    #[must_use]
+    pub fn granted_child_sids(&self) -> Vec<String> {
+        self.child_sids_snapshot()
     }
 }
 
@@ -621,20 +674,91 @@ pub fn check_record_dacls(
     Ok(())
 }
 
+/// The built-in Guest account alias. Never allowlisted, whatever it resolves to.
+const GUEST_ALIAS: &str = "LG";
+
+/// Resolve an SDDL trustee to its full SID string (plan 30, R2-B-IN-02).
+///
+/// A `S-1-...` string is returned as is. `SY`, `BA` and `OW` take a fast path
+/// to their well-known SIDs. Every other alias (for example `LA`, the
+/// built-in Administrator, RID 500) is resolved by the OS
+/// (`ConvertStringSidToSidW` then `ConvertSidToStringSidW`), so the allowlist
+/// comparison always runs on full SIDs and an alias can never widen it. `LG`
+/// (Guest) is refused by name, and an alias the OS cannot resolve is an error
+/// (fail closed).
+///
+/// # Errors
+///
+/// A short reason naming the alias.
+fn resolve_trustee_sid(trustee: &str) -> std::result::Result<String, String> {
+    match trustee {
+        "SY" => return Ok(SYSTEM_SID.to_string()),
+        "BA" => return Ok(ADMINISTRATORS_SID.to_string()),
+        "OW" => return Ok(OWNER_RIGHTS_SID.to_string()),
+        GUEST_ALIAS => {
+            return Err(format!(
+                "trustee {GUEST_ALIAS} (the built-in Guest account alias) is never allowed"
+            ))
+        }
+        other if other.starts_with("S-") => return Ok(other.to_string()),
+        _ => {}
+    }
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    use windows_sys::Win32::Security::PSID;
+
+    let unresolved = || format!("trustee alias {trustee} did not resolve to a SID");
+    let wide: Vec<u16> = trustee.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: `wide` is a valid nul-terminated UTF-16 string that outlives the
+    // call and `sid` is a valid out-pointer; on success the returned SID is
+    // LocalAlloc-ed and freed below.
+    let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+    if ok == 0 || sid.is_null() {
+        return Err(unresolved());
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is the valid SID returned above and `text` is a valid
+    // out-pointer; on success the string is LocalAlloc-ed and freed below.
+    let converted = unsafe { ConvertSidToStringSidW(sid, &mut text) };
+    // SAFETY: `sid` came from `ConvertStringSidToSidW` (LocalAlloc) and is not
+    // used afterwards.
+    unsafe {
+        LocalFree(sid);
+    }
+    if converted == 0 || text.is_null() {
+        return Err(unresolved());
+    }
+    let mut len = 0usize;
+    // SAFETY: `text` is a nul-terminated UTF-16 string from the OS; the scan
+    // stops at the terminator and the slice covers exactly the characters
+    // before it.
+    let resolved = unsafe {
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16(std::slice::from_raw_parts(text, len))
+    };
+    // SAFETY: `text` came from `ConvertSidToStringSidW` (LocalAlloc) and is
+    // not used afterwards.
+    unsafe {
+        LocalFree(text.cast());
+    }
+    resolved.map_err(|_| unresolved())
+}
+
 /// Maximum allow mask for `trustee` on `kind`, or `None` when the trustee is
-/// not on the allowlist at all.
+/// not on the allowlist at all (an unresolvable alias and Guest are `None`).
 fn trustee_max_mask(
     trustee: &str,
     kind: RecordObject,
     user_sid: &str,
     child_sids: &[String],
 ) -> Option<u32> {
-    let sid = match trustee {
-        "SY" => SYSTEM_SID,
-        "BA" => ADMINISTRATORS_SID,
-        "OW" => OWNER_RIGHTS_SID,
-        other => other,
-    };
+    let resolved = resolve_trustee_sid(trustee).ok()?;
+    let sid = resolved.as_str();
     if sid == SYSTEM_SID || sid == ADMINISTRATORS_SID {
         return Some(PROTECTED_ACE_FULL_CONTROL);
     }
@@ -727,7 +851,12 @@ fn check_sddl(
         }
         let max = match trustee_max_mask(ace.trustee, kind, user_sid, child_sids) {
             Some(max) => max,
-            None => return Err(format!("trustee {} is not on the allowlist", ace.trustee)),
+            None => {
+                return Err(match resolve_trustee_sid(ace.trustee) {
+                    Err(reason) => reason,
+                    Ok(_) => format!("trustee {} is not on the allowlist", ace.trustee),
+                })
+            }
         };
         let mask = sddl_rights_to_mask(ace.rights);
         if mask & !max != 0 {
@@ -873,7 +1002,7 @@ mod tests {
 
     /// The production order: grant, write both, seal.
     fn sealed_dir(s: &tempfile::TempDir, sid: &str, child: &str) -> SessionDir {
-        let mut dir = SessionDir::create_in(s.path(), sid).unwrap();
+        let dir = SessionDir::create_in(s.path(), sid).unwrap();
         dir.grant_child_read(child).unwrap();
         dir.write_receipt_json(b"{}").unwrap();
         dir.write_agent_json(&agent_record(sid)).unwrap();
@@ -1007,11 +1136,11 @@ mod tests {
     fn agent_files_acl_grant_before_files() {
         let s = sink();
         // A grant after a record file exists is refused (no re-ACL window).
-        let mut late = SessionDir::create_in(s.path(), "sess5").unwrap();
+        let late = SessionDir::create_in(s.path(), "sess5").unwrap();
         late.write_receipt_json(b"{}").unwrap();
         let e = late.grant_child_read(PACKAGE_SID).unwrap_err();
         assert!(e.to_string().contains("precede"), "{e}");
-        let mut late_agent = SessionDir::create_in(s.path(), "sess5b").unwrap();
+        let late_agent = SessionDir::create_in(s.path(), "sess5b").unwrap();
         late_agent
             .write_agent_json(&agent_record("sess5b"))
             .unwrap();
@@ -1019,7 +1148,7 @@ mod tests {
 
         // Grant first, then write: the files carry the child read ACE and the
         // OW read-only ACE from creation.
-        let mut dir = SessionDir::create_in(s.path(), "sess5c").unwrap();
+        let dir = SessionDir::create_in(s.path(), "sess5c").unwrap();
         dir.grant_child_read(PACKAGE_SID).unwrap();
         dir.grant_child_read(CHILD_SID).unwrap();
         dir.write_receipt_json(b"{}").unwrap();
@@ -1042,7 +1171,7 @@ mod tests {
     #[test]
     fn agent_files_acl_seal_last() {
         let s = sink();
-        let mut dir = sealed_dir(&s, "sess6", CHILD_SID);
+        let dir = sealed_dir(&s, "sess6", CHILD_SID);
         let dir_sddl = nono::dacl_to_sddl(&dir.paths().dir).unwrap();
         let ow = ow_mask_in(&dir_sddl).expect("sealed directory carries an OW ACE");
         assert_eq!(
@@ -1176,7 +1305,7 @@ mod tests {
     #[test]
     fn agent_files_acl_checker_perturbation_flags_synthetic_write_ace() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess9").unwrap();
+        let dir = SessionDir::create_in(s.path(), "sess9").unwrap();
         dir.grant_child_read(CHILD_SID).unwrap();
         dir.verify_record_dacls().unwrap();
         // Perturb: a receipt created with a write ACE for the child SID.
@@ -1250,7 +1379,7 @@ mod tests {
     #[test]
     fn agent_files_acl_rewrite_receipt_replaces_and_keeps_dacl() {
         let s = sink();
-        let mut dir = SessionDir::create_in(s.path(), "sess11").unwrap();
+        let dir = SessionDir::create_in(s.path(), "sess11").unwrap();
         dir.grant_child_read(PACKAGE_SID).unwrap();
         dir.write_receipt_json(b"{\"v\":1}").unwrap();
         dir.seal().unwrap();
@@ -1310,5 +1439,75 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), b"forged-1");
         assert_eq!(std::fs::read(&second).unwrap(), b"forged-2");
         assert!(!dir.paths().end.exists());
+    }
+
+    #[test]
+    fn agent_files_trustee_alias_resolved() {
+        // The built-in Administrator (RID 500) alias resolves to a full SID.
+        let rid500 = resolve_trustee_sid("LA").unwrap();
+        assert!(
+            rid500.starts_with("S-1-5-21-") && rid500.ends_with("-500"),
+            "{rid500}"
+        );
+        let kids = [CHILD_SID.to_string()];
+        // A supervisor running as that account is recognised by its alias.
+        assert_eq!(
+            trustee_max_mask("LA", RecordObject::ChildReadable, &rid500, &kids),
+            Some(PROTECTED_ACE_READ)
+        );
+        assert_eq!(
+            trustee_max_mask("LA", RecordObject::Dir, &rid500, &kids),
+            Some(DIR_SUPERVISOR_MASK)
+        );
+        // Any other supervisor SID: the same alias is not allowlisted.
+        assert_eq!(
+            trustee_max_mask("LA", RecordObject::ChildReadable, FAKE_USER, &kids),
+            None
+        );
+        // Guest, an unknown alias and a garbage alias are never allowlisted.
+        assert_eq!(
+            trustee_max_mask("LG", RecordObject::Dir, &rid500, &kids),
+            None
+        );
+        assert_eq!(
+            trustee_max_mask("LG", RecordObject::Dir, FAKE_USER, &kids),
+            None
+        );
+        assert_eq!(
+            trustee_max_mask("ZZ", RecordObject::Dir, &rid500, &kids),
+            None
+        );
+        // SY and its full SID agree; BA likewise (unchanged).
+        for t in ["SY", SYSTEM_SID, "BA", ADMINISTRATORS_SID] {
+            assert_eq!(
+                trustee_max_mask(t, RecordObject::End, FAKE_USER, &kids),
+                Some(PROTECTED_ACE_FULL_CONTROL),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_files_trustee_alias_message() {
+        let kids = [CHILD_SID.to_string()];
+        let e = check_sddl(
+            "D:P(A;;FA;;;SY)(A;;FR;;;LG)(A;;FR;;;OW)",
+            RecordObject::ChildReadable,
+            FAKE_USER,
+            &kids,
+            true,
+        )
+        .unwrap_err();
+        assert!(e.contains("LG") && e.contains("Guest"), "{e}");
+        assert!(!e.contains("unknown trustee"), "{e}");
+        let e = check_sddl(
+            "D:P(A;;FA;;;SY)(A;;FR;;;ZZ)(A;;FR;;;OW)",
+            RecordObject::ChildReadable,
+            FAKE_USER,
+            &kids,
+            true,
+        )
+        .unwrap_err();
+        assert!(e.contains("ZZ"), "{e}");
     }
 }
