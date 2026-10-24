@@ -1670,13 +1670,7 @@ mod tests {
             .find(concat!("fn any_loaded_credential_has_", "digest("))
             .expect("fn present");
         let rest = &src[start..];
-        let end = rest
-            .find(
-                "
-    }
-",
-            )
-            .expect("fn end");
+        let end = rest.find(concat!("\n    ", "\x7d", "\n")).expect("fn end");
         let body = &rest[..end];
         assert!(body.contains("constant_time_eq("), "{body}");
         assert!(!body.contains(" == ") && !body.contains(" != "), "{body}");

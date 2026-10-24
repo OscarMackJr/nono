@@ -2055,13 +2055,9 @@ mod tests {
             .find(concat!("pub(crate) fn forward_path_matches_", "policy("))
             .expect("fn present");
         let rest = &src[start..];
-        let end = rest
-            .find(
-                "
-}
-",
-            )
-            .expect("fn end");
+        // The closing brace line of the fn, spelled without a literal brace
+        // in column 0 so the production-region scanner cannot trip on it.
+        let end = rest.find(concat!("\n", "\x7d", "\n")).expect("fn end");
         let body = &rest[..end];
         assert_eq!(
             body.matches("normalize_path_zeroizing(").count(),

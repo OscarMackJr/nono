@@ -8803,6 +8803,12 @@ mod session_key_zeroize_tests {
             let lines = prod.lines().count();
             assert!(lines > 50, "{file}: production region is empty (vacuous)");
             scanned_lines += lines;
+            // A truncated skip of a test module would leave test fns in the
+            // "production" text and silently scan the wrong code.
+            assert!(
+                !prod.contains("#[test]"),
+                "{file}: test code in prod region"
+            );
             all.extend(secret_copy_findings(file, &prod));
         }
         assert!(scanned_lines > 3000);
