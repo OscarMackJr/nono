@@ -164,7 +164,18 @@ impl ProcessContainment {
             job,
             record_hold: std::sync::Mutex::new(None),
             sink_sid_guard: std::sync::Mutex::new(None),
+            chain_hold: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Plan 126.1-52 addendum: hand the session's chain-file hold to the
+    /// containment (called by `finish_spawned_child` after the gate wrote the
+    /// chain record and before resume).
+    pub(crate) fn attach_chain_hold(&self, hold: ChainFileHold) {
+        *self
+            .chain_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
     }
 
     /// R3-B-WR-03: hand the receipt-sink `SinkSidGuard` to the containment so
@@ -229,15 +240,25 @@ impl Drop for ProcessContainment {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let chain = self
+            .chain_hold
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if self.job.is_null() {
             // No job was ever created: nothing can still be running under it.
             drop(hold);
             drop(sink);
+            drop(chain);
             return;
         }
+        // Plan 126.1-52 addendum: the chain-file hold travels with the sink
+        // guard (same release point, same leak on a drain timeout); the tuple
+        // drops the sink guard first, then the chain hold.
+        let tail = (sink.is_some() || chain.is_some()).then_some((sink, chain));
         // `self.job` was returned by CreateJobObjectW and is owned by this
         // struct; `release_containment` closes it exactly once.
-        release_containment(self.job, hold, sink, JOB_DRAIN_BOUND, &Win32JobOps);
+        release_containment(self.job, hold, tail, JOB_DRAIN_BOUND, &Win32JobOps);
     }
 }
 
@@ -4400,6 +4421,7 @@ enum PostSpawnStage {
     Containment,
     Limits,
     Gate,
+    ChainHold,
     HoldMissing,
     Resume,
 }
@@ -4410,6 +4432,7 @@ impl PostSpawnStage {
             Self::Containment => "AssignProcessToJobObject failed".to_string(),
             Self::Limits => "apply_resource_limits failed".to_string(),
             Self::Gate => format!("startup self-attestation failed: {err}"),
+            Self::ChainHold => "receipt chain hold failed".to_string(),
             Self::HoldMissing => "agent record hold missing".to_string(),
             Self::Resume => "ResumeThread failed".to_string(),
         }
@@ -4468,6 +4491,13 @@ fn finish_spawned_child(
     )
     .map_err(|e| (PostSpawnStage::Gate, e))?;
 
+    // Phase 126.1 plan 52 addendum (operator decision 2026-10-25): hold this
+    // session's own live chain file without FILE_SHARE_DELETE from before
+    // resume until the containment releases it, so the child cannot delete or
+    // rename it (on a Legacy sink the WRITE_RESTRICTED token's restricted
+    // pass never sees DELETE, plan 47).
+    attach_session_chain_hold(p).map_err(|e| (PostSpawnStage::ChainHold, e))?;
+
     // Phase 126.1 plan 19: hand the gate's record hold on BEFORE resume. An
     // agent session without a hold is refused (fail closed).
     // Phase 126.1 plan 29 (R2-B-CR-02): the hold is attached to the
@@ -4490,6 +4520,72 @@ fn finish_spawned_child(
     resume_contained_process(p.process.raw(), p.thread.raw())
         .map_err(|e| (PostSpawnStage::Resume, e))?;
     Ok(())
+}
+
+/// Plan 126.1-52 addendum: the supervisor's handle on a session's own live
+/// chain file. RAII: dropping it only closes the handle. Owned by
+/// `ProcessContainment` (see `agent_hold_job_single_owner`).
+///
+/// Residual: another session's chain file, already closed, is not held; on a
+/// Legacy sink a non-agent session's child can still delete it (contract
+/// section 8). A hard kill of the supervisor closes the handle with it.
+#[derive(Debug)]
+pub(crate) struct ChainFileHold {
+    _file: std::fs::File,
+}
+
+/// The single place the chain-file hold's share mode is chosen: READ and
+/// WRITE sharing, so the writer's own reopen (a read to resume the chain, an
+/// append) keeps working, and NO FILE_SHARE_DELETE, so every open that asks
+/// for DELETE (delete, rename) fails with a sharing violation. The handle
+/// itself has read access: an open with no data access takes no part in
+/// share-mode checks.
+pub(super) fn open_chain_file_hold(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+}
+
+/// Hold `<sink_dir>\<session_id>.jsonl` (plan 126.1-52 addendum).
+///
+/// # Errors
+///
+/// `Err` when the session id is not filename-safe or the file cannot be
+/// opened (for example it was never written).
+pub(super) fn hold_session_chain_file(sink_dir: &Path, session_id: &str) -> Result<ChainFileHold> {
+    let path = crate::receipt_sink::session_file_path(session_id, sink_dir)?;
+    open_chain_file_hold(&path)
+        .map(|file| ChainFileHold { _file: file })
+        .map_err(|e| {
+            NonoError::Snapshot(format!(
+                "receipt_sink: cannot hold the live chain file {}: {e}",
+                path.display()
+            ))
+        })
+}
+
+/// Attach the session's chain-file hold to the containment. A launch with no
+/// session id wrote no chain record (the gate already recorded why). For an
+/// agent session a failed hold refuses the launch (the chained record is part
+/// of its contract, plan 20); an ordinary session takes the D-04
+/// degrade-vs-abort posture of a receipt write failure.
+fn attach_session_chain_hold(p: &PostSpawn<'_, '_>) -> Result<()> {
+    let Some(session_id) = p.session_id else {
+        return Ok(());
+    };
+    let held = crate::receipt_sink::resolve_sink_dir()
+        .and_then(|sink_dir| hold_session_chain_file(&sink_dir, session_id));
+    match held {
+        Ok(hold) => {
+            p.containment.attach_chain_hold(hold);
+            Ok(())
+        }
+        Err(e) if p.config.agent_session.is_some() => Err(e),
+        Err(e) => record_receipt_write_outcome(e, None),
+    }
 }
 
 /// The single failure handler for [`finish_spawned_child`]: release the record
@@ -7994,6 +8090,7 @@ mod attestation_gate_tests {
             PostSpawnStage::Containment,
             PostSpawnStage::Limits,
             PostSpawnStage::Gate,
+            PostSpawnStage::ChainHold,
             PostSpawnStage::HoldMissing,
             PostSpawnStage::Resume,
         ] {
@@ -11362,6 +11459,63 @@ mod agent_hold_job_tests {
         }
     }
 
+    /// Plan 126.1-52 addendum: while the session's chain file is held, no
+    /// process (the supervisor's own same-user, unrestricted token included)
+    /// can delete or rename it; the writer still resumes and appends through
+    /// its own reopen; the containment releases the hold on drop.
+    #[test]
+    fn chain_hold_blocks_delete_keeps_writer_appending() {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "chain-hold-1";
+        let receipt = build_unspawned_refusal_receipt(sid);
+        crate::receipt_sink::ReceiptWriter::new(sid.to_string(), sink.path())
+            .unwrap()
+            .write_receipt(&receipt)
+            .unwrap();
+        let chain = sink.path().join(format!("{sid}.jsonl"));
+
+        let containment = create_process_containment(None, None).unwrap();
+        containment.attach_chain_hold(hold_session_chain_file(sink.path(), sid).unwrap());
+
+        let del = std::fs::remove_file(&chain).unwrap_err();
+        assert_eq!(
+            del.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "delete must hit the hold: {del}"
+        );
+        let ren = std::fs::rename(&chain, sink.path().join("moved.jsonl")).unwrap_err();
+        assert_eq!(
+            ren.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION),
+            "rename must hit the hold: {ren}"
+        );
+        // The writer's own reopen: a fresh writer resumes (read) and appends.
+        crate::receipt_sink::ReceiptWriter::new(sid.to_string(), sink.path())
+            .unwrap()
+            .write_receipt(&receipt)
+            .unwrap();
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&chain)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[1]["sequence"], 1, "resumed, not restarted");
+
+        drop(containment);
+        std::fs::remove_file(&chain).unwrap();
+    }
+
+    /// Plan 126.1-52 addendum: the hold of a session whose chain file was
+    /// never written is an error (the caller decides refuse vs degrade).
+    #[test]
+    fn chain_hold_missing_chain_file_is_err() {
+        let sink = tempfile::tempdir().unwrap();
+        assert!(hold_session_chain_file(sink.path(), "never-written").is_err());
+        assert!(hold_session_chain_file(sink.path(), "../escape").is_err());
+    }
+
     /// Every session-lifetime guard (`RecordHold`, `SinkSidGuard`) has exactly
     /// one production owner after spawn: `ProcessContainment` (plus the
     /// documented pre-spawn transient slots: `AgentSessionContext`'s hold slot
@@ -11373,7 +11527,7 @@ mod agent_hold_job_tests {
             .join("src")
             .join("exec_strategy_windows");
         // (guard type, needles, files allowed to mention it in production code)
-        let guards: [(&str, &[&str], &[&str]); 2] = [
+        let guards: [(&str, &[&str], &[&str]); 3] = [
             (
                 "RecordHold",
                 &["RecordHold", "record_hold"],
@@ -11382,6 +11536,12 @@ mod agent_hold_job_tests {
             (
                 "SinkSidGuard",
                 &["SinkSidGuard", "sink_sid_guard"],
+                &["mod.rs", "launch.rs"],
+            ),
+            // Plan 126.1-52 addendum: the session's own chain-file hold.
+            (
+                "ChainFileHold",
+                &["ChainFileHold", "chain_hold"],
                 &["mod.rs", "launch.rs"],
             ),
         ];

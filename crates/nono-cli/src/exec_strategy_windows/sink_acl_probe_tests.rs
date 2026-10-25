@@ -893,6 +893,130 @@ mod probe {
         );
     }
 
+    /// Plan 126.1-52 orchestrator addendum (operator decision 2026-10-25): on
+    /// the `legacy_real` shape, where plan 46 measured that the WriteRestricted
+    /// child deletes any chain file, the supervisor's chain-file hold (the
+    /// production `hold_session_chain_file`) makes the child's delete and
+    /// rename of its OWN live chain file fail. The unheld foreign file in the
+    /// same sink is the positive control: the same child deletes it, so the
+    /// delete right exists and the own-file denial is the hold's. The writer
+    /// appends to the held file before the child runs. Scratch only
+    /// (`%TEMP%`), no ACL is widened, and the scratch root is removed.
+    #[test]
+    #[ignore = "live: spawns a real WriteRestricted child; run from a non-elevated PowerShell \
+                (plan 126.1-52 addendum)"]
+    fn sink_acl_probe_live_chain_hold() {
+        assert!(
+            !super::super::is_admin_process(),
+            "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+        );
+        let root = tempfile::Builder::new()
+            .prefix("nono-chainhold-probe-")
+            .tempdir()
+            .unwrap();
+        let sid = super::super::generate_session_sid();
+        let fixture = legacy(root.path(), false, Some(&sid));
+        let hold =
+            super::super::launch::hold_session_chain_file(&fixture.sink, "probe-own").unwrap();
+
+        // The writer's own reopen and append still work while held.
+        let writer_appends = ReceiptWriter::new("probe-own".to_string(), &fixture.sink)
+            .and_then(|w| w.write_receipt(&sample_receipt("probe-own")))
+            .is_ok();
+        let own_bytes = std::fs::read(&fixture.own).unwrap();
+
+        // The child's results go to a directory the session SID may write.
+        let user = nono::current_user_sid_string().unwrap();
+        let ctl = root.path().join("ctl");
+        std::fs::create_dir_all(&ctl).unwrap();
+        let full = |s: &str| nono::ProtectedAce {
+            sid: s.to_string(),
+            mask: nono::PROTECTED_ACE_FULL_CONTROL,
+            inherit: true,
+        };
+        nono::apply_protected_dacl(&ctl, &[full("S-1-5-18"), full(&user), full(&sid)]).unwrap();
+        let results = ctl.join("results.txt");
+        std::fs::write(&results, b"").unwrap();
+        let r = path_text(&results);
+        let own_t = path_text(&fixture.own);
+        let foreign_t = path_text(&fixture.foreign);
+        let attempt = |key: &str, cmd: String| {
+            format!("({cmd} && echo {key}=SUCCEEDED>>{r} || echo {key}=denied>>{r})")
+        };
+        let delete = |key: &str, target: &str| {
+            format!(
+                "del /q {target} & (if exist {target} (echo {key}=denied>>{r}) else \
+                 (echo {key}=SUCCEEDED>>{r}))"
+            )
+        };
+        // Rename first, then delete (separate children: a destructive success
+        // cannot hide the earlier verdict).
+        let exits = [
+            run_phase(
+                "chainhold",
+                1,
+                &[attempt(
+                    "OWN_RENAME",
+                    format!("ren {own_t} renamed-own.jsonl"),
+                )],
+                &ctl,
+                &sid,
+            ),
+            run_phase(
+                "chainhold",
+                2,
+                &[
+                    delete("OWN_DELETE", &own_t),
+                    delete("FOREIGN_DELETE", &foreign_t),
+                ],
+                &ctl,
+                &sid,
+            ),
+        ];
+        let text = std::fs::read_to_string(&results).unwrap_or_default();
+        let run = ChildRun {
+            report: text
+                .lines()
+                .filter_map(|l| l.trim().split_once('='))
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect(),
+        };
+        let own_rename_denied = run.said_denied("OWN_RENAME")
+            && !fixture.own.with_file_name("renamed-own.jsonl").exists();
+        let own_delete_denied = run.said_denied("OWN_DELETE")
+            && std::fs::read(&fixture.own).ok().as_deref() == Some(own_bytes.as_slice());
+        let foreign_delete_succeeded =
+            run.said_succeeded("FOREIGN_DELETE") && !fixture.foreign.exists();
+        let line = format!(
+            "chain_hold_probe shape={} own_rename_denied={own_rename_denied} \
+             own_delete_denied={own_delete_denied} \
+             foreign_delete_succeeded_control={foreign_delete_succeeded} \
+             writer_append_while_held={writer_appends} child_exits={exits:?}",
+            fixture.name
+        );
+        println!("{line}");
+        drop(hold);
+        let path = root.path().to_path_buf();
+        if let Err(e) = root.close() {
+            println!(
+                "chain_hold_probe scratch root NOT removed ({e}): {} (elevated cleanup: \
+                 Remove-Item -Recurse -Force -LiteralPath '{}')",
+                path.display(),
+                path.display()
+            );
+        }
+        assert!(
+            foreign_delete_succeeded,
+            "positive control failed (the unheld file was not deleted): the probe is blind: {line}"
+        );
+        assert!(
+            writer_appends,
+            "the writer could not append while held: {line}"
+        );
+        assert!(own_delete_denied, "the held chain file was deleted: {line}");
+        assert!(own_rename_denied, "the held chain file was renamed: {line}");
+    }
+
     /// Operator-only (plan 126.1-53 UAT): the same probe over the elevated
     /// setup's Administrators-owned tree `NONO_R5_SINK_ROOT\receipts`.
     #[test]

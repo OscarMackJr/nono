@@ -887,6 +887,15 @@ pub(crate) struct ProcessContainment {
     /// `KILL_ON_JOB_CLOSE` backstop is NOT relied on: the revoke context
     /// keeps a duplicate job handle, so closing ours is not the last close.
     sink_sid_guard: std::sync::Mutex<Option<crate::receipt_sink::SinkSidGuard>>,
+    /// Phase 126.1 plan 52 (orchestrator addendum, operator decision
+    /// 2026-10-25): the supervisor's handle on this session's own live chain
+    /// file `<sink>\<session_id>.jsonl`, opened without FILE_SHARE_DELETE so
+    /// no process (the sandboxed child included) can delete or rename it while
+    /// the session runs. Every session that wrote a chain record has one.
+    /// Released with the sink guard (after the job drained for an agent
+    /// session, after the job handle closed otherwise), leaked with it on a
+    /// drain timeout.
+    chain_hold: std::sync::Mutex<Option<launch::ChainFileHold>>,
 }
 
 // Phase 31 D-06: `OwnedHandle` lifted into the `nono` crate. Re-exported here
