@@ -180,7 +180,10 @@ fn agent_cli_explicit_file_agent_profile_outside_locked_home_is_refused() {
     assert!(!out.status.success(), "{}", text(&out));
     let t = text(&out);
     assert!(t.contains("locked-down directory"), "{t}");
-    assert!(t.contains("elevated shell"), "{t}");
+    assert!(
+        t.contains("Run from an ELEVATED PowerShell, one line at a time:"),
+        "{t}"
+    );
 }
 
 /// `--dry-run` with a valid agent profile and purpose exits 0 with the user

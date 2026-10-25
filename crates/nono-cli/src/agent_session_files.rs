@@ -79,32 +79,38 @@ fn err(msg: impl AsRef<str>) -> NonoError {
 
 /// The refusal an agent session gets on a sink that is not hardened (plan
 /// 46, R4-B-CR-01): a reason line ending "(fail-secure: not started)", a
-/// header line, then the
+/// prose note, then the shared remedy block
+/// ([`render_refusal`](crate::profile::agent_acl::render_refusal), plan 47
+/// R4-B-WR-02): the header line and the
 /// [`sink_setup_commands`](crate::receipt_sink::sink_setup_commands), one per
 /// line, with no prose on a command line.
-fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
-    let mut text = format!(
+pub(crate) fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
+    let reason_line = format!(
         "receipt sink {} {reason}; an agent session requires the hardened sink shape \
          (fail-secure: not started)",
         dir.display()
     );
-    match crate::receipt_sink::sink_setup_commands(dir) {
-        Ok(commands) => {
-            text.push_str(
-                "\nRun these commands in an elevated PowerShell to bring the sink to the \
-                 hardened shape (no existing record is moved, rewritten or deleted):",
-            );
-            for command in commands {
-                text.push('\n');
-                text.push_str(&command);
-            }
-        }
-        Err(e) => {
-            text.push_str("\nNo setup commands can be printed for this path: ");
-            text.push_str(&e.to_string());
-        }
-    }
-    NonoError::Setup(text)
+    let (notes, commands) = match crate::receipt_sink::sink_setup_commands(dir) {
+        Ok(commands) => (
+            vec![
+                "The commands below bring the sink to the hardened shape; no existing \
+                  record is moved, rewritten or deleted."
+                    .to_string(),
+            ],
+            commands,
+        ),
+        Err(e) => (
+            vec![format!(
+                "No setup commands can be printed for this path: {e}"
+            )],
+            Vec::new(),
+        ),
+    };
+    NonoError::Setup(crate::profile::agent_acl::render_refusal(
+        &reason_line,
+        &notes,
+        &commands,
+    ))
 }
 
 /// Require a HARDENED receipt sink (plan 46, R4-B-CR-01): the agent-session

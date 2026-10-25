@@ -181,13 +181,72 @@ pub(crate) fn agent_profile_home() -> Result<PathBuf> {
         .join("profiles"))
 }
 
-fn setup_hint(dir: &Path) -> String {
-    format!(
-        "the profile directory must be created and owned by Administrators, from an elevated \
-         shell, then locked down: icacls {} /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
-         \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\"",
-        dir.display()
-    )
+/// The header line of every printed remedy block. Each line after it is one
+/// command, meant to be pasted into an elevated PowerShell (R4-B-WR-02).
+pub(crate) const REMEDY_HEADER: &str = "Run from an ELEVATED PowerShell, one line at a time:";
+
+/// What nono prints to fix an ACL refusal: prose notes (never a command) and
+/// the commands themselves, one per element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Remedy {
+    notes: Vec<String>,
+    commands: Vec<String>,
+}
+
+/// [`REMEDY_HEADER`] followed by one command per line. Nothing follows the
+/// last command, and no command line carries prose.
+pub(crate) fn render_remedy_block(commands: &[String]) -> String {
+    let mut block = String::from(REMEDY_HEADER);
+    for command in commands {
+        block.push('\n');
+        block.push_str(command);
+    }
+    block
+}
+
+/// The full refusal text: `reason_line` (which must end with
+/// "(fail-secure: not started)"), then each note on its own line, then the
+/// remedy block when there are commands.
+pub(crate) fn render_refusal(reason_line: &str, notes: &[String], commands: &[String]) -> String {
+    let mut text = reason_line.to_string();
+    for note in notes {
+        text.push('\n');
+        text.push_str(note);
+    }
+    if !commands.is_empty() {
+        text.push('\n');
+        text.push_str(&render_remedy_block(commands));
+    }
+    text
+}
+
+/// The remedy for the profile directory (or a file in it): create it, give it
+/// to Administrators, then lock it down to the shape the ProfileObject rule
+/// accepts.
+fn setup_hint(dir: &Path) -> Remedy {
+    let note = "The profile directory must be owned by Administrators and locked down so that \
+                only SYSTEM and Administrators can write to it."
+        .to_string();
+    match crate::receipt_sink::command_path_text(dir) {
+        Ok(d) => Remedy {
+            notes: vec![note],
+            commands: vec![
+                format!("New-Item -ItemType Directory -Force -Path '{d}' | Out-Null"),
+                format!("takeown /F '{d}' /A"),
+                format!(
+                    "icacls '{d}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
+                     \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
+                ),
+            ],
+        },
+        Err(e) => Remedy {
+            notes: vec![
+                note,
+                format!("No commands can be printed for this path: {e}"),
+            ],
+            commands: Vec::new(),
+        },
+    }
 }
 
 /// icacls rights Users keep on an ancestor so a non-elevated receipt writer can
@@ -196,54 +255,116 @@ fn setup_hint(dir: &Path) -> String {
 /// (asserted by `agent_acl_ancestor_hint_passes_ancestor_rule`).
 const ANCESTOR_USERS_CREATE_ICACLS: &str = "(CI)(WD,AD)";
 
-/// icacls rights Users hold on the receipt sink so the NON-ELEVATED writer can
-/// create receipts, apply its DENY ACE (WRITE_DAC) and its label (WRITE_OWNER).
-/// Must cover `receipt_sink::UNELEVATED_WRITER_REQUIRED_RIGHTS` (asserted).
-const SINK_USERS_ICACLS: &str = "(OI)(CI)(M,WDAC,WO)";
-
-/// A path as an operator can paste it into `takeown`/`icacls`: the verbatim
-/// `\\?\` prefix of a canonical drive path is dropped (those tools reject it).
-fn shell_path(p: &Path) -> String {
-    let text = p.display().to_string();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
-        _ => text,
+/// `p` brought to the form `check_ancestors` produces (R4-B-WR-01): canonical
+/// (verbatim `\\?\C:\...` on Windows) when it exists; otherwise its nearest
+/// existing ancestor canonicalized with the remaining components re-joined.
+/// When nothing canonicalizes, or a remaining component is not a plain name
+/// (`..`), `p` is returned unchanged, so a containment test against a
+/// canonical path is false and the dependent step is omitted, never widened.
+fn same_form(p: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(p) {
+        return canonical;
     }
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut current = p;
+    while let Some(parent) = current.parent() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        tail.push(name);
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for name in tail.iter().rev() {
+                canonical.push(name);
+            }
+            return canonical;
+        }
+        current = parent;
+    }
+    p.to_path_buf()
+}
+
+/// True when `sink` lies under `ancestor`, comparing same-form paths by
+/// component (`Path::starts_with`), never as strings.
+fn sink_is_under(sink: &Path, ancestor: &Path) -> bool {
+    same_form(sink).starts_with(same_form(ancestor))
 }
 
 /// The remedy for an ANCESTOR of the profile directory that failed the
 /// Ancestor rule. It names that ancestor and is derived from the Ancestor
 /// predicate: the result is owned by Administrators with no non-trusted
 /// write-class right beyond [`ANCESTOR_USERS_CREATE_ICACLS`], which the
-/// predicate tolerates. When `sink` lies under `ancestor`, the receipt sink
-/// keeps the rights the non-elevated receipt writer needs.
-fn ancestor_setup_hint(ancestor: &Path, sink: &Path) -> String {
-    let anc = shell_path(ancestor);
+/// predicate tolerates. When `sink` lies under `ancestor`, the receipt sink's
+/// hardening block ([`crate::receipt_sink::sink_setup_commands`]) follows:
+/// the sink keeps only `receipt_sink::HARDENED_SINK_USERS_RIGHTS` for Users,
+/// with no inheritance flag and no right that re-ACLs, re-owns or deletes.
+fn ancestor_setup_hint(ancestor: &Path, sink: Option<&Path>) -> Remedy {
+    let anc_text = crate::receipt_sink::command_path_text(ancestor);
+    let shown = anc_text
+        .as_ref()
+        .map_or_else(|_| ancestor.display().to_string(), Clone::clone);
     // A volume root or a direct child of it (C:\, C:\ProgramData, C:\Windows)
-    // is a system object: re-owning it is not a remedy this tool prints.
+    // is a system object: re-owning it is not a remedy this tool prints. The
+    // only command is a read of its current ACL to compare with the stock one.
     if ancestor.components().count() <= 3 {
-        return format!(
-            "the system directory {anc} fails the ancestor rule; restore its stock owner and \
-             ACL from an elevated shell (do not re-own system directories with takeown) and \
-             re-run"
+        let note = format!(
+            "The system directory {shown} fails the ancestor rule. Restore its stock owner and \
+             ACL (do not re-own system directories with takeown), then re-run. Its current ACL:"
         );
+        return match anc_text {
+            Ok(a) => Remedy {
+                notes: vec![note],
+                commands: vec![format!("icacls '{a}'")],
+            },
+            Err(e) => Remedy {
+                notes: vec![
+                    note,
+                    format!("No commands can be printed for this path: {e}"),
+                ],
+                commands: Vec::new(),
+            },
+        };
     }
-    let mut hint = format!(
-        "the directory {anc} (an ancestor of the profile directory) must be owned by \
-         Administrators and not writable by other users; from an ELEVATED shell run: \
-         takeown /F {anc} /A ; icacls {anc} /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
-         \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\" ; icacls {anc} /grant \
-         \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""
-    );
-    if sink.starts_with(ancestor) {
-        let s = shell_path(sink);
-        hint.push_str(&format!(
-            " ; keep the receipt sink usable by the non-elevated receipt writer: \
-             (if {s} does not exist yet: mkdir {s}) ; icacls {s} /grant \
-             \"*S-1-5-32-545:{SINK_USERS_ICACLS}\""
-        ));
+    let mut notes = vec![format!(
+        "The directory {shown} (an ancestor of the profile directory) must be owned by \
+         Administrators and not writable by other users."
+    )];
+    let a = match anc_text {
+        Ok(a) => a,
+        Err(e) => {
+            notes.push(format!("No commands can be printed for this path: {e}"));
+            return Remedy {
+                notes,
+                commands: Vec::new(),
+            };
+        }
+    };
+    let mut commands = vec![
+        format!("takeown /F '{a}' /A"),
+        format!(
+            "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
+             \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
+        ),
+        format!("icacls '{a}' /grant \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""),
+    ];
+    if let Some(sink) = sink.filter(|s| sink_is_under(s, ancestor)) {
+        match crate::receipt_sink::sink_setup_commands(sink) {
+            Ok(sink_commands) => {
+                notes.push(format!(
+                    "The receipt sink {} lies under it and must be hardened too: the last {} \
+                     commands below do that, without moving, rewriting or deleting any record.",
+                    sink.display(),
+                    sink_commands.len()
+                ));
+                commands.extend(sink_commands);
+            }
+            Err(e) => notes.push(format!(
+                "The receipt sink {} lies under it and must be hardened too, but no commands can \
+                 be printed for its path: {e}",
+                sink.display()
+            )),
+        }
     }
-    hint
+    Remedy { notes, commands }
 }
 
 /// The receipt sink directory, when the ProgramData known folder resolves.
@@ -262,6 +383,9 @@ fn refuse(name: &str, why: &str, failing: &Path, role: AclRole) -> NonoError {
     refuse_with_sink(name, why, failing, role, default_sink_dir().as_deref())
 }
 
+/// [`refuse`] with an explicit sink, so a scratch tree's remedy names ITS
+/// sink (R4-B-WR-01). The text is a reason line ending
+/// "(fail-secure: not started)", prose notes, then [`render_remedy_block`].
 fn refuse_with_sink(
     name: &str,
     why: &str,
@@ -269,14 +393,15 @@ fn refuse_with_sink(
     role: AclRole,
     sink: Option<&Path>,
 ) -> NonoError {
-    let hint = match role {
+    let remedy = match role {
         AclRole::ProfileObject => setup_hint(failing),
-        AclRole::Ancestor => ancestor_setup_hint(failing, sink.unwrap_or(Path::new(""))),
+        AclRole::Ancestor => ancestor_setup_hint(failing, sink),
     };
-    NonoError::ProfileParse(format!(
+    let reason = format!(
         "profile '{name}': a profile with an agent block is trusted only from a locked-down \
-         directory ({why}); {hint} (fail-secure: not started)"
-    ))
+         directory ({why}) (fail-secure: not started)"
+    );
+    NonoError::ProfileParse(render_refusal(&reason, &remedy.notes, &remedy.commands))
 }
 
 /// Component-wise containment of `canonical`'s parent in `home` (both
@@ -735,7 +860,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("locked-down directory") && err.contains("elevated shell"),
+                err.contains("locked-down directory") && err.contains(REMEDY_HEADER),
                 "{err}"
             );
         });
@@ -756,7 +881,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir(&dir);
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("elevated shell"), "{err}");
+        assert!(err.contains(REMEDY_HEADER), "{err}");
         assert!(err.contains("owner"), "refused for the owner rule: {err}");
     }
 
@@ -777,9 +902,10 @@ mod tests {
         }
     }
 
-    /// Map an icacls rights group like `(OI)(CI)(M,WDAC,WO)` to an access mask
-    /// (inheritance flags contribute nothing). Panics on an unknown token so a
-    /// new token in a hint constant cannot be silently ignored.
+    /// Map an icacls rights group like `(OI)(CI)(RD,X)` or `(OI)(CI)F` to an
+    /// access mask (inheritance flags contribute nothing). Panics on an
+    /// unknown token so a new token in a printed remedy cannot be silently
+    /// ignored.
     fn icacls_mask(group: &str) -> u32 {
         let mut mask = 0u32;
         for part in group.split(')') {
@@ -787,11 +913,21 @@ mod tests {
             for tok in part.split(',').filter(|t| !t.is_empty()) {
                 mask |= match tok {
                     "OI" | "CI" | "IO" | "NP" => 0,
+                    "F" => 0x001F_01FF,
                     "M" => 0x0013_01BF,
+                    "RX" => 0x0012_00A9,
                     "WDAC" => WRITE_DAC,
                     "WO" => WRITE_OWNER,
+                    "DE" => DELETE,
+                    "DC" => FILE_DELETE_CHILD,
                     "WD" => FILE_WRITE_DATA,
                     "AD" => FILE_APPEND_DATA,
+                    "RD" => 0x0000_0001,
+                    "REA" => 0x0000_0008,
+                    "X" => 0x0000_0020,
+                    "RA" => 0x0000_0080,
+                    "RC" => 0x0002_0000,
+                    "S" => 0x0010_0000,
                     other => panic!("unmapped icacls token {other}"),
                 };
             }
@@ -799,74 +935,361 @@ mod tests {
         mask
     }
 
-    /// Rights the NON-ELEVATED writer needs on the sink for
-    /// `receipt_sink::ensure_sink_guarded`: create receipt files
-    /// (`FILE_GENERIC_WRITE`, the same constant its deny mask is built from),
-    /// the DENY ACE (`WRITE_DAC`) and the mandatory label (`WRITE_OWNER`,
-    /// not implicit for the Owner).
-    const UNELEVATED_WRITER_REQUIRED_RIGHTS: u32 =
-        windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE | WRITE_DAC | WRITE_OWNER;
+    /// The icacls rights groups granted to `BUILTIN\Users` in `command`.
+    fn users_grants(command: &str) -> Vec<String> {
+        let tag = "*S-1-5-32-545:";
+        command
+            .match_indices(tag)
+            .map(|(at, _)| {
+                let rest = &command[at + tag.len()..];
+                rest.split('"').next().unwrap().to_string()
+            })
+            .collect()
+    }
 
-    const SINK: &str = r"C:\ProgramData\nono\receipts";
+    /// A real-shape tree: `<tmp>\nono` exists; the ancestor is its CANONICAL
+    /// (verbatim `\\?\`) form, as `check_ancestors` yields it, and the sink is
+    /// `<tmp>\nono\receipts` in plain form, as the known folder yields it.
+    struct Tree {
+        _tmp: tempfile::TempDir,
+        ancestor: PathBuf,
+        sink: PathBuf,
+        outside_sink: PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("nono");
+        std::fs::create_dir(&plain).unwrap();
+        let ancestor = std::fs::canonicalize(&plain).unwrap();
+        assert!(
+            ancestor.to_str().unwrap().starts_with(r"\\?\"),
+            "{ancestor:?}"
+        );
+        let sink = plain.join("receipts");
+        assert!(!sink.to_str().unwrap().starts_with(r"\\?\"), "{sink:?}");
+        let outside_sink = tmp.path().join("nono-x").join("receipts");
+        Tree {
+            _tmp: tmp,
+            ancestor,
+            sink,
+            outside_sink,
+        }
+    }
+
+    fn has_sink_step(remedy: &Remedy, sink: &Path) -> bool {
+        crate::receipt_sink::sink_setup_commands(sink)
+            .unwrap()
+            .iter()
+            .all(|c| remedy.commands.contains(c))
+    }
+
+    /// R4-B-WR-01: the sink step is decided over same-form paths. A verbatim
+    /// ancestor and a plain sink, existing or not, get the step; a sink in a
+    /// sibling with a name prefix does not.
+    #[test]
+    fn agent_acl_sink_step_verbatim_ancestor() {
+        let t = tree();
+        assert!(!t.sink.exists());
+        let missing = ancestor_setup_hint(&t.ancestor, Some(&t.sink));
+        assert!(has_sink_step(&missing, &t.sink), "{missing:#?}");
+
+        std::fs::create_dir(&t.sink).unwrap();
+        let existing = ancestor_setup_hint(&t.ancestor, Some(&t.sink));
+        std::fs::remove_dir(&t.sink).unwrap();
+        assert!(has_sink_step(&existing, &t.sink), "{existing:#?}");
+
+        let outside = ancestor_setup_hint(&t.ancestor, Some(&t.outside_sink));
+        assert!(
+            !outside.commands.iter().any(|c| c.contains("nono-x")),
+            "{outside:#?}"
+        );
+        assert!(
+            !outside.commands.iter().any(|c| c.starts_with("New-Item")),
+            "{outside:#?}"
+        );
+        assert_eq!(outside.commands.len(), 3, "{outside:#?}");
+
+        let none = ancestor_setup_hint(&t.ancestor, None);
+        assert_eq!(none.commands, outside.commands);
+    }
+
+    const ALLOWED_HEADS: [&str; 4] = ["takeown", "icacls", "New-Item", "Get-ChildItem"];
+
+    /// Every printed remedy kind, as (label, full text).
+    fn remedy_texts(t: &Tree) -> Vec<(&'static str, String)> {
+        let reason = "ancestor X: the owner is a user";
+        vec![
+            (
+                "profile object",
+                refuse_with_sink(
+                    "p",
+                    "x",
+                    Path::new(r"C:\ProgramData\nono\profiles"),
+                    AclRole::ProfileObject,
+                    Some(&t.sink),
+                )
+                .to_string(),
+            ),
+            (
+                "ancestor with sink",
+                refuse_with_sink("p", reason, &t.ancestor, AclRole::Ancestor, Some(&t.sink))
+                    .to_string(),
+            ),
+            (
+                "ancestor without sink",
+                refuse_with_sink("p", reason, &t.ancestor, AclRole::Ancestor, None).to_string(),
+            ),
+            (
+                "system directory",
+                refuse_with_sink(
+                    "p",
+                    reason,
+                    Path::new(r"C:\ProgramData"),
+                    AclRole::Ancestor,
+                    Some(&t.sink),
+                )
+                .to_string(),
+            ),
+            (
+                "agent sink refusal",
+                crate::agent_session_files::hardened_sink_refusal(
+                    &t.sink,
+                    "is in the legacy (pre-hardening) shape",
+                )
+                .to_string(),
+            ),
+        ]
+    }
+
+    /// The command lines of a remedy text, after asserting its block form.
+    fn block_commands<'a>(label: &str, text: &'a str) -> Vec<&'a str> {
+        let lines: Vec<&str> = text.lines().collect();
+        let reason = lines[0];
+        assert!(
+            reason.ends_with("(fail-secure: not started)"),
+            "{label}: reason line {reason:?}"
+        );
+        let header = lines
+            .iter()
+            .position(|l| *l == REMEDY_HEADER)
+            .unwrap_or_else(|| panic!("{label}: no header line in {text}"));
+        for line in &lines[..header] {
+            assert!(
+                !ALLOWED_HEADS.iter().any(|h| line.starts_with(h)),
+                "{label}: a prose line starts like a command: {line:?}"
+            );
+            assert!(
+                !line.contains("takeown /") && !line.contains("icacls '"),
+                "{label}: a prose line holds a command: {line:?}"
+            );
+        }
+        for line in &lines[1..] {
+            assert!(
+                !line.contains("(fail-secure"),
+                "{label}: only the reason line may say fail-secure: {line:?}"
+            );
+        }
+        let commands = lines[header + 1..].to_vec();
+        assert!(!commands.is_empty(), "{label}: no command after the header");
+        for command in &commands {
+            assert!(
+                ALLOWED_HEADS
+                    .iter()
+                    .any(|h| command.starts_with(&format!("{h} "))),
+                "{label}: not a command line: {command:?}"
+            );
+        }
+        let last = commands.last().unwrap();
+        assert!(text.ends_with(last), "{label}: text after the last command");
+        commands
+    }
+
+    /// R4-B-WR-02: reason line, prose, header, then one command per line and
+    /// nothing after the last command, for every remedy kind.
+    #[test]
+    fn agent_acl_remedy_block_lines() {
+        let t = tree();
+        for (label, text) in remedy_texts(&t) {
+            let commands = block_commands(label, &text);
+            println!("{label}: {} command lines", commands.len());
+        }
+    }
+
+    /// R4-B-WR-02: every remedy block parses in Windows PowerShell with no
+    /// error, every statement is a pipeline headed by an allowed command, and
+    /// no other command appears anywhere in it. A missing powershell.exe is a
+    /// failure, not a skip.
+    #[test]
+    fn agent_acl_remedy_parses_in_powershell() {
+        let t = tree();
+        let dir = tempfile::tempdir().unwrap();
+        let mut version_seen = None;
+        for (i, (label, text)) in remedy_texts(&t).into_iter().enumerate() {
+            let commands = block_commands(label, &text);
+            let script = dir.path().join(format!("remedy-{i}.ps1"));
+            std::fs::write(&script, commands.join("\n")).unwrap();
+            let script_text = script.to_str().unwrap();
+            assert!(!script_text.contains('\''), "{script_text}");
+            let probe = [
+                "$t = $null; $e = $null; ",
+                "$ast = [System.Management.Automation.Language.Parser]::ParseFile('",
+                script_text,
+                "', [ref]$t, [ref]$e); ",
+                "'errors=' + $e.Count; ",
+                "foreach ($x in $e) { 'error=' + $x.Message \x7d; ",
+                "if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.ParamBlock) ",
+                "{ 'stmt=block' \x7d; ",
+                "foreach ($s in $ast.EndBlock.Statements) { ",
+                "if ($s -is [System.Management.Automation.Language.PipelineAst]) { ",
+                "'head=' + $s.PipelineElements[0].GetCommandName() \x7d ",
+                "else { 'stmt=' + $s.GetType().Name \x7d \x7d; ",
+                "foreach ($c in $ast.FindAll({ $args[0] -is ",
+                "[System.Management.Automation.Language.CommandAst] \x7d, $true)) { ",
+                "'cmd=' + $c.GetCommandName() \x7d; ",
+                "'psversion=' + $PSVersionTable.PSVersion.ToString()",
+            ]
+            .concat();
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
+                .output()
+                .unwrap_or_else(|e| panic!("powershell.exe could not be run: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(
+                out.status.success(),
+                "{label}: powershell failed: {stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+            assert!(lines.contains(&"errors=0"), "{label}: {stdout}\n{text}");
+            assert!(
+                !lines.iter().any(|l| l.starts_with("stmt=")),
+                "{label}: {stdout}"
+            );
+            let heads: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| l.strip_prefix("head="))
+                .collect();
+            assert_eq!(heads.len(), commands.len(), "{label}: {stdout}");
+            for head in &heads {
+                assert!(ALLOWED_HEADS.contains(head), "{label}: head {head}");
+            }
+            for cmd in lines.iter().filter_map(|l| l.strip_prefix("cmd=")) {
+                assert!(
+                    ALLOWED_HEADS.contains(&cmd) || cmd == "Out-Null" || cmd == "ForEach-Object",
+                    "{label}: command {cmd}"
+                );
+            }
+            version_seen = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("psversion="))
+                .map(str::to_string);
+        }
+        println!("powershell_version={version_seen:?}");
+        assert!(version_seen.is_some());
+    }
+
+    /// R4-B-WR-01 / R4-B-CR-01 fix 1: the sink step gives Users exactly the
+    /// hardened rights, without inheritance and without any right that
+    /// re-ACLs, re-owns or deletes; the writer's needs are covered.
+    #[test]
+    fn agent_acl_ancestor_hint_keeps_sink_rights() {
+        use crate::receipt_sink::{
+            HARDENED_SINK_USERS_RIGHTS, HARDENED_SINK_WRITER_REQUIRED_RIGHTS,
+        };
+        let t = tree();
+        let remedy = ancestor_setup_hint(&t.ancestor, Some(&t.sink));
+        let shown = crate::receipt_sink::command_path_text(&t.sink).unwrap();
+        let quoted = format!("'{shown}'");
+        let sink_grants: Vec<String> = remedy
+            .commands
+            .iter()
+            .filter(|c| c.contains(&quoted))
+            .flat_map(|c| users_grants(c))
+            .collect();
+        assert_eq!(sink_grants.len(), 1, "{remedy:#?}");
+        let grant = &sink_grants[0];
+        assert!(
+            !grant.contains("(OI)") && !grant.contains("(CI)"),
+            "{grant}"
+        );
+        let mask = icacls_mask(grant);
+        assert_eq!(mask, HARDENED_SINK_USERS_RIGHTS, "0x{mask:X}");
+        assert_eq!(
+            mask & HARDENED_SINK_WRITER_REQUIRED_RIGHTS,
+            HARDENED_SINK_WRITER_REQUIRED_RIGHTS
+        );
+        let forbidden = WRITE_DAC | WRITE_OWNER | DELETE | FILE_DELETE_CHILD;
+        assert_eq!(mask & forbidden, 0);
+        // No printed grant to Users anywhere in the remedy carries a right
+        // that re-ACLs, re-owns or deletes.
+        for command in &remedy.commands {
+            for g in users_grants(command) {
+                assert_eq!(icacls_mask(&g) & forbidden, 0, "{command}");
+            }
+        }
+    }
+
+    /// R4-B-CR-01 fix 1: the inheritable `Users:(OI)(CI)(M,WDAC,WO)` grant is
+    /// gone from the production half of this file.
+    #[test]
+    fn agent_acl_no_broad_sink_grant() {
+        let src = include_str!("agent_acl.rs");
+        let marker = "#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests";
+        let production = &src[..src.find(marker).unwrap()];
+        assert!(production.contains("fn render_remedy_block"), "blind scan");
+        for needle in [
+            concat!("(M,", "WDAC,WO)"),
+            concat!("SINK_USERS", "_ICACLS"),
+            concat!("S-1-5-32-545:(OI)(CI)(", "M"),
+        ] {
+            assert!(
+                !production.contains(needle),
+                "production code still holds {needle}"
+            );
+        }
+    }
 
     /// R3-B-WR-05: a refusal caused by an ancestor names that ancestor and
     /// prints the ancestor remedy; a profile-object refusal keeps the
     /// profile-directory remedy.
     #[test]
     fn agent_acl_ancestor_hint_names_ancestor() {
+        let t = tree();
         let anc = Path::new(r"C:\ProgramData\nono");
         let e = refuse_with_sink(
             "p",
             r"ancestor C:\ProgramData\nono: the owner is a user",
             anc,
             AclRole::Ancestor,
-            Some(Path::new(SINK)),
+            Some(&t.sink),
         )
         .to_string();
-        assert!(e.contains(r"takeown /F C:\ProgramData\nono /A"), "{e}");
+        let lines: Vec<&str> = e.lines().collect();
         assert!(
-            e.contains(r"icacls C:\ProgramData\nono /inheritance:r /grant:r"),
+            lines.contains(&r"takeown /F 'C:\ProgramData\nono' /A"),
+            "{e}"
+        );
+        assert!(
+            e.contains(r"icacls 'C:\ProgramData\nono' /inheritance:r /grant:r"),
             "{e}"
         );
         assert!(e.contains("ancestor of the profile directory"), "{e}");
-        assert!(!e.contains(&setup_hint(anc)), "{e}");
+        // Not the profile-directory remedy: that one creates the directory and
+        // keeps Users at RX; the ancestor remedy keeps Users' create rights.
+        let profile_create = &setup_hint(anc).commands[0];
+        assert!(profile_create.starts_with("New-Item"), "{profile_create}");
+        assert!(!lines.contains(&profile_create.as_str()), "{e}");
+        assert!(e.contains(ANCESTOR_USERS_CREATE_ICACLS), "{e}");
 
         let home = Path::new(r"C:\ProgramData\nono\profiles");
-        let p = refuse_with_sink(
-            "p",
-            "x",
-            home,
-            AclRole::ProfileObject,
-            Some(Path::new(SINK)),
-        )
-        .to_string();
-        assert!(p.contains(&setup_hint(home)), "{p}");
-        assert!(!p.contains("takeown"), "{p}");
-    }
-
-    /// The remedy for `C:\ProgramData\nono` also grants the sink the rights the
-    /// non-elevated writer needs, asserted against receipt_sink's constant.
-    #[test]
-    fn agent_acl_ancestor_hint_keeps_sink_rights() {
-        let anc = Path::new(r"C:\ProgramData\nono");
-        let hint = ancestor_setup_hint(anc, Path::new(SINK));
-        assert!(
-            hint.contains(&format!(
-                "icacls {SINK} /grant \"*S-1-5-32-545:{SINK_USERS_ICACLS}\""
-            )),
-            "{hint}"
-        );
-        let granted = icacls_mask(SINK_USERS_ICACLS);
-        let need = UNELEVATED_WRITER_REQUIRED_RIGHTS;
-        assert_eq!(
-            granted & need,
-            need,
-            "granted 0x{granted:X} need 0x{need:X}"
-        );
-        // A sink that is not under the ancestor gets no sink step.
-        let other = ancestor_setup_hint(Path::new(r"C:\ProgramData\nono-x"), Path::new(SINK));
-        assert!(!other.contains("mkdir"), "{other}");
-        assert!(!other.contains(SINK), "{other}");
+        let p = refuse_with_sink("p", "x", home, AclRole::ProfileObject, Some(&t.sink)).to_string();
+        let plines: Vec<&str> = p.lines().collect();
+        for c in setup_hint(home).commands {
+            assert!(plines.contains(&c.as_str()), "{c} missing in {p}");
+        }
+        assert!(!p.contains("ancestor of the profile directory"), "{p}");
+        assert!(!p.contains(ANCESTOR_USERS_CREATE_ICACLS), "{p}");
     }
 
     /// The ancestor remedy leaves a descriptor the Ancestor rule accepts: what
@@ -880,18 +1303,30 @@ mod tests {
             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x{create:x};;;BU)"
         );
         assert_eq!(check(&sddl, AclRole::Ancestor), Ok(()));
-        // The sink grant would NOT pass on an ancestor: it must stay on the sink.
-        let sink_rights = icacls_mask(SINK_USERS_ICACLS);
-        assert_ne!(sink_rights & ANCESTOR_WRITE_CLASS, 0);
+        // The hardened sink's Users rights hold no ancestor write-class right
+        // either: nothing in the remedy re-ACLs, re-owns or deletes.
+        assert_eq!(
+            crate::receipt_sink::HARDENED_SINK_USERS_RIGHTS & ANCESTOR_WRITE_CLASS,
+            0
+        );
     }
 
-    /// A volume root or a direct child of it gets no takeown instruction.
+    /// A volume root or a direct child of it gets no takeown instruction, only
+    /// a read of its current ACL.
     #[test]
     fn agent_acl_ancestor_hint_system_directory_not_reowned() {
+        let t = tree();
         for d in [r"C:\", r"C:\ProgramData"] {
-            let h = ancestor_setup_hint(Path::new(d), Path::new(SINK));
-            assert!(!h.contains("takeown /F"), "{d}: {h}");
-            assert!(h.contains("system directory"), "{d}: {h}");
+            let h = ancestor_setup_hint(Path::new(d), Some(&t.sink));
+            assert!(
+                !h.commands.iter().any(|c| c.contains("takeown")),
+                "{d}: {h:#?}"
+            );
+            assert!(
+                h.notes.iter().any(|n| n.contains("system directory")),
+                "{d}: {h:#?}"
+            );
+            assert_eq!(h.commands, vec![format!("icacls '{d}'")], "{d}");
         }
     }
 
@@ -935,15 +1370,16 @@ mod tests {
             AclRole::Ancestor,
         )
         .to_string();
-        let shown = shell_path(&canonical_root);
+        let shown = crate::receipt_sink::command_path_text(&canonical_root).unwrap();
         assert!(!shown.starts_with(r"\\?\"), "{shown}");
-        assert!(err.contains(&format!("takeown /F {shown} /A")), "{err}");
+        assert!(err.contains(&format!("takeown /F '{shown}' /A")), "{err}");
         println!("{err}");
     }
 
-    /// Live, operator-driven (plan 44 UAT). Creates and deletes nothing:
-    /// `NONO_R3_ACL_ROOT` is a directory holding `profiles` and `receipts`;
-    /// `NONO_R3_ACL_EXPECT` is `refused` or `accepted`.
+    /// Live, operator-driven (plan 44 UAT, plan 47 R4-B-WR-01). Creates and
+    /// deletes nothing: `NONO_R3_ACL_ROOT` is a directory holding `profiles`
+    /// and `receipts`; `NONO_R3_ACL_EXPECT` is `refused` or `accepted`. The
+    /// remedy names THIS tree's sink; `accepted` requires the hardened sink.
     #[test]
     #[ignore = "operator-driven; needs NONO_R3_ACL_ROOT and NONO_R3_ACL_EXPECT"]
     fn agent_acl_live_scratch_root() {
@@ -958,29 +1394,23 @@ mod tests {
         let mut sink_ok = false;
         match (expect.as_str(), walk) {
             ("refused", Err((ancestor, why))) => {
-                let err = refuse(
+                let err = refuse_with_sink(
                     "live",
                     &format!("ancestor {}: {why}", ancestor.display()),
                     &ancestor,
                     AclRole::Ancestor,
+                    Some(&sink),
                 )
                 .to_string();
                 println!("{err}");
             }
             ("accepted", Ok(())) => {
-                let sid = "S-1-5-21-1111111111-2222222222-3333333333-4242";
-                crate::receipt_sink::ensure_sink_guarded(&sink, Some(sid), None).unwrap();
-                let probe = sink.join("acl-probe.tmp");
-                let wrote = std::fs::write(&probe, b"probe");
-                let removed = std::fs::remove_file(&probe);
-                let revoked = nono::revoke_sid_on_path(&sink, sid);
-                wrote.unwrap();
-                removed.unwrap();
-                revoked.unwrap();
+                crate::agent_session_files::ensure_hardened_sink(&sink).unwrap();
                 sink_ok = true;
             }
             (e, other) => panic!("expected {e}, walk gave {other:?}"),
         }
-        println!("acl_scratch outcome={expect} sink_ok={sink_ok}");
+        let shape = crate::receipt_sink::sink_shape(&sink);
+        println!("acl_scratch outcome={expect} sink_ok={sink_ok} sink_shape={shape:?}");
     }
 }

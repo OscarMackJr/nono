@@ -707,6 +707,35 @@ fn is_unsafe_command_char(c: char) -> bool {
     ) || c.is_control()
 }
 
+/// `path` as text to place inside PowerShell single quotes in a printed
+/// elevated command: the `\\?\` (or `\\?\UNC\`) prefix of a canonical path is
+/// dropped for display only (never compared). The one quoting rule for every
+/// printed remedy (the sink setup block and the agent-profile ACL remedies).
+///
+/// # Errors
+///
+/// `Err` when the path is empty, not valid Unicode, or holds a character
+/// [`is_unsafe_command_char`] refuses.
+pub(crate) fn command_path_text(path: &Path) -> Result<String> {
+    let raw = path.to_str().ok_or_else(|| {
+        NonoError::Snapshot("receipt_sink: the path is not valid Unicode".to_string())
+    })?;
+    let shown = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.to_string()
+    };
+    if shown.is_empty() || shown.chars().any(is_unsafe_command_char) {
+        return Err(NonoError::Snapshot(format!(
+            "receipt_sink: the path {shown:?} holds a quote, bracket or control character; \
+             refusing to render commands for it"
+        )));
+    }
+    Ok(shown)
+}
+
 /// The elevated PowerShell commands, one per element, that bring `sink` to the
 /// hardened shape from any starting state: create it, FREEZE each existing
 /// direct child (inherited ACEs copied to explicit, so no existing record's
@@ -722,22 +751,7 @@ fn is_unsafe_command_char(c: char) -> bool {
 /// `Err` when the path is not valid Unicode or holds a character
 /// [`is_unsafe_command_char`] refuses.
 pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
-    let raw = sink.to_str().ok_or_else(|| {
-        NonoError::Snapshot("receipt_sink: the sink path is not valid Unicode".to_string())
-    })?;
-    let shown = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
-        local.to_string()
-    } else {
-        raw.to_string()
-    };
-    if shown.is_empty() || shown.chars().any(is_unsafe_command_char) {
-        return Err(NonoError::Snapshot(format!(
-            "receipt_sink: the sink path {shown:?} holds a quote, bracket or control character; \
-             refusing to render setup commands for it"
-        )));
-    }
+    let shown = command_path_text(sink)?;
     let p = shown.as_str();
     Ok(vec![
         format!("New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"),
