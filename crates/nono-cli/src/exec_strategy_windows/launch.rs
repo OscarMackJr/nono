@@ -11507,6 +11507,57 @@ mod agent_hold_job_tests {
         std::fs::remove_file(&chain).unwrap();
     }
 
+    /// Plan 126.1-52 addendum: `finish_spawned_child` attaches the chain-file
+    /// hold after the gate (which wrote the chain record) and before
+    /// `resume_contained_process`, tagged with its own stage; the helper hands
+    /// it to the containment. Panics on a vacuous scan.
+    #[test]
+    fn chain_hold_attached_after_gate_before_resume() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let lines: Vec<&str> = scan.lines.iter().map(|(_, l)| l.as_str()).collect();
+        let body_of = |name: &str| -> String {
+            let header = format!("fn {name}(");
+            let start = lines
+                .iter()
+                .position(|l| l.trim_start().starts_with("fn ") && l.contains(&header))
+                .unwrap_or_else(|| panic!("vacuous scan: fn {name} not found"));
+            let mut body = Vec::new();
+            for l in &lines[start + 1..] {
+                if l.starts_with('\x7d') {
+                    break;
+                }
+                body.push(*l);
+            }
+            assert!(!body.is_empty(), "vacuous scan: empty body for {name}");
+            body.join("\n")
+        };
+        let finish = body_of("finish_spawned_child");
+        let pos = |needle: &str| {
+            finish
+                .find(needle)
+                .unwrap_or_else(|| panic!("finish_spawned_child does not call {needle}"))
+        };
+        let gate = pos("apply_startup_attestation_gate(");
+        let hold = pos("attach_session_chain_hold(p)");
+        let resume = pos("resume_contained_process(");
+        assert!(
+            gate < hold && hold < resume,
+            "order: gate, chain hold, resume"
+        );
+        assert!(
+            finish.contains(
+                "attach_session_chain_hold(p).map_err(|e| (PostSpawnStage::ChainHold, e))?"
+            ),
+            "the chain hold has its own stage"
+        );
+        let helper = body_of("attach_session_chain_hold");
+        assert!(
+            helper.contains("p.containment.attach_chain_hold(hold)"),
+            "{helper}"
+        );
+    }
+
     /// Plan 126.1-52 addendum: the hold of a session whose chain file was
     /// never written is an error (the caller decides refuse vs degrade).
     #[test]
