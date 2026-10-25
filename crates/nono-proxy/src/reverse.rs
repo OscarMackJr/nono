@@ -10130,6 +10130,7 @@ mod session_key_zeroize_tests {
             "oauth2.rs build_token_http_request",
             "oauth2.rs token_response_body",
             "oauth2.rs parse_token_response",
+            "oauth2.rs take_access_token",
         ] {
             assert!(
                 stats.receivers.iter().any(|r| r == consumer),

@@ -657,14 +657,7 @@ fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
         ProxyError::OAuth2Exchange(format!("invalid JSON from token endpoint: {}", e))
     })?);
 
-    let access_token = match value.get_mut("access_token") {
-        Some(serde_json::Value::String(slot)) => Zeroizing::new(std::mem::take(slot)),
-        _ => {
-            return Err(ProxyError::OAuth2Exchange(
-                "token response missing 'access_token' field".to_string(),
-            ))
-        }
-    };
+    let access_token = take_access_token(&mut value)?;
 
     let expires_in_secs = value
         .get("expires_in")
@@ -672,6 +665,19 @@ fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
         .unwrap_or(DEFAULT_EXPIRES_IN_SECS);
 
     Ok((access_token, Duration::from_secs(expires_in_secs)))
+}
+
+/// Move the string at `access_token` out of the parsed response into a
+/// `Zeroizing<String>` (the slot is left empty): the token's own allocation,
+/// not a copy of it (`oauth2_access_token_is_moved`). A missing or
+/// non-string `access_token` is an error.
+fn take_access_token(value: &mut serde_json::Value) -> Result<Zeroizing<String>> {
+    if let Some(serde_json::Value::String(slot)) = value.get_mut("access_token") {
+        return Ok(Zeroizing::new(std::mem::take(slot)));
+    }
+    Err(ProxyError::OAuth2Exchange(
+        "token response missing 'access_token' field".to_string(),
+    ))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1627,6 +1633,24 @@ mod tests {
         let wire = server.join().unwrap();
         let expected = old_request("/", "127.0.0.1", &old_assertion_body(ASSERTION, &extra));
         assert_eq!(String::from_utf8(wire).unwrap(), expected);
+    }
+
+    /// The access token leaves the parsed response by MOVE: the returned
+    /// buffer is the JSON slot's own allocation and the slot is left empty.
+    #[test]
+    fn oauth2_access_token_is_moved() {
+        let mut value: serde_json::Value = serde_json::from_str(CHUNKED_TOKEN_JSON).unwrap();
+        let before = value["access_token"].as_str().unwrap().as_ptr();
+        let tok = take_access_token(&mut value).unwrap();
+        assert_eq!(tok.as_str(), TOKEN);
+        assert_eq!(tok.as_ptr(), before, "the token was copied, not moved");
+        assert_eq!(value["access_token"].as_str(), Some(""));
+        // Missing and non-string tokens are still refused.
+        for json in [r#"{"expires_in":1}"#, r#"{"access_token":7}"#, "[]"] {
+            let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let err = take_access_token(&mut v).unwrap_err().to_string();
+            assert!(err.contains("access_token"), "{json}: {err}");
+        }
     }
 
     /// An `AsyncRead` that returns `chunks` one per read, then EOF.
