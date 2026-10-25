@@ -87,6 +87,11 @@ fn validate_user_key(uri: &str) -> Result<&'static str> {
                 .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && nono::keystore::validate_env_uri(uri).is_ok()
+                // R4-B-IN-05: never a variable template expansion reads and
+                // prints (case-insensitive, as Windows environment names are).
+                && !crate::profile::TEMPLATE_ENV_NAMES
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(body))
         }
         // A scheme added to the list without a body rule is refused.
         _ => false,
@@ -2145,6 +2150,172 @@ mod tests {
             declared, found,
             "BUILTIN_TEMPLATE_VARS must equal the $NAMEs expand_vars replaces"
         );
+    }
+
+    // ---- plan 47 (R4-B-IN-05): the user key never shares a template-read name ----
+
+    use crate::profile::TEMPLATE_ENV_NAMES;
+
+    /// The body of the top-level `fn` whose signature starts with `sig` in
+    /// `src` (up to its closing brace at column 0).
+    fn fn_body<'a>(src: &'a str, sig: &str) -> &'a str {
+        let start = src
+            .find(sig)
+            .unwrap_or_else(|| panic!("{sig} not found (stale test)"));
+        let body = &src[start..];
+        let end = body
+            .find("\n\x7d\n")
+            .unwrap_or_else(|| panic!("end of {sig} not found (stale test)"));
+        &body[..end]
+    }
+
+    /// The names in `env::var("..")` / `env::var_os("..")` calls in `body`.
+    fn env_var_names(body: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for needle in ["env::var(\"", "env::var_os(\""] {
+            let mut rest = body;
+            while let Some(at) = rest.find(needle) {
+                let after = &rest[at + needle.len()..];
+                let name: String = after.chars().take_while(|c| *c != '"').collect();
+                out.insert(name);
+                rest = after;
+            }
+        }
+        out
+    }
+
+    /// Every environment variable `expand_vars` and its helpers read is a
+    /// refused user-key source. Fails on a blind scan.
+    #[test]
+    fn template_env_names_cover_expand_vars() {
+        let profile_src = include_str!("mod.rs");
+        let config_src = include_str!("../config/mod.rs");
+        let expand = fn_body(profile_src, "pub fn expand_vars(");
+        // The helpers scanned below are the ones expand_vars reaches.
+        for call in [
+            "config::validated_home()",
+            "config::validated_tmpdir()",
+            "crate::package::nono_config_dir()",
+            "crate::package::package_store_dir()",
+        ] {
+            assert!(expand.contains(call), "expand_vars no longer calls {call}");
+        }
+        let bodies = [
+            ("expand_vars", expand),
+            (
+                "resolve_user_config_dir",
+                fn_body(profile_src, "pub(crate) fn resolve_user_config_dir("),
+            ),
+            ("home_dir", fn_body(profile_src, "\nfn home_dir(")),
+            (
+                "validated_home",
+                fn_body(config_src, "pub fn validated_home("),
+            ),
+            (
+                "resolve_home_env",
+                fn_body(config_src, "fn resolve_home_env("),
+            ),
+            (
+                "validated_tmpdir",
+                fn_body(config_src, "pub fn validated_tmpdir("),
+            ),
+            (
+                "nono_home_dir",
+                fn_body(config_src, "pub fn nono_home_dir("),
+            ),
+        ];
+        let mut found = BTreeSet::new();
+        for (name, body) in bodies {
+            let names = env_var_names(body);
+            println!("{name}: {names:?}");
+            found.extend(names);
+        }
+        assert!(found.len() >= 10, "scan found too few names: {found:?}");
+        for name in &found {
+            assert!(
+                TEMPLATE_ENV_NAMES.contains(&name.as_str()),
+                "expand_vars reads {name}, which TEMPLATE_ENV_NAMES does not list"
+            );
+        }
+    }
+
+    /// R4-B-IN-05: `env://NAME` naming a variable template expansion reads is
+    /// refused with the fixed refusal (value never shown), in any case.
+    #[test]
+    fn agent_user_key_template_env_refused() {
+        let with_key = |k: &str| {
+            let mut c = cfg();
+            c.user_key = k.to_string();
+            validate_agent_config(&c)
+        };
+        let fixed = user_key_refusal().to_string();
+        let mut names: Vec<String> = [
+            "XDG_CONFIG_HOME",
+            "appdata",
+            "LocalAppData",
+            "HOME",
+            "USERPROFILE",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        for name in TEMPLATE_ENV_NAMES {
+            names.push((*name).to_string());
+            names.push(name.to_ascii_lowercase());
+        }
+        for name in &names {
+            let e = with_key(&format!("env://{name}"))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert_eq!(e, fixed, "{name}");
+            assert!(
+                !e.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
+                "{name}: the name is echoed: {e}"
+            );
+        }
+        assert!(with_key("env://LIAM_USER_KEY").is_ok());
+        assert!(with_key("env://NONO_USER_KEY").is_ok());
+        assert!(with_key("env://HOME_X").is_ok());
+    }
+
+    /// R4-B-IN-03: an agent profile with a non-default value in every newly
+    /// destructured nested struct is accepted exactly as before (the
+    /// destructure classifies, it does not refuse), and is still refused for a
+    /// rule that applies (packs).
+    #[test]
+    fn agent_self_contained_nested_exhaustive() {
+        let nested = r#""security": {"groups": ["deny_credentials"], "allowed_commands": ["rm"],
+                "signal_mode": "isolated", "process_info_mode": "isolated", "ipc_mode": "full",
+                "capability_elevation": false, "wsl2_proxy_policy": "error"},
+            "network": {"allow_domain": ["hometown.example.com"], "deny_domain": ["bad.example.com"],
+                "listen_port": [8080], "allow_http2": true},
+            "diagnostics": {"suppress_system_services": ["forbidden-exec-sugid"],
+                "redaction": {"extra_env_vars": ["MY_*"]}},
+            "linux": {"af_unix_mediation": "pathname"},
+            "env_credentials": {"openai_api_key": "OPENAI_API_KEY"},
+            "environment": {"allow_vars": ["PATH"], "deny_vars": ["GH_TOKEN"],
+                "set_vars": {"FOO": "$HOME/x"}},
+            "workdir": {"access": "read"},
+            "rollback": {"exclude_patterns": ["node_modules"], "exclude_globs": ["*.log"]},
+            "open_urls": {"allow_origins": ["https://console.example.com"], "allow_localhost": true},
+            "capabilities": {"aipc": {"socket": ["connect"], "pipe": ["read"],
+                "job_object": ["query"], "event": ["wait"], "mutex": ["wait"]}},
+            "commands": {"allow": ["git"], "deny": ["rm"]}"#;
+        for r in sc_parse_both(&sc_agent_json(nested)) {
+            let p = r.expect("non-default nested values must still be accepted");
+            assert!(p.agent.is_some());
+            assert!(p.environment.is_some() && p.open_urls.is_some());
+            assert!(p.capabilities.aipc.is_some());
+        }
+        let with_packs = format!(r#"{nested}, "packs": ["acme/pack"]"#);
+        for r in sc_parse_both(&sc_agent_json(&with_packs)) {
+            let err = r.map(|_| ()).unwrap_err().to_string();
+            assert!(err.contains("packs is not allowed"), "{err}");
+        }
     }
 
     /// A sentinel that must never appear in a refusal.

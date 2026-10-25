@@ -3913,40 +3913,40 @@ fn check_self_contained(
     let Profile {
         // (a) a base profile: content the user did not author in this file.
         extends,
-        // (d) descriptive metadata.
-        meta: _,
-        // (d) group selection; groups are resolved from the embedded policy.
-        security: _,
+        // (d) descriptive metadata; destructured below.
+        meta,
+        // (d) group selection and mode switches; destructured below.
+        security,
         // (c) path lists scanned below.
         filesystem,
         // (c) path lists scanned below.
         policy,
-        // (d) covered by the allow-all and user-key rules elsewhere.
-        network: _,
-        // (d) diagnostics rendering only.
-        diagnostics: _,
-        // (d) Linux-specific sandbox tuning; no host code.
-        linux: _,
-        // (d) credential references; user-key reuse is refused by its own rule.
-        env_credentials: _,
-        // (d) environment allow-list narrows, never adds host code.
-        environment: _,
-        // (d) workdir access level.
-        workdir: _,
+        // (d) covered by the allow-all and user-key rules elsewhere; destructured below.
+        network,
+        // (d) diagnostics rendering only; destructured below.
+        diagnostics,
+        // (d) Linux-specific sandbox tuning; destructured below.
+        linux,
+        // (d) credential references; destructured below.
+        env_credentials,
+        // (d) environment filtering and static values; destructured below.
+        environment,
+        // (d) workdir access level; destructured below.
+        workdir,
         // (a) host hook installation into the target application.
         hooks,
-        // (d) rollback settings.
-        rollback: _,
-        // (d) URL-open delegation is a supervised, per-request, prompted path.
-        open_urls: _,
+        // (d) rollback settings; destructured below.
+        rollback,
+        // (d) URL-open delegation; destructured below.
+        open_urls,
         // (d) macOS opt-in gate; needs a CLI flag too.
         allow_launch_services: _,
         // (d) deprecated, ignored.
         interactive: _,
         // (d) names of directories skipped by scans.
         skipdirs: _,
-        // (d) AIPC widening tokens are validated by their own parser.
-        capabilities: _,
+        // (d) AIPC widening; destructured below.
+        capabilities,
         // (a) pack dependencies join the launch.
         packs,
         // (d) the sandboxed program itself.
@@ -3967,11 +3967,128 @@ fn check_self_contained(
         windows_interpreters: _,
         // (a) host processes run by the supervisor.
         session_hooks,
-        // (d) command allow/deny lists restrict, never add host code.
-        commands: _,
+        // (d) command allow/deny lists; destructured below.
+        commands,
         // (d) a strict-by-default relaxation flag with its own checks.
         allow_parent_of_protected: _,
     } = profile;
+
+    // R4-B-IN-03: every nested config struct above is destructured exhaustively
+    // too (no `..`), so a new field in any of them fails to compile (E0027)
+    // here until it is classified. None of these fields runs host code or names
+    // content from outside this file; each is (c) or (d) for the reason given.
+    // A field that does must be refused with `self_contained_refusal` instead.
+    // Scalars and enums bound `_` in `Profile` above stay `_`: a bool, a
+    // `Vec<String>` of names or an `Option<bool>` has no field to add.
+    let ProfileMeta {
+        // (d) display name, version and description text.
+        name: _,
+        version: _,
+        description: _,
+        author: _,
+    } = meta;
+    let SecurityConfig {
+        // (d) names of embedded policy groups, resolved from the binary.
+        groups: _,
+        // (d) command names exempted from the deny groups; names, not code.
+        allowed_commands: _,
+        // (d) enum mode switches for the sandboxed child.
+        signal_mode: _,
+        process_info_mode: _,
+        ipc_mode: _,
+        // (d) a flag; runtime elevation is supervised and prompted.
+        capability_elevation: _,
+        // (d) an enum policy for Linux WSL2 only.
+        wsl2_proxy_policy: _,
+    } = security;
+    let NetworkConfig {
+        // (d) network switches, proxy profile names, host and port lists:
+        // filtering data the proxy enforces, covered by the allow-all rule.
+        block: _,
+        network_profile: _,
+        allow_domain: _,
+        deny_domain: _,
+        no_proxy: _,
+        open_port: _,
+        open_port_range: _,
+        listen_port: _,
+        listen_port_range: _,
+        connect_port: _,
+        upstream_proxy: _,
+        upstream_bypass: _,
+        allow_http2: _,
+        // (d) credential route names and definitions authored in this file;
+        // the user-key reuse rule refuses any that reaches the user key.
+        credentials: _,
+        custom_credentials: _,
+    } = network;
+    let DiagnosticsConfig {
+        // (d) names of diagnostics to hide from post-run output.
+        suppress_system_services: _,
+        // destructured below.
+        redaction,
+    } = diagnostics;
+    let DiagnosticsRedaction {
+        // (d) name patterns whose values are redacted; widens scrubbing only.
+        extra_env_vars: _,
+    } = redaction;
+    let LinuxConfig {
+        // (d) an enum mediation mode for Linux only.
+        af_unix_mediation: _,
+    } = linux;
+    let SecretsConfig {
+        // (d) keystore account -> variable name mappings authored in this
+        // file; the user-key reuse rule refuses one that reaches the user key.
+        mappings: _,
+    } = env_credentials;
+    if let Some(environment) = environment {
+        let EnvironmentConfig {
+            // (d) name lists that narrow what the child inherits.
+            allow_vars: _,
+            deny_vars: _,
+            // (c) values are expanded like paths; the template rule
+            // (`check_agent_templates`) scans every string and key, so only
+            // built-in variables can appear.
+            set_vars: _,
+        } = environment;
+    }
+    let WorkdirConfig {
+        // (d) an enum access level for the working directory.
+        access: _,
+    } = workdir;
+    let RollbackConfig {
+        // (d) snapshot exclusion patterns; they only reduce what is saved.
+        exclude_patterns: _,
+        exclude_globs: _,
+    } = rollback;
+    if let Some(open_urls) = open_urls {
+        let OpenUrlConfig {
+            // (d) origins the supervisor may open on request; supervised,
+            // per-request and prompted.
+            allow_origins: _,
+            allow_localhost: _,
+        } = open_urls;
+    }
+    let CapabilitiesConfig {
+        // destructured below.
+        aipc,
+    } = capabilities;
+    if let Some(aipc) = aipc {
+        let AipcConfig {
+            // (d) handle-type widening tokens, validated by their own parsers;
+            // the supervisor's own Job Object stays refused at runtime.
+            socket: _,
+            pipe: _,
+            job_object: _,
+            event: _,
+            mutex: _,
+        } = aipc;
+    }
+    let CommandsConfig {
+        // (d) command name allow/deny lists for the child; names, not code.
+        allow: _,
+        deny: _,
+    } = commands;
 
     if extends.is_some() {
         return Err(self_contained_refusal(label, &format!("{prefix}extends")));
@@ -5359,6 +5476,32 @@ pub(crate) const BUILTIN_TEMPLATE_VARS: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "NONO_CONFIG",
     "NONO_PACKAGES",
+];
+
+/// Every environment variable [`expand_vars`] and the helpers it calls read
+/// (`config::validated_home` and `resolve_home_env`, `config::validated_tmpdir`,
+/// `config::nono_home_dir`, `resolve_user_config_dir`), plus the Windows temp
+/// and local-app-data variables. Template expansion prints these values into
+/// paths, skip warnings and errors, so `agent.user_key` may not name one as its
+/// `env://` source; the comparison is ASCII case-insensitive (R4-B-IN-05). A
+/// structural test asserts every `env::var("..")` name read in those bodies is
+/// listed here.
+pub(crate) const TEMPLATE_ENV_NAMES: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "NONO_TEST_HOME",
 ];
 
 /// Expand environment variables in a path string
