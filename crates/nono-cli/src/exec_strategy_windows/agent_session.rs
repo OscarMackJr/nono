@@ -966,14 +966,20 @@ impl AgentKeySession {
 }
 
 /// One sample of a job's process list (plan 42 probe; plan 126.1-52,
-/// R4-B-IN-04). `truncated` means the job held more processes than the
-/// sample could carry (`ERROR_MORE_DATA`, or fewer ids listed than assigned):
-/// the probe reads that as "too many", never as "none".
+/// R4-B-IN-04). `truncated` means the list is not complete: the buffer could
+/// not hold it (`overflow`), or fewer ids were listed than the job counts as
+/// assigned. `overflow` alone is "too many processes" (`ERROR_MORE_DATA`, or
+/// more ids listed than the buffer holds), which the probe reads as "too
+/// many", never as "none". A sample that is incomplete WITHOUT overflow is a
+/// process entering or leaving the job while the kernel enumerated it
+/// (measured on the live grandchild probe, plan 126.1-53): the probe skips
+/// it rather than counting it either way.
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobProcessIds {
     pub(crate) ids: Vec<u32>,
     pub(crate) truncated: bool,
+    pub(crate) overflow: bool,
 }
 
 /// Decode a `JOBOBJECT_BASIC_PROCESS_ID_LIST` the kernel wrote at the start of
@@ -1011,9 +1017,11 @@ pub(crate) fn job_ids_from_buffer(buf: &[u64], more_data: bool) -> Option<JobPro
         let id = unsafe { std::ptr::read_unaligned(base.add(at).cast::<usize>()) };
         ids.push(u32::try_from(id).ok()?);
     }
+    let overflow = more_data || listed > capacity;
     Some(JobProcessIds {
         ids,
-        truncated: more_data || listed > capacity || assigned > n,
+        truncated: overflow || assigned > n,
+        overflow,
     })
 }
 

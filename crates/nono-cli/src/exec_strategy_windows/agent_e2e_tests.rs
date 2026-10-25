@@ -1975,12 +1975,21 @@ mod e2e {
     /// ids listed and how many consecutive samples showed exactly that list.
     type JobSample = (Vec<u32>, usize);
 
-    /// Plan 126.1-52 (R4-B-IN-04): a truncated job sample means "too many
-    /// processes", never "none".
+    /// Plan 126.1-52 (R4-B-IN-04): a job sample the buffer could not hold
+    /// means "too many processes", never "none".
     fn sample_counts_as_too_many(
         sample: &crate::exec_strategy::agent_session::JobProcessIds,
     ) -> bool {
-        sample.truncated
+        sample.overflow
+    }
+
+    /// Plan 126.1-53: only a COMPLETE sample is a measurement. A sample with
+    /// fewer ids listed than assigned (and no overflow) caught a process
+    /// entering or leaving the job; it may omit the main child or a survivor,
+    /// so it is neither recorded nor counted as "too many" (the live probe
+    /// saw 43 of them in one run, every one with at most 4 processes).
+    fn sample_is_complete(sample: &crate::exec_strategy::agent_session::JobProcessIds) -> bool {
+        !sample.truncated
     }
 
     /// Record `pids` as one more sample, merging it into the previous run when
@@ -2063,40 +2072,52 @@ mod e2e {
             job_ids_from_buffer(&buf, false),
             Some(JobProcessIds {
                 ids: vec![10, 20, 30],
-                truncated: false
+                truncated: false,
+                overflow: false,
             })
         );
 
-        // ERROR_MORE_DATA: the partial list, flagged truncated.
+        // ERROR_MORE_DATA: the partial list, flagged truncated and overflow.
         let many: Vec<usize> = (1..=64).collect();
         let partial = job_ids_from_buffer(&build(70, 64, &many, 64), true).unwrap();
         assert_eq!(partial.ids.len(), 64);
         assert_eq!(partial.ids[63], 64);
         assert!(partial.truncated);
+        assert!(partial.overflow);
 
-        // More assigned than listed (no MORE_DATA flag): still truncated.
-        assert!(
-            job_ids_from_buffer(&build(5, 2, &[7, 8], 64), false)
-                .unwrap()
-                .truncated
-        );
+        // More assigned than listed (no MORE_DATA flag): truncated (not
+        // complete), but not an overflow: a process entering or leaving.
+        let racing = job_ids_from_buffer(&build(5, 2, &[7, 8], 64), false).unwrap();
+        assert!(racing.truncated);
+        assert!(!racing.overflow);
 
         // A listed count past the buffer is bounded by the buffer.
         let bounded = job_ids_from_buffer(&build(100, 100, &[1, 2, 3, 4], 4), false).unwrap();
         assert_eq!(bounded.ids, vec![1, 2, 3, 4]);
         assert!(bounded.truncated);
+        assert!(bounded.overflow);
 
         // Shorter than the header: no answer.
         assert_eq!(job_ids_from_buffer(&[0u64; 1], false), None);
 
-        // The probe: a truncated sample, even an empty one, is "too many".
-        let empty_truncated = JobProcessIds {
+        // The probe: an overflowing sample, even an empty one, is "too many".
+        let empty_overflow = JobProcessIds {
             ids: Vec::new(),
             truncated: true,
+            overflow: true,
         };
-        assert!(sample_counts_as_too_many(&empty_truncated));
+        assert!(sample_counts_as_too_many(&empty_overflow));
         assert!(sample_counts_as_too_many(&partial));
+        assert!(sample_counts_as_too_many(&bounded));
         assert!(!sample_counts_as_too_many(
+            &job_ids_from_buffer(&buf, false).unwrap()
+        ));
+        // A racing sample is not "too many" and not a measurement either:
+        // the sampler skips it, so it can never read as "the main child left".
+        assert!(!sample_counts_as_too_many(&racing));
+        assert!(!sample_is_complete(&racing));
+        assert!(!sample_is_complete(&partial));
+        assert!(sample_is_complete(
             &job_ids_from_buffer(&buf, false).unwrap()
         ));
     }
@@ -2294,31 +2315,39 @@ mod e2e {
         // the revoke guard's job handle while the real launch runs, and counts
         // the samples that show a process alive after the main child left it.
         let sampling_done = std::sync::atomic::AtomicBool::new(false);
-        // Plan 126.1-52 (R4-B-IN-04): a truncated sample (more processes than
-        // the sample holds) is counted as "too many" and fails the probe; it
-        // is never read as an empty job.
-        let (result, (job_history, truncated_samples)) = std::thread::scope(|scope| {
-            let sampler = scope.spawn(|| {
-                let mut history: Vec<JobSample> = Vec::new();
-                let mut truncated = 0usize;
-                while !sampling_done.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Some(sample) = guard.job_process_ids() {
-                        truncated = truncated
-                            .saturating_add(usize::from(sample_counts_as_too_many(&sample)));
-                        record_job_sample(&mut history, sample.ids);
+        // Plan 126.1-52 (R4-B-IN-04): an overflowing sample (more processes
+        // than the sample holds) is counted as "too many" and fails the probe;
+        // it is never read as an empty job. Plan 126.1-53: a sample that is
+        // incomplete without overflow (a process entering or leaving the job
+        // during the query) is skipped, never recorded.
+        let (result, (job_history, truncated_samples, racing_samples)) =
+            std::thread::scope(|scope| {
+                let sampler = scope.spawn(|| {
+                    let mut history: Vec<JobSample> = Vec::new();
+                    let mut truncated = 0usize;
+                    let mut racing = 0usize;
+                    while !sampling_done.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(sample) = guard.job_process_ids() {
+                            if sample_counts_as_too_many(&sample) {
+                                truncated = truncated.saturating_add(1);
+                            } else if !sample_is_complete(&sample) {
+                                racing = racing.saturating_add(1);
+                            } else {
+                                record_job_sample(&mut history, sample.ids);
+                            }
+                        }
+                        std::thread::yield_now();
                     }
-                    std::thread::yield_now();
-                }
-                (history, truncated)
+                    (history, truncated, racing)
+                });
+                let result = crate::exec_strategy::execute_direct(
+                    &config,
+                    &crate::launch_runtime::ResourceLimits::default(),
+                    Some(sid),
+                );
+                sampling_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                (result, sampler.join().unwrap_or_default())
             });
-            let result = crate::exec_strategy::execute_direct(
-                &config,
-                &crate::launch_runtime::ResourceLimits::default(),
-                Some(sid),
-            );
-            sampling_done.store(true, std::sync::atomic::Ordering::SeqCst);
-            (result, sampler.join().unwrap_or_default())
-        });
         if let Some(h) = proxy.handle.as_ref() {
             h.shutdown();
         }
@@ -2407,7 +2436,7 @@ mod e2e {
         );
         println!("agent_files_acl_live_grandchild results: {result_text:?}");
         println!(
-            "agent_files_acl_live_grandchild job: main_pid={main_pid} samples={}              truncated_samples={truncated_samples} tail={:?}",
+            "agent_files_acl_live_grandchild job: main_pid={main_pid} samples={}              truncated_samples={truncated_samples} racing_samples_skipped={racing_samples} tail={:?}",
             job_history.len(),
             job_history.iter().rev().take(8).rev().collect::<Vec<_>>()
         );
