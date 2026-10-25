@@ -15,8 +15,41 @@
 //!   transient auth-server outages from cascading into request failures.
 //! - **TLS via rustls**: Uses the same `webpki-roots` + `tokio-rustls` stack
 //!   as the rest of the proxy. No additional HTTP client dependencies.
+//!
+//! ## Credential memory (R4-A-WR-03, plan 126.1-50)
+//!
+//! Every buffer this module owns that holds a client id, client secret,
+//! client assertion or access token zeroizes on drop and is never grown by
+//! reallocation (which would free an unzeroed partial copy):
+//!
+//! - the form body ([`build_form_body`]) and the whole request (head and
+//!   body, [`build_token_http_request`]) are built at their exact size: the
+//!   length is summed with checked arithmetic, reserved with
+//!   `try_reserve_exact`, then filled in place (percent-encoding included, no
+//!   `format!` and no `urlencoding::encode` temporary);
+//! - the response is read through a zeroizing stack buffer into a
+//!   `Zeroizing<Vec<u8>>` that grows through
+//!   [`crate::reverse::append_zeroizing`];
+//! - the JSON body is a borrowed view of that buffer (identity) or the
+//!   exact-size zeroizing chunked decode;
+//! - the parsed JSON is held in [`crate::capture::ZeroizeOnDropJson`] and the
+//!   access token is MOVED out of it into a `Zeroizing<String>`;
+//! - [`TokenCache::get_or_refresh`] / [`SpiffeAssertionTokenCache::get_or_refresh`]
+//!   return `Zeroizing<String>` clones of the cached token (exact size).
+//!
+//! Remaining copies, outside this module's control: rustls's TLS record
+//! buffers and tokio's socket I/O inside their crates, and `url::Url`'s parse
+//! of `token_url` (T-126.1-144 class); serde_json's internal scratch buffer
+//! for a string with escapes during `from_str` (T-126.1-212 class); the
+//! JWT-SVID inside `spiffe_workload`'s own SVID value (see
+//! [`crate::spiffe::SpiffeJwtSource::fetch_token`]).
 
+use crate::capture::ZeroizeOnDropJson;
 use crate::error::{ProxyError, Result};
+use crate::reverse::{
+    append_zeroizing, checked_total, decimal_len, percent_encoded_len, push_decimal,
+    push_percent_encoded,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -216,15 +249,30 @@ async fn exchange_token(
     config: &OAuth2ExchangeConfig,
     tls_connector: &TlsConnector,
 ) -> Result<(Zeroizing<String>, Duration)> {
-    let parsed = url::Url::parse(&config.token_url)
+    // ── Build form body ──────────────────────────────────────────────────
+    let body = build_token_request_body(&config.client_id, &config.client_secret, &config.scope)?;
+    post_token_request(&config.token_url, &body, tls_connector).await
+}
+
+/// Shared by [`exchange_token`] and [`exchange_assertion_for_token`]: POST
+/// the form `body` to `token_url` and parse the token response.
+///
+/// The URL handling (scheme check, host, default port, path `/` when empty,
+/// the query kept) is the same for both grants.
+async fn post_token_request(
+    token_url: &str,
+    body: &str,
+    tls_connector: &TlsConnector,
+) -> Result<(Zeroizing<String>, Duration)> {
+    let parsed = url::Url::parse(token_url)
         .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
 
+    // T-113-09: HTTPS, or HTTP to a loopback address only.
     let is_https = validate_token_url_scheme(&parsed)?;
 
     let host = parsed
         .host_str()
-        .ok_or_else(|| ProxyError::OAuth2Exchange("missing host in token_url".to_string()))?
-        .to_string();
+        .ok_or_else(|| ProxyError::OAuth2Exchange("missing host in token_url".to_string()))?;
 
     let default_port: u16 = if is_https { 443 } else { 80 };
     let port = parsed.port().unwrap_or(default_port);
@@ -233,37 +281,33 @@ async fn exchange_token(
     } else {
         parsed.path()
     };
-    let path_with_query = match parsed.query() {
-        Some(q) => format!("{}?{}", path, q),
-        None => path.to_string(),
-    };
 
-    // ── Build form body ──────────────────────────────────────────────────
-    let body = build_token_request_body(&config.client_id, &config.client_secret, &config.scope);
-
-    // ── Build HTTP/1.1 request ───────────────────────────────────────────
-    let request = Zeroizing::new(format!(
-        "POST {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Content-Type: application/x-www-form-urlencoded\r\n\
-         Content-Length: {}\r\n\
-         Accept: application/json\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {}",
-        path_with_query,
-        host,
-        body.len(),
-        body.as_str()
-    ));
+    // ── Build HTTP/1.1 request (head + body, exact size) ─────────────────
+    let request = build_token_http_request(path, parsed.query(), host, body)?;
 
     // ── TCP + optional TLS + HTTP exchange ───────────────────────────────
-    let response_bytes =
-        connect_and_send(&host, port, is_https, request.as_bytes(), tls_connector).await?;
+    let response =
+        connect_and_send(host, port, is_https, request.as_bytes(), tls_connector).await?;
 
     // ── Parse HTTP response ──────────────────────────────────────────────
-    let json_body = token_response_body(response_bytes)?;
-    parse_token_response(&json_body)
+    let json_body = token_response_body(&response)?;
+    parse_token_response(json_body.text())
+}
+
+/// The token endpoint's JSON body: a view of the zeroizing response buffer
+/// (identity framing), or the exact-size zeroizing chunked decode.
+enum TokenJsonBody<'a> {
+    Identity(&'a str),
+    Decoded(Zeroizing<String>),
+}
+
+impl TokenJsonBody<'_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Identity(s) => s,
+            Self::Decoded(s) => s.as_str(),
+        }
+    }
 }
 
 /// Shared by [`exchange_token`] and [`exchange_assertion_for_token`]: turn
@@ -274,10 +318,13 @@ async fn exchange_token(
 /// body is held to [`MAX_TOKEN_RESPONSE`] as well. Every error here is a fixed
 /// class message: the response body and header values are never echoed, since
 /// token endpoints can return tokens, assertions or client identifiers.
-fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
-    let response_str = Zeroizing::new(String::from_utf8(response_bytes).map_err(|_| {
+///
+/// The response is validated as UTF-8 in place (no copy); an identity body is
+/// returned as a view of `response_bytes`.
+fn token_response_body(response_bytes: &[u8]) -> Result<TokenJsonBody<'_>> {
+    let response_str = std::str::from_utf8(response_bytes).map_err(|_| {
         ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
-    })?);
+    })?;
 
     // Split headers from body
     let body_start = response_str
@@ -303,10 +350,9 @@ fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
     }
 
     let raw_body = &response_str[body_start..];
-    let headers =
-        crate::reverse::parse_capture_response_headers(response_str[..body_start].as_bytes());
+    let headers = crate::reverse::parse_capture_response_headers(&response_bytes[..body_start]);
     if !headers.chunked {
-        return Ok(Zeroizing::new(raw_body.to_string()));
+        return Ok(TokenJsonBody::Identity(raw_body));
     }
 
     let mut decoded = crate::reverse::decode_chunked_body(raw_body.as_bytes()).map_err(|_| {
@@ -327,7 +373,7 @@ fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
         bytes.zeroize();
         ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
     })?;
-    Ok(Zeroizing::new(decoded_str))
+    Ok(TokenJsonBody::Decoded(Zeroizing::new(decoded_str)))
 }
 
 /// Validate a token endpoint URL's scheme.
@@ -373,7 +419,7 @@ async fn connect_and_send(
     is_https: bool,
     request: &[u8],
     tls_connector: &TlsConnector,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     let addr = format!("{}:{}", host, port);
 
     tokio::time::timeout(EXCHANGE_TIMEOUT, async {
@@ -416,18 +462,30 @@ async fn connect_and_send(
 }
 
 /// Read a full HTTP response from a stream up to [`MAX_TOKEN_RESPONSE`] bytes.
-async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+///
+/// The response carries the access token: both the stack read buffer and the
+/// accumulated response zeroize on drop, and the response grows through
+/// [`append_zeroizing`] (a plain `Vec` growth would free the old allocation
+/// unzeroed).
+async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(4096));
+    let mut tmp: Zeroizing<[u8; 4096]> = Zeroizing::new([0u8; 4096]);
     loop {
         let n = stream
-            .read(&mut tmp)
+            .read(&mut tmp[..])
             .await
             .map_err(|e| ProxyError::OAuth2Exchange(format!("read response: {}", e)))?;
         if n == 0 {
             break;
         }
-        buf.extend_from_slice(&tmp[..n]);
+        let chunk = tmp.get(..n).ok_or_else(|| {
+            ProxyError::OAuth2Exchange("read response: invalid read length".to_string())
+        })?;
+        append_zeroizing(&mut buf, chunk).map_err(|_| {
+            ProxyError::OAuth2Exchange("token response too large to buffer".to_string())
+        })?;
         if buf.len() > MAX_TOKEN_RESPONSE {
             return Err(ProxyError::OAuth2Exchange(format!(
                 "token response exceeds {} bytes",
@@ -452,20 +510,138 @@ fn parse_status_code(line: &str) -> u16 {
 /// Build the `application/x-www-form-urlencoded` body for the token request.
 ///
 /// The `scope` parameter is omitted when empty.
+///
+/// Built at its exact size by [`build_form_body`]; the bytes are those of the
+/// former `format!` + `urlencoding::encode` construction.
 fn build_token_request_body(
     client_id: &str,
     client_secret: &str,
     scope: &str,
-) -> Zeroizing<String> {
-    let mut body = Zeroizing::new(format!(
-        "grant_type=client_credentials&client_id={}&client_secret={}",
-        urlencoding::encode(client_id),
-        urlencoding::encode(client_secret),
-    ));
+) -> Result<Zeroizing<String>> {
+    let mut parts = vec![
+        FormPart::Raw("grant_type=client_credentials&client_id="),
+        FormPart::Encoded(client_id),
+        FormPart::Raw("&client_secret="),
+        FormPart::Encoded(client_secret),
+    ];
     if !scope.is_empty() {
-        body.push_str(&format!("&scope={}", urlencoding::encode(scope)));
+        parts.push(FormPart::Raw("&scope="));
+        parts.push(FormPart::Encoded(scope));
     }
-    body
+    build_form_body(&parts)
+}
+
+/// Build the RFC 7523 jwt-bearer form body (URL-encoded per T-113-08):
+/// `grant_type`, `client_assertion_type`, the `assertion`, then each extra
+/// parameter with its name and value encoded. Exact size, see
+/// [`build_form_body`].
+fn build_assertion_request_body(
+    assertion: &str,
+    extra_params: &[(String, String)],
+) -> Result<Zeroizing<String>> {
+    // The parts are borrowed views (no byte is copied until build_form_body).
+    let mut parts = vec![
+        FormPart::Raw("grant_type="),
+        FormPart::Encoded("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+        FormPart::Raw("&client_assertion_type="),
+        FormPart::Encoded("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+        FormPart::Raw("&assertion="),
+        FormPart::Encoded(assertion),
+    ];
+    for (k, v) in extra_params {
+        parts.push(FormPart::Raw("&"));
+        parts.push(FormPart::Encoded(k.as_str()));
+        parts.push(FormPart::Raw("="));
+        parts.push(FormPart::Encoded(v.as_str()));
+    }
+    build_form_body(&parts)
+}
+
+/// One piece of a form body: literal text, or a value to percent-encode
+/// (the `urlencoding::encode` alphabet, see
+/// [`crate::reverse::push_percent_encoded`]).
+#[derive(Clone, Copy)]
+enum FormPart<'a> {
+    Raw(&'a str),
+    Encoded(&'a str),
+}
+
+fn too_large() -> ProxyError {
+    ProxyError::OAuth2Exchange("token request too large to assemble".to_string())
+}
+
+/// Reserve exactly `total` bytes in a new zeroizing buffer.
+fn exact_buffer(total: usize) -> Result<Zeroizing<String>> {
+    let mut out = Zeroizing::new(String::new());
+    out.try_reserve_exact(total).map_err(|_| too_large())?;
+    Ok(out)
+}
+
+/// Assemble a form body in one `Zeroizing` buffer reserved at its exact final
+/// length (checked sum), encoding in place: no temporary holds a credential.
+fn build_form_body(parts: &[FormPart<'_>]) -> Result<Zeroizing<String>> {
+    let mut lens = Vec::new();
+    lens.try_reserve_exact(parts.len())
+        .map_err(|_| too_large())?;
+    for part in parts {
+        lens.push(match part {
+            FormPart::Raw(s) => s.len(),
+            FormPart::Encoded(s) => percent_encoded_len(s),
+        });
+    }
+    let total = checked_total(&lens).map_err(|_| too_large())?;
+    let mut out = exact_buffer(total)?;
+    for part in parts {
+        match part {
+            FormPart::Raw(s) => out.push_str(s),
+            FormPart::Encoded(s) => push_percent_encoded(&mut out, s),
+        }
+    }
+    Ok(out)
+}
+
+/// Build the whole token endpoint request (head and `body`) in one
+/// `Zeroizing` buffer reserved at its exact length. The bytes are those of
+/// the former `format!`: `POST <path>[?<query>] HTTP/1.1`, `Host`,
+/// `Content-Type`, `Content-Length`, `Accept`, `Connection: close`, a blank
+/// line, the body. The `Content-Length` digits are written by
+/// [`crate::reverse::push_decimal`] (a stack digit buffer, no formatting
+/// temporary).
+fn build_token_http_request(
+    path: &str,
+    query: Option<&str>,
+    host: &str,
+    body: &str,
+) -> Result<Zeroizing<String>> {
+    const POST: &str = "POST ";
+    const VERSION_HOST: &str = " HTTP/1.1\r\nHost: ";
+    const CONTENT: &str = "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ";
+    const TAIL: &str = "\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+    let (query_sep, query) = match query {
+        Some(q) => ("?", q),
+        None => ("", ""),
+    };
+    let total = checked_total(&[
+        POST.len(),
+        path.len(),
+        query_sep.len(),
+        query.len(),
+        VERSION_HOST.len(),
+        host.len(),
+        CONTENT.len(),
+        decimal_len(body.len()),
+        TAIL.len(),
+        body.len(),
+    ])
+    .map_err(|_| too_large())?;
+    let mut out = exact_buffer(total)?;
+    for part in [POST, path, query_sep, query, VERSION_HOST, host, CONTENT] {
+        out.push_str(part);
+    }
+    push_decimal(&mut out, body.len());
+    out.push_str(TAIL);
+    out.push_str(body);
+    Ok(out)
 }
 
 /// Parse a standard OAuth2 token response JSON.
@@ -473,27 +649,29 @@ fn build_token_request_body(
 /// Expects `{"access_token": "...", "expires_in": 3600, ...}`.
 /// - `access_token` is required.
 /// - `expires_in` defaults to [`DEFAULT_EXPIRES_IN_SECS`] if missing.
+///
+/// The parsed value is held in [`ZeroizeOnDropJson`] (every string zeroized
+/// on every return) and the access token is moved out of it, not copied.
 fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+    let mut value = ZeroizeOnDropJson::new(serde_json::from_str(json).map_err(|e| {
         ProxyError::OAuth2Exchange(format!("invalid JSON from token endpoint: {}", e))
-    })?;
+    })?);
 
-    let access_token = value
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            ProxyError::OAuth2Exchange("token response missing 'access_token' field".to_string())
-        })?;
+    let access_token = match value.get_mut("access_token") {
+        Some(serde_json::Value::String(slot)) => Zeroizing::new(std::mem::take(slot)),
+        _ => {
+            return Err(ProxyError::OAuth2Exchange(
+                "token response missing 'access_token' field".to_string(),
+            ))
+        }
+    };
 
     let expires_in_secs = value
         .get("expires_in")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_EXPIRES_IN_SECS);
 
-    Ok((
-        Zeroizing::new(access_token.to_string()),
-        Duration::from_secs(expires_in_secs),
-    ))
+    Ok((access_token, Duration::from_secs(expires_in_secs)))
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -671,68 +849,14 @@ async fn exchange_assertion_for_token(
     extra_params: &[(String, String)],
     tls_connector: &TlsConnector,
 ) -> Result<(Zeroizing<String>, Duration, String)> {
-    // ── Build form body (URL-encoded per T-113-08) ───────────────────────
-    let mut body = Zeroizing::new(format!(
-        "grant_type={}&client_assertion_type={}&assertion={}",
-        urlencoding::encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
-        urlencoding::encode("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
-        urlencoding::encode(assertion.as_str()),
-    ));
-    for (k, v) in extra_params {
-        body.push_str(&format!(
-            "&{}={}",
-            urlencoding::encode(k),
-            urlencoding::encode(v)
-        ));
-    }
+    // ── Build form body (URL-encoded per T-113-08, exact size) ──────────
+    let body = build_assertion_request_body(assertion.as_str(), extra_params)?;
 
-    let parsed = url::Url::parse(token_url)
-        .map_err(|e| ProxyError::OAuth2Exchange(format!("invalid token_url: {}", e)))?;
-
-    // Reuses the same HTTPS-or-loopback validation as exchange_token (T-113-09).
-    let is_https = validate_token_url_scheme(&parsed)?;
-
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| ProxyError::OAuth2Exchange("missing host in token_url".to_string()))?
-        .to_string();
-
-    let default_port: u16 = if is_https { 443 } else { 80 };
-    let port = parsed.port().unwrap_or(default_port);
-    let path = if parsed.path().is_empty() {
-        "/"
-    } else {
-        parsed.path()
-    };
-    let path_with_query = match parsed.query() {
-        Some(q) => format!("{}?{}", path, q),
-        None => path.to_string(),
-    };
-
-    let request = Zeroizing::new(format!(
-        "POST {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         Content-Type: application/x-www-form-urlencoded\r\n\
-         Content-Length: {}\r\n\
-         Accept: application/json\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {}",
-        path_with_query,
-        host,
-        body.len(),
-        body.as_str()
-    ));
-
-    // Reuses the same connect + send + read chain as exchange_token.
-    let response_bytes =
-        connect_and_send(&host, port, is_https, request.as_bytes(), tls_connector).await?;
-
-    // Reuses the same response-body helper (status check + chunked decode) and
-    // JSON-parse helper as exchange_token; wraps the result with spiffe_id as
-    // the 3rd tuple element.
-    let json_body = token_response_body(response_bytes)?;
-    let (access_token, expires_in) = parse_token_response(&json_body)?;
+    // Reuses the same URL handling (T-113-09 HTTPS-or-loopback), request
+    // builder, connect + send + read chain, response-body helper (status
+    // check + chunked decode) and JSON-parse helper as exchange_token; wraps
+    // the result with spiffe_id as the 3rd tuple element.
+    let (access_token, expires_in) = post_token_request(token_url, &body, tls_connector).await?;
     Ok((access_token, expires_in, spiffe_id))
 }
 
@@ -791,7 +915,7 @@ mod tests {
 
     #[test]
     fn test_build_token_request_body() {
-        let body = build_token_request_body("my-client", "s3cret!", "read write");
+        let body = build_token_request_body("my-client", "s3cret!", "read write").unwrap();
         assert!(body.contains("grant_type=client_credentials"));
         assert!(body.contains("client_id=my-client"));
         assert!(body.contains("client_secret=s3cret%21"));
@@ -800,7 +924,7 @@ mod tests {
 
     #[test]
     fn test_build_token_request_body_no_scope() {
-        let body = build_token_request_body("cid", "csec", "");
+        let body = build_token_request_body("cid", "csec", "").unwrap();
         assert!(body.contains("grant_type=client_credentials"));
         assert!(body.contains("client_id=cid"));
         assert!(body.contains("client_secret=csec"));
@@ -1295,5 +1419,325 @@ mod tests {
             wire.starts_with("POST /token?tenant=abc HTTP/1.1\r\n"),
             "query string must reach the wire, got: {wire:?}"
         );
+    }
+
+    // ── Plan 126.1-50: zeroizing, exact-size token exchange ─────────────
+
+    /// The client-credentials body as the pre-126.1-50 code built it.
+    fn old_cc_body(client_id: &str, client_secret: &str, scope: &str) -> String {
+        let mut body = format!(
+            "grant_type=client_credentials&client_id={}&client_secret={}",
+            urlencoding::encode(client_id),
+            urlencoding::encode(client_secret),
+        );
+        if !scope.is_empty() {
+            body.push_str(&format!("&scope={}", urlencoding::encode(scope)));
+        }
+        body
+    }
+
+    /// The jwt-bearer body as the pre-126.1-50 code built it.
+    fn old_assertion_body(assertion: &str, extra_params: &[(String, String)]) -> String {
+        let mut body = format!(
+            "grant_type={}&client_assertion_type={}&assertion={}",
+            urlencoding::encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            urlencoding::encode("urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
+            urlencoding::encode(assertion),
+        );
+        for (k, v) in extra_params {
+            body.push_str(&format!(
+                "&{}={}",
+                urlencoding::encode(k),
+                urlencoding::encode(v)
+            ));
+        }
+        body
+    }
+
+    /// The request (head + body) as the pre-126.1-50 code built it, for both
+    /// grants (the two `format!` strings were identical).
+    fn old_request(path_with_query: &str, host: &str, body: &str) -> String {
+        format!(
+            "POST {} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: {}\r\n\
+             Accept: application/json\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {}",
+            path_with_query,
+            host,
+            body.len(),
+            body
+        )
+    }
+
+    fn assert_exact(s: &Zeroizing<String>, what: &str) {
+        assert_eq!(
+            s.capacity(),
+            s.len(),
+            "{what}: not exact-size (capacity {}, len {})",
+            s.capacity(),
+            s.len()
+        );
+    }
+
+    #[test]
+    fn oauth2_request_body_exact_and_identical() {
+        let long_secret = format!("{}&=?#/ %+", "s".repeat(1000));
+        let cc_cases: &[(&str, &str, &str)] = &[
+            ("my-client", "s3cret!", "read write"),
+            ("cid", "csec", ""),
+            ("a b&c=d", "p@ss/w?rd#%+=&", "scope:x y/z"),
+            ("кли\u{0435}нт", "秘密\u{1F511}", "\u{00FC}ber"),
+            ("", "", ""),
+            ("-_.~", "AZaz09-_.~", "-"),
+            ("id", long_secret.as_str(), "a b"),
+        ];
+        for (id, secret, scope) in cc_cases {
+            let body = build_token_request_body(id, secret, scope).unwrap();
+            assert_eq!(
+                body.as_str(),
+                old_cc_body(id, secret, scope),
+                "{id:?}/{scope:?}: body differs"
+            );
+            assert_exact(&body, "client-credentials body");
+        }
+
+        let p = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let extras: Vec<Vec<(String, String)>> = vec![
+            vec![],
+            vec![p("audience", "https://api.example.com/v1?x=1&y=2")],
+            vec![
+                p("scope", "read write"),
+                p("resource", "urn:x:\u{00E9}t\u{00E9}"),
+                p("k&=", "v #%+"),
+            ],
+        ];
+        for assertion in ["eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.sig-_", "a+b/c=", ""] {
+            for extra in &extras {
+                let body = build_assertion_request_body(assertion, extra).unwrap();
+                assert_eq!(
+                    body.as_str(),
+                    old_assertion_body(assertion, extra),
+                    "{assertion:?} with {} extra params: body differs",
+                    extra.len()
+                );
+                assert_exact(&body, "jwt-bearer body");
+            }
+        }
+    }
+
+    #[test]
+    fn oauth2_request_head_exact() {
+        let bodies: Vec<String> = [0usize, 1, 9, 10, 99, 100, 999, 1000, 4097]
+            .iter()
+            .map(|n| "b".repeat(*n))
+            .collect();
+        let targets: &[(&str, Option<&str>, &str)] = &[
+            ("/token", None, "127.0.0.1"),
+            ("/oauth/token", Some("tenant=abc&x=1"), "auth.example.com"),
+            ("/", Some(""), "[::1]"),
+            ("/a/b", Some("q=%20"), "localhost"),
+        ];
+        for (path, query, host) in targets {
+            let path_with_query = match query {
+                Some(q) => format!("{path}?{q}"),
+                None => (*path).to_string(),
+            };
+            for body in &bodies {
+                let req = build_token_http_request(path, *query, host, body).unwrap();
+                assert_eq!(
+                    req.as_str(),
+                    old_request(&path_with_query, host, body),
+                    "{path_with_query} {host} body len {}: request differs",
+                    body.len()
+                );
+                assert_exact(&req, "request");
+            }
+        }
+    }
+
+    /// Accept one connection, read the whole request (head + Content-Length
+    /// body), answer with `response`, return the request bytes.
+    fn serve_capture(response: String) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if let Some(h) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&got[..h]).to_string();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .map_or(0, |v| v.parse::<usize>().unwrap());
+                    if got.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let _ = conn.write_all(response.as_bytes());
+            got
+        });
+        (port, h)
+    }
+
+    /// Both grants put exactly the pre-126.1-50 bytes on the wire.
+    #[tokio::test]
+    async fn oauth2_request_wire_bytes_unchanged() {
+        let (port, server) = serve_capture(http_response("200 OK", CHUNKED_TOKEN_JSON));
+        let mut cache = wr02_cache(&format!("http://127.0.0.1:{port}/token?tenant=abc"));
+        cache.config.client_secret = Zeroizing::new("p@ss w&rd".to_string());
+        cache.config.scope = "read write".to_string();
+        let (tok, _) = exchange_token(&cache.config, &cache.tls_connector)
+            .await
+            .unwrap();
+        assert_eq!(tok.as_str(), TOKEN);
+        let wire = server.join().unwrap();
+        let expected = old_request(
+            "/token?tenant=abc",
+            "127.0.0.1",
+            &old_cc_body("cid", "p@ss w&rd", "read write"),
+        );
+        assert_eq!(String::from_utf8(wire).unwrap(), expected);
+
+        let extra = vec![("audience".to_string(), "x y".to_string())];
+        let (port, server) = serve_capture(http_response("200 OK", CHUNKED_TOKEN_JSON));
+        let (tok, _, id) = exchange_assertion_for_token(
+            Zeroizing::new(ASSERTION.to_string()),
+            "spiffe://x/y".to_string(),
+            &format!("http://127.0.0.1:{port}"),
+            &extra,
+            &wr02_connector(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tok.as_str(), TOKEN);
+        assert_eq!(id, "spiffe://x/y");
+        let wire = server.join().unwrap();
+        let expected = old_request("/", "127.0.0.1", &old_assertion_body(ASSERTION, &extra));
+        assert_eq!(String::from_utf8(wire).unwrap(), expected);
+    }
+
+    /// An `AsyncRead` that returns `chunks` one per read, then EOF.
+    struct ScriptedReader {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ScriptedReader {
+        fn new(bytes: &[u8], sizes: &[usize]) -> Self {
+            let mut chunks = std::collections::VecDeque::new();
+            let mut at = 0;
+            let mut i = 0;
+            while at < bytes.len() {
+                let n = sizes[i % sizes.len()].min(bytes.len() - at);
+                chunks.push_back(bytes[at..at + n].to_vec());
+                at += n;
+                i += 1;
+            }
+            Self { chunks }
+        }
+    }
+
+    impl tokio::io::AsyncRead for ScriptedReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(mut c) = self.chunks.pop_front() {
+                let n = c.len().min(buf.remaining());
+                buf.put_slice(&c[..n]);
+                if n < c.len() {
+                    let rest = c.split_off(n);
+                    self.chunks.push_front(rest);
+                }
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The pre-126.1-50 reader (plain `Vec` growth), as the reference.
+    async fn old_read_http_response<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| ProxyError::OAuth2Exchange(format!("read response: {}", e)))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > MAX_TOKEN_RESPONSE {
+                return Err(ProxyError::OAuth2Exchange(format!(
+                    "token response exceeds {} bytes",
+                    MAX_TOKEN_RESPONSE
+                )));
+            }
+        }
+        Ok(buf)
+    }
+
+    #[tokio::test]
+    async fn oauth2_read_response_zeroizing() {
+        let body = format!(
+            r#"{{"access_token":"{TOKEN}","pad":"{}","expires_in":60}}"#,
+            "p".repeat(9000)
+        );
+        let response = http_response("200 OK", &body).into_bytes();
+        let scripts: &[&[usize]] = &[&[1], &[4096], &[1, 4095, 4096, 7, 3000, 2]];
+        for sizes in scripts {
+            let mut r = ScriptedReader::new(&response, sizes);
+            let got: Zeroizing<Vec<u8>> = read_http_response(&mut r).await.unwrap();
+            let mut r = ScriptedReader::new(&response, sizes);
+            let old = old_read_http_response(&mut r).await.unwrap();
+            assert_eq!(got.as_slice(), old.as_slice(), "{sizes:?}: bytes differ");
+            assert_eq!(got.as_slice(), response.as_slice(), "{sizes:?}");
+            // The identity JSON body is a view of the zeroizing response
+            // buffer, not a copy of it.
+            match token_response_body(&got).unwrap() {
+                TokenJsonBody::Identity(json) => {
+                    let range = got.as_ptr_range();
+                    assert!(range.contains(&json.as_ptr()), "{sizes:?}: body copied");
+                    assert_eq!(json, body);
+                }
+                TokenJsonBody::Decoded(_) => panic!("identity response decoded as chunked"),
+            }
+        }
+
+        // The size cap is unchanged: MAX_TOKEN_RESPONSE bytes read, one more
+        // byte is refused (by both readers, with the same error).
+        for sizes in [&[1usize][..], &[4096], &[3000, 1, 4096]] {
+            let at_cap = vec![b'x'; MAX_TOKEN_RESPONSE];
+            let got = read_http_response(&mut ScriptedReader::new(&at_cap, sizes))
+                .await
+                .unwrap();
+            assert_eq!(got.len(), MAX_TOKEN_RESPONSE);
+            let over = vec![b'x'; MAX_TOKEN_RESPONSE + 1];
+            let err = read_http_response(&mut ScriptedReader::new(&over, sizes))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exceeds"), "{sizes:?}: {err}");
+            let old_err = old_read_http_response(&mut ScriptedReader::new(&over, sizes))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, old_err, "{sizes:?}");
+        }
     }
 }

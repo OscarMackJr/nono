@@ -62,6 +62,14 @@ impl SpiffeJwtSource {
     }
 
     // Returns (token, spiffe_id) for the requested audience.
+    //
+    // Credential memory (plan 126.1-50): the JWT-SVID is copied out of
+    // spiffe_workload's SVID value exactly once, straight into a
+    // `Zeroizing<String>` at exact size (`str::to_string` allocates `len`);
+    // the jwt-bearer exchange (oauth2.rs) only borrows it. The SVID value
+    // itself is owned by spiffe_workload (crate-external residual).
+    // `check_nbf` / `delegation_from_jwt` decode only the claims segment,
+    // which is not a bearer credential without the signature.
     pub async fn fetch_token(&self, audience: &[String]) -> Result<(Zeroizing<String>, String)> {
         let svid = self
             .inner

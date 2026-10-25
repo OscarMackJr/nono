@@ -1735,7 +1735,7 @@ pub(crate) const SESSION_ROUTE_FORWARD_ALLOWLIST: &[&str] = &[
 ];
 
 /// Exact byte length of a sum of parts; an overflow is a refusal, not a panic.
-fn checked_total(parts: &[usize]) -> Result<usize> {
+pub(crate) fn checked_total(parts: &[usize]) -> Result<usize> {
     parts.iter().try_fold(0usize, |acc, n| {
         acc.checked_add(*n)
             .ok_or_else(|| ProxyError::HttpParse("request too large to assemble".to_string()))
@@ -1743,7 +1743,7 @@ fn checked_total(parts: &[usize]) -> Result<usize> {
 }
 
 /// Number of decimal digits of `n`.
-fn decimal_len(n: usize) -> usize {
+pub(crate) fn decimal_len(n: usize) -> usize {
     let mut digits = 1;
     let mut rest = n / 10;
     while rest > 0 {
@@ -1754,7 +1754,7 @@ fn decimal_len(n: usize) -> usize {
 }
 
 /// Append `n` in decimal without a formatting temporary.
-fn push_decimal(buf: &mut String, n: usize) {
+pub(crate) fn push_decimal(buf: &mut String, n: usize) {
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
     let mut rest = n;
@@ -2929,7 +2929,7 @@ pub async fn read_capped_response<R: AsyncRead + Unpin>(
 /// zeroizing buffer and dropping (zeroizing) the old one. A plain
 /// `Vec::extend_from_slice` growth would free the old allocation unzeroed,
 /// leaving a copy of the buffered response (which may carry a token).
-fn append_zeroizing(raw: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) -> Result<()> {
+pub(crate) fn append_zeroizing(raw: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) -> Result<()> {
     let too_large = || ProxyError::HttpParse("response too large to buffer".to_string());
     let needed = raw.len().checked_add(chunk.len()).ok_or_else(too_large)?;
     if needed > raw.capacity() {
@@ -5079,7 +5079,7 @@ fn transform_url_path(
 }
 
 /// Percent-encoded length of `value` under [`push_percent_encoded`].
-fn percent_encoded_len(value: &str) -> usize {
+pub(crate) fn percent_encoded_len(value: &str) -> usize {
     value
         .bytes()
         .map(|b| if is_unreserved(b) { 1 } else { 3 })
@@ -5094,7 +5094,7 @@ fn is_unreserved(b: u8) -> bool {
 /// `urlencoding::encode`: unreserved bytes pass, everything else is `%XX`
 /// with uppercase hex). Replaces `urlencoding::encode`, whose owned result is
 /// a plain, unzeroized copy of the credential.
-fn push_percent_encoded(out: &mut String, value: &str) {
+pub(crate) fn push_percent_encoded(out: &mut String, value: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in value.bytes() {
         if is_unreserved(b) {
@@ -8564,6 +8564,16 @@ mod session_key_zeroize_tests {
         ("server.rs", "env_vars", ".clone()", 3, "copies of the proxy URL (carries the session token) for the child's env: by design (residual)"),
         ("server.rs", "env_vars", ".to_string()", 1, "session token value for NONO_PROXY_TOKEN in the child's env: by design (residual)"),
         ("server.rs", "credential_env_vars", ".to_string()", 2, "session token value placed in the child's env: by design (residual)"),
+        ("oauth2.rs", "build_form_body", ".push_str(", 1, "exact-size Zeroizing builder: literal form text into a buffer reserved at the checked total (oauth2_request_body_exact_and_identical)"),
+        ("oauth2.rs", "build_token_http_request", ".push_str(", 3, "exact-size Zeroizing builder: request head and body into a buffer reserved at the checked total (oauth2_request_head_exact)"),
+        ("oauth2.rs", "get_or_refresh", ".clone()", 8, "TokenCache and SpiffeAssertionTokenCache (one name, both fns): Zeroizing<String> clones of the cached access token, exact size (String::clone allocates len), returned as Zeroizing to the injector"),
+        ("oauth2.rs", "token_response_body", "format!(", 1, "error text formats the integer HTTP status only, never the body"),
+        ("oauth2.rs", "connect_and_send", "format!(", 9, "host text: `host` is the token_url host (the scanner over-approximates every parameter of a Zeroizing-returning fn as a term); the credential rides only in `request`, which is never formatted"),
+        ("oauth2.rs", "connect_and_send", ".to_string()", 1, "host text for the TLS ServerName (token_url host, not a credential)"),
+        ("spiffe.rs", "fetch_token", "format!(", 1, "error text formats integer seconds (the SVID's remaining lifetime) only"),
+        ("spiffe.rs", "fetch_token", ".to_string()", 2, "one is the SPIFFE ID (identity text, not a credential); one copies the JWT-SVID out of spiffe_workload's SVID value straight into Zeroizing<String> at exact size (str::to_string allocates len); the SVID value itself is the crate-external residual"),
+        ("spiffe.rs", "check_nbf", "format!(", 1, "error text formats the integer nbf and now timestamps only"),
+        ("spiffe.rs", "delegation_from_jwt", ".to_string()", 1, "the act.sub claim (a SPIFFE ID for audit), not the token; the decoded claims segment is not a bearer credential (no signature)"),
     ];
 
     type Allow = (
@@ -10063,6 +10073,8 @@ mod session_key_zeroize_tests {
         ("agent_key.rs", include_str!("agent_key.rs")),
         ("server.rs", include_str!("server.rs")),
         ("capture.rs", include_str!("capture.rs")),
+        ("oauth2.rs", include_str!("oauth2.rs")),
+        ("spiffe.rs", include_str!("spiffe.rs")),
     ];
 
     #[test]
@@ -10110,6 +10122,14 @@ mod session_key_zeroize_tests {
             "capture.rs value_at_path_mut",
             "capture.rs resolve_request_nonce_fields",
             "capture.rs json_to_vec_zeroizing",
+            // Plan 126.1-50: the OAuth2 / jwt-bearer exchange's credential
+            // holders receive terms (the client secret / assertion into the
+            // form builder, the body into the request builder, the response
+            // into the body and JSON helpers).
+            "oauth2.rs build_form_body",
+            "oauth2.rs build_token_http_request",
+            "oauth2.rs token_response_body",
+            "oauth2.rs parse_token_response",
         ] {
             assert!(
                 stats.receivers.iter().any(|r| r == consumer),
