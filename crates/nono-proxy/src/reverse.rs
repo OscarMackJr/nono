@@ -8528,7 +8528,9 @@ mod session_key_zeroize_tests {
                 b'"' => in_str = true,
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth -= 1,
-                b'{' if depth <= 0 && cond => return i,
+                // `\x7b`: an opening brace, spelled so brace-depth scans of
+                // this file stay balanced.
+                b'\x7b' if depth <= 0 && cond => return i,
                 b'{' => depth += 1,
                 b'}' => depth -= 1,
                 b'e' if depth <= 0
