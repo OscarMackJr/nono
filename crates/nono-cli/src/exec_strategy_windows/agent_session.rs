@@ -313,9 +313,12 @@ impl UserKeyDigest {
         Self(zeroize::Zeroizing::new(digest_bytes(user_key)))
     }
 
-    /// Whether `value` is the user key (by digest).
+    /// Whether `value` is the user key (by digest). Plan 126.1-52
+    /// (R4-B-IN-01): the candidate digest is zeroized after use and compared
+    /// in constant time, like the proxy's credential comparison.
     pub(crate) fn matches(&self, value: &str) -> bool {
-        digest_bytes(value) == *self.0
+        let candidate = zeroize::Zeroizing::new(digest_bytes(value));
+        nono_proxy::token::constant_time_eq(&candidate[..], &self.0[..])
     }
 
     /// The raw digest, for the proxy's credential comparison.
@@ -962,15 +965,70 @@ impl AgentKeySession {
     }
 }
 
+/// One sample of a job's process list (plan 42 probe; plan 126.1-52,
+/// R4-B-IN-04). `truncated` means the job held more processes than the
+/// sample could carry (`ERROR_MORE_DATA`, or fewer ids listed than assigned):
+/// the probe reads that as "too many", never as "none".
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobProcessIds {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) truncated: bool,
+}
+
+/// Decode a `JOBOBJECT_BASIC_PROCESS_ID_LIST` the kernel wrote at the start of
+/// `buf` (plan 126.1-52, R4-B-IN-04). Pure: no handle, testable over a fake
+/// buffer. The id pointer is derived from `buf`'s own base pointer plus
+/// `offset_of!(.., ProcessIdList)`, never from the struct's one-element
+/// array, and every read is bounded by `buf`'s length. `more_data` is the
+/// query's `ERROR_MORE_DATA` result.
+#[cfg(test)]
+pub(crate) fn job_ids_from_buffer(buf: &[u64], more_data: bool) -> Option<JobProcessIds> {
+    use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST;
+    let buf_len = std::mem::size_of_val(buf);
+    if buf_len < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
+        return None;
+    }
+    // SAFETY: `buf` holds at least one whole JOBOBJECT_BASIC_PROCESS_ID_LIST
+    // (checked above) and its u64 elements are 8-aligned, which covers the
+    // struct's alignment (u32 and usize fields); `read` copies it out, so no
+    // reference into `buf` is created. Every bit pattern is a valid value.
+    let header = unsafe { std::ptr::read(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+    let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let slot = std::mem::size_of::<usize>();
+    let capacity = buf_len.checked_sub(offset)? / slot;
+    let listed = usize::try_from(header.NumberOfProcessIdsInList).ok()?;
+    let assigned = usize::try_from(header.NumberOfAssignedProcesses).ok()?;
+    let n = listed.min(capacity);
+    let base = buf.as_ptr().cast::<u8>();
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let at = offset.checked_add(i.checked_mul(slot)?)?;
+        // SAFETY: `i < capacity`, so `at + slot <= buf_len`: the read stays
+        // inside `buf`, through a pointer derived from `buf`'s own base (the
+        // whole buffer's provenance). `read_unaligned` has no alignment
+        // requirement and every bit pattern is a valid usize.
+        let id = unsafe { std::ptr::read_unaligned(base.add(at).cast::<usize>()) };
+        ids.push(u32::try_from(id).ok()?);
+    }
+    Some(JobProcessIds {
+        ids,
+        truncated: more_data || listed > capacity || assigned > n,
+    })
+}
+
 #[cfg(test)]
 impl AgentKeySession {
     /// The ids of the processes currently in the session's job, read through
     /// the revoke context's duplicate handle (plan 42, R3-B-IN-04: the live
     /// probe samples this to see a grandchild alive after the main child
-    /// exited). `None` when no job is attached or the query fails.
-    pub(crate) fn job_process_ids(&self) -> Option<Vec<u32>> {
+    /// exited). `None` when no job is attached or the query fails for any
+    /// reason other than `ERROR_MORE_DATA`, which returns the partial list
+    /// flagged `truncated` (plan 126.1-52, R4-B-IN-04).
+    pub(crate) fn job_process_ids(&self) -> Option<JobProcessIds> {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
         use windows_sys::Win32::System::JobObjects::{
-            JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            JobObjectBasicProcessIdList, QueryInformationJobObject,
         };
         const SLOTS: usize = 64;
         let job = self.ctx.job_handle()?;
@@ -991,26 +1049,18 @@ impl AgentKeySession {
                 std::ptr::null_mut(),
             )
         };
-        if ok == 0 {
-            return None;
-        }
-        // SAFETY: the query succeeded, so the head of `buf` holds an
-        // initialised JOBOBJECT_BASIC_PROCESS_ID_LIST (and `buf` is aligned
-        // for it).
-        let list = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
-        let n = usize::try_from(list.NumberOfProcessIdsInList)
-            .ok()?
-            .min(SLOTS);
-        let ids = list.ProcessIdList.as_ptr();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            // SAFETY: the kernel wrote `NumberOfProcessIdsInList` (<= SLOTS)
-            // pointer-sized ids contiguously from `ProcessIdList`, inside
-            // `buf`.
-            let id = unsafe { *ids.add(i) };
-            out.push(u32::try_from(id).ok()?);
-        }
-        Some(out)
+        let more_data = if ok == 0 {
+            // SAFETY: no preconditions; reads this thread's last-error value
+            // set by the failed query just above.
+            let code = unsafe { GetLastError() };
+            if code != ERROR_MORE_DATA {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        job_ids_from_buffer(&buf, more_data)
     }
 }
 
@@ -1986,6 +2036,49 @@ mod tests {
     // -- Task 2: revoke guard -------------------------------------------------
 
     const KID: &str = "0190f3a0-1b2c-7d4e-8f50-0000000000aa";
+
+    /// Plan 126.1-52 (R4-B-IN-01): the user-key digest match is right, and
+    /// it compares through `constant_time_eq` with no short-circuiting
+    /// compare in any spelling (whitespace collapsed, the plan-50 matcher).
+    #[test]
+    fn user_key_digest_matches_constant_time() {
+        let key = "uk-0123456789abcdef0123456789abcdef";
+        let digest = UserKeyDigest::of(key);
+        assert!(digest.matches(key));
+        assert!(!digest.matches("a-different-user-key"));
+        assert!(!digest.matches("uk-0123456789abcdef0123456789abcdeg"));
+        assert!(!digest.matches(""));
+
+        let src = include_str!("agent_session.rs");
+        let start = src
+            .find(concat!("pub(crate) fn ", "matches(&self, value: &str)"))
+            .unwrap();
+        let rest = &src[start..];
+        let end = rest
+            .find(concat!(
+                "
+    ", "}", "
+"
+            ))
+            .unwrap();
+        let collapsed: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(collapsed.contains("constant_time_eq("), "{collapsed}");
+        for form in [
+            "==",
+            "!=",
+            ".eq(",
+            ".ne(",
+            ".cmp(",
+            ".partial_cmp(",
+            ".all(",
+            ".zip(",
+        ] {
+            assert!(
+                !collapsed.contains(form),
+                "short-circuit compare {form:?} in UserKeyDigest::matches: {collapsed}"
+            );
+        }
+    }
 
     fn guard_for(stub: &PopeyeStub) -> AgentKeySession {
         AgentKeySession::register(client_for(stub), KeyId::parse(KID).unwrap())

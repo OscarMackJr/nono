@@ -1975,6 +1975,14 @@ mod e2e {
     /// ids listed and how many consecutive samples showed exactly that list.
     type JobSample = (Vec<u32>, usize);
 
+    /// Plan 126.1-52 (R4-B-IN-04): a truncated job sample means "too many
+    /// processes", never "none".
+    fn sample_counts_as_too_many(
+        sample: &crate::exec_strategy::agent_session::JobProcessIds,
+    ) -> bool {
+        sample.truncated
+    }
+
     /// Record `pids` as one more sample, merging it into the previous run when
     /// the list is unchanged (a tight sampling loop would otherwise record
     /// hundreds of thousands of identical lists).
@@ -2016,6 +2024,81 @@ mod e2e {
             }
         }
         count
+    }
+
+    /// Plan 126.1-52 (R4-B-IN-04): the job-list decoder over a buffer laid
+    /// out as the kernel writes it (header, then pointer-sized ids from
+    /// `offset_of!(.., ProcessIdList)`), built byte by byte into an 8-aligned
+    /// buffer. Ids past the first are read, a `MORE_DATA` result is a
+    /// truncated (partial) list, a count larger than the buffer is bounded,
+    /// and the probe counts a truncated sample as "too many", never "none".
+    #[test]
+    fn job_process_ids_offset_and_more_data() {
+        use crate::exec_strategy::agent_session::{job_ids_from_buffer, JobProcessIds};
+        use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST;
+        let assigned_at =
+            std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, NumberOfAssignedProcesses);
+        let listed_at =
+            std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, NumberOfProcessIdsInList);
+        let ids_at = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let slot = std::mem::size_of::<usize>();
+        let build = |assigned: u32, listed: u32, ids: &[usize], slots: usize| -> Vec<u64> {
+            let len = (ids_at + slots * slot).div_ceil(8) * 8;
+            let mut bytes = vec![0u8; len];
+            bytes[assigned_at..assigned_at + 4].copy_from_slice(&assigned.to_ne_bytes());
+            bytes[listed_at..listed_at + 4].copy_from_slice(&listed.to_ne_bytes());
+            for (i, id) in ids.iter().enumerate() {
+                let at = ids_at + i * slot;
+                bytes[at..at + slot].copy_from_slice(&id.to_ne_bytes());
+            }
+            (0..len / 8)
+                .map(|i| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap()))
+                .collect()
+        };
+
+        // A full answer: every id, including the ones past the struct's
+        // one-element array.
+        let buf = build(3, 3, &[10, 20, 30], 64);
+        assert_eq!(
+            job_ids_from_buffer(&buf, false),
+            Some(JobProcessIds {
+                ids: vec![10, 20, 30],
+                truncated: false
+            })
+        );
+
+        // ERROR_MORE_DATA: the partial list, flagged truncated.
+        let many: Vec<usize> = (1..=64).collect();
+        let partial = job_ids_from_buffer(&build(70, 64, &many, 64), true).unwrap();
+        assert_eq!(partial.ids.len(), 64);
+        assert_eq!(partial.ids[63], 64);
+        assert!(partial.truncated);
+
+        // More assigned than listed (no MORE_DATA flag): still truncated.
+        assert!(
+            job_ids_from_buffer(&build(5, 2, &[7, 8], 64), false)
+                .unwrap()
+                .truncated
+        );
+
+        // A listed count past the buffer is bounded by the buffer.
+        let bounded = job_ids_from_buffer(&build(100, 100, &[1, 2, 3, 4], 4), false).unwrap();
+        assert_eq!(bounded.ids, vec![1, 2, 3, 4]);
+        assert!(bounded.truncated);
+
+        // Shorter than the header: no answer.
+        assert_eq!(job_ids_from_buffer(&[0u64; 1], false), None);
+
+        // The probe: a truncated sample, even an empty one, is "too many".
+        let empty_truncated = JobProcessIds {
+            ids: Vec::new(),
+            truncated: true,
+        };
+        assert!(sample_counts_as_too_many(&empty_truncated));
+        assert!(sample_counts_as_too_many(&partial));
+        assert!(!sample_counts_as_too_many(
+            &job_ids_from_buffer(&buf, false).unwrap()
+        ));
     }
 
     #[test]
@@ -2211,16 +2294,22 @@ mod e2e {
         // the revoke guard's job handle while the real launch runs, and counts
         // the samples that show a process alive after the main child left it.
         let sampling_done = std::sync::atomic::AtomicBool::new(false);
-        let (result, job_history) = std::thread::scope(|scope| {
+        // Plan 126.1-52 (R4-B-IN-04): a truncated sample (more processes than
+        // the sample holds) is counted as "too many" and fails the probe; it
+        // is never read as an empty job.
+        let (result, (job_history, truncated_samples)) = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| {
                 let mut history: Vec<JobSample> = Vec::new();
+                let mut truncated = 0usize;
                 while !sampling_done.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Some(pids) = guard.job_process_ids() {
-                        record_job_sample(&mut history, pids);
+                    if let Some(sample) = guard.job_process_ids() {
+                        truncated = truncated
+                            .saturating_add(usize::from(sample_counts_as_too_many(&sample)));
+                        record_job_sample(&mut history, sample.ids);
                     }
                     std::thread::yield_now();
                 }
-                history
+                (history, truncated)
             });
             let result = crate::exec_strategy::execute_direct(
                 &config,
@@ -2318,11 +2407,15 @@ mod e2e {
         );
         println!("agent_files_acl_live_grandchild results: {result_text:?}");
         println!(
-            "agent_files_acl_live_grandchild job: main_pid={main_pid} samples={} tail={:?}",
+            "agent_files_acl_live_grandchild job: main_pid={main_pid} samples={}              truncated_samples={truncated_samples} tail={:?}",
             job_history.len(),
             job_history.iter().rev().take(8).rev().collect::<Vec<_>>()
         );
 
+        assert_eq!(
+            truncated_samples, 0,
+            "too many processes in the job for the sample: the liveness count is not a measurement"
+        );
         assert!(
             second >= 3,
             "non-vacuity: the grandchild must have looped (>= 3 heartbeats), got {second}"
