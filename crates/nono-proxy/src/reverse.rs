@@ -7853,6 +7853,7 @@ mod s2p_tests {
 #[allow(clippy::unwrap_used)]
 mod session_key_zeroize_tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const KEY: &str = "agentkey-AAAA-1111-secret";
 
@@ -8087,14 +8088,16 @@ mod session_key_zeroize_tests {
     }
 
     // ------------------------------------------------------------------
-    // Structural scan (R3-A-WR-05): no copy of a credential outside an
-    // exact-size builder.
+    // Structural scan (R3-A-WR-05, R4-A-WR-02): no copy of a credential
+    // outside an exact-size builder, in the fn that holds it OR in any fn it
+    // is passed to.
     //
     // This scanner is a SECONDARY guard. A scan can never prove the absence
     // of copies (a binding can be renamed through a path it does not follow);
     // the behavioural capacity tests (`credential_load_zeroize_*`,
-    // `session_key_zeroize_capacity_*`) are the primary guard. The scan is
-    // built to the property rather than to field names:
+    // `session_key_zeroize_capacity_*`) and the differential tests are the
+    // primary guard. The scan is built to the property rather than to field
+    // names:
     //
     // * terms: a fixed set of credential-carrying names, plus, per function,
     //   every binding initialised from a term (renames), every binding whose
@@ -8102,12 +8105,41 @@ mod session_key_zeroize_tests {
     //   every binding and parameter of a function that RETURNS `Zeroizing`
     //   memory (so a plain copy made while building a zeroizing buffer is seen
     //   whatever it is called);
+    // * interprocedural: a call `f(.., a_i, ..)` (free, `Self::`/`Type::`
+    //   qualified, or a method call whose receiver is parameter 0) to a fn
+    //   defined in a scanned file, where `a_i` mentions a PROPAGATION term of
+    //   the caller, makes `f`'s parameter i a term inside `f`, iterated to a
+    //   fixpoint across all scanned files (cap 64 rounds, then panic). The
+    //   propagation terms are the fixed strong terms, the type-derived ones
+    //   (declared Zeroizing/KeyMaterial/load_secret, or any binding of a fn
+    //   returning zeroizing memory), propagated parameters, and bindings
+    //   whose initializer's VALUE is one of those (`let p = probe;`,
+    //   `let v = x.header_value.as_str();`, `let path = path.split('?')..`).
+    //   A binding that only MENTIONS a term (`let state = Arc::new(ProxyState
+    //   { session_token, .. })`, `let host = upstream_url.host_str()`) is a
+    //   detection term in its own fn but does not propagate: a struct that
+    //   merely contains a credential made every request handler a credential
+    //   holder (measured: 120 receivers, 133 findings, all false). Each
+    //   finding names the call chain that made the copied binding a term.
+    //   A callee name with several candidates propagates to all of them.
     // * forms: format!/format_args!, the receiver AND arguments of
     //   .replace/.replacen/.join, the receiver of .to_string/.to_owned/
-    //   .clone/.to_vec/.into/.into_owned/.concat, String::from/Vec::from/
-    //   urlencoding::encode arguments, and push_str/extend_from_slice/extend/
-    //   insert_str with a term as argument or receiver, which is a finding
-    //   unless the enclosing fn is an allowlisted exact-size builder.
+    //   .clone/.to_vec/.into/.into_owned/.concat/.repeat and of the case maps
+    //   (.to_ascii_lowercase/.to_lowercase/.to_uppercase/.to_ascii_uppercase)
+    //   and the per-element path forms (.map(str::to_string)/
+    //   .map(String::from)/.map(ToString::to_string)/.map(ToOwned::to_owned)),
+    //   String::from/Vec::from/Box::from/urlencoding::encode/from_utf8_lossy/
+    //   decode_binary arguments (decode_binary is allowed only in the
+    //   zeroizing wrapper), and push_str/extend_from_slice/extend/insert_str
+    //   with a term as argument or receiver, which is a finding unless the
+    //   enclosing fn is an allowlisted exact-size builder.
+    //
+    // Limits: closures and trait-object / generic dispatch are not followed
+    // (a call is resolved by name only), nor turbofish calls `f::<T>(..)`,
+    // `for` loop bindings, or values returned from a call; macros are text
+    // (call sites and forms inside macro arguments are read like code, no
+    // macro body is expanded). An `if let` / `while let` binding derives
+    // only from its scrutinee, a `let .. else` only from its initializer.
     //
     // Enclosing fn = the innermost fn whose `fn` header line starts at a lower
     // indent than the finding and whose closing brace line (same indent as the
@@ -8156,22 +8188,20 @@ mod session_key_zeroize_tests {
         ("credential.rs", "build_header_value", ".push_str(", 2, "exact-size Zeroizing builder"),
         ("credential.rs", "build_basic_auth_value", ".push_str(", 2, "exact-size Zeroizing builder"),
         ("config.rs", "normalize_path_zeroizing", ".push_str(", 1, "exact-size Zeroizing builder"),
+        ("config.rs", "decode_path_zeroizing", "decode_binary(", 1, "exact-capacity buffer wrapped in Zeroizing at once (contract 3(e) item 6)"),
         ("reverse.rs", "exact_string", ".push_str(", 1, "exact-size Zeroizing builder"),
         ("reverse.rs", "write_upstream_request", ".push_str(", 18, "request head assembled into a buffer reserved at upstream_request_len"),
         ("reverse.rs", "transform_query_param", ".push_str(", 6, "exact-size Zeroizing builder (total precomputed)"),
         ("reverse.rs", "append_zeroizing", ".extend_from_slice(", 2, "growth by a NEW Zeroizing buffer; the old one is zeroized on drop"),
-        ("reverse.rs", "validate_phantom_token_in_query", ".into()", 1, "&str into Cow::Borrowed: no allocation"),
         ("reverse.rs", "transform_url_path", "format!(", 4, "error text formats the path_pattern/replacement TEMPLATES, never the credential"),
         ("reverse.rs", "read_capped_response", "format!(", 1, "error text formats the integer cap"),
         ("agent_key.rs", "request", ".extend_from_slice(", 2, "Authorization value built in a Zeroizing buffer reserved at scheme+1+key"),
         ("agent_key.rs", "send", ".to_vec()", 1, "exact-size Zeroizing copy of the mint response body; the hyper Bytes it is copied from is the T-126.1-144 residual"),
         ("server.rs", "read_ahead_copy", ".extend_from_slice(", 1, "exact-size Zeroizing copy (capacity == read_ahead.len())"),
-        ("server.rs", "handle_connection", "format!(", 2, "host:443 built from the CONNECT authority (host text), not the Proxy-Authorization credential"),
         ("server.rs", "start_inner", ".clone()", 1, "Zeroizing<String> clone of the proxy session token into shared state: exact-size, zeroizing"),
         ("server.rs", "env_vars", "format!(", 1, "proxy session token delivered to the sandboxed child in HTTP_PROXY: the child's own credential, plain String by design (residual)"),
         ("server.rs", "env_vars", ".clone()", 3, "copies of the proxy URL (carries the session token) for the child's env: by design (residual)"),
         ("server.rs", "env_vars", ".to_string()", 1, "session token value for NONO_PROXY_TOKEN in the child's env: by design (residual)"),
-        ("server.rs", "credential_env_vars", ".clone()", 1, "env var NAME clone (not a value)"),
         ("server.rs", "credential_env_vars", ".to_string()", 2, "session token value placed in the child's env: by design (residual)"),
     ];
 
@@ -8189,6 +8219,9 @@ mod session_key_zeroize_tests {
         func: String,
         form: String,
         line: usize,
+        /// The call chain that made the copied binding a term (empty when
+        /// the term is local to the fn).
+        chain: String,
     }
 
     /// Production source: every top-level `#[cfg(test)]` item is removed,
@@ -8380,7 +8413,25 @@ mod session_key_zeroize_tests {
         start: usize,
         end: usize,
         indent: usize,
+        /// Parameter idents by position. A `self` receiver is position 0
+        /// (`["self"]`), so a method call's receiver maps to it.
+        params: Vec<Vec<String>>,
+        has_self: bool,
+        /// Type of the enclosing `impl` block, if any.
+        impl_type: Option<String>,
+        zero_fn: bool,
+        /// Terms before let-derivation: declared parameters plus the
+        /// parameters made terms by interprocedural propagation.
+        seed: Vec<String>,
+        /// Terms that propagate into callees: `seed`, type-derived bindings
+        /// and value-flow renames of them ([`propagation_terms`]).
+        prop: Vec<String>,
+        /// Terms for copy detection: `prop` plus every binding initialised
+        /// from an expression that mentions a term (the plan-40 rule).
         terms: Vec<String>,
+        /// Term -> the call chains that made it a term (propagated
+        /// parameters and the bindings derived from them).
+        chains: BTreeMap<String, Vec<String>>,
     }
 
     /// Identifiers (lowercase-initial) in a pattern or parameter name text.
@@ -8433,7 +8484,487 @@ mod session_key_zeroize_tests {
         text.len()
     }
 
+    /// End of the `let` starting at `at`: the scrutinee of an `if let` /
+    /// `while let` ends at its block's `{`, a `let .. else` initializer at
+    /// the `else`, any other `let` at its `;`. (Reading to the `;` after an
+    /// `if let` block made every binding of the pattern derive from the
+    /// whole block.)
+    fn let_end(text: &str, at: usize) -> usize {
+        let line_start = text[..at].rfind('\n').map_or(0, |p| p + 1);
+        let lead = text[line_start..at].trim();
+        let cond = lead.ends_with("if") || lead.ends_with("while");
+        let plain_end = statement_end(text, at);
+        let bytes = text.as_bytes();
+        let rhs_is_if = text[at..plain_end]
+            .split_once('=')
+            .is_some_and(|(_, r)| r.trim_start().starts_with("if "));
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for i in at..plain_end {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'{' if depth <= 0 && cond => return i,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b'e' if depth <= 0
+                    && !cond
+                    && !rhs_is_if
+                    && text[i..].starts_with("else")
+                    && i > 0
+                    && !is_ident_byte(bytes[i - 1])
+                    && !text[i + 4..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') =>
+                {
+                    return i;
+                }
+                _ => {}
+            }
+        }
+        plain_end
+    }
+
+    /// Split `text` at commas outside brackets and string literals.
+    fn split_top_level(text: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        for c in text.chars() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                cur.push(c);
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth <= 0 => {
+                    parts.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        parts.push(cur);
+        if parts.last().is_some_and(|p| p.trim().is_empty()) {
+            parts.pop();
+        }
+        parts
+    }
+
+    /// `true` for every byte inside a string literal (quotes included) or
+    /// a one-character char literal, so text inside literals is never read
+    /// as a call.
+    fn literal_mask(src: &str) -> Vec<bool> {
+        let bytes = src.as_bytes();
+        let mut mask = vec![false; bytes.len()];
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] != b'"' {
+                        if bytes[j] == b'\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    let stop = (j + 1).min(bytes.len());
+                    for m in &mut mask[i..stop] {
+                        *m = true;
+                    }
+                    i = stop;
+                }
+                b'\'' if i + 2 < bytes.len() && bytes[i + 2] == b'\'' => {
+                    for m in &mut mask[i..i + 3] {
+                        *m = true;
+                    }
+                    i += 3;
+                }
+                b'\'' if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' => {
+                    for m in &mut mask[i..i + 4] {
+                        *m = true;
+                    }
+                    i += 4;
+                }
+                _ => i += 1,
+            }
+        }
+        mask
+    }
+
+    /// `impl` blocks of `prod`: (header indent, start, end, self type).
+    fn collect_impls(prod: &str) -> Vec<(usize, usize, usize, String)> {
+        let mut out = Vec::new();
+        let lines: Vec<&str> = prod.split_inclusive('\n').collect();
+        let mut off = 0usize;
+        for (li, line) in lines.iter().enumerate() {
+            let line_off = off;
+            off += line.len();
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            let Some(rest) = trimmed
+                .strip_prefix("impl ")
+                .or_else(|| trimmed.strip_prefix("impl<"))
+            else {
+                continue;
+            };
+            // Drop the impl's own generics, then take the self type.
+            let rest = if trimmed.starts_with("impl<") {
+                let mut depth = 1i32;
+                let mut cut = rest.len();
+                for (k, c) in rest.char_indices() {
+                    match c {
+                        '<' => depth += 1,
+                        '>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                cut = k + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                &rest[cut..]
+            } else {
+                rest
+            };
+            let head = rest.split(['\x7b', '\n']).next().unwrap_or("");
+            let head = head.split(" where").next().unwrap_or(head);
+            let ty_text = head.rsplit(" for ").next().unwrap_or(head);
+            let ty_path = ty_text.trim().split('<').next().unwrap_or("");
+            let ty = ty_path.rsplit("::").next().unwrap_or(ty_path).trim();
+            if ty.is_empty() {
+                continue;
+            }
+            let closer = format!("{}{}", " ".repeat(indent), '\x7d');
+            let mut end = prod.len();
+            let mut o2 = off;
+            for l in &lines[li + 1..] {
+                o2 += l.len();
+                if l.trim_end() == closer {
+                    end = o2;
+                    break;
+                }
+            }
+            out.push((indent, line_off, end, ty.to_string()));
+        }
+        out
+    }
+
+    /// Does `term` occur in `text` with identifier boundaries?
+    fn occurs(text: &str, term: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(term) {
+            let at = from + pos;
+            let before_ok = at == 0 || !is_ident_byte(bytes[at - 1]);
+            let end = at + term.len();
+            let after_ok = term.ends_with(')') || end >= bytes.len() || !is_ident_byte(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = at + term.len();
+        }
+        false
+    }
+
+    /// Every STRONG term (fixed plus `extra`) occurring in `text`.
+    /// Propagation runs from strong terms only: `request` is the whole parsed
+    /// request, and a value derived from it is not thereby a credential.
+    fn strong_terms(text: &str, extra: &[String]) -> Vec<String> {
+        SECRET_TERMS
+            .iter()
+            .map(|t| (*t).to_string())
+            .chain(extra.iter().cloned())
+            .filter(|t| t != "request" && occurs(text, t))
+            .collect()
+    }
+
+    /// Methods that return the receiver's own bytes (a view or a copy of
+    /// them). A term followed only by these still IS the term's value.
+    const VIEW_METHODS: &[&str] = &[
+        "as_str",
+        "as_bytes",
+        "as_ref",
+        "as_deref",
+        "as_slice",
+        "as_mut",
+        "as_mut_str",
+        "expose",
+        "borrow",
+        "deref",
+        "trim",
+        "trim_start",
+        "trim_end",
+        "clone",
+        "to_owned",
+        "to_string",
+        "to_vec",
+        "into",
+        "into_owned",
+        "split",
+        "splitn",
+        "rsplit",
+        "split_once",
+        "rsplit_once",
+        "next",
+        "unwrap_or",
+        "unwrap_or_default",
+        "strip_prefix",
+        "strip_suffix",
+    ];
+
+    /// Strong terms (fixed plus `extra`) whose VALUE `expr` is: the term
+    /// itself, behind `&` / `&mut` / `*` and an optional place prefix such
+    /// as `self.` or `cred.`, followed only by [`VIEW_METHODS`], `?` and
+    /// indexing. A term that is merely mentioned (a field projection
+    /// `term.other_field`, an argument of another call, a struct literal
+    /// field) does not make `expr` its value.
+    fn value_flow_terms(expr: &str, extra: &[String]) -> Vec<String> {
+        let code = expr.trim().trim_end_matches(';').trim_end();
+        let bytes = code.as_bytes();
+        let mut out = Vec::new();
+        let candidates = SECRET_TERMS
+            .iter()
+            .map(|t| (*t).to_string())
+            .chain(extra.iter().cloned())
+            .filter(|t| t != "request");
+        for term in candidates {
+            let mut from = 0;
+            let mut hit = false;
+            while let Some(pos) = code[from..].find(term.as_str()) {
+                let at = from + pos;
+                from = at + term.len();
+                let end = at + term.len();
+                let before_ok = at == 0 || !is_ident_byte(bytes[at - 1]);
+                let after_ok =
+                    term.ends_with(')') || end >= bytes.len() || !is_ident_byte(bytes[end]);
+                if !(before_ok && after_ok) {
+                    continue;
+                }
+                if place_prefix(&code[..at]) && view_suffix(&code[end..]) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit && !out.contains(&term) {
+                out.push(term);
+            }
+        }
+        out
+    }
+
+    /// `prefix` is only `&`, `&mut `, `*`, `(` and a dotted place path
+    /// ending in `.` (`self.`, `cred.inner.`).
+    fn place_prefix(prefix: &str) -> bool {
+        let mut p = prefix.trim_start();
+        loop {
+            let q = p.trim_start_matches(['&', '*', '(']).trim_start();
+            let q = q.strip_prefix("mut ").unwrap_or(q).trim_start();
+            if q.len() == p.len() {
+                break;
+            }
+            p = q;
+        }
+        if p.is_empty() {
+            return true;
+        }
+        let Some(path) = p.strip_suffix('.') else {
+            return false;
+        };
+        path.split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(is_ident_byte))
+    }
+
+    /// `suffix` is only a chain of [`VIEW_METHODS`] calls, `?`, closing
+    /// parentheses and index expressions.
+    fn view_suffix(suffix: &str) -> bool {
+        let mut s = suffix.trim_start();
+        loop {
+            if s.is_empty() {
+                return true;
+            }
+            if let Some(r) = s.strip_prefix('?').or_else(|| s.strip_prefix(')')) {
+                s = r.trim_start();
+                continue;
+            }
+            if s.starts_with('[') {
+                let mut depth = 0i32;
+                let mut cut = None;
+                for (k, c) in s.char_indices() {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                cut = Some(k + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(cut) = cut else {
+                    return false;
+                };
+                s = s[cut..].trim_start();
+                continue;
+            }
+            let Some(r) = s.strip_prefix('.') else {
+                return false;
+            };
+            let name: String = r
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !VIEW_METHODS.contains(&name.as_str()) {
+                return false;
+            }
+            let r = &r[name.len()..];
+            if r.starts_with('(') {
+                let inner = balanced(r, 0);
+                s = r[inner.len() + 2..].trim_start();
+            } else {
+                // A field, not a method: a projection.
+                return false;
+            }
+        }
+    }
+
+    /// The propagation set of a fn: `seed` (declared and propagated
+    /// parameters) plus every binding that is type-derived (declared
+    /// `Zeroizing<`/`KeyMaterial`/`load_secret(`, or any binding of a fn
+    /// that returns zeroizing memory) or whose initializer's VALUE is a
+    /// propagation term ([`value_flow_terms`]). Grown until stable; a
+    /// binding inherits the call chains of the term it renames.
+    fn propagation_terms(
+        text: &str,
+        seed: &[String],
+        zero_fn: bool,
+        chains: &mut BTreeMap<String, Vec<String>>,
+    ) -> Vec<String> {
+        let mut terms: Vec<String> = seed.to_vec();
+        loop {
+            let before = terms.len();
+            let mut from = 0;
+            while let Some(pos) = text[from..].find("let ") {
+                let at = from + pos;
+                from = at + 4;
+                if at > 0 && is_ident_byte(text.as_bytes()[at - 1]) {
+                    continue;
+                }
+                let stmt = &text[at..let_end(text, at)];
+                let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
+                let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
+                if pat.contains("Err(") {
+                    continue;
+                }
+                let (rhs_code, _) = blank_literals(rhs);
+                let flow = value_flow_terms(&rhs_code, &terms);
+                let typed = zero_fn
+                    || SECRET_DECLS
+                        .iter()
+                        .any(|d| stmt.contains(d) || ty.contains(d));
+                if typed || !flow.is_empty() {
+                    let inherited = flow.iter().find_map(|t| chains.get(t).cloned());
+                    for id in pattern_idents(pat) {
+                        if !terms.contains(&id) {
+                            terms.push(id.clone());
+                        }
+                        if let Some(ch) = &inherited {
+                            chains.entry(id).or_insert_with(|| ch.clone());
+                        }
+                    }
+                }
+            }
+            if terms.len() == before {
+                break;
+            }
+        }
+        terms.sort();
+        terms.dedup();
+        terms
+    }
+
+    /// Let-binding terms of `text`, grown from `seed` until stable. A binding
+    /// derived from a term inherits that term's call chains.
+    fn derive_terms(
+        text: &str,
+        seed: &[String],
+        zero_fn: bool,
+        chains: &mut BTreeMap<String, Vec<String>>,
+    ) -> Vec<String> {
+        let mut terms: Vec<String> = seed.to_vec();
+        loop {
+            let before = terms.len();
+            let mut from = 0;
+            while let Some(pos) = text[from..].find("let ") {
+                let at = from + pos;
+                from = at + 4;
+                if at > 0 && is_ident_byte(text.as_bytes()[at - 1]) {
+                    continue;
+                }
+                let stmt_end = let_end(text, at);
+                let stmt = &text[at..stmt_end];
+                let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
+                let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
+                let (rhs_code, _) = blank_literals(rhs);
+                let derived = strong_terms(&rhs_code, &terms);
+                // A refutable `Err(..)` pattern binds an error, not the value.
+                let tainted = !pat.contains("Err(")
+                    && (zero_fn
+                        || SECRET_DECLS
+                            .iter()
+                            .any(|d| stmt.contains(d) || ty.contains(d))
+                        || !derived.is_empty());
+                if tainted {
+                    let inherited = derived.iter().find_map(|t| chains.get(t).cloned());
+                    for id in pattern_idents(pat) {
+                        if !terms.contains(&id) {
+                            terms.push(id.clone());
+                        }
+                        if let Some(ch) = &inherited {
+                            chains.entry(id).or_insert_with(|| ch.clone());
+                        }
+                    }
+                }
+            }
+            if terms.len() == before {
+                break;
+            }
+        }
+        terms.sort();
+        terms.dedup();
+        terms
+    }
+
     fn collect_fns(prod: &str) -> Vec<FnInfo> {
+        let impls = collect_impls(prod);
         let mut fns = Vec::new();
         let mut off = 0usize;
         let lines: Vec<&str> = prod.split_inclusive('\n').collect();
@@ -8516,73 +9047,88 @@ mod session_key_zeroize_tests {
             let zero_fn = header
                 .split_once("->")
                 .is_some_and(|(_, ret)| ret.contains("Zeroizing") || ret.contains("KeyMaterial"));
-            let mut terms: Vec<String> = Vec::new();
-            // Parameters.
-            if let (Some(po), Some(_)) = (header.find('('), header.rfind(')')) {
-                let params = balanced(header, po);
+            let mut seed: Vec<String> = Vec::new();
+            let mut params: Vec<Vec<String>> = Vec::new();
+            let mut has_self = false;
+            // The parameter list opens after `fn name`: the first `(` of the
+            // header is `pub(crate)`'s for a crate-visible fn (that read
+            // `crate` as the parameter list, so no such fn ever had a
+            // parameter term).
+            let sig = header.find("fn ").map_or(header, |k| &header[k..]);
+            if let (Some(po), Some(_)) = (sig.find('('), sig.rfind(')')) {
+                let list = balanced(sig, po);
                 let mut depth = 0i32;
                 let mut cur = String::new();
                 let mut parts = Vec::new();
-                for c in params.chars() {
+                let mut prev = ' ';
+                for c in list.chars() {
                     match c {
                         '<' | '(' | '[' => depth += 1,
-                        '>' | ')' | ']' => depth -= 1,
+                        '>' if prev != '-' => depth -= 1,
+                        ')' | ']' => depth -= 1,
                         ',' if depth <= 0 => {
                             parts.push(std::mem::take(&mut cur));
+                            prev = c;
                             continue;
                         }
                         _ => {}
                     }
+                    prev = c;
                     cur.push(c);
                 }
                 parts.push(cur);
                 for part in parts {
-                    if let Some((n, ty)) = part.split_once(':') {
-                        if zero_fn || SECRET_DECLS.iter().any(|d| ty.contains(d)) {
-                            terms.extend(pattern_idents(n));
-                        }
-                    }
-                }
-            }
-            // Let bindings, two passes so rename chains resolve.
-            for _ in 0..2 {
-                let mut from = 0;
-                while let Some(pos) = text[from..].find("let ") {
-                    let at = from + pos;
-                    from = at + 4;
-                    if at > 0 && is_ident_byte(text.as_bytes()[at - 1]) {
+                    let part = part.trim();
+                    if part.is_empty() {
                         continue;
                     }
-                    let stmt_end = statement_end(text, at);
-                    let stmt = &text[at..stmt_end];
-                    let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
-                    let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
-                    let (rhs_code, _) = blank_literals(rhs);
-                    // Propagation runs from STRONG terms only (`request` is the
-                    // whole parsed request; a binding derived from it is not
-                    // thereby a credential), and a refutable `Err(..)` pattern
-                    // binds an error, not the value.
-                    let strong = |t: &str| t != "request";
-                    let derived = has_term(&rhs_code, &terms).is_some_and(|t| strong(&t));
-                    let tainted = !pat.contains("Err(")
-                        && (zero_fn
-                            || SECRET_DECLS
-                                .iter()
-                                .any(|d| stmt.contains(d) || ty.contains(d))
-                            || derived);
-                    if tainted {
-                        terms.extend(pattern_idents(pat));
+                    let recv = part
+                        .split(':')
+                        .next()
+                        .unwrap_or(part)
+                        .trim()
+                        .replace("mut ", "");
+                    let is_self = recv == "self"
+                        || recv == "&self"
+                        || (recv.starts_with("&'") && recv.ends_with(" self"));
+                    if params.is_empty() && is_self {
+                        has_self = true;
+                        params.push(vec!["self".to_string()]);
+                        continue;
+                    }
+                    match part.split_once(':') {
+                        Some((n, ty)) => {
+                            let idents = pattern_idents(n);
+                            if zero_fn || SECRET_DECLS.iter().any(|d| ty.contains(d)) {
+                                seed.extend(idents.iter().cloned());
+                            }
+                            params.push(idents);
+                        }
+                        None => params.push(Vec::new()),
                     }
                 }
             }
-            terms.sort();
-            terms.dedup();
+            let impl_type = impls
+                .iter()
+                .filter(|(i_indent, s, e, _)| *i_indent < indent && *s <= line_off && line_off < *e)
+                .max_by_key(|(_, s, _, _)| *s)
+                .map(|(_, _, _, t)| t.clone());
+            let mut chains = BTreeMap::new();
+            let prop = propagation_terms(text, &seed, zero_fn, &mut chains);
+            let terms = derive_terms(text, &prop, zero_fn, &mut chains);
             fns.push(FnInfo {
                 name,
                 start: line_off,
                 end,
                 indent,
+                params,
+                has_self,
+                impl_type,
+                zero_fn,
+                seed,
+                prop,
                 terms,
+                chains,
             });
         }
         fns
@@ -8600,23 +9146,289 @@ mod session_key_zeroize_tests {
             .map(|(i, _)| i)
     }
 
-    /// Every credential copy form in `prod`, before the allowlist.
+    enum CallKind {
+        /// `name(..)`
+        Free,
+        /// `Qual::name(..)`; the qualifier's last segment.
+        Path(String),
+        /// `recv.name(..)`; the receiver is argument 0.
+        Method,
+    }
+
+    /// A call to a function defined in a scanned file. `args` are aligned
+    /// with the callee's parameter positions (a method call's receiver is
+    /// position 0, as `self`).
+    struct CallSite {
+        caller: usize,
+        name: String,
+        kind: CallKind,
+        args: Vec<String>,
+    }
+
+    fn call_sites(prod: &str, fns: &[FnInfo], names: &BTreeSet<String>) -> Vec<CallSite> {
+        let mask = literal_mask(prod);
+        let bytes = prod.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if mask[i]
+                || !(b.is_ascii_alphabetic() || b == b'_')
+                || (i > 0 && is_ident_byte(bytes[i - 1]))
+            {
+                i += 1;
+                continue;
+            }
+            let mut j = i;
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let name = &prod[i..j];
+            let is_call = j < bytes.len() && bytes[j] == b'(';
+            if is_call && names.contains(name) && !prod[..i].ends_with("fn ") {
+                if let Some(caller) = enclosing_fn(fns, prod, i) {
+                    let kind = if i > 0 && bytes[i - 1] == b'.' {
+                        CallKind::Method
+                    } else if prod[..i].ends_with("::") {
+                        let q_end = i - 2;
+                        let mut q_start = q_end;
+                        while q_start > 0 && is_ident_byte(bytes[q_start - 1]) {
+                            q_start -= 1;
+                        }
+                        CallKind::Path(prod[q_start..q_end].to_string())
+                    } else {
+                        CallKind::Free
+                    };
+                    let (inner, _) = blank_literals(balanced(prod, j));
+                    let mut args = split_top_level(&inner);
+                    if matches!(kind, CallKind::Method) {
+                        let rs = receiver_start(prod, i - 1);
+                        let (recv, _) = blank_literals(&prod[rs..i - 1]);
+                        args.insert(0, recv);
+                    }
+                    out.push(CallSite {
+                        caller,
+                        name: name.to_string(),
+                        kind,
+                        args,
+                    });
+                }
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// A call site with its caller file and its candidate callees
+    /// `(file, fn)`.
+    type ResolvedSite = (usize, CallSite, Vec<(usize, usize)>);
+
+    /// What interprocedural propagation did, for the blindness check.
+    struct Propagation {
+        rounds: usize,
+        /// Functions that received at least one propagated term.
+        receivers: Vec<String>,
+        /// Callee names that resolved to more than one candidate (every
+        /// candidate is propagated to: an over-approximation).
+        collisions: Vec<String>,
+    }
+
+    /// Maximum propagation rounds before the scanner gives up (a panic,
+    /// never a silent partial result).
+    const PROPAGATION_ROUND_CAP: usize = 64;
+
+    /// Interprocedural term propagation (R4-A-WR-02). A call `f(.., a_i, ..)`
+    /// to a function `f` defined in a scanned file, where `a_i` mentions a
+    /// strong term of the caller, makes `f`'s parameter `i` a term inside `f`
+    /// (and every binding derived from it), iterated to a fixpoint across
+    /// all files.
+    fn propagate(files: &[(&str, &str)], fns: &mut [Vec<FnInfo>]) -> Propagation {
+        let names: BTreeSet<String> = fns.iter().flatten().map(|f| f.name.clone()).collect();
+        // (caller file, site, candidates as (file, fn)).
+        let mut sites: Vec<ResolvedSite> = Vec::new();
+        let mut collisions = BTreeSet::new();
+        for (k, (_, prod)) in files.iter().enumerate() {
+            for site in call_sites(prod, &fns[k], &names) {
+                let caller_impl = fns[k][site.caller].impl_type.clone();
+                let mut cands = Vec::new();
+                for (cf, list) in fns.iter().enumerate() {
+                    for (ci, f) in list.iter().enumerate() {
+                        if f.name != site.name {
+                            continue;
+                        }
+                        let ok = match &site.kind {
+                            CallKind::Method => f.has_self,
+                            CallKind::Free => f.impl_type.is_none(),
+                            CallKind::Path(q) if q == "Self" => {
+                                f.impl_type.is_some() && f.impl_type == caller_impl
+                            }
+                            CallKind::Path(q)
+                                if q.starts_with(|c: char| c.is_ascii_uppercase()) =>
+                            {
+                                f.impl_type.as_deref() == Some(q.as_str())
+                            }
+                            CallKind::Path(_) => f.impl_type.is_none(),
+                        };
+                        if ok {
+                            cands.push((cf, ci));
+                        }
+                    }
+                }
+                if cands.len() > 1 {
+                    collisions.insert(format!("{} x{}", site.name, cands.len()));
+                }
+                if !cands.is_empty() {
+                    sites.push((k, site, cands));
+                }
+            }
+        }
+        let mut rounds = 0;
+        loop {
+            assert!(
+                rounds < PROPAGATION_ROUND_CAP,
+                "interprocedural propagation did not converge in {PROPAGATION_ROUND_CAP} rounds"
+            );
+            rounds += 1;
+            // (callee file, callee fn, param ident, chain)
+            let mut updates: Vec<(usize, usize, String, String)> = Vec::new();
+            for (k, site, cands) in &sites {
+                let caller = &fns[*k][site.caller];
+                for (pos, arg) in site.args.iter().enumerate() {
+                    let hits = strong_terms(arg, &caller.prop);
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let bases: Vec<String> = hits
+                        .iter()
+                        .find_map(|t| caller.chains.get(t).cloned())
+                        .unwrap_or_else(|| vec![format!("{} {}", files[*k].0, caller.name)]);
+                    for (cf, ci) in cands {
+                        let callee = &fns[*cf][*ci];
+                        let Some(idents) = callee.params.get(pos) else {
+                            continue;
+                        };
+                        for ident in idents {
+                            let hop = format!("{} {}({ident})", files[*cf].0, callee.name);
+                            for base in &bases {
+                                // A cycle (recursion) adds no new chain.
+                                if base.contains(&hop) {
+                                    updates.push((*cf, *ci, ident.clone(), base.clone()));
+                                    continue;
+                                }
+                                updates.push((
+                                    *cf,
+                                    *ci,
+                                    ident.clone(),
+                                    format!(
+                                        "{base} -[{}: `{}`]-> {hop}",
+                                        hits.join(","),
+                                        arg.trim()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut touched = BTreeSet::new();
+            for (cf, ci, ident, chain) in updates {
+                let f = &mut fns[cf][ci];
+                let mut grew = false;
+                if !f.seed.contains(&ident) {
+                    f.seed.push(ident.clone());
+                    grew = true;
+                }
+                let list = f.chains.entry(ident).or_default();
+                if list.len() < 4 && !list.contains(&chain) {
+                    list.push(chain);
+                    grew = true;
+                }
+                if grew {
+                    touched.insert((cf, ci));
+                }
+            }
+            if touched.is_empty() {
+                break;
+            }
+            for (cf, ci) in touched {
+                let prod = files[cf].1;
+                let f = &mut fns[cf][ci];
+                let text = &prod[f.start..f.end];
+                let mut chains = std::mem::take(&mut f.chains);
+                f.prop = propagation_terms(text, &f.seed, f.zero_fn, &mut chains);
+                f.terms = derive_terms(text, &f.prop, f.zero_fn, &mut chains);
+                f.chains = chains;
+            }
+        }
+        let receivers = fns
+            .iter()
+            .enumerate()
+            .flat_map(|(k, list)| {
+                list.iter()
+                    .filter(|f| !f.chains.is_empty())
+                    .map(move |f| format!("{} {}", files[k].0, f.name))
+            })
+            .collect();
+        Propagation {
+            rounds,
+            receivers,
+            collisions: collisions.into_iter().collect(),
+        }
+    }
+
+    /// Every credential copy form across `files` (name, production text),
+    /// with interprocedural propagation, before the allowlist.
+    fn copy_findings(files: &[(&str, &str)]) -> (Vec<Finding>, Propagation) {
+        let mut fns: Vec<Vec<FnInfo>> = files.iter().map(|(_, p)| collect_fns(p)).collect();
+        let stats = propagate(files, &mut fns);
+        let mut all = Vec::new();
+        for (k, (file, prod)) in files.iter().enumerate() {
+            all.extend(findings_in(file, prod, &fns[k]));
+        }
+        (all, stats)
+    }
+
+    /// [`copy_findings`] over one file.
     fn secret_copy_findings(file: &str, prod: &str) -> Vec<Finding> {
-        let fns = collect_fns(prod);
+        copy_findings(&[(file, prod)]).0
+    }
+
+    /// Copy forms in one file, given its (propagated) fns.
+    fn findings_in(file: &str, prod: &str, fns: &[FnInfo]) -> Vec<Finding> {
         let mut found = Vec::new();
         let line_of = |at: usize| prod[..at].matches('\n').count() + 1;
-        let mut push = |at: usize, form: &str| {
-            let func =
-                enclosing_fn(&fns, prod, at).map_or("<item>".to_string(), |i| fns[i].name.clone());
+        let mut push = |at: usize, form: &str, text: &str| {
+            let idx = enclosing_fn(fns, prod, at);
+            let func = idx.map_or("<item>".to_string(), |i| fns[i].name.clone());
+            // The chain of a propagated term in the copied text, else the
+            // local term that matched.
+            let chain = idx
+                .and_then(|i| {
+                    fns[i]
+                        .chains
+                        .iter()
+                        .find(|(t, _)| occurs(text, t))
+                        .map(|(_, c)| c.join(" | "))
+                        .or_else(|| {
+                            SECRET_TERMS
+                                .iter()
+                                .map(|t| (*t).to_string())
+                                .chain(fns[i].terms.iter().cloned())
+                                .find(|t| occurs(text, t))
+                                .map(|t| ["local term `", t.as_str(), "`"].concat())
+                        })
+                })
+                .unwrap_or_default();
             found.push(Finding {
                 file: file.to_string(),
                 func,
                 form: form.to_string(),
                 line: line_of(at),
+                chain,
             });
         };
         let terms_at = |at: usize| -> Vec<String> {
-            enclosing_fn(&fns, prod, at).map_or_else(Vec::new, |i| fns[i].terms.clone())
+            enclosing_fn(fns, prod, at).map_or_else(Vec::new, |i| fns[i].terms.clone())
         };
         // format! / format_args!: arguments and inline captures.
         for mac in ["format!(", "format_args!("] {
@@ -8639,11 +9451,12 @@ mod session_key_zeroize_tests {
                         })
                 });
                 if has_term(&code, &terms).is_some() || inline {
-                    push(at, mac);
+                    push(at, mac, args);
                 }
             }
         }
-        // Receiver-only methods.
+        // Receiver-only methods, including the case-mapping copies and the
+        // path-form `map(..)` copies of every element.
         for call in [
             ".to_string()",
             ".to_owned()",
@@ -8652,6 +9465,15 @@ mod session_key_zeroize_tests {
             ".into()",
             ".into_owned()",
             ".concat()",
+            ".to_ascii_lowercase()",
+            ".to_lowercase()",
+            ".to_uppercase()",
+            ".to_ascii_uppercase()",
+            ".map(str::to_string)",
+            ".map(String::from)",
+            ".map(ToString::to_string)",
+            ".map(ToOwned::to_owned)",
+            ".repeat(",
         ] {
             let mut from = 0;
             while let Some(pos) = prod[from..].find(call) {
@@ -8660,7 +9482,7 @@ mod session_key_zeroize_tests {
                 let start = receiver_start(prod, at);
                 let (receiver, _) = blank_literals(&prod[start..at]);
                 if has_term(&receiver, &terms_at(at)).is_some() {
-                    push(at, call);
+                    push(at, call, &receiver);
                 }
             }
         }
@@ -8674,20 +9496,23 @@ mod session_key_zeroize_tests {
                 let start = receiver_start(prod, at);
                 let (receiver, _) = blank_literals(&prod[start..at]);
                 if has_term(&receiver, &terms).is_some() {
-                    push(at, &format!("{call} receiver"));
+                    push(at, &format!("{call} receiver"), &receiver);
                 }
                 let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
                 if has_term(&args, &terms).is_some() {
-                    push(at, &format!("{call} argument"));
+                    push(at, &format!("{call} argument"), &args);
                 }
             }
         }
-        // Free functions copying their argument.
+        // Free functions copying their argument. `decode_binary` returns its
+        // own buffer: a copy unless wrapped in Zeroizing at once (allowlist).
         for call in [
             "String::from(",
             "Vec::from(",
             "Box::from(",
             "urlencoding::encode(",
+            "from_utf8_lossy(",
+            "decode_binary(",
         ] {
             let mut from = 0;
             while let Some(pos) = prod[from..].find(call) {
@@ -8695,7 +9520,7 @@ mod session_key_zeroize_tests {
                 from = at + call.len();
                 let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
                 if has_term(&args, &terms_at(at)).is_some() {
-                    push(at, call);
+                    push(at, call, &args);
                 }
             }
         }
@@ -8716,7 +9541,8 @@ mod session_key_zeroize_tests {
                 let (receiver, _) = blank_literals(&prod[start..at]);
                 let (args, _) = blank_literals(balanced(prod, at + call.len() - 1));
                 if has_term(&receiver, &terms).is_some() || has_term(&args, &terms).is_some() {
-                    push(at, call);
+                    let both = [receiver.as_str(), args.as_str()].join(" ");
+                    push(at, call, &both);
                 }
             }
         }
@@ -8745,8 +9571,16 @@ mod session_key_zeroize_tests {
             });
             match allowed {
                 None => problems.push(format!(
-                    "unallowed: {} fn {} {} x{n} (first at prod line {})",
-                    g.file, g.func, g.form, g.line
+                    "unallowed: {} fn {} {} x{n} (first at prod line {}){}",
+                    g.file,
+                    g.func,
+                    g.form,
+                    g.line,
+                    if g.chain.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" via {}", g.chain)
+                    }
                 )),
                 Some((_, _, _, count, _)) if *count != n => problems.push(format!(
                     "count changed: {} fn {} {} allowed {count}, found {n}",
@@ -8797,7 +9631,7 @@ mod session_key_zeroize_tests {
     #[test]
     fn session_key_zeroize_no_format_with_secret() {
         let mut scanned_lines = 0usize;
-        let mut all = Vec::new();
+        let mut prods: Vec<(&str, String)> = Vec::new();
         for (file, src) in SCANNED {
             let prod = production_region(src);
             let lines = prod.lines().count();
@@ -8809,9 +9643,30 @@ mod session_key_zeroize_tests {
                 !prod.contains("#[test]"),
                 "{file}: test code in prod region"
             );
-            all.extend(secret_copy_findings(file, &prod));
+            prods.push((file, prod));
         }
         assert!(scanned_lines > 3000);
+        let files: Vec<(&str, &str)> = prods.iter().map(|(f, p)| (*f, p.as_str())).collect();
+        // Interprocedural: terms propagate across every scanned file.
+        let (all, stats) = copy_findings(&files);
+        eprintln!(
+            "interprocedural propagation: {} fns received a term in {} rounds; \
+             name collisions (over-approximated): {:?}",
+            stats.receivers.len(),
+            stats.rounds,
+            stats.collisions
+        );
+        // Blindness check: propagation must reach the known credential
+        // consumer, or the interprocedural half is not running.
+        assert!(!stats.receivers.is_empty(), "propagation is blind");
+        assert!(
+            stats
+                .receivers
+                .iter()
+                .any(|r| r == "config.rs path_is_ambiguous"),
+            "the url_path probe consumer received no term: {:?}",
+            stats.receivers
+        );
         let problems = allowlist_problems(&all, COPY_ALLOWLIST);
         assert!(problems.is_empty(), "secret copies: {problems:#?}");
         let stale = stale_entries(&all, COPY_ALLOWLIST);
@@ -8928,6 +9783,179 @@ mod session_key_zeroize_tests {
         let found = secret_copy_findings("credential.rs", &two);
         assert_eq!(found.len(), 2);
         assert_eq!(allowlist_problems(&found, list).len(), 1);
+    }
+
+    /// Source text from lines (a closing brace is written `\x7d`).
+    fn src_lines(lines: &[&str]) -> String {
+        let mut s = lines.join("\n");
+        s.push('\n');
+        s
+    }
+
+    /// R4-A-WR-02: a copy made one or two calls away from the credential is
+    /// a finding in the callee, and the finding names the call chain.
+    #[test]
+    fn session_key_zeroize_scanner_detects_callee_copy() {
+        // Two calls deep: caller -> mid -> helper.
+        let src = src_lines(&[
+            "fn helper(p: &str) \x7b",
+            "    let l = p.to_ascii_lowercase();",
+            "\x7d",
+            "fn mid(q: &str) \x7b",
+            "    helper(q);",
+            "\x7d",
+            "fn caller() \x7b",
+            "    mid(&secret);",
+            "\x7d",
+        ]);
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].func, "helper");
+        assert_eq!(found[0].form, ".to_ascii_lowercase()");
+        let chain = &found[0].chain;
+        assert!(chain.contains("probe.rs caller"), "{chain}");
+        assert!(chain.contains("probe.rs mid(q)"), "{chain}");
+        assert!(chain.contains("probe.rs helper(p)"), "{chain}");
+        // The same shape with a non-credential argument is clean.
+        let clean = src.replace("mid(&secret)", "mid(&plain)");
+        assert!(secret_copy_findings("probe.rs", &clean).is_empty());
+
+        // One call deep, through a rename.
+        let src = src_lines(&[
+            "fn h1(p: &str) \x7b",
+            "    let l = p.to_lowercase();",
+            "\x7d",
+            "fn c1() \x7b",
+            "    let renamed = probe;",
+            "    h1(renamed);",
+            "\x7d",
+        ]);
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].func, "h1");
+        assert!(found[0].chain.contains("probe.rs c1"), "{found:#?}");
+
+        // Method form: `self.helper2(&probe)`; the receiver is parameter 0,
+        // so `&probe` reaches `p`, not `self`.
+        let src = src_lines(&[
+            "struct S;",
+            "impl S \x7b",
+            "    fn helper2(&self, p: &str) \x7b",
+            "        let l = p.to_ascii_lowercase();",
+            "        let n = self.name.to_string();",
+            "    \x7d",
+            "    fn run(&self) \x7b",
+            "        self.helper2(&probe);",
+            "    \x7d",
+            "\x7d",
+        ]);
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].func, "helper2");
+        assert_eq!(found[0].form, ".to_ascii_lowercase()");
+        assert!(found[0].chain.contains("probe.rs run"), "{found:#?}");
+
+        // `Type::name(..)` resolves to that type's fn only.
+        let src = src_lines(&[
+            "struct A;",
+            "struct B;",
+            "impl A \x7b",
+            "    fn h(p: &str) \x7b",
+            "        let l = p.to_uppercase();",
+            "    \x7d",
+            "\x7d",
+            "impl B \x7b",
+            "    fn h(p: &str) \x7b",
+            "        let n = p.len();",
+            "    \x7d",
+            "    fn run() \x7b",
+            "        B::h(&secret);",
+            "    \x7d",
+            "\x7d",
+        ]);
+        assert!(secret_copy_findings("probe.rs", &src).is_empty());
+        let to_a = src.replace("B::h(&secret)", "A::h(&secret)");
+        let found = secret_copy_findings("probe.rs", &to_a);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let to_self = src.replace("B::h(&secret)", "Self::h(&secret)");
+        assert!(secret_copy_findings("probe.rs", &to_self).is_empty());
+
+        // Across files, and recursion converges.
+        let caller = src_lines(&["fn c2() \x7b", "    r(&secret);", "\x7d"]);
+        let callee = src_lines(&[
+            "fn r(p: &str) \x7b",
+            "    r(p);",
+            "    let u = p.to_ascii_uppercase();",
+            "\x7d",
+        ]);
+        let (found, stats) = copy_findings(&[("a.rs", &caller), ("b.rs", &callee)]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].file, "b.rs");
+        assert_eq!(
+            found[0].chain, "a.rs c2 -[secret: `&secret`]-> b.rs r(p)",
+            "{found:#?}"
+        );
+        assert_eq!(stats.receivers, vec!["b.rs r".to_string()]);
+    }
+
+    /// One probe per new copy form (R4-A-WR-02), each on its own line, each
+    /// giving exactly one finding of that form.
+    #[test]
+    fn session_key_zeroize_scanner_detects_new_forms() {
+        let probes: &[(&str, &str)] = &[
+            (
+                "let a = secret.to_ascii_lowercase();",
+                ".to_ascii_lowercase()",
+            ),
+            ("let a = secret.to_lowercase();", ".to_lowercase()"),
+            ("let a = secret.to_uppercase();", ".to_uppercase()"),
+            (
+                "let a = secret.to_ascii_uppercase();",
+                ".to_ascii_uppercase()",
+            ),
+            (
+                "let a = String::from_utf8_lossy(secret.as_bytes());",
+                "from_utf8_lossy(",
+            ),
+            (
+                "let a = urlencoding::decode_binary(secret.as_bytes());",
+                "decode_binary(",
+            ),
+            ("let a = secret.into_owned();", ".into_owned()"),
+            ("let a = secret.repeat(2);", ".repeat("),
+            (
+                "let a: Vec<String> = secret.split('/').map(str::to_string).collect();",
+                ".map(str::to_string)",
+            ),
+            (
+                "let a: Vec<String> = secret.split('/').map(String::from).collect();",
+                ".map(String::from)",
+            ),
+            (
+                "let a: Vec<String> = secret.split('/').map(ToString::to_string).collect();",
+                ".map(ToString::to_string)",
+            ),
+            (
+                "let a: Vec<String> = secret.split('/').map(ToOwned::to_owned).collect();",
+                ".map(ToOwned::to_owned)",
+            ),
+        ];
+        for (line, form) in probes {
+            let src = probe_src("not_a_builder", &[line]);
+            let found = secret_copy_findings("probe.rs", &src);
+            assert_eq!(found.len(), 1, "{line}: {found:#?}");
+            assert_eq!(found[0].form, *form, "{line}");
+            assert_eq!(found[0].func, "not_a_builder");
+        }
+        // The same forms on a non-credential binding are clean.
+        for (line, _) in probes {
+            let innocent = line.replace("secret", "plain");
+            let src = probe_src("not_a_builder", &[innocent.as_str()]);
+            assert!(
+                secret_copy_findings("probe.rs", &src).is_empty(),
+                "{innocent}"
+            );
+        }
     }
 }
 
