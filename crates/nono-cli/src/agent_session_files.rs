@@ -43,7 +43,10 @@
 //!
 //! Record contents are never logged.
 
+// The SDDL parser lives in receipt_sink.rs since plan 126.1-45: the daemon binary
+// path-includes that file but not this one, and the sink-shape check needs it.
 use crate::receipt_sink::validate_session_id_for_filename;
+pub(crate) use crate::receipt_sink::{parse_dacl_sddl, sddl_rights_to_mask};
 use nono::{
     apply_protected_dacl, create_dir_with_protected_dacl, current_user_sid_string,
     AgentSessionRecord, NonoError, ProtectedAce, Result, SessionEndRecord, OWNER_RIGHTS_SID,
@@ -778,51 +781,6 @@ fn trustee_max_mask(
     None
 }
 
-/// One parsed ACE string `type;flags;rights;object;inherit_object;trustee`.
-pub(crate) struct SddlAce<'a> {
-    pub(crate) ace_type: &'a str,
-    pub(crate) flags: &'a str,
-    pub(crate) rights: &'a str,
-    pub(crate) trustee: &'a str,
-}
-
-/// Parse a DACL-only SDDL string into its control flags and ACEs. Anything
-/// that is not the plain `D:<flags>(..)(..)` shape is an error (fail closed).
-pub(crate) fn parse_dacl_sddl(sddl: &str) -> std::result::Result<(&str, Vec<SddlAce<'_>>), String> {
-    let body = sddl
-        .strip_prefix("D:")
-        .ok_or_else(|| format!("not a DACL SDDL: {sddl}"))?;
-    let (flags, mut rest) = match body.find('(') {
-        Some(i) => (&body[..i], &body[i..]),
-        None => (body, ""),
-    };
-    let mut aces = Vec::new();
-    while !rest.is_empty() {
-        let inner = rest
-            .strip_prefix('(')
-            .ok_or_else(|| "malformed ACE list".to_string())?;
-        let close = inner
-            .find(')')
-            .ok_or_else(|| "unterminated ACE".to_string())?;
-        let ace = &inner[..close];
-        if ace.contains('(') {
-            return Err("nested parenthesis in an ACE (conditional ACE)".to_string());
-        }
-        let fields: Vec<&str> = ace.split(';').collect();
-        if fields.len() != 6 {
-            return Err(format!("ACE with {} fields: ({ace})", fields.len()));
-        }
-        aces.push(SddlAce {
-            ace_type: fields[0],
-            flags: fields[1],
-            rights: fields[2],
-            trustee: fields[5],
-        });
-        rest = &inner[close + 1..];
-    }
-    Ok((flags, aces))
-}
-
 /// Apply every allowlist rule to one object's SDDL. Returns the violated rule.
 fn check_sddl(
     sddl: &str,
@@ -913,50 +871,6 @@ fn ensure_direct_child(sink: &Path, candidate: &Path) -> Result<()> {
             "session directory is not a direct child of the sink directory",
         )),
     }
-}
-
-/// Map one SDDL rights token string (`FA`, `0x1301bf`, `FRFX`, `DCLCRPCR`,
-/// ...) to a mask. Unknown symbols are treated as every right (fail closed).
-pub(crate) fn sddl_rights_to_mask(rights: &str) -> u32 {
-    if let Some(hex) = rights
-        .strip_prefix("0x")
-        .or_else(|| rights.strip_prefix("0X"))
-    {
-        return u32::from_str_radix(hex, 16).unwrap_or(u32::MAX);
-    }
-    let bytes = rights.as_bytes();
-    if bytes.is_empty() || bytes.len() & 1 == 1 {
-        return u32::MAX;
-    }
-    let mut mask = 0u32;
-    for pair in bytes.chunks(2) {
-        mask |= match pair {
-            b"FA" => 0x001F_01FF,
-            b"FR" => 0x0012_0089,
-            b"FW" => 0x0012_0116,
-            b"FX" => 0x0012_00A0,
-            b"GA" => 0x1000_0000,
-            b"GR" => 0x8000_0000,
-            b"GW" => 0x4000_0000,
-            b"GX" => 0x2000_0000,
-            b"RC" => 0x0002_0000,
-            b"SD" => 0x0001_0000,
-            b"WD" => 0x0004_0000,
-            b"WO" => 0x0008_0000,
-            // Object-specific bits rendered with the directory-service names.
-            b"CC" => 0x0000_0001,
-            b"DC" => 0x0000_0002,
-            b"LC" => 0x0000_0004,
-            b"SW" => 0x0000_0008,
-            b"RP" => 0x0000_0010,
-            b"WP" => 0x0000_0020,
-            b"DT" => 0x0000_0040,
-            b"LO" => 0x0000_0080,
-            b"CR" => 0x0000_0100,
-            _ => u32::MAX,
-        };
-    }
-    mask
 }
 
 #[cfg(test)]

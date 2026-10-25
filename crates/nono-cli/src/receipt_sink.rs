@@ -2,6 +2,57 @@
 //! and `nono-agentd.exe` both write per-session [`nono::EnforcementReceipt`]
 //! records through.
 //!
+//! # Hardened sink (Phase 126.1 plan 45, R4-B-CR-01): read this first
+//!
+//! The sink has ONE hardened shape, defined by a predicate over its owner,
+//! DACL and label ([`sink_shape`]), not by an owner identity:
+//!
+//! - the DACL is protected;
+//! - every allow ACE is for SYSTEM, Administrators or TrustedInstaller (any
+//!   rights), or for `BUILTIN\Users` with exactly
+//!   [`HARDENED_SINK_USERS_RIGHTS`] (list, traverse, read attributes and EA,
+//!   read control, synchronize, add file, add subdirectory) and NO
+//!   inheritance flags, or is a non-inheritable OWNER RIGHTS ACE with
+//!   read/traverse only;
+//! - the owner is a trusted SID, or its implicit rights are capped by that
+//!   OWNER RIGHTS ACE;
+//! - there is no CREATOR OWNER ACE, and no Low mandatory label.
+//!
+//! Deny ACEs never disqualify. Anything else is [`SinkShape::Legacy`].
+//!
+//! **Why the writer needs no descriptor write on it.** The WriteRestricted
+//! child's only restricting SID is its per-session SID, and an AppContainer
+//! child is checked against its package SID (or ALL APPLICATION PACKAGES).
+//! The hardened predicate admits an allow ACE for none of them, so the
+//! restricted / AppContainer pass already denies those children every right
+//! on the sink: the per-session DENY ACE is redundant for writes. It was the
+//! only reason the writer needed WRITE_DAC. The Low label is not written
+//! either: it is inert for the protection claim (see
+//! [`RECEIPT_SINK_LABEL_MASK`]), icacls cannot set its NO_READ_UP mask, and a
+//! Low label without NO_WRITE_UP would REMOVE the implicit Medium NO_WRITE_UP
+//! an unlabelled directory has, admitting Low-IL creators on a sink where
+//! Users may add entries.
+//!
+//! **Auto-create.** A sink that does not exist is created atomically in the
+//! hardened shape by the non-elevated writer (SYSTEM and Administrators full
+//! and inheritable, Users [`HARDENED_SINK_USERS_RIGHTS`] not inheritable,
+//! OWNER RIGHTS read/traverse not inheritable), so the writer never holds
+//! WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD on a sink it created.
+//! An existing sink is brought to the hardened shape by an administrator
+//! ([`sink_setup_commands`], printed in every guarding-failure hint).
+//!
+//! **Chain files.** Every `<session_id>.jsonl` is created atomically with its
+//! own protected DACL (SYSTEM full, Administrators full, the writing user
+//! read + append, OWNER RIGHTS read) and reopened for append only, never with
+//! FILE_WRITE_DATA; [`ReceiptWriter::new`] refuses to resume a segment of any
+//! other owner or shape. No inherited sink ACE reaches a chain record.
+//!
+//! **Legacy shape.** A sink in any other shape (every host provisioned
+//! before plan 45) keeps the phase-118 behaviour below, unchanged: a
+//! per-session DENY ACE plus the Low label, which needs WRITE_DAC and
+//! WRITE_OWNER on the sink. Agent sessions refuse to start on a legacy sink
+//! (plan 126.1-46); non-agent sessions keep working on one.
+//!
 //! # Shared plumbing, not a call site (Phase 118 Plan 05)
 //!
 //! This module builds the sink Plans 118-07 (`nono.exe` wiring) and 118-08
@@ -237,18 +288,25 @@
 //! from confined-process input (D-19).
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nono::undo::ContentHash;
 use nono::{
-    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, try_set_mandatory_label,
-    EnforcementReceipt, NonoError, Result,
+    create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
+    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, low_integrity_label_ace,
+    owner_dacl_sddl, owner_dacl_sddl_of_file, try_set_mandatory_label, EnforcementReceipt,
+    NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
 };
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+    FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_READ_EA, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
     SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
@@ -295,6 +353,443 @@ const RECEIPT_SINK_DENY_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FIL
 /// See the module doc's "D-08 SCOPE CORRECTION" section.
 const RECEIPT_SINK_LABEL_MASK: u32 =
     SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
+
+// ── The hardened sink shape (Phase 126.1 plan 45, R4-B-CR-01 part 1) ──
+
+/// `BUILTIN\Users`' rights on a hardened sink: list, traverse, read
+/// attributes and extended attributes, read control, synchronize, add file
+/// and add subdirectory (0x001200AF). No WRITE_DAC, WRITE_OWNER, DELETE or
+/// FILE_DELETE_CHILD, and in the hardened shape this ACE carries NO
+/// inheritance flags.
+pub(crate) const HARDENED_SINK_USERS_RIGHTS: u32 = FILE_LIST_DIRECTORY
+    | FILE_ADD_FILE
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_READ_EA
+    | FILE_TRAVERSE
+    | FILE_READ_ATTRIBUTES
+    | READ_CONTROL
+    | SYNCHRONIZE;
+
+/// What the non-elevated writer needs on the sink DIRECTORY OBJECT itself:
+/// create a chain file (`FILE_ADD_FILE`), create a per-session directory
+/// (`FILE_ADD_SUBDIRECTORY`), reach entries (`FILE_TRAVERSE`,
+/// `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`) and read the sink's own descriptor
+/// for [`sink_shape`] (`READ_CONTROL`). A subset of
+/// [`HARDENED_SINK_USERS_RIGHTS`] (asserted at compile time below);
+/// `FILE_LIST_DIRECTORY` is in the Users mask for the read side
+/// (`nono receipt list`), not for the writer.
+pub(crate) const HARDENED_SINK_WRITER_REQUIRED_RIGHTS: u32 = FILE_ADD_FILE
+    | FILE_ADD_SUBDIRECTORY
+    | FILE_TRAVERSE
+    | FILE_READ_ATTRIBUTES
+    | READ_CONTROL
+    | SYNCHRONIZE;
+
+/// Rights that re-ACL, re-own or delete. None of them may reach a
+/// non-trusted principal on a hardened sink.
+const SINK_FORBIDDEN_RIGHTS: u32 = WRITE_DAC | WRITE_OWNER | DELETE | FILE_DELETE_CHILD;
+
+const _: () = assert!(HARDENED_SINK_USERS_RIGHTS == 0x0012_00AF);
+const _: () = assert!(HARDENED_SINK_WRITER_REQUIRED_RIGHTS & !HARDENED_SINK_USERS_RIGHTS == 0);
+const _: () = assert!(HARDENED_SINK_USERS_RIGHTS & SINK_FORBIDDEN_RIGHTS == 0);
+
+/// The most an OWNER RIGHTS ACE may carry on a hardened sink: read and
+/// traverse (0x001200A9). It replaces the owner's implicit
+/// `READ_CONTROL | WRITE_DAC` (spike A14), so a user-owned sink carrying it
+/// gives its owner no WRITE_DAC.
+const HARDENED_SINK_OWNER_RIGHTS_MAX: u32 = FILE_GENERIC_READ | FILE_TRAVERSE;
+
+/// The writing user's rights on its own chain file: read and append, never
+/// `FILE_WRITE_DATA` (0x0012008D).
+const CHAIN_FILE_USER_RIGHTS: u32 = FILE_GENERIC_READ | FILE_APPEND_DATA;
+
+/// OWNER RIGHTS on a chain file: read only (strips the owner's implicit
+/// WRITE_DAC).
+const CHAIN_FILE_OWNER_RIGHTS: u32 = FILE_GENERIC_READ;
+
+/// The access every chain-file handle the writer opens for writing carries:
+/// append only.
+const CHAIN_FILE_APPEND_ACCESS: u32 = FILE_APPEND_DATA | SYNCHRONIZE;
+
+const SYSTEM_SID: &str = "S-1-5-18";
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const USERS_SID: &str = "S-1-5-32-545";
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+/// `SECURITY_MANDATORY_MEDIUM_RID`: a label below this is "Low" (or
+/// Untrusted) for [`sink_shape`].
+const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+
+/// The receipt sink's protection shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkShape {
+    /// Protected DACL; only SYSTEM, Administrators and TrustedInstaller hold
+    /// rights beyond [`HARDENED_SINK_USERS_RIGHTS`]; no CREATOR OWNER; owner
+    /// trusted or capped by OWNER RIGHTS; no Low label. The writer performs
+    /// no descriptor write on it.
+    Hardened,
+    /// Anything else (pre-plan-45 hosts, the CR-01 `(OI)(CI)(M,WDAC,WO)`
+    /// grant, an inheriting DACL, ...). The phase-118 DENY ACE + label path
+    /// applies.
+    Legacy,
+}
+
+/// Map the four SDDL aliases the sink rules name to full SIDs. Every other
+/// alias is returned unchanged, so it can never equal one of the full SIDs it
+/// is compared with (fail closed).
+fn alias_to_sid(trustee: &str) -> &str {
+    match trustee {
+        "SY" => SYSTEM_SID,
+        "BA" => ADMINISTRATORS_SID,
+        "BU" => USERS_SID,
+        "OW" => OWNER_RIGHTS_SID,
+        other => other,
+    }
+}
+
+/// SYSTEM, Administrators or TrustedInstaller (alias or full SID).
+fn is_trusted_sid(trustee: &str) -> bool {
+    matches!(
+        alias_to_sid(trustee),
+        SYSTEM_SID | ADMINISTRATORS_SID | TRUSTED_INSTALLER_SID
+    )
+}
+
+/// Split an `O:<owner>D:<dacl>` SDDL (the [`nono::owner_dacl_sddl`] shape)
+/// into the owner token and the DACL part (`D:...`). `None` on any other
+/// shape. A `G:` group part between them is tolerated and ignored.
+fn split_owner_dacl(sddl: &str) -> Option<(&str, &str)> {
+    let rest = sddl.strip_prefix("O:")?;
+    // Owner tokens are a 2-letter alias or an `S-...` string; neither holds
+    // `D:` or `G:`, so the first of either ends the owner.
+    let dacl_at = rest.find("D:")?;
+    let owner_end = rest.find("G:").filter(|g| *g < dacl_at).unwrap_or(dacl_at);
+    let owner = &rest[..owner_end];
+    if owner.is_empty() {
+        return None;
+    }
+    Some((owner, &rest[dacl_at..]))
+}
+
+/// `true` when the DACL control flags are exactly a combination of `P`,
+/// `AI` and `AR` and include `P`. `NO_ACCESS_CONTROL` (a NULL DACL, which
+/// grants everyone everything) or any unknown token is `false`.
+fn dacl_flags_protected(flags: &str) -> bool {
+    let mut rest = flags;
+    let mut protected = false;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('P') {
+            protected = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("AI").or_else(|| rest.strip_prefix("AR")) {
+            rest = r;
+        } else {
+            return false;
+        }
+    }
+    protected
+}
+
+/// The pure hardened-shape rule over an owner+DACL SDDL. See [`SinkShape`]
+/// and the module doc's "Hardened sink" section. Deny ACEs never disqualify
+/// (they only subtract). Anything unparseable is [`SinkShape::Legacy`].
+fn classify_sink_sddl(sddl: &str, has_low_label: bool) -> SinkShape {
+    if has_low_label {
+        return SinkShape::Legacy;
+    }
+    let Some((owner, dacl)) = split_owner_dacl(sddl) else {
+        return SinkShape::Legacy;
+    };
+    let Ok((flags, aces)) = parse_dacl_sddl(dacl) else {
+        return SinkShape::Legacy;
+    };
+    if !dacl_flags_protected(flags) {
+        return SinkShape::Legacy;
+    }
+    let mut owner_capped = false;
+    for ace in &aces {
+        match ace.ace_type {
+            "D" => continue,
+            "A" => {}
+            _ => return SinkShape::Legacy,
+        }
+        if is_trusted_sid(ace.trustee) {
+            continue;
+        }
+        let sid = alias_to_sid(ace.trustee);
+        let mask = sddl_rights_to_mask(ace.rights);
+        if !ace.flags.is_empty() {
+            return SinkShape::Legacy;
+        }
+        if sid == USERS_SID && mask == HARDENED_SINK_USERS_RIGHTS {
+            continue;
+        }
+        if sid == OWNER_RIGHTS_SID && mask & !HARDENED_SINK_OWNER_RIGHTS_MAX == 0 {
+            owner_capped = true;
+            continue;
+        }
+        return SinkShape::Legacy;
+    }
+    if is_trusted_sid(owner) || owner_capped {
+        SinkShape::Hardened
+    } else {
+        SinkShape::Legacy
+    }
+}
+
+/// Read `dir`'s owner, DACL and mandatory label and classify them.
+///
+/// The label is read with the same `READ_CONTROL` the owner+DACL read just
+/// proved held; [`nono::low_integrity_label_ace`] reports "no label" on a
+/// read failure, which this treats as no Low label.
+///
+/// # Errors
+///
+/// `Err` (never `Legacy`-by-default) when the owner or DACL cannot be read.
+pub(crate) fn sink_shape(dir: &Path) -> Result<SinkShape> {
+    let sddl = owner_dacl_sddl(dir)?;
+    let has_low_label = matches!(
+        low_integrity_label_ace(dir),
+        Some((rid, _, flags)) if rid < MEDIUM_INTEGRITY_RID && u32::from(flags) & INHERIT_ONLY_ACE == 0
+    );
+    Ok(classify_sink_sddl(&sddl, has_low_label))
+}
+
+/// The DACL a sink the writer creates itself gets, atomically: SYSTEM and
+/// Administrators full and inheritable, Users [`HARDENED_SINK_USERS_RIGHTS`]
+/// not inheritable, OWNER RIGHTS read/traverse not inheritable (so the
+/// creating user holds no WRITE_DAC on it).
+fn hardened_sink_entries() -> Vec<ProtectedAce> {
+    vec![
+        ProtectedAce {
+            sid: SYSTEM_SID.to_string(),
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: true,
+        },
+        ProtectedAce {
+            sid: ADMINISTRATORS_SID.to_string(),
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: true,
+        },
+        ProtectedAce {
+            sid: USERS_SID.to_string(),
+            mask: HARDENED_SINK_USERS_RIGHTS,
+            inherit: false,
+        },
+        ProtectedAce {
+            sid: OWNER_RIGHTS_SID.to_string(),
+            mask: HARDENED_SINK_OWNER_RIGHTS_MAX,
+            inherit: false,
+        },
+    ]
+}
+
+/// The exact protected DACL of every chain file `<session_id>.jsonl`.
+fn chain_file_entries(user_sid: &str) -> Vec<ProtectedAce> {
+    vec![
+        ProtectedAce {
+            sid: SYSTEM_SID.to_string(),
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: false,
+        },
+        ProtectedAce {
+            sid: ADMINISTRATORS_SID.to_string(),
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: false,
+        },
+        ProtectedAce {
+            sid: user_sid.to_string(),
+            mask: CHAIN_FILE_USER_RIGHTS,
+            inherit: false,
+        },
+        ProtectedAce {
+            sid: OWNER_RIGHTS_SID.to_string(),
+            mask: CHAIN_FILE_OWNER_RIGHTS,
+            inherit: false,
+        },
+    ]
+}
+
+/// Check an existing chain file's owner+DACL SDDL against the exact
+/// [`chain_file_entries`] shape. The owner must be the current user, or
+/// SYSTEM/Administrators (the default owner of objects an elevated
+/// administrator creates; those principals hold full control anyway).
+///
+/// # Errors
+///
+/// A short reason naming what differs.
+fn check_chain_file_shape(sddl: &str, user_sid: &str) -> std::result::Result<(), String> {
+    let (owner, dacl) =
+        split_owner_dacl(sddl).ok_or_else(|| "not an owner+DACL descriptor".to_string())?;
+    let owner_sid = alias_to_sid(owner);
+    if owner_sid != user_sid && owner_sid != SYSTEM_SID && owner_sid != ADMINISTRATORS_SID {
+        return Err(format!("owner {owner} is not the current user"));
+    }
+    let (flags, aces) = parse_dacl_sddl(dacl)?;
+    if !dacl_flags_protected(flags) {
+        return Err("the DACL is not protected".to_string());
+    }
+    let mut want: Vec<(String, u32)> = chain_file_entries(user_sid)
+        .into_iter()
+        .map(|e| (e.sid, e.mask))
+        .collect();
+    if aces.len() != want.len() {
+        return Err(format!(
+            "{} ACEs, expected exactly {}",
+            aces.len(),
+            want.len()
+        ));
+    }
+    for ace in &aces {
+        if ace.ace_type != "A" || !ace.flags.is_empty() {
+            return Err(format!(
+                "unexpected ACE type/flags {:?}/{:?}",
+                ace.ace_type, ace.flags
+            ));
+        }
+        let key = (
+            alias_to_sid(ace.trustee).to_string(),
+            sddl_rights_to_mask(ace.rights),
+        );
+        match want.iter().position(|w| *w == key) {
+            Some(i) => {
+                want.swap_remove(i);
+            }
+            None => {
+                return Err(format!(
+                    "unexpected ACE for {} with rights {}",
+                    ace.trustee, ace.rights
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `true` when `dir`'s DACL holds any ACE (allow or deny) for `sid`.
+fn sink_dacl_has_ace_for(dir: &Path, sid: &str) -> Result<bool> {
+    let sddl = owner_dacl_sddl(dir)?;
+    let (_, dacl) = split_owner_dacl(&sddl).ok_or_else(|| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: unexpected descriptor shape on {}",
+            dir.display()
+        ))
+    })?;
+    let (_, aces) = parse_dacl_sddl(dacl).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: cannot parse the DACL of {}: {e}",
+            dir.display()
+        ))
+    })?;
+    Ok(aces.iter().any(|a| alias_to_sid(a.trustee) == sid))
+}
+
+/// Characters that end or alter a PowerShell single-quoted string, or a
+/// command line, so a sink path holding one is refused, never escaped. Besides
+/// `'`, PowerShell treats the Unicode single quotation marks as quotes, and
+/// `New-Item -Path` treats `[`/`]` as wildcards.
+fn is_unsafe_command_char(c: char) -> bool {
+    matches!(
+        c,
+        '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '[' | ']'
+    ) || c.is_control()
+}
+
+/// The elevated PowerShell commands, one per element, that bring `sink` to the
+/// hardened shape from any starting state: create it, FREEZE each existing
+/// direct child (inherited ACEs copied to explicit, so no existing record's
+/// effective access changes and no record is moved, rewritten or deleted),
+/// take ownership for Administrators, reset, set the three-ACE protected
+/// DACL, and replace any Low label with Medium.
+///
+/// The path is rendered without a `\\?\` prefix (display only, never compared)
+/// and single-quoted.
+///
+/// # Errors
+///
+/// `Err` when the path is not valid Unicode or holds a character
+/// [`is_unsafe_command_char`] refuses.
+pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
+    let raw = sink.to_str().ok_or_else(|| {
+        NonoError::Snapshot("receipt_sink: the sink path is not valid Unicode".to_string())
+    })?;
+    let shown = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.to_string()
+    };
+    if shown.is_empty() || shown.chars().any(is_unsafe_command_char) {
+        return Err(NonoError::Snapshot(format!(
+            "receipt_sink: the sink path {shown:?} holds a quote, bracket or control character; \
+             refusing to render setup commands for it"
+        )));
+    }
+    let p = shown.as_str();
+    Ok(vec![
+        format!("New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"),
+        [
+            "Get-ChildItem -LiteralPath '",
+            p,
+            "' -Force | ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
+        ]
+        .concat(),
+        format!("takeown /F '{p}' /A"),
+        format!("icacls '{p}' /reset"),
+        format!(
+            "icacls '{p}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)(F)\" \
+             \"*S-1-5-32-544:(OI)(CI)(F)\" \"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)\""
+        ),
+        format!("icacls '{p}' /setintegritylevel M"),
+    ])
+}
+
+/// The sink-specific remedy text (R4-B-WR-03). Never suggests a per-user
+/// grant and never mentions the user profile or the working directory.
+fn sink_hint_text(sink: &Path) -> String {
+    let mut text = format!(
+        "the receipt sink {} is not in the hardened shape, and this account cannot guard it \
+         (see proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'). An administrator \
+         can bring it to the hardened shape, without moving, rewriting or deleting any existing \
+         record, by running these commands in an elevated PowerShell:",
+        sink.display()
+    );
+    match sink_setup_commands(sink) {
+        Ok(commands) => {
+            for command in commands {
+                text.push_str("\n    ");
+                text.push_str(&command);
+            }
+        }
+        Err(_) => text.push_str(
+            " (no commands printed: the sink path holds a character that cannot be quoted \
+             safely; provision the shape from section 6.4 by hand)",
+        ),
+    }
+    text
+}
+
+/// Re-raise a `LabelApplyFailed`/`DaclApplyFailed` raised while guarding the
+/// sink as the SAME variant (path and code kept) with the sink-specific hint.
+/// Every other error passes through unchanged. No new `NonoError` variant:
+/// nono-ffi matches the enum exhaustively.
+fn sink_error_hint(err: NonoError, sink: &Path) -> NonoError {
+    match err {
+        NonoError::LabelApplyFailed { path, hresult, .. } => NonoError::LabelApplyFailed {
+            path,
+            hresult,
+            hint: sink_hint_text(sink),
+        },
+        NonoError::DaclApplyFailed { path, hresult, .. } => NonoError::DaclApplyFailed {
+            path,
+            hresult,
+            hint: sink_hint_text(sink),
+        },
+        other => other,
+    }
+}
 
 /// Resolve the receipt sink directory: `%PROGRAMDATA%\nono\receipts`.
 ///
@@ -491,45 +986,87 @@ pub fn resolve_sink_base() -> Result<PathBuf> {
     Ok(base)
 }
 
-/// Create `dir` if absent, then apply D-08's BOTH-not-either guard:
+/// Make sure the sink exists, then guard it according to its shape.
 ///
-/// - A DENY ACE (session SID and/or package SID, whichever are `Some`) via
-///   [`nono::deny_sid_on_path`], scoped to [`RECEIPT_SINK_DENY_MASK`].
-/// - A `NO_READ_UP | NO_EXECUTE_UP` mandatory-label ACE via
-///   [`nono::try_set_mandatory_label`], applied UNCONDITIONALLY (it does not
-///   need a SID, and it covers arms where no SID was minted — the directory
-///   is shared across every launch, per this module's doc).
+/// - **Missing:** `create_dir_all` the parent (`<ProgramData>\nono`), then
+///   create the sink ATOMICALLY in the hardened shape
+///   ([`nono::create_dir_with_protected_dacl`] with the hardened entries, so
+///   the creating user never holds WRITE_DAC, WRITE_OWNER, DELETE or
+///   FILE_DELETE_CHILD on it). A concurrent creator winning the race
+///   (`ERROR_ALREADY_EXISTS`) falls through to classification.
+/// - **[`SinkShape::Hardened`]:** NO write to the descriptor at all: no
+///   per-session DENY ACE and no label. Nothing on a hardened sink allows a
+///   WriteRestricted child's session SID, an AppContainer package SID or ALL
+///   APPLICATION PACKAGES, so the restricted pass already denies it every
+///   right (module doc, "Hardened sink").
+/// - **[`SinkShape::Legacy`]:** phase 118's BOTH-not-either guard,
+///   unchanged: a DENY ACE ([`RECEIPT_SINK_DENY_MASK`]) for each `Some` SID
+///   via [`nono::deny_sid_on_path`], and a `NO_READ_UP | NO_EXECUTE_UP`
+///   mandatory label via [`nono::try_set_mandatory_label`], applied
+///   unconditionally.
 ///
 /// Fails closed: any I/O or ACL/label failure returns `Err` and never
 /// silently leaves the directory created-but-unguarded for a caller to
-/// mistake as safe (T-118-15). The caller (Plans 118-07/08) is responsible
-/// for D-04's "degrade visibly" behavior around this `Err` — this function
-/// only reports failure faithfully.
+/// mistake as safe (T-118-15). A `LabelApplyFailed`/`DaclApplyFailed` is
+/// re-raised as the same variant with the sink-specific hint
+/// ([`sink_setup_commands`], R4-B-WR-03). The caller is responsible for D-04's
+/// "degrade visibly" behaviour around this `Err`.
 ///
 /// # Errors
 ///
-/// Returns `Err` if the directory cannot be created, if a DENY ACE cannot be
-/// applied for a `Some` SID, or if the mandatory label cannot be applied.
+/// Returns `Err` if the directory cannot be created, exists but is not a
+/// directory, has an unreadable descriptor, or (legacy shape) a DENY ACE or
+/// the mandatory label cannot be applied.
 pub fn ensure_sink_guarded(
     dir: &Path,
     session_sid: Option<&str>,
     package_sid: Option<&str>,
 ) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| {
-        NonoError::Snapshot(format!(
-            "receipt_sink: failed to create sink directory {}: {e}",
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    NonoError::Snapshot(format!(
+                        "receipt_sink: failed to create the sink's parent directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            match create_dir_with_protected_dacl(dir, &hardened_sink_entries()) {
+                Ok(()) => {}
+                // A concurrent creator won the race: classify what it made.
+                Err(NonoError::DaclApplyFailed { hresult, .. })
+                    if hresult == ERROR_ALREADY_EXISTS => {}
+                Err(e) => return Err(sink_error_hint(e, dir)),
+            }
+        }
+        Err(e) => {
+            return Err(NonoError::Snapshot(format!(
+                "receipt_sink: cannot inspect sink directory {}: {e}",
+                dir.display()
+            )))
+        }
+    }
+    if !dir.is_dir() {
+        return Err(NonoError::Snapshot(format!(
+            "receipt_sink: sink path {} exists but is not a directory",
             dir.display()
-        ))
-    })?;
+        )));
+    }
+
+    if sink_shape(dir).map_err(|e| sink_error_hint(e, dir))? == SinkShape::Hardened {
+        return Ok(());
+    }
 
     if let Some(sid) = session_sid {
-        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK)?;
+        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
     }
     if let Some(sid) = package_sid {
-        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK)?;
+        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
     }
 
-    try_set_mandatory_label(dir, RECEIPT_SINK_LABEL_MASK)?;
+    try_set_mandatory_label(dir, RECEIPT_SINK_LABEL_MASK).map_err(|e| sink_error_hint(e, dir))?;
 
     Ok(())
 }
@@ -617,15 +1154,33 @@ impl SinkSidGuard {
 }
 
 impl Drop for SinkSidGuard {
+    /// Phase 126.1 plan 45: READ FIRST. Revoke only when the sink's DACL
+    /// actually holds an ACE for this SID; on a hardened sink (where
+    /// [`ensure_sink_guarded`] applies nothing) this performs no DACL write
+    /// and logs nothing.
     fn drop(&mut self) {
-        if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
-            tracing::warn!(
-                dir = %self.dir.display(),
-                sid = %self.sid,
-                error = %e,
-                "receipt_sink: failed to revoke this session's sink DENY ACE on session end; it \
-                 may remain on the sink directory's DACL (Phase 118 review CR-05)"
-            );
+        match sink_dacl_has_ace_for(&self.dir, &self.sid) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
+                    tracing::warn!(
+                        dir = %self.dir.display(),
+                        sid = %self.sid,
+                        error = %e,
+                        "receipt_sink: failed to revoke this session's sink DENY ACE on session \
+                         end; it may remain on the sink directory's DACL (Phase 118 review CR-05)"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    dir = %self.dir.display(),
+                    sid = %self.sid,
+                    error = %e,
+                    "receipt_sink: could not read the sink directory's DACL on session end, so \
+                     this session's DENY ACE (if any) was not revoked (Phase 118 review CR-05)"
+                );
+            }
         }
     }
 }
@@ -727,13 +1282,86 @@ pub(crate) fn session_file_path(session_id: &str, sink_dir: &Path) -> Result<Pat
     Ok(sink_dir.join(format!("{session_id}.jsonl")))
 }
 
+/// Open an existing segment for READ, verify its owner and exact protected
+/// DACL through THAT handle, then read it through the same handle (no
+/// check-then-reopen window). `Ok(None)` when it does not exist.
+///
+/// # Errors
+///
+/// `Err` when the segment exists but cannot be opened or read, or its
+/// owner/DACL is not the [`chain_file_entries`] shape (a planted or inherited
+/// file is refused before its tail is read).
+fn read_existing_segment(file_path: &Path, user_sid: &str) -> Result<Option<String>> {
+    let mut file = match OpenOptions::new().read(true).open(file_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(NonoError::Snapshot(format!(
+                "receipt_sink: failed to open existing sink file {} to resume its chain: {e}",
+                file_path.display()
+            )))
+        }
+    };
+    let sddl = owner_dacl_sddl_of_file(&file, file_path)?;
+    check_chain_file_shape(&sddl, user_sid).map_err(|reason| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: refusing to resume {}: its owner/DACL is not the protected chain-file \
+             shape ({reason})",
+            file_path.display()
+        ))
+    })?;
+    let mut existing = String::new();
+    file.read_to_string(&mut existing).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: failed to read existing sink file {} to resume its chain: {e}",
+            file_path.display()
+        ))
+    })?;
+    Ok(Some(existing))
+}
+
+/// The `(head, next sequence)` to resume from, given a segment's contents
+/// (Phase 118 review CR-02).
+///
+/// # Errors
+///
+/// `Err` if the last non-blank line cannot be parsed.
+fn resume_point(existing: &str, file_path: &Path) -> Result<([u8; 32], u64)> {
+    match existing.lines().rev().find(|l| !l.trim().is_empty()) {
+        Some(last_line) => {
+            let last: ReceiptRecord = serde_json::from_str(last_line).map_err(|e| {
+                NonoError::Snapshot(format!(
+                    "receipt_sink: refusing to append to {}: its last record could not be \
+                     parsed (truncated or corrupt): {e}",
+                    file_path.display()
+                ))
+            })?;
+            Ok((*last.chain_head.as_bytes(), last.sequence.saturating_add(1)))
+        }
+        // File exists but is empty (or all-blank lines): genesis.
+        None => Ok(([0u8; 32], 0)),
+    }
+}
+
 impl ReceiptWriter {
     /// Build a writer for `session_id`, whose records land in
-    /// `<sink_dir>/<session_id>.jsonl`. Opens (creating if absent) the JSONL
-    /// file in append mode once, to fail fast if the sink is unwritable —
-    /// the handle itself is not retained; [`Self::write_receipt`] reopens the
-    /// resolved `file_path` under the chain-state mutex on every call (this
-    /// struct holds no live `File` handle, only the resolved path).
+    /// `<sink_dir>/<session_id>.jsonl`. Creates the segment if absent, to fail
+    /// fast if the sink is unwritable; the handle itself is not retained, and
+    /// [`Self::write_receipt`] reopens the resolved `file_path` (append only)
+    /// under the chain-state mutex on every call (this struct holds no live
+    /// `File` handle, only the resolved path).
+    ///
+    /// # Phase 126.1 plan 45 (R4-B-CR-01): protected chain files
+    ///
+    /// A new segment is created ATOMICALLY with its own protected DACL
+    /// ([`nono::create_file_with_protected_dacl`], `CREATE_NEW`): SYSTEM and
+    /// Administrators full, the writing user read + append, OWNER RIGHTS read.
+    /// No inherited sink ACE ever reaches a chain record. An EXISTING segment
+    /// is opened for read and its owner (the current user, or
+    /// SYSTEM/Administrators for an elevated writer) and exact DACL are checked
+    /// through that same handle BEFORE its tail is read; any other shape
+    /// (a planted file, a segment with an inherited DACL, an extra ACE) is
+    /// refused, never resumed.
     ///
     /// # Phase 118 review CR-02: RESUME the existing chain, never assume genesis
     ///
@@ -762,46 +1390,40 @@ impl ReceiptWriter {
     ///
     /// Returns `Err` if `session_id` is not filename-safe, if an existing
     /// segment cannot be read for a reason other than "does not exist yet",
-    /// if an existing segment's last record cannot be parsed, or if the sink
-    /// file cannot be created/opened.
+    /// if an existing segment's owner/DACL is not the protected chain-file
+    /// shape, if its last record cannot be parsed, or if the sink file cannot
+    /// be created.
     pub fn new(session_id: String, sink_dir: &Path) -> Result<Self> {
         let file_path = session_file_path(&session_id, sink_dir)?;
+        let user_sid = current_user_sid_string()?;
 
-        let (head, sequence) = match std::fs::read_to_string(&file_path) {
-            Ok(existing) => match existing.lines().rev().find(|l| !l.trim().is_empty()) {
-                Some(last_line) => {
-                    let last: ReceiptRecord = serde_json::from_str(last_line).map_err(|e| {
-                        NonoError::Snapshot(format!(
-                            "receipt_sink: refusing to append to {} — its last record could not \
-                             be parsed (truncated or corrupt): {e}",
-                            file_path.display()
-                        ))
-                    })?;
-                    (*last.chain_head.as_bytes(), last.sequence.saturating_add(1))
+        let (head, sequence) = match read_existing_segment(&file_path, &user_sid)? {
+            Some(existing) => resume_point(&existing, &file_path)?,
+            None => match create_file_with_protected_dacl(
+                &file_path,
+                &chain_file_entries(&user_sid),
+                CHAIN_FILE_APPEND_ACCESS,
+            ) {
+                // The creating handle is not retained (see above).
+                Ok(_file) => ([0u8; 32], 0),
+                // A concurrent writer created it first: resume through the
+                // same shape check.
+                Err(NonoError::DaclApplyFailed { hresult, .. })
+                    if hresult == ERROR_FILE_EXISTS || hresult == ERROR_ALREADY_EXISTS =>
+                {
+                    match read_existing_segment(&file_path, &user_sid)? {
+                        Some(existing) => resume_point(&existing, &file_path)?,
+                        None => {
+                            return Err(NonoError::Snapshot(format!(
+                                "receipt_sink: sink file {} vanished while being created",
+                                file_path.display()
+                            )))
+                        }
+                    }
                 }
-                // File exists but is empty (or all-blank lines): genesis.
-                None => ([0u8; 32], 0),
+                Err(e) => return Err(e),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ([0u8; 32], 0),
-            Err(e) => {
-                return Err(NonoError::Snapshot(format!(
-                    "receipt_sink: failed to read existing sink file {} to resume its chain: {e}",
-                    file_path.display()
-                )))
-            }
         };
-
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)
-            .map(|_file| ())
-            .map_err(|e| {
-                NonoError::Snapshot(format!(
-                    "receipt_sink: failed to create/open sink file {}: {e}",
-                    file_path.display()
-                ))
-            })?;
 
         Ok(Self {
             inner: Mutex::new(ReceiptChainState { head, sequence }),
@@ -855,9 +1477,12 @@ impl ReceiptWriter {
         })?;
         line.push(b'\n');
 
+        // Append only: the segment already exists ([`Self::new`] created it
+        // with its protected DACL), and the handle never holds
+        // FILE_WRITE_DATA, so no byte already on disk can be rewritten.
         let mut file = OpenOptions::new()
-            .create(true)
             .append(true)
+            .access_mode(CHAIN_FILE_APPEND_ACCESS)
             .open(&self.file_path)
             .map_err(|e| {
                 NonoError::Snapshot(format!(
@@ -883,7 +1508,99 @@ impl ReceiptWriter {
     }
 }
 
+// ── SDDL parsing (moved from agent_session_files.rs, plan 126.1-45) ──
+
+/// One parsed ACE string `type;flags;rights;object;inherit_object;trustee`.
+pub(crate) struct SddlAce<'a> {
+    pub(crate) ace_type: &'a str,
+    pub(crate) flags: &'a str,
+    pub(crate) rights: &'a str,
+    pub(crate) trustee: &'a str,
+}
+
+/// Parse a DACL-only SDDL string into its control flags and ACEs. Anything
+/// that is not the plain `D:<flags>(..)(..)` shape is an error (fail closed).
+pub(crate) fn parse_dacl_sddl(sddl: &str) -> std::result::Result<(&str, Vec<SddlAce<'_>>), String> {
+    let body = sddl
+        .strip_prefix("D:")
+        .ok_or_else(|| format!("not a DACL SDDL: {sddl}"))?;
+    let (flags, mut rest) = match body.find('(') {
+        Some(i) => (&body[..i], &body[i..]),
+        None => (body, ""),
+    };
+    let mut aces = Vec::new();
+    while !rest.is_empty() {
+        let inner = rest
+            .strip_prefix('(')
+            .ok_or_else(|| "malformed ACE list".to_string())?;
+        let close = inner
+            .find(')')
+            .ok_or_else(|| "unterminated ACE".to_string())?;
+        let ace = &inner[..close];
+        if ace.contains('(') {
+            return Err("nested parenthesis in an ACE (conditional ACE)".to_string());
+        }
+        let fields: Vec<&str> = ace.split(';').collect();
+        if fields.len() != 6 {
+            return Err(format!("ACE with {} fields: ({ace})", fields.len()));
+        }
+        aces.push(SddlAce {
+            ace_type: fields[0],
+            flags: fields[1],
+            rights: fields[2],
+            trustee: fields[5],
+        });
+        rest = &inner[close + 1..];
+    }
+    Ok((flags, aces))
+}
+
+/// Map one SDDL rights token string (`FA`, `0x1301bf`, `FRFX`, `DCLCRPCR`,
+/// ...) to a mask. Unknown symbols are treated as every right (fail closed).
+pub(crate) fn sddl_rights_to_mask(rights: &str) -> u32 {
+    if let Some(hex) = rights
+        .strip_prefix("0x")
+        .or_else(|| rights.strip_prefix("0X"))
+    {
+        return u32::from_str_radix(hex, 16).unwrap_or(u32::MAX);
+    }
+    let bytes = rights.as_bytes();
+    if bytes.is_empty() || bytes.len() & 1 == 1 {
+        return u32::MAX;
+    }
+    let mut mask = 0u32;
+    for pair in bytes.chunks(2) {
+        mask |= match pair {
+            b"FA" => 0x001F_01FF,
+            b"FR" => 0x0012_0089,
+            b"FW" => 0x0012_0116,
+            b"FX" => 0x0012_00A0,
+            b"GA" => 0x1000_0000,
+            b"GR" => 0x8000_0000,
+            b"GW" => 0x4000_0000,
+            b"GX" => 0x2000_0000,
+            b"RC" => 0x0002_0000,
+            b"SD" => 0x0001_0000,
+            b"WD" => 0x0004_0000,
+            b"WO" => 0x0008_0000,
+            // Object-specific bits rendered with the directory-service names.
+            b"CC" => 0x0000_0001,
+            b"DC" => 0x0000_0002,
+            b"LC" => 0x0000_0004,
+            b"SW" => 0x0000_0008,
+            b"RP" => 0x0000_0010,
+            b"WP" => 0x0000_0020,
+            b"DT" => 0x0000_0040,
+            b"LO" => 0x0000_0080,
+            b"CR" => 0x0000_0100,
+            _ => u32::MAX,
+        };
+    }
+    mask
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use nono::{EntryPath, LayerAttestationStatus, LayerId, LayerReceiptRow, SessionOutcome};
@@ -1374,11 +2091,616 @@ mod tests {
     fn new_writer_rejects_a_segment_with_an_unparseable_tail_record() {
         let sink_dir = tempdir().expect("tempdir");
         let file_path = sink_dir.path().join("test-session-corrupt.jsonl");
-        std::fs::write(&file_path, b"{ this is not valid JSON at all\n")
-            .expect("seed corrupt file");
+        // Plan 126.1-45: seed the segment through the protected-creation path,
+        // so it passes the chain-file shape check and this test still reaches
+        // (and pins) the PARSE refusal rather than the shape refusal.
+        let user = nono::current_user_sid_string().expect("user sid");
+        let mut seeded = nono::create_file_with_protected_dacl(
+            &file_path,
+            &chain_file_entries(&user),
+            CHAIN_FILE_APPEND_ACCESS,
+        )
+        .expect("seed protected segment");
+        seeded
+            .write_all(b"{ this is not valid JSON at all\n")
+            .expect("seed corrupt record");
+        drop(seeded);
 
         let err = ReceiptWriter::new("test-session-corrupt".to_string(), sink_dir.path())
             .expect_err("a segment with an unparseable tail must be rejected, not restarted");
         assert!(matches!(err, NonoError::Snapshot(_)));
+        assert!(
+            err.to_string().contains("could not be parsed"),
+            "the parse refusal, not the shape refusal: {err}"
+        );
+    }
+
+    // ── Phase 126.1 plan 45: hardened sink shape, protected chain files ──
+
+    const FAKE_USER: &str = "S-1-5-21-1-2-3-1001";
+    const TEST_PACKAGE_SID: &str = "S-1-15-2-111-222-333-444-555-666-777";
+    /// The hardened DACL's three trusted+Users ACEs (no OW).
+    const HARDENED_BASE: &str = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)";
+
+    /// (owner+DACL SDDL, label) of `path`: everything `ensure_sink_guarded`
+    /// or `SinkSidGuard` could write.
+    fn descriptor_snapshot(path: &Path) -> (String, Option<(u32, u32, u8)>) {
+        (
+            nono::owner_dacl_sddl(path).unwrap(),
+            nono::low_integrity_label_ace(path),
+        )
+    }
+
+    /// Upper bound of what `user` (non-elevated: user SID, Users, Everyone,
+    /// Authenticated Users, Interactive) may do on the object, read from the
+    /// SDDL: every applicable allow ACE (deny ACEs ignored, so this can only
+    /// over-state), plus the owner's implicit READ_CONTROL | WRITE_DAC unless
+    /// an OWNER RIGHTS ACE replaces them.
+    fn user_rights_upper_bound(sddl: &str, user: &str) -> u32 {
+        let (owner, dacl) = split_owner_dacl(sddl).unwrap();
+        let (_, aces) = parse_dacl_sddl(dacl).unwrap();
+        let owner_is_user = owner == user;
+        let groups = [
+            user, "BU", USERS_SID, "WD", "S-1-1-0", "AU", "S-1-5-11", "IU", "S-1-5-4",
+        ];
+        let mut mask = 0u32;
+        let mut has_ow = false;
+        for ace in &aces {
+            if ace.ace_type != "A" || ace.flags.contains("IO") {
+                continue;
+            }
+            let m = sddl_rights_to_mask(ace.rights);
+            if ace.trustee == "OW" || ace.trustee == OWNER_RIGHTS_SID {
+                has_ow = true;
+                if owner_is_user {
+                    mask |= m;
+                }
+            } else if groups.contains(&ace.trustee) {
+                mask |= m;
+            }
+        }
+        if owner_is_user && !has_ow {
+            mask |= READ_CONTROL | WRITE_DAC;
+        }
+        mask
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Everything logged (any level) while `f` runs.
+    fn capture_logs(f: impl FnOnce()) -> String {
+        let buf = LogBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A missing `<tmp>/programdata/receipts` created by `ensure_sink_guarded`
+    /// (the auto-create, hardened-with-OW shape). The sink stays EMPTY in
+    /// every test that uses it: the parent tempdir's DELETE_CHILD is what
+    /// lets the tempdir clean it up, since the user holds no DELETE on it.
+    fn auto_created_sink(parent: &Path) -> PathBuf {
+        let sink = parent.join("programdata").join("receipts");
+        ensure_sink_guarded(&sink, None, None).unwrap();
+        sink
+    }
+
+    #[test]
+    fn sink_shape_hardened_variants() {
+        let rows: Vec<(&str, String)> = vec![
+            ("BA owner, three ACEs", format!("O:BAD:P{HARDENED_BASE}")),
+            ("BA owner, PAI flags", format!("O:BAD:PAI{HARDENED_BASE}")),
+            ("SY owner", format!("O:SYD:P{HARDENED_BASE}")),
+            (
+                "TrustedInstaller owner and ACE",
+                format!(
+                    "O:{TRUSTED_INSTALLER_SID}D:P{HARDENED_BASE}(A;OICI;FA;;;{TRUSTED_INSTALLER_SID})"
+                ),
+            ),
+            (
+                "user owner capped by OW",
+                format!("O:{FAKE_USER}D:P{HARDENED_BASE}(A;;0x1200a9;;;OW)"),
+            ),
+            (
+                "user owner capped by a read-only OW",
+                format!("O:{FAKE_USER}D:P{HARDENED_BASE}(A;;FR;;;OW)"),
+            ),
+            (
+                "a deny ACE never disqualifies",
+                format!("O:BAD:P{HARDENED_BASE}(D;;FA;;;S-1-5-117-1-2-3-4)(D;OICI;FA;;;WD)"),
+            ),
+            (
+                "the SDDL the setup commands produce (measured, owner BA)",
+                "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)".to_string(),
+            ),
+        ];
+        for (label, sddl) in &rows {
+            assert_eq!(
+                classify_sink_sddl(sddl, false),
+                SinkShape::Hardened,
+                "{label}: {sddl}"
+            );
+        }
+
+        // On disk: the auto-created sink reads back Hardened.
+        let parent = tempdir().unwrap();
+        let sink = auto_created_sink(parent.path());
+        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+    }
+
+    #[test]
+    fn sink_shape_legacy_variants() {
+        let p = "O:BAD:P";
+        let u = format!("O:{FAKE_USER}D:P");
+        let ow = "(A;;0x1200a9;;;OW)";
+        let rows: Vec<(&str, String)> = vec![
+            (
+                "the operator's observed real-host shape",
+                format!(
+                    "O:{FAKE_USER}D:AI(A;CIID;0x116;;;BU)(A;OICIIOID;FA;;;CO)\
+                     (A;OICIID;0x1200a9;;;BU)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)"
+                ),
+            ),
+            (
+                "the CR-01 grant Users (OI)(CI)(M,WDAC,WO)",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x13c01bf;;;BU)"),
+            ),
+            (
+                "Users rights with (CI)",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;0x1200af;;;BU)"),
+            ),
+            (
+                "Users rights with (OI)",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OI;0x1200af;;;BU)"),
+            ),
+            (
+                "Users rights with (OI)(CI)",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200af;;;BU)"),
+            ),
+            (
+                "Users plus WRITE_DAC",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1600af;;;BU)"),
+            ),
+            (
+                "Users plus WRITE_OWNER",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1a00af;;;BU)"),
+            ),
+            (
+                "Users plus DELETE",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1300af;;;BU)"),
+            ),
+            (
+                "Users plus FILE_DELETE_CHILD",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ef;;;BU)"),
+            ),
+            (
+                "Users with less than the exact mask",
+                format!("{p}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;BU)"),
+            ),
+            (
+                "ALL APPLICATION PACKAGES (alias)",
+                format!("{p}{HARDENED_BASE}(A;;0x1200a9;;;AC)"),
+            ),
+            (
+                "ALL APPLICATION PACKAGES (S-1-15-2-1)",
+                format!("{p}{HARDENED_BASE}(A;;0x1200a9;;;S-1-15-2-1)"),
+            ),
+            (
+                "a package SID",
+                format!("{p}{HARDENED_BASE}(A;;FR;;;{TEST_PACKAGE_SID})"),
+            ),
+            (
+                "a session SID",
+                format!("{p}{HARDENED_BASE}(A;;FR;;;S-1-5-117-1-2-3-4)"),
+            ),
+            ("Everyone", format!("{p}{HARDENED_BASE}(A;;FR;;;WD)")),
+            (
+                "CREATOR OWNER",
+                format!("{p}{HARDENED_BASE}(A;OICIIO;FA;;;CO)"),
+            ),
+            (
+                "the current user granted directly",
+                format!("{u}{HARDENED_BASE}{ow}(A;;FA;;;{FAKE_USER})"),
+            ),
+            ("a non-protected DACL", format!("O:BAD:AI{HARDENED_BASE}")),
+            (
+                "a user owner without OWNER RIGHTS",
+                format!("{u}{HARDENED_BASE}"),
+            ),
+            (
+                "an OWNER RIGHTS ACE carrying WRITE_DAC",
+                format!("{u}{HARDENED_BASE}(A;;0x1600a9;;;OW)"),
+            ),
+            (
+                "an inheritable OWNER RIGHTS ACE",
+                format!("{u}{HARDENED_BASE}(A;OICI;0x1200a9;;;OW)"),
+            ),
+            ("a NULL DACL", "O:BAD:NO_ACCESS_CONTROL".to_string()),
+            (
+                "a protected NULL DACL",
+                "O:BAD:PNO_ACCESS_CONTROL".to_string(),
+            ),
+            (
+                "a callback (conditional) ACE",
+                [p, HARDENED_BASE, "(XA;;FR;;;WD;(Member_of SID(BA)))"].concat(),
+            ),
+            ("not an owner+DACL SDDL", "garbage".to_string()),
+        ];
+        for (label, sddl) in &rows {
+            assert_eq!(
+                classify_sink_sddl(sddl, false),
+                SinkShape::Legacy,
+                "{label}: {sddl}"
+            );
+        }
+        // A Low label on otherwise hardened bits.
+        assert_eq!(
+            classify_sink_sddl(&format!("O:BAD:P{HARDENED_BASE}"), true),
+            SinkShape::Legacy
+        );
+
+        // On disk, the real-host shape (rebuilt with icacls on a tempdir the
+        // test owns) reads back Legacy; so does a plain tempdir.
+        let parent = tempdir().unwrap();
+        let real = parent.path().join("real-host-shape");
+        std::fs::create_dir(&real).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&real)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)(F)",
+                "*S-1-5-32-544:(OI)(CI)(F)",
+                "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)",
+                "*S-1-3-0:(OI)(CI)(IO)(F)",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+                "/Q",
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls must build the real-host shape");
+        assert!(
+            descriptor_snapshot(&real).0.contains(";;;CO)"),
+            "precondition: the CREATOR OWNER ACE is on disk"
+        );
+        assert_eq!(sink_shape(&real).unwrap(), SinkShape::Legacy);
+        assert_eq!(sink_shape(parent.path()).unwrap(), SinkShape::Legacy);
+    }
+
+    #[test]
+    fn ensure_sink_guarded_hardened_writes_nothing() {
+        let parent = tempdir().unwrap();
+        let sink = auto_created_sink(parent.path());
+        let before = descriptor_snapshot(&sink);
+        ensure_sink_guarded(&sink, Some(TEST_SESSION_SID), Some(TEST_PACKAGE_SID))
+            .expect("a hardened sink must be accepted without any descriptor write");
+        assert_eq!(descriptor_snapshot(&sink), before, "byte-identical");
+        assert!(!dacl_contains_deny_ace_for_sid(&sink, TEST_SESSION_SID));
+        assert!(!dacl_contains_deny_ace_for_sid(&sink, TEST_PACKAGE_SID));
+        assert!(nono::low_integrity_label_ace(&sink).is_none(), "no label");
+    }
+
+    #[test]
+    fn ensure_sink_guarded_creates_missing_sink_hardened() {
+        let parent = tempdir().unwrap();
+        let sink = parent.path().join("programdata").join("receipts");
+        assert!(!sink.exists() && !sink.parent().unwrap().exists());
+        ensure_sink_guarded(&sink, None, None).unwrap();
+        assert!(sink.is_dir());
+        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+
+        let (sddl, label) = descriptor_snapshot(&sink);
+        assert!(label.is_none(), "the auto-create writes no label");
+        let dacl = &sddl[sddl.find("D:").unwrap()..];
+        assert!(dacl.starts_with("D:P") && !dacl.contains("ID;"), "{sddl}");
+        let user = nono::current_user_sid_string().unwrap();
+        let rights = user_rights_upper_bound(&sddl, &user);
+        assert_eq!(
+            rights & SINK_FORBIDDEN_RIGHTS,
+            0,
+            "the creating user holds 0x{rights:08X} on {sddl}"
+        );
+        assert_eq!(
+            rights & HARDENED_SINK_WRITER_REQUIRED_RIGHTS,
+            HARDENED_SINK_WRITER_REQUIRED_RIGHTS,
+            "the writer keeps what it needs: {sddl}"
+        );
+        // Measured, not only computed: the owner cannot re-ACL it.
+        assert!(nono::revoke_sid_on_path(&sink, TEST_SESSION_SID).is_err());
+    }
+
+    #[test]
+    fn ensure_sink_guarded_refuses_a_non_directory_sink() {
+        let parent = tempdir().unwrap();
+        let occupied = parent.path().join("receipts");
+        std::fs::write(&occupied, b"x").unwrap();
+        let err = ensure_sink_guarded(&occupied, None, None).unwrap_err();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{err:?}");
+        assert!(nono::low_integrity_label_ace(&occupied).is_none());
+    }
+
+    #[test]
+    fn chain_file_created_protected() {
+        let sink = tempdir().unwrap();
+        let sid = "test-session-protected";
+        let writer = ReceiptWriter::new(sid.to_string(), sink.path()).unwrap();
+        for outcome in [
+            SessionOutcome::Ran,
+            SessionOutcome::Refused,
+            SessionOutcome::Ran,
+        ] {
+            writer.write_receipt(&sample_receipt(sid, outcome)).unwrap();
+        }
+        let path = sink.path().join(format!("{sid}.jsonl"));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.lines().count(), 3, "three appended records");
+
+        let user = nono::current_user_sid_string().unwrap();
+        let sddl = nono::owner_dacl_sddl(&path).unwrap();
+        let dacl = &sddl[sddl.find("D:").unwrap()..];
+        assert!(dacl.starts_with("D:P"), "protected: {sddl}");
+        assert!(!dacl.contains("ID;"), "no inherited ACE: {sddl}");
+        assert_eq!(dacl.matches("(A;").count(), 4, "{sddl}");
+        for ace in [
+            "(A;;FA;;;SY)".to_string(),
+            "(A;;FA;;;BA)".to_string(),
+            format!("(A;;0x12008d;;;{user})"),
+            "(A;;FR;;;OW)".to_string(),
+        ] {
+            assert!(dacl.contains(&ace), "{ace} missing: {sddl}");
+        }
+        // Append only on disk: a FILE_WRITE_DATA open is denied.
+        let write = OpenOptions::new().write(true).open(&path);
+        assert_eq!(write.map(|_| ()).unwrap_err().raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn chain_file_resume_refuses_foreign_shape() {
+        let sink = tempdir().unwrap();
+
+        // Inherited DACL (plain write).
+        let inherited = "test-session-inherited";
+        std::fs::write(sink.path().join(format!("{inherited}.jsonl")), b"").unwrap();
+        let err = ReceiptWriter::new(inherited.to_string(), sink.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not the protected chain-file shape"),
+            "{err}"
+        );
+
+        // Protected, but with an extra allow ACE.
+        let extra = "test-session-extra-ace";
+        let user = nono::current_user_sid_string().unwrap();
+        let mut entries = chain_file_entries(&user);
+        entries.push(ProtectedAce {
+            sid: "S-1-1-0".to_string(),
+            mask: FILE_GENERIC_READ,
+            inherit: false,
+        });
+        drop(
+            nono::create_file_with_protected_dacl(
+                &sink.path().join(format!("{extra}.jsonl")),
+                &entries,
+                CHAIN_FILE_APPEND_ACCESS,
+            )
+            .unwrap(),
+        );
+        let err = ReceiptWriter::new(extra.to_string(), sink.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("not the protected chain-file shape"),
+            "{err}"
+        );
+
+        // Positive control: the exact shape resumes.
+        let good = "test-session-good-shape";
+        drop(
+            nono::create_file_with_protected_dacl(
+                &sink.path().join(format!("{good}.jsonl")),
+                &chain_file_entries(&user),
+                CHAIN_FILE_APPEND_ACCESS,
+            )
+            .unwrap(),
+        );
+        ReceiptWriter::new(good.to_string(), sink.path()).expect("the exact shape resumes");
+    }
+
+    #[test]
+    fn sink_sid_guard_no_write_without_ace() {
+        // Hardened: no revoke attempt (a write would be denied there and warn).
+        let parent = tempdir().unwrap();
+        let sink = auto_created_sink(parent.path());
+        assert!(
+            nono::revoke_sid_on_path(&sink, TEST_SESSION_SID).is_err(),
+            "precondition: a revoke write on the hardened sink is denied, so any attempt logs"
+        );
+        let before = descriptor_snapshot(&sink);
+        let logs = capture_logs(|| {
+            drop(SinkSidGuard::new(
+                sink.clone(),
+                TEST_SESSION_SID.to_string(),
+            ));
+        });
+        assert!(logs.is_empty(), "nothing logged: {logs}");
+        assert_eq!(descriptor_snapshot(&sink), before);
+
+        // Legacy with the ACE applied: drop removes it.
+        let legacy = tempdir().unwrap();
+        ensure_sink_guarded(legacy.path(), Some(TEST_SESSION_SID), None).unwrap();
+        assert!(dacl_contains_deny_ace_for_sid(
+            legacy.path(),
+            TEST_SESSION_SID
+        ));
+        drop(SinkSidGuard::new(
+            legacy.path().to_path_buf(),
+            TEST_SESSION_SID.to_string(),
+        ));
+        assert!(!dacl_contains_deny_ace_for_sid(
+            legacy.path(),
+            TEST_SESSION_SID
+        ));
+    }
+
+    #[test]
+    fn sink_hint_is_sink_specific() {
+        let sink = PathBuf::from(r"C:\ProgramData\nono\receipts");
+        let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path, or run nono from a working \
+                         directory under your user profile (USERPROFILE)"
+            .to_string();
+        let forbidden = [
+            "(OI)(CI)F",
+            "FullControl",
+            "user profile",
+            "USERPROFILE",
+            "working directory",
+        ];
+        let commands = sink_setup_commands(&sink).unwrap();
+        for original in [
+            NonoError::LabelApplyFailed {
+                path: sink.clone(),
+                hresult: 5,
+                hint: core_hint.clone(),
+            },
+            NonoError::DaclApplyFailed {
+                path: sink.clone(),
+                hresult: 1307,
+                hint: core_hint.clone(),
+            },
+        ] {
+            let label = |e: &NonoError| match e {
+                NonoError::LabelApplyFailed { .. } => "label",
+                NonoError::DaclApplyFailed { .. } => "dacl",
+                _ => "other",
+            };
+            let want_variant = label(&original);
+            let (want_path, want_code) = match &original {
+                NonoError::LabelApplyFailed { path, hresult, .. }
+                | NonoError::DaclApplyFailed { path, hresult, .. } => (path.clone(), *hresult),
+                _ => unreachable!(),
+            };
+            let wrapped = sink_error_hint(original, &sink);
+            assert_eq!(label(&wrapped), want_variant, "same variant");
+            let (path, hresult, hint) = match &wrapped {
+                NonoError::LabelApplyFailed {
+                    path,
+                    hresult,
+                    hint,
+                }
+                | NonoError::DaclApplyFailed {
+                    path,
+                    hresult,
+                    hint,
+                } => (path, *hresult, hint),
+                _ => unreachable!(),
+            };
+            assert_eq!(path, &want_path);
+            assert_eq!(hresult, want_code);
+            assert!(hint.contains(&sink.display().to_string()), "{hint}");
+            assert!(
+                hint.contains("6.4") && hint.contains("Receipt sink"),
+                "{hint}"
+            );
+            assert!(hint.contains("not in the hardened shape"), "{hint}");
+            for command in &commands {
+                assert!(hint.contains(command.as_str()), "{command} missing: {hint}");
+            }
+            for bad in forbidden {
+                assert!(!hint.contains(bad), "{bad:?} in {hint}");
+            }
+        }
+        // Any other error passes through unchanged.
+        let other = sink_error_hint(NonoError::Snapshot("x".to_string()), &sink);
+        assert!(matches!(other, NonoError::Snapshot(ref m) if m == "x"));
+    }
+
+    #[test]
+    fn sink_setup_commands_shape() {
+        let sink = PathBuf::from(r"\\?\C:\ProgramData\nono\receipts");
+        let commands = sink_setup_commands(&sink).unwrap();
+        let p = r"C:\ProgramData\nono\receipts";
+        let expected = vec![
+            format!("New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"),
+            [
+                "Get-ChildItem -LiteralPath '",
+                p,
+                "' -Force | ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
+            ]
+            .concat(),
+            format!("takeown /F '{p}' /A"),
+            format!("icacls '{p}' /reset"),
+            format!(
+                "icacls '{p}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)(F)\" \
+                 \"*S-1-5-32-544:(OI)(CI)(F)\" \"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)\""
+            ),
+            format!("icacls '{p}' /setintegritylevel M"),
+        ];
+        assert_eq!(commands, expected, "exactly these commands, nothing else");
+        assert!(
+            commands[1].contains("/inheritance:d"),
+            "the freeze comes first after the create, before any DACL change"
+        );
+
+        // No Users grant is inheritable or carries a modify/full/re-ACL/delete
+        // right.
+        let users_sid = "*S-1-5-32-545:";
+        for command in &commands {
+            let mut rest = command.as_str();
+            while let Some(at) = rest.find(users_sid) {
+                let spec = &rest[at + users_sid.len()..];
+                let spec = &spec[..spec.find('"').unwrap_or(spec.len())];
+                assert!(
+                    !spec.contains("(OI)") && !spec.contains("(CI)"),
+                    "inheritable Users grant: {command}"
+                );
+                for token in spec.split(['(', ')', ',']).filter(|t| !t.is_empty()) {
+                    assert!(
+                        !["M", "F", "WDAC", "WO", "DE", "DC"].contains(&token),
+                        "Users right {token}: {command}"
+                    );
+                }
+                rest = &rest[at + users_sid.len()..];
+            }
+        }
+
+        // The descriptor the commands reach (measured on a scratch directory
+        // in plan 126.1-45, owner set by `takeown /A`) is Hardened.
+        assert_eq!(
+            classify_sink_sddl(
+                "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)",
+                false
+            ),
+            SinkShape::Hardened
+        );
+
+        // Rendering: UNC prefix stripped; quotes, brackets and control
+        // characters refused, never escaped.
+        let unc = sink_setup_commands(Path::new(r"\\?\UNC\server\share\receipts")).unwrap();
+        assert!(unc[3].contains(r"'\\server\share\receipts'"), "{}", unc[3]);
+        for bad in [
+            r"C:\Program'Data\receipts",
+            "C:\\Program\u{2019}Data\\receipts",
+            r"C:\Program[1]\receipts",
+            "C:\\Program\nData",
+        ] {
+            assert!(sink_setup_commands(Path::new(bad)).is_err(), "{bad:?}");
+        }
     }
 }
