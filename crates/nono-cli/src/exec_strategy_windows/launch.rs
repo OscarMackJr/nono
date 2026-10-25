@@ -2870,10 +2870,50 @@ fn write_agent_projections(
     Ok(())
 }
 
+/// Plan 126.1-52 (R4-B-WR-04): attempts of [`remove_stale_projection_bounded`].
+const STALE_PROJECTION_ATTEMPTS: u32 = 5;
+/// Plan 126.1-52: the pause between two removal attempts (5 attempts span
+/// 200 ms of waiting, inside the 250 ms window the contract names).
+const STALE_PROJECTION_RETRY_GAP: Duration = Duration::from_millis(50);
+
+/// Fixed `nono_security` text when a stale projection outlived the bounded
+/// removal at reconcile (no contents, no path).
+const STALE_PROJECTION_WARNING: &str = "a stale receipt projection could not be removed after a \
+     refused launch; the chain's last record is authoritative and the guard retries at finish";
+
+/// Remove a receipt projection that no longer states what happened (a `Ran`
+/// projection after a refusal). Plan 126.1-52 (R4-B-WR-04): an AV/EDR scanner
+/// or a same-user reader may hold a freshly written file open without
+/// FILE_SHARE_DELETE, so the removal is retried
+/// [`STALE_PROJECTION_ATTEMPTS`] times, [`STALE_PROJECTION_RETRY_GAP`] apart.
+/// Returns `true` once the file is absent (an already-absent file counts).
+/// Never logs, so it is safe on the guard's quiet console path; never reads
+/// the file, so it can never leak its contents.
+pub(super) fn remove_stale_projection_bounded(path: &Path) -> bool {
+    for attempt in 0..STALE_PROJECTION_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(STALE_PROJECTION_RETRY_GAP);
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => {}
+        }
+    }
+    false
+}
+
 /// Undo or correct the projections: delete `<sid>.agent.json` and replace
 /// `<sid>.receipt.json` with the `Refused` receipt bytes (when available).
 /// Best effort; failures are logged without contents.
-fn reconcile_agent_projections(
+///
+/// Plan 126.1-52 (R4-B-WR-04): no `Ran` projection outlives a refusal, even
+/// while a third party holds the file. When the rewrite fails (or there are
+/// no Refused bytes) the stale projection is removed through
+/// [`remove_stale_projection_bounded`]. If it is still there afterwards the
+/// session context is marked `projection_stale` (the revoke guard retries at
+/// finish) and one fixed `nono_security` warning is emitted.
+pub(super) fn reconcile_agent_projections(
     ctx: &super::agent_session::AgentSessionContext,
     refused_bytes: Option<&[u8]>,
 ) {
@@ -2882,27 +2922,34 @@ fn reconcile_agent_projections(
     if let Err(e) = ctx.dir.delete_agent_json() {
         tracing::warn!("agent record could not be removed after a refused launch: {e}");
     }
-    match refused_bytes {
-        Some(bytes) => {
-            if let Err(e) = ctx.dir.rewrite_receipt_json(bytes) {
-                tracing::warn!("refused receipt projection could not be written: {e}");
+    let receipt = &ctx.dir.paths().receipt;
+    let projection_ok = match refused_bytes {
+        Some(bytes) => match ctx.dir.rewrite_receipt_json(bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                // Whatever the kind, the old (`Ran`) bytes are still in place:
+                // fall through to the removal.
+                tracing::warn!(
+                    "refused receipt projection could not be written ({}); removing the stale \
+                     projection instead",
+                    e.kind().as_str()
+                );
+                remove_stale_projection_bounded(receipt)
             }
-        }
+        },
         None => {
             // Plan 41 (R3-B-WR-01): no `Ran` projection may outlive a refusal.
             // The corrective record could not be chained, so the `Ran` bytes
             // written before the failure are false; remove them (the guard's
             // fallback re-emits a Refused record and projection if the sink
             // recovers). An already-absent file is fine.
-            match std::fs::remove_file(&ctx.dir.paths().receipt) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(
-                    "stale receipt projection could not be removed after a refused launch: {e}"
-                ),
-            }
             tracing::warn!("no refused receipt bytes available for the projection");
+            remove_stale_projection_bounded(receipt)
         }
+    };
+    if !projection_ok {
+        ctx.mark_projection_stale();
+        tracing::warn!(target: "nono_security", "{STALE_PROJECTION_WARNING}");
     }
 }
 
@@ -8117,6 +8164,83 @@ mod attestation_gate_tests {
             "Ran",
             "the Ran record stays the last chain record: {records:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 126.1 plan 52 (R4-B-WR-04): no `Ran` projection outlives a refusal
+    // while a third party holds the file
+    // -----------------------------------------------------------------------
+
+    /// After `proceed_run`: chain the corrective `Refused` record (the test
+    /// sink is the gate's), mark it chained, and return its projection bytes.
+    fn chain_refused_record(run: &AgentRun) -> Vec<u8> {
+        let mut refused = read_receipt_json(&run.ctx);
+        refused.outcome = nono::SessionOutcome::Refused;
+        crate::receipt_sink::ReceiptWriter::new(AGENT_SID.to_string(), run.sink.path())
+            .unwrap()
+            .write_receipt(&refused)
+            .unwrap();
+        run.ctx.mark_refused_chained();
+        serde_json::to_vec(&refused).unwrap()
+    }
+
+    /// The holder releases 120 ms into the reconcile: the rewrite fails
+    /// (rename over a held file), the fall-through removal retries and wins.
+    #[test]
+    fn agent_refusal_rewrite_blocked_falls_through() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let refused = chain_refused_record(&run);
+        let holder = crate::agent_session_files::scanner_hold(
+            &run.ctx.paths.receipt,
+            Some(Duration::from_millis(120)),
+        );
+        let started = std::time::Instant::now();
+        reconcile_agent_projections(&run.ctx, Some(&refused));
+        let took = started.elapsed();
+        holder.release();
+        assert!(
+            !run.ctx.paths.receipt.exists(),
+            "a stale Ran projection outlived the refusal (rewrite blocked, no fall-through)"
+        );
+        assert!(
+            took >= Duration::from_millis(100),
+            "the removal must have waited for the holder: {took:?}"
+        );
+        assert!(!run.ctx.projection_stale(), "removed within the window");
+        assert!(!run.ctx.paths.agent.exists());
+        let records = chain_records(run.sink.path(), AGENT_SID);
+        assert_eq!(
+            records.last().unwrap()["receipt"]["outcome"],
+            "Refused",
+            "{records:?}"
+        );
+    }
+
+    /// The `None` arm (both chain writes failed): the same holder, and the
+    /// projection is removed once it lets go inside the retry window.
+    #[test]
+    fn agent_refusal_none_arm_retries_delete() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let holder = crate::agent_session_files::scanner_hold(
+            &run.ctx.paths.receipt,
+            Some(Duration::from_millis(120)),
+        );
+        let started = std::time::Instant::now();
+        reconcile_agent_projections(&run.ctx, None);
+        let took = started.elapsed();
+        holder.release();
+        assert!(
+            !run.ctx.paths.receipt.exists(),
+            "the stale Ran projection survived the None arm"
+        );
+        assert!(
+            took >= Duration::from_millis(100),
+            "the removal must have waited for the holder: {took:?}"
+        );
+        assert!(!run.ctx.projection_stale());
+        assert!(!run.ctx.refused_chained());
     }
 
     /// R2-B-IN-05: the gate's grants and seal are visible through the

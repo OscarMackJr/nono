@@ -237,6 +237,67 @@ impl WriteNewFailure {
     }
 }
 
+/// Which step of [`SessionDir::rewrite_receipt_json`] failed (plan 126.1-52,
+/// R4-B-WR-04). The kind is all a caller logs; no record contents are ever
+/// part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptRewriteFailure {
+    /// The temp file could not be created or written.
+    TempNotWritten,
+    /// The rename over the projection failed with a sharing violation:
+    /// another handle has `.receipt.json` open without FILE_SHARE_DELETE (an
+    /// AV/EDR scanner, a same-user reader).
+    SharingViolation,
+    /// The rename failed with access denied. On Windows a replace over a file
+    /// held open by another process reports this as well, so it is treated
+    /// like a sharing violation by the caller.
+    AccessDenied,
+    /// Any other rename failure.
+    Other,
+}
+
+impl ReceiptRewriteFailure {
+    fn from_rename_error(e: &std::io::Error) -> Self {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        match e.raw_os_error().and_then(|c| u32::try_from(c).ok()) {
+            Some(ERROR_SHARING_VIOLATION) => Self::SharingViolation,
+            Some(ERROR_ACCESS_DENIED) => Self::AccessDenied,
+            _ => Self::Other,
+        }
+    }
+
+    /// Fixed text for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TempNotWritten => "temp file not written",
+            Self::SharingViolation => "sharing violation",
+            Self::AccessDenied => "access denied",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The error of [`SessionDir::rewrite_receipt_json`]: the failure kind plus
+/// the underlying error (paths and OS text only, never record contents).
+#[derive(Debug)]
+pub struct ReceiptRewriteError {
+    kind: ReceiptRewriteFailure,
+    error: NonoError,
+}
+
+impl ReceiptRewriteError {
+    /// Which step failed.
+    pub fn kind(&self) -> ReceiptRewriteFailure {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for ReceiptRewriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.error, self.kind.as_str())
+    }
+}
+
 /// The mutable part of a [`SessionDir`]: the child grants made so far and
 /// whether the directory is sealed.
 #[derive(Debug, Default)]
@@ -565,8 +626,14 @@ impl SessionDir {
     ///
     /// # Errors
     ///
-    /// `Err` if any step fails (the temp file is removed best-effort).
-    pub fn rewrite_receipt_json(&self, bytes: &[u8]) -> Result<()> {
+    /// `Err` if any step fails. On a rename failure the temp file is removed
+    /// before returning, and the error says which kind of failure it was
+    /// (plan 126.1-52, R4-B-WR-04): the caller then falls through to removing
+    /// the stale projection.
+    pub fn rewrite_receipt_json(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<(), ReceiptRewriteError> {
         let tmp = self.paths.dir.join(format!(
             "{}.receipt.json.tmp",
             self.paths
@@ -576,11 +643,18 @@ impl SessionDir {
                 .map(|n| n.trim_end_matches(".receipt.json"))
                 .unwrap_or("session")
         ));
-        Self::write_new(&tmp, bytes, &self.child_readable_entries())
-            .map_err(WriteNewFailure::into_error)?;
+        Self::write_new(&tmp, bytes, &self.child_readable_entries()).map_err(|f| {
+            ReceiptRewriteError {
+                kind: ReceiptRewriteFailure::TempNotWritten,
+                error: f.into_error(),
+            }
+        })?;
         std::fs::rename(&tmp, &self.paths.receipt).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            err(format!("cannot replace receipt: {e}"))
+            ReceiptRewriteError {
+                kind: ReceiptRewriteFailure::from_rename_error(&e),
+                error: err(format!("cannot replace receipt: {e}")),
+            }
         })
     }
 
@@ -747,6 +821,72 @@ fn open_record_for_hold(path: &Path) -> std::io::Result<std::fs::File> {
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(path)
+}
+
+/// Plan 126.1-52 (R4-B-WR-04) test seam: a third party (an AV/EDR scanner, a
+/// same-user reader) that holds a record open without FILE_SHARE_DELETE on its
+/// own thread. It is opened before [`scanner_hold`] returns; it is released
+/// after `release_after` or on [`ScannerHold::release`], whichever is first.
+#[cfg(test)]
+pub(crate) struct ScannerHold {
+    release: std::sync::mpsc::Sender<()>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl ScannerHold {
+    /// Release now (and wait until the handle is closed).
+    pub(crate) fn release(mut self) {
+        self.release_now();
+    }
+
+    fn release_now(&mut self) {
+        let _ = self.release.send(());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScannerHold {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+/// Start a [`ScannerHold`] on `path` (`None`: until released).
+#[cfg(test)]
+pub(crate) fn scanner_hold(path: &Path, release_after: Option<std::time::Duration>) -> ScannerHold {
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let path = path.to_path_buf();
+    let join = std::thread::spawn(move || {
+        let file = open_record_for_hold(&path);
+        let report = file.as_ref().map(|_| ()).map_err(|e| e.to_string());
+        let ok = report.is_ok();
+        let _ = opened_tx.send(report);
+        if ok {
+            match release_after {
+                Some(d) => {
+                    let _ = release_rx.recv_timeout(d);
+                }
+                None => {
+                    let _ = release_rx.recv();
+                }
+            }
+        }
+        drop(file);
+    });
+    match opened_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => panic!("the scanner hold could not open the record: {e}"),
+        Err(e) => panic!("the scanner hold thread ended early: {e}"),
+    }
+    ScannerHold {
+        release: release_tx,
+        join: Some(join),
+    }
 }
 
 /// Which record object an SDDL belongs to (it decides the per-trustee maxima).
@@ -1481,6 +1621,41 @@ mod tests {
         );
         assert!(!dir.paths().dir.join("sess11.receipt.json.tmp").exists());
         dir.verify_record_dacls().unwrap();
+    }
+
+    /// Plan 126.1-52 (R4-B-WR-04): a third party holds `.receipt.json` open
+    /// without FILE_SHARE_DELETE (the share mode the supervisor's own record
+    /// hold uses). The rename fails, the error names a held target, no temp
+    /// file remains and the original bytes are untouched.
+    #[test]
+    fn rewrite_receipt_json_rename_failure_cleans_temp() {
+        let s = sink();
+        let dir = SessionDir::create_in(s.path(), "sess11b").unwrap();
+        dir.grant_child_read(PACKAGE_SID).unwrap();
+        dir.write_receipt_json(b"{\"v\":1}").unwrap();
+        dir.seal().unwrap();
+        let holder = open_record_for_hold(&dir.paths().receipt).unwrap();
+        let e = dir.rewrite_receipt_json(b"{\"v\":2}").unwrap_err();
+        assert!(
+            matches!(
+                e.kind(),
+                ReceiptRewriteFailure::SharingViolation | ReceiptRewriteFailure::AccessDenied
+            ),
+            "a held target is reported as such: {e}"
+        );
+        println!(
+            "rewrite_receipt_json held-target failure kind: {:?}",
+            e.kind()
+        );
+        assert!(
+            !dir.paths().dir.join("sess11b.receipt.json.tmp").exists(),
+            "no temp file may remain after a rename failure"
+        );
+        drop(holder);
+        assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{\"v\":1}");
+        // Unheld, the same call succeeds.
+        dir.rewrite_receipt_json(b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{\"v\":2}");
     }
 
     /// Plan 19 (operator decision): while the supervisor holds the records,
