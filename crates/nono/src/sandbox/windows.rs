@@ -2134,24 +2134,136 @@ pub fn apply_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> Result<()>
 /// existing path (`ERROR_ALREADY_EXISTS`), or any other Win32 failure.
 #[cfg(target_os = "windows")]
 pub fn create_dir_with_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, FALSE, TRUE};
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    const CALLER: &str = "create_dir_with_protected_dacl";
+    with_protected_security_attributes(path, entries, CALLER, |sa| {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            // SAFETY: `wide_path` is a valid nul-terminated UTF-16 buffer; `sa`,
+            // the descriptor it points at and the ACL that descriptor references
+            // are all alive for the duration of the call (owned by
+            // `with_protected_security_attributes`).
+            CreateDirectoryW(wide_path.as_ptr(), sa)
+        };
+        if ok == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { GetLastError() };
+            let what = if code == ERROR_ALREADY_EXISTS {
+                "the path already exists (refusing to adopt it)"
+            } else {
+                "CreateDirectoryW failed"
+            };
+            return Err(protected_create_error(path, CALLER, code, what));
+        }
+        Ok(())
+    })
+}
+
+/// Creates the FILE `path` with a PROTECTED DACL holding exactly `entries`,
+/// atomically: the security descriptor is passed to `CreateFileW` with
+/// `CREATE_NEW`, so no inherited ACE exists at any instant. A path that
+/// already exists is refused (never adopted, never truncated). The returned
+/// handle is opened with `access` and `FILE_SHARE_READ`.
+///
+/// Phase 126.1 plan 45 (R4-B-CR-01): receipt chain files are created through
+/// this so no inherited sink ACE can reach a chain record.
+///
+/// The owner-implicit-rights caveat of [`apply_protected_dacl`] applies here
+/// too: supply an [`OWNER_RIGHTS_SID`] entry to strip the owner's implicit
+/// `WRITE_DAC`. The creating handle itself is granted `access` regardless of
+/// the new DACL; the DACL governs every later open.
+///
+/// # Errors
+///
+/// `NonoError::DaclApplyFailed` on an empty entry list, an unparsable SID, an
+/// existing path (`ERROR_FILE_EXISTS`, 80), or any other Win32 failure.
+#[cfg(target_os = "windows")]
+pub fn create_file_with_protected_dacl(
+    path: &Path,
+    entries: &[ProtectedAce],
+    access: u32,
+) -> Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    };
+
+    const CALLER: &str = "create_file_with_protected_dacl";
+    with_protected_security_attributes(path, entries, CALLER, |sa| {
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            // SAFETY: `wide_path` is a valid nul-terminated UTF-16 buffer; `sa`,
+            // the descriptor it points at and the ACL that descriptor references
+            // are all alive for the duration of the call. The template handle
+            // is null, which CREATE_NEW permits.
+            CreateFileW(
+                wide_path.as_ptr(),
+                access,
+                FILE_SHARE_READ,
+                sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { GetLastError() };
+            let what = if code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS {
+                "the path already exists (refusing to adopt it)"
+            } else {
+                "CreateFileW failed"
+            };
+            return Err(protected_create_error(path, CALLER, code, what));
+        }
+        // SAFETY: `handle` is a valid file handle just returned by CreateFileW
+        // and owned by nobody else; ownership moves into the File, which
+        // closes it on drop.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn protected_create_error(path: &Path, caller: &str, hresult: u32, what: &str) -> NonoError {
+    NonoError::DaclApplyFailed {
+        path: path.to_path_buf(),
+        hresult,
+        hint: format!("{caller}: {what} (0x{hresult:08X}) for {}", path.display()),
+    }
+}
+
+/// Builds an absolute security descriptor carrying a PROTECTED DACL of exactly
+/// `entries` and hands `SECURITY_ATTRIBUTES` pointing at it to `create`. The
+/// descriptor and its ACL live on this frame for the whole call and are freed
+/// on every path (the ACL by `OwnedAcl`'s Drop).
+#[cfg(target_os = "windows")]
+fn with_protected_security_attributes<T>(
+    path: &Path,
+    entries: &[ProtectedAce],
+    caller: &str,
+    create: impl FnOnce(&windows_sys::Win32::Security::SECURITY_ATTRIBUTES) -> Result<T>,
+) -> Result<T> {
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
     use windows_sys::Win32::Security::{
         InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
         SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
     };
-    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 
-    let fail = |hresult: u32, what: &str| NonoError::DaclApplyFailed {
-        path: path.to_path_buf(),
-        hresult,
-        hint: format!(
-            "create_dir_with_protected_dacl: {what} (0x{hresult:08X}) for {}",
-            path.display()
-        ),
-    };
-
-    let acl = build_protected_acl(path, entries, "create_dir_with_protected_dacl")?;
+    let acl = build_protected_acl(path, entries, caller)?;
 
     // SAFETY: SECURITY_DESCRIPTOR is a plain C struct of integers and raw
     // pointers; all-zero is a valid bit pattern, and it is initialized by
@@ -2165,21 +2277,27 @@ pub fn create_dir_with_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> 
     };
     if ok == 0 {
         // SAFETY: GetLastError has no preconditions.
-        return Err(fail(
-            unsafe { GetLastError() },
+        let code = unsafe { GetLastError() };
+        return Err(protected_create_error(
+            path,
+            caller,
+            code,
             "InitializeSecurityDescriptor failed",
         ));
     }
     let ok = unsafe {
         // SAFETY: `psd` is initialized; the ACL is owned by `acl`, which
-        // outlives every use of the descriptor (the CreateDirectoryW call
-        // below). The descriptor stores the pointer, not a copy.
+        // outlives every use of the descriptor (the `create` call below). The
+        // descriptor stores the pointer, not a copy.
         SetSecurityDescriptorDacl(psd, TRUE, acl.0, FALSE)
     };
     if ok == 0 {
         // SAFETY: GetLastError has no preconditions.
-        return Err(fail(
-            unsafe { GetLastError() },
+        let code = unsafe { GetLastError() };
+        return Err(protected_create_error(
+            path,
+            caller,
+            code,
             "SetSecurityDescriptorDacl failed",
         ));
     }
@@ -2189,8 +2307,11 @@ pub fn create_dir_with_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> 
     };
     if ok == 0 {
         // SAFETY: GetLastError has no preconditions.
-        return Err(fail(
-            unsafe { GetLastError() },
+        let code = unsafe { GetLastError() };
+        return Err(protected_create_error(
+            path,
+            caller,
+            code,
             "SetSecurityDescriptorControl failed",
         ));
     }
@@ -2200,28 +2321,11 @@ pub fn create_dir_with_protected_dacl(path: &Path, entries: &[ProtectedAce]) -> 
         lpSecurityDescriptor: psd,
         bInheritHandle: FALSE,
     };
-    let wide_path: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let ok = unsafe {
-        // SAFETY: `wide_path` is a valid nul-terminated UTF-16 buffer; `sa`,
-        // the descriptor it points at and the ACL that descriptor references
-        // are all alive for the duration of the call.
-        CreateDirectoryW(wide_path.as_ptr(), &sa)
-    };
-    if ok == 0 {
-        // SAFETY: GetLastError has no preconditions.
-        let code = unsafe { GetLastError() };
-        let what = if code == ERROR_ALREADY_EXISTS {
-            "the path already exists (refusing to adopt it)"
-        } else {
-            "CreateDirectoryW failed"
-        };
-        return Err(fail(code, what));
-    }
-    Ok(())
+    let result = create(&sa);
+    // The descriptor references the ACL by pointer: keep it alive until after
+    // `create` returns.
+    drop(acl);
+    result
 }
 
 /// Returns the DACL of `path` as an SDDL string (e.g. `D:PAI(A;;FA;;;SY)`),
@@ -6959,9 +7063,9 @@ mod dacl_grant_tests {
 #[allow(clippy::unwrap_used)]
 mod protected_dacl_tests {
     use super::{
-        apply_protected_dacl, create_dir_with_protected_dacl, current_user_sid_string,
-        dacl_to_sddl, ProtectedAce, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
-        PROTECTED_ACE_READ,
+        apply_protected_dacl, create_dir_with_protected_dacl, create_file_with_protected_dacl,
+        current_user_sid_string, dacl_to_sddl, owner_dacl_sddl, ProtectedAce, OWNER_RIGHTS_SID,
+        PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
     };
     use tempfile::tempdir;
 
@@ -7140,6 +7244,147 @@ mod protected_dacl_tests {
     fn protected_dacl_current_user_sid_is_well_formed() {
         let sid = current_user_sid_string().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{sid}");
+    }
+
+    /// Phase 126.1 plan 45: the chain-file entries shape (append-only writer).
+    fn file_entries() -> Vec<ProtectedAce> {
+        vec![
+            ProtectedAce {
+                sid: "S-1-5-18".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: "S-1-5-32-544".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: current_user_sid_string().unwrap(),
+                mask: PROTECTED_ACE_READ | FILE_APPEND,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: OWNER_RIGHTS_SID.to_string(),
+                mask: PROTECTED_ACE_READ,
+                inherit: false,
+            },
+        ]
+    }
+
+    /// FILE_APPEND_DATA.
+    const FILE_APPEND: u32 = 0x0004;
+    /// FILE_APPEND_DATA | SYNCHRONIZE.
+    const APPEND_ACCESS: u32 = 0x0010_0004;
+
+    #[test]
+    fn protected_file_create_exact_dacl() {
+        let parent = tempdir().unwrap();
+        // The parent carries an inheritable Everyone ACE: a file created with
+        // an inherited DACL would show it (as `;ID;` ... `;;;WD)`).
+        apply_protected_dacl(
+            parent.path(),
+            &[
+                ProtectedAce {
+                    sid: current_user_sid_string().unwrap(),
+                    mask: PROTECTED_ACE_FULL_CONTROL,
+                    inherit: true,
+                },
+                ProtectedAce {
+                    sid: "S-1-1-0".to_string(),
+                    mask: PROTECTED_ACE_FULL_CONTROL,
+                    inherit: true,
+                },
+            ],
+        )
+        .unwrap();
+        let control = parent.path().join("control.jsonl");
+        std::fs::write(&control, b"").unwrap();
+        assert!(
+            owner_dacl_sddl(&control).unwrap().contains(";;;WD)"),
+            "control: the parent's inheritable Everyone ACE must reach a plain file"
+        );
+
+        let target = parent.path().join("seg.jsonl");
+        let file =
+            create_file_with_protected_dacl(&target, &file_entries(), APPEND_ACCESS).unwrap();
+        drop(file);
+        let sddl = owner_dacl_sddl(&target).unwrap();
+        let dacl = &sddl[sddl.find("D:").unwrap()..];
+        assert!(dacl.starts_with("D:P"), "protected from creation: {sddl}");
+        assert!(!dacl.contains(";ID;"), "no inherited ACE: {sddl}");
+        assert!(!dacl.contains(";;;WD)"), "no Everyone ACE: {sddl}");
+        assert_eq!(dacl.matches("(A;").count(), 4, "exactly 4 ACEs: {sddl}");
+        assert!(
+            dacl.contains("(A;;FA;;;SY)") && dacl.contains("(A;;FA;;;BA)"),
+            "{sddl}"
+        );
+        assert!(dacl.contains("(A;;FR;;;OW)"), "{sddl}");
+        let user = current_user_sid_string().unwrap();
+        assert!(
+            dacl.contains(&format!("(A;;0x12008d;;;{user})")),
+            "user read+append: {sddl}"
+        );
+    }
+
+    #[test]
+    fn protected_file_create_refuses_existing() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("seg.jsonl");
+        std::fs::write(&target, b"original bytes").unwrap();
+        let err = create_file_with_protected_dacl(&target, &file_entries(), APPEND_ACCESS)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::NonoError::DaclApplyFailed { hresult: 80, .. }
+            ),
+            "ERROR_FILE_EXISTS expected: {err:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original bytes");
+        assert!(
+            !owner_dacl_sddl(&target).unwrap().contains("D:P"),
+            "the existing file's DACL must be left untouched"
+        );
+    }
+
+    #[test]
+    fn protected_file_create_refuses_empty_entries() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("seg.jsonl");
+        let err = create_file_with_protected_dacl(&target, &[], APPEND_ACCESS)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::error::NonoError::DaclApplyFailed { .. }),
+            "{err:?}"
+        );
+        assert!(!target.exists(), "an empty list creates nothing");
+    }
+
+    #[test]
+    fn protected_file_create_handle_appends() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("seg.jsonl");
+        let mut file =
+            create_file_with_protected_dacl(&target, &file_entries(), APPEND_ACCESS).unwrap();
+        file.write_all(b"line-1\n").unwrap();
+        file.write_all(b"line-2\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&target).unwrap(), b"line-1\nline-2\n");
+        // A later append-only open (what the receipt writer does) works under
+        // the protected DACL and appends.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut again = std::fs::OpenOptions::new()
+            .append(true)
+            .access_mode(APPEND_ACCESS)
+            .open(&target)
+            .unwrap();
+        again.write_all(b"line-3\n").unwrap();
+        drop(again);
+        assert_eq!(std::fs::read(&target).unwrap(), b"line-1\nline-2\nline-3\n");
     }
 
     /// Phase 126.1 plan 08 Wave-0 spike (A4, A14). Run with
