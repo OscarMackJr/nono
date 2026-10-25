@@ -1609,17 +1609,10 @@ fn endpoint_allowed(rules: &[EndpointRule], method: &str, path: &str) -> bool {
 ///
 /// Returns the resolved segments and whether any `..` tried to pop above the
 /// root (`escaped_root`). Single source of truth for dot-segment handling:
-/// `normalize_path` uses the segments, `path_is_ambiguous` uses the flag.
-fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
-    let (stack, escaped_root) = resolve_dot_segments_borrowed(decoded_no_query);
-    (
-        stack.into_iter().map(str::to_string).collect(),
-        escaped_root,
-    )
-}
-
-/// Borrowing form of [`resolve_dot_segments`]: the segments are slices of the
-/// input, so no owned copy of a credential-bearing path is made.
+/// `normalize_path` and `normalize_path_zeroizing` use the segments,
+/// `path_is_ambiguous` uses the flag. The segments are slices of the input,
+/// so no owned copy of a credential-bearing path is made (R4-A-WR-02: the
+/// plain-`String` form that copied every segment is gone).
 fn resolve_dot_segments_borrowed(decoded_no_query: &str) -> (Vec<&str>, bool) {
     let mut stack: Vec<&str> = Vec::new();
     let mut escaped_root = false;
@@ -1637,6 +1630,91 @@ fn resolve_dot_segments_borrowed(decoded_no_query: &str) -> (Vec<&str>, bool) {
     (stack, escaped_root)
 }
 
+/// A percent-decoded, lossy-UTF-8 view of a query-stripped path that never
+/// holds path text in plain heap: either the input itself (nothing to
+/// decode) or one exact-size `Zeroizing` buffer.
+pub(crate) enum DecodedPath<'a> {
+    /// No `%` escape: the input, borrowed.
+    Borrowed(&'a str),
+    /// urlencoding's decode buffer (moved, not copied, when it is valid
+    /// UTF-8) or the exact-size lossy repair of it.
+    Owned(Zeroizing<String>),
+}
+
+impl DecodedPath<'_> {
+    /// The decoded text.
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            DecodedPath::Borrowed(s) => s,
+            DecodedPath::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam: make the next zeroizing path reservation fail, so the
+    /// allocation-failure branch of the decode can be exercised.
+    static FAIL_PATH_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `try_reserve_exact` for a path buffer, with a test-only failure seam.
+fn reserve_path_exact(buf: &mut String, additional: usize) -> Option<()> {
+    #[cfg(test)]
+    if FAIL_PATH_RESERVE.with(|f| f.replace(false)) {
+        return None;
+    }
+    buf.try_reserve_exact(additional).ok()
+}
+
+/// Percent-decode `path_no_query` and repair invalid UTF-8 (each invalid
+/// sequence becomes U+FFFD, exactly as `String::from_utf8_lossy`), without a
+/// plain-heap copy of the path (R3-A-WR-04, R4-A-WR-02).
+///
+/// The one decode used by both [`normalize_path_zeroizing`] and
+/// [`path_is_ambiguous`]. `decode_binary` returns `Borrowed` when nothing was
+/// decoded, and otherwise its single exact-capacity buffer, which is moved
+/// (not copied) into a `Zeroizing<String>` when it is valid UTF-8. Invalid
+/// UTF-8 is repaired into a new `Zeroizing<String>` reserved at its exact
+/// final size; the decode buffer is zeroized on drop.
+///
+/// Returns `None` only when the repair buffer cannot be allocated or its size
+/// overflows; every caller treats that as fail closed.
+pub(crate) fn decode_path_zeroizing(path_no_query: &str) -> Option<DecodedPath<'_>> {
+    let owned_bytes;
+    let bytes: &[u8] = match urlencoding::decode_binary(path_no_query.as_bytes()) {
+        // A borrowed result is a slice of the input: valid UTF-8 unless it
+        // was cut inside a sequence, which the repair below handles.
+        std::borrow::Cow::Borrowed(b) => match std::str::from_utf8(b) {
+            Ok(s) => return Some(DecodedPath::Borrowed(s)),
+            Err(_) => b,
+        },
+        std::borrow::Cow::Owned(v) => match String::from_utf8(v) {
+            Ok(s) => return Some(DecodedPath::Owned(Zeroizing::new(s))),
+            Err(e) => {
+                owned_bytes = Zeroizing::new(e.into_bytes());
+                &owned_bytes
+            }
+        },
+    };
+    let mut total = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        total = total.checked_add(chunk.valid().len())?;
+        if !chunk.invalid().is_empty() {
+            total = total.checked_add('\u{FFFD}'.len_utf8())?;
+        }
+    }
+    let mut buf = Zeroizing::new(String::new());
+    reserve_path_exact(&mut buf, total)?;
+    for chunk in bytes.utf8_chunks() {
+        buf.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            buf.push('\u{FFFD}');
+        }
+    }
+    Some(DecodedPath::Owned(buf))
+}
+
 /// [`normalize_path`] for a path that carries a credential (the post-splice
 /// wire path in `url_path` mode). Every buffer that holds path text is a
 /// `Zeroizing` buffer of exact size and the segments are borrowed `&str`s, so
@@ -1647,49 +1725,11 @@ fn resolve_dot_segments_borrowed(decoded_no_query: &str) -> (Vec<&str>, bool) {
 /// equals `normalize_path` for every input.
 pub(crate) fn normalize_path_zeroizing(path: &str) -> Option<Zeroizing<String>> {
     let path = path.split('?').next().unwrap_or(path);
-
-    // Percent-decode. `Borrowed` means nothing was decoded (no copy needed);
-    // `Owned` is urlencoding's single exact-capacity buffer, now zeroizing.
-    let binary = urlencoding::decode_binary(path.as_bytes());
-    let owned_bytes;
-    let bytes: &[u8] = match binary {
-        std::borrow::Cow::Borrowed(b) => b,
-        std::borrow::Cow::Owned(v) => {
-            owned_bytes = Zeroizing::new(v);
-            &owned_bytes
-        }
-    };
-
-    // Lossy UTF-8 (invalid sequences become U+FFFD, as `from_utf8_lossy`),
-    // built into an exact-size zeroizing String only when invalid bytes exist.
-    let lossy;
-    let text: &str = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            let mut total = 0usize;
-            for chunk in bytes.utf8_chunks() {
-                total = total.checked_add(chunk.valid().len())?;
-                if !chunk.invalid().is_empty() {
-                    total = total.checked_add('\u{FFFD}'.len_utf8())?;
-                }
-            }
-            let mut buf = Zeroizing::new(String::new());
-            buf.try_reserve_exact(total).ok()?;
-            for chunk in bytes.utf8_chunks() {
-                buf.push_str(chunk.valid());
-                if !chunk.invalid().is_empty() {
-                    buf.push('\u{FFFD}');
-                }
-            }
-            lossy = buf;
-            lossy.as_str()
-        }
-    };
-
-    let (segments, _escaped_root) = resolve_dot_segments_borrowed(text);
+    let decoded = decode_path_zeroizing(path)?;
+    let (segments, _escaped_root) = resolve_dot_segments_borrowed(decoded.as_str());
     let mut out = Zeroizing::new(String::new());
     if segments.is_empty() {
-        out.try_reserve_exact(1).ok()?;
+        reserve_path_exact(&mut out, 1)?;
         out.push('/');
         return Some(out);
     }
@@ -1697,7 +1737,7 @@ pub(crate) fn normalize_path_zeroizing(path: &str) -> Option<Zeroizing<String>> 
     for seg in &segments {
         total = total.checked_add(seg.len())?.checked_add(1)?;
     }
-    out.try_reserve_exact(total).ok()?;
+    reserve_path_exact(&mut out, total)?;
     for seg in &segments {
         out.push('/');
         out.push_str(seg);
@@ -1714,6 +1754,11 @@ pub(crate) fn normalize_path_zeroizing(path: &str) -> Option<Zeroizing<String>> 
 /// collapsing prevents `/v1/public/../secrets` from matching a `/v1/public/**`
 /// allow rule (GHSA-8r33-hr9m-69wh, stage 1).
 ///
+/// Plain-`String` output: only for paths that never carry a credential (the
+/// request path holds the phantom token). A credential-bearing path goes
+/// through [`normalize_path_zeroizing`]; the interprocedural no-copy scanner
+/// in `reverse.rs` shows that no credential term reaches this function.
+///
 /// NOT safe on unvetted paths: a `..` that would pop above the root is clamped
 /// here. Every match site MUST call [`path_is_ambiguous`] first, which denies
 /// such paths instead of clamping them.
@@ -1727,7 +1772,7 @@ pub(crate) fn normalize_path(path: &str) -> String {
     let binary = urlencoding::decode_binary(path.as_bytes());
     let decoded = String::from_utf8_lossy(&binary);
 
-    let (segments, _escaped_root) = resolve_dot_segments(&decoded);
+    let (segments, _escaped_root) = resolve_dot_segments_borrowed(&decoded);
     if segments.is_empty() {
         "/".to_string()
     } else {
@@ -1754,6 +1799,13 @@ pub(crate) fn normalize_path(path: &str) -> String {
 /// Plain literal `.` / `..` that stay inside the root are not ambiguous: the
 /// matcher and the origin resolve them identically. The query string is
 /// exempt.
+///
+/// Makes no plain-heap copy of `path` (R4-A-WR-02): it also runs on the
+/// credential-bearing `url_path` probe at load (`credential.rs`
+/// `validate_substituted_url_path`). The encoded-atom test is a
+/// case-insensitive byte-window compare, the decode is the shared zeroizing
+/// [`decode_path_zeroizing`], and segments are borrowed slices. A decode that
+/// cannot allocate makes the path ambiguous (fail closed).
 pub(crate) fn path_is_ambiguous(path: &str) -> bool {
     // A request target never legitimately carries a fragment. The forwarder's
     // `url::Url::parse` truncates the path at `#`, so the origin would see a
@@ -1763,13 +1815,18 @@ pub(crate) fn path_is_ambiguous(path: &str) -> bool {
         return true;
     }
     let path = path.split('?').next().unwrap_or(path);
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") {
+    if path
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.eq_ignore_ascii_case(b"%2e") || w.eq_ignore_ascii_case(b"%2f"))
+    {
         return true;
     }
-    let binary = urlencoding::decode_binary(path.as_bytes());
-    let decoded = String::from_utf8_lossy(&binary);
-    if decoded
+    let Some(decoded) = decode_path_zeroizing(path) else {
+        return true;
+    };
+    let text = decoded.as_str();
+    if text
         .chars()
         .any(|c| c == ';' || c == '\\' || c == '%' || c == '#' || c.is_control())
     {
@@ -1783,7 +1840,8 @@ pub(crate) fn path_is_ambiguous(path: &str) -> bool {
     // `a//b` (or a trailing `/`) as a distinct resource may serve something
     // other than what the allow rule named, but it cannot leave the matched
     // prefix because `..` together with an interior empty segment is rejected.
-    let segs: Vec<&str> = decoded.split('/').collect();
+    // The `Vec<&str>` holds slices of `text`, not copies of its bytes.
+    let segs: Vec<&str> = text.split('/').collect();
     let last = segs.len().saturating_sub(1);
     let has_dotdot = segs.contains(&"..");
     let has_interior_empty = segs
@@ -1793,7 +1851,7 @@ pub(crate) fn path_is_ambiguous(path: &str) -> bool {
     if has_dotdot && has_interior_empty {
         return true;
     }
-    resolve_dot_segments(&decoded).1
+    resolve_dot_segments_borrowed(text).1
 }
 
 /// Forwarded-path equality gate (WR-01): does the path that goes on the wire
@@ -2121,6 +2179,222 @@ mod tests {
             let got = normalize_path_zeroizing(p).expect("allocation");
             assert_eq!(got.as_str(), normalize_path(p), "{p:?}");
             assert_eq!(got.capacity(), got.len(), "{p:?} not exact size");
+        }
+    }
+
+    /// The previous `path_is_ambiguous` body, verbatim except for being local
+    /// (with the deleted plain-`String` `resolve_dot_segments` inlined): the
+    /// reference for the differential test below (R4-A-WR-02).
+    fn path_is_ambiguous_previous(path: &str) -> bool {
+        fn resolve_dot_segments(decoded_no_query: &str) -> (Vec<String>, bool) {
+            let (stack, escaped_root) = resolve_dot_segments_borrowed(decoded_no_query);
+            (
+                stack.into_iter().map(str::to_string).collect(),
+                escaped_root,
+            )
+        }
+        if path.contains('#') {
+            return true;
+        }
+        let path = path.split('?').next().unwrap_or(path);
+        let lower = path.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") {
+            return true;
+        }
+        let binary = urlencoding::decode_binary(path.as_bytes());
+        let decoded = String::from_utf8_lossy(&binary);
+        if decoded
+            .chars()
+            .any(|c| c == ';' || c == '\\' || c == '%' || c == '#' || c.is_control())
+        {
+            return true;
+        }
+        let segs: Vec<&str> = decoded.split('/').collect();
+        let last = segs.len().saturating_sub(1);
+        let has_dotdot = segs.contains(&"..");
+        let has_interior_empty = segs
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.is_empty() && i != 0 && i != last);
+        if has_dotdot && has_interior_empty {
+            return true;
+        }
+        resolve_dot_segments(&decoded).1
+    }
+
+    /// R4-A-WR-02: the non-copying `path_is_ambiguous` decides exactly as the
+    /// previous (copying) body on every path of the normalizer table plus the
+    /// atoms the check exists for.
+    #[test]
+    fn path_is_ambiguous_matches_previous() {
+        let paths = [
+            // The 44-path normalizer table.
+            "/",
+            "",
+            "/a",
+            "/a/",
+            "/a/b/c",
+            "//",
+            "///a//b",
+            "/a/./b",
+            "/a/../b",
+            "/../a",
+            "/a/b/../../c",
+            "/a/b/../../../c",
+            "/a/..",
+            "/./",
+            "/a?x=1",
+            "/a/b?x=/../c",
+            "?q",
+            "/api/%70rojects",
+            "/a%2Fb",
+            "/a%2fb",
+            "/%2e%2e/a",
+            "/a/%2E/b",
+            "/%FF",
+            "/a%FFb/c",
+            "/%C3%A9/x",
+            "/\u{e9}/x",
+            "/\u{1F600}/..//x",
+            "/a%",
+            "/a%2",
+            "/a%zz/b",
+            "/%80%80/..",
+            "/bot123:abc_def-ghi==/getMe",
+            "/bot%C3/x",
+            "/%E2%82/y",
+            "/%F0%9F%98/z",
+            "/a b/c",
+            "/a;b/../c",
+            "/a\\b",
+            "/%00/a",
+            "/a/b/c/d/e/f/g/h",
+            "/a//b//c//",
+            "/.hidden/..x/...",
+            "/%FF%FE%FD",
+            "/a/%C0%AF/b",
+            // Upper / lower / mixed encoded dot and separator.
+            "/a/%2e/b",
+            "/a/%2E%2e/b",
+            "/a/%2F",
+            "/a%2f%2F",
+            "/x%2Ey",
+            "/%2",
+            "/a%2gb",
+            "/%%2e",
+            "/a%25%32%65",
+            "/a%252e/b",
+            // Fragment, path parameter, backslash.
+            "/a#b",
+            "/a?x#y",
+            "#",
+            "/a;jsessionid=1",
+            "/a/..;x/b",
+            "/a%3bb",
+            "/a%5cb",
+            "/a\\..\\b",
+            // Residual percent after one decode, control bytes.
+            "/a%25b",
+            "/a%2541",
+            "/a%0a",
+            "/a%09b",
+            "/a\tb",
+            "/a\u{7f}",
+            "/a%7F",
+            // Invalid UTF-8.
+            "/%FF/..",
+            "/%FF//../x",
+            "/a/%C3",
+            // `//..` with interior empties, above-root `..`.
+            "/a//../b",
+            "/a//b/..",
+            "/a/b//..",
+            "//..",
+            "/a/..//",
+            "/a/b/../..",
+            "/a/b/../../..",
+            "/..",
+            "..",
+            "/a/../../b",
+            "/a/./../..",
+            // Query-only differences (the query is exempt).
+            "/a?%2e",
+            "/a?..//..",
+            "/a?;\\",
+            "/a?%FF",
+            "/a/../..?x",
+            // Unicode.
+            "/\u{fffd}",
+            "/\u{e9}%2e",
+            "/\u{1F600}/../..",
+            "/caf\u{e9}/%C3%A9/..",
+        ];
+        assert!(paths.len() >= 60, "{}", paths.len());
+        let mut ambiguous = 0usize;
+        for p in paths {
+            let old = path_is_ambiguous_previous(p);
+            assert_eq!(path_is_ambiguous(p), old, "{p:?}");
+            if old {
+                ambiguous += 1;
+            }
+        }
+        // Both outcomes are well represented, so the table is not one-sided.
+        assert!(ambiguous >= 25, "{ambiguous}");
+        assert!(paths.len() - ambiguous >= 25, "{ambiguous}");
+    }
+
+    /// A decode whose repair buffer cannot be allocated makes the path
+    /// ambiguous (fail closed), and the normalizer reports `None`.
+    #[test]
+    fn path_is_ambiguous_decode_failure_is_ambiguous() {
+        // `/%FF` decodes to invalid UTF-8, so the lossy repair allocates; it is
+        // not ambiguous on its own.
+        assert!(!path_is_ambiguous("/%FF"));
+        FAIL_PATH_RESERVE.with(|f| f.set(true));
+        assert!(path_is_ambiguous("/%FF"));
+        // The seam is one-shot; the next call is unaffected.
+        assert!(!path_is_ambiguous("/%FF"));
+        FAIL_PATH_RESERVE.with(|f| f.set(true));
+        assert!(decode_path_zeroizing("/%FF").is_none());
+        FAIL_PATH_RESERVE.with(|f| f.set(true));
+        assert!(normalize_path_zeroizing("/%FF").is_none());
+        assert!(normalize_path_zeroizing("/%FF").is_some());
+        // A decode that needs no repair buffer does not consult the seam.
+        FAIL_PATH_RESERVE.with(|f| f.set(true));
+        assert!(!path_is_ambiguous("/%41"));
+        assert!(!path_is_ambiguous("/plain"));
+        FAIL_PATH_RESERVE.with(|f| f.set(false));
+    }
+
+    /// The decode helper moves urlencoding's buffer when it is valid UTF-8 and
+    /// repairs at exact size otherwise; the borrowed case is the input.
+    #[test]
+    fn decode_path_zeroizing_shapes() {
+        let input = "/plain/path";
+        match decode_path_zeroizing(input) {
+            Some(DecodedPath::Borrowed(s)) => assert!(std::ptr::eq(s, input)),
+            _ => panic!("expected borrowed"),
+        }
+        // (path, needs the lossy repair). The valid-UTF-8 decode is
+        // urlencoding's own buffer (capacity = input length, never grown),
+        // moved; the repair is reserved at its exact size.
+        for (p, lossy) in [
+            ("/%41b", false),
+            ("/%C3%A9", false),
+            ("/%FF", true),
+            ("/a%FFb%C3", true),
+        ] {
+            let d = decode_path_zeroizing(p).expect("allocation");
+            let binary = urlencoding::decode_binary(p.as_bytes());
+            assert_eq!(d.as_str(), String::from_utf8_lossy(&binary), "{p}");
+            let DecodedPath::Owned(s) = &d else {
+                panic!("{p}: expected owned");
+            };
+            if lossy {
+                assert_eq!(s.capacity(), s.len(), "{p} not exact size");
+            } else {
+                assert_eq!(s.capacity(), p.len(), "{p}: not urlencoding's buffer");
+            }
         }
     }
 

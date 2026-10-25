@@ -12,6 +12,14 @@
 //! and the per-request forward-path check normalizes through
 //! `config::normalize_path_zeroizing`.
 //!
+//! The load-time `url_path` probe (`validate_substituted_url_path`: the real
+//! credential spliced into the replacement template) is handed to
+//! `config::path_is_ambiguous`, which is a NON-COPYING consumer
+//! (R4-A-WR-02): a case-insensitive byte-window compare instead of
+//! `to_ascii_lowercase`, the shared zeroizing decode
+//! `config::decode_path_zeroizing`, and borrowed dot-segment resolution. The
+//! `url_path_has_dot_segment` / `url_path_empty_segments` checks borrow only.
+//!
 //! The copies that remain, exactly:
 //! - `KeyMaterial::duplicate_for_route` (`agent_key.rs`): `str::to_owned` into
 //!   a `Zeroizing<String>`. `to_owned` allocates exactly `len`, so this is an

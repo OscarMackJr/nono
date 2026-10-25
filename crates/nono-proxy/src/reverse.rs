@@ -8155,7 +8155,7 @@ mod session_key_zeroize_tests {
         ("credential.rs", "build_bearer_value", ".push_str(", 2, "exact-size Zeroizing builder"),
         ("credential.rs", "build_header_value", ".push_str(", 2, "exact-size Zeroizing builder"),
         ("credential.rs", "build_basic_auth_value", ".push_str(", 2, "exact-size Zeroizing builder"),
-        ("config.rs", "normalize_path_zeroizing", ".push_str(", 2, "exact-size Zeroizing builder"),
+        ("config.rs", "normalize_path_zeroizing", ".push_str(", 1, "exact-size Zeroizing builder"),
         ("reverse.rs", "exact_string", ".push_str(", 1, "exact-size Zeroizing builder"),
         ("reverse.rs", "write_upstream_request", ".push_str(", 18, "request head assembled into a buffer reserved at upstream_request_len"),
         ("reverse.rs", "transform_query_param", ".push_str(", 6, "exact-size Zeroizing builder (total precomputed)"),
