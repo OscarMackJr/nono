@@ -1805,10 +1805,30 @@ mod e2e {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Plan 46: when `NONO_LIVE_SINK_ROOT` is set, chain the live tests into
+    /// `<root>\nono\receipts` instead of the machine sink (the plan-53 UAT
+    /// rule: never write under `C:\ProgramData\nono`). Read only here, in
+    /// the ignored live tests; never set, so there is nothing to restore.
+    fn live_sink_override() -> Option<crate::receipt_sink::test_sink_root::Override> {
+        let root = std::env::var_os("NONO_LIVE_SINK_ROOT")?;
+        let root = std::path::PathBuf::from(root);
+        assert!(
+            root.is_absolute(),
+            "NONO_LIVE_SINK_ROOT must be absolute: {}",
+            root.display()
+        );
+        println!(
+            "live sink override: chaining into {}",
+            root.join("nono").join("receipts").display()
+        );
+        Some(crate::receipt_sink::test_sink_root::Override::install(root))
+    }
+
     #[test]
     #[ignore = "live: spawns a real child; run from a non-elevated PowerShell (plan 12 / 13)"]
     fn agent_files_acl_live() {
         let _serial = live_probe_serial();
+        let _sink = live_sink_override();
         assert!(
             !crate::exec_strategy::is_admin_process(),
             "agent_files_acl_live must run from a NON-elevated shell: an elevated token holds the \
@@ -2048,6 +2068,7 @@ mod e2e {
     #[ignore = "live: spawns a real child and grandchild; run from a non-elevated PowerShell (plan 29)"]
     fn agent_files_acl_live_grandchild() {
         let _serial = live_probe_serial();
+        let _sink = live_sink_override();
         assert!(
             !crate::exec_strategy::is_admin_process(),
             "agent_files_acl_live_grandchild must run from a NON-elevated shell"

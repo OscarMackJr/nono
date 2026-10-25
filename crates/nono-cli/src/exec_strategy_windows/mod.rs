@@ -910,6 +910,10 @@ mod launch;
 pub(crate) mod layer_registry;
 mod network;
 mod restricted_token;
+// Phase 126.1 plan 46: the receipt-sink ACL probe (Authz other-user
+// evaluation + a live WriteRestricted child) over every sink shape.
+#[cfg(test)]
+mod sink_acl_probe_tests;
 mod supervisor;
 
 use launch::*;

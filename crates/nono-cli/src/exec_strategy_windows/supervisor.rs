@@ -6828,7 +6828,10 @@ mod sink_brokering_tests {
         // The production entry point against the real sink location: a write
         // handle anywhere inside is refused (the name need not exist), Read is
         // unaffected by the sink rule, and a path outside opens for write.
-        let real_sink = crate::receipt_sink::resolve_sink_dir().unwrap();
+        let real_sink = {
+            let _serial = crate::receipt_sink::test_sink_root::serial();
+            crate::receipt_sink::resolve_sink_dir().unwrap()
+        };
         let inside = real_sink.join("plan19-never-created.jsonl");
         for access in [nono::AccessMode::Write, nono::AccessMode::ReadWrite] {
             let e = open_windows_supervisor_path(&inside, &access).unwrap_err();

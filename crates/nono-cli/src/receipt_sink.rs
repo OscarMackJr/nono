@@ -860,7 +860,59 @@ fn sink_error_hint(err: NonoError, sink: &Path) -> NonoError {
 /// resolves to a relative path, if its ownership cannot be determined, or if
 /// it is owned by the current user (a redirection signal).
 pub fn resolve_sink_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = test_sink_root::current() {
+        return Ok(root.join("nono").join(RECEIPT_SINK_DIRNAME));
+    }
     Ok(resolve_sink_base()?.join("nono").join(RECEIPT_SINK_DIRNAME))
+}
+
+/// TEST-ONLY scratch-sink seam (plan 46): the ignored live agent tests set it
+/// from `NONO_LIVE_SINK_ROOT` so they never write under `C:\ProgramData\nono`.
+/// Compiled only under `cfg(test)`: no such seam exists in a non-test build.
+///
+/// The override is process-global (the launch path may resolve the sink on a
+/// thread other than the test's), set and cleared through
+/// [`test_sink_root::Override`], which also holds [`test_sink_root::serial`]
+/// for its whole lifetime so a test that asserts the REAL sink can take the
+/// same lock and never observe an override.
+#[cfg(test)]
+pub(crate) mod test_sink_root {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// The override root, if one is installed.
+    pub(crate) fn current() -> Option<PathBuf> {
+        ROOT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Held by every [`Override`] and by tests that assert the real sink.
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// RAII: `resolve_sink_dir()` returns `<root>\nono\receipts` while this
+    /// lives; dropping it (also on unwind) clears the override.
+    pub(crate) struct Override {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl Override {
+        pub(crate) fn install(root: PathBuf) -> Self {
+            let serial = serial();
+            *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(root);
+            Self { _serial: serial }
+        }
+    }
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
 }
 
 /// The validation half of [`resolve_sink_dir`], split out so it is
@@ -1733,6 +1785,7 @@ mod tests {
 
     #[test]
     fn resolve_sink_dir_is_under_programdata_nono_receipts() {
+        let _serial = test_sink_root::serial();
         let dir = resolve_sink_dir()
             .expect("the real, machine-wide %PROGRAMDATA% root on this host must validate");
         assert!(
@@ -2403,6 +2456,38 @@ mod tests {
                 ),
             ],
             "the CLI sink entries changed: update the broker mirror and this test"
+        );
+    }
+
+    /// Plan 46: the cfg(test) scratch-sink override is scoped to its guard,
+    /// cleared on drop and on unwind; without it the production resolution
+    /// runs.
+    #[test]
+    fn live_sink_root_override_scoped() {
+        let root = tempdir().unwrap();
+        let want = root.path().join("nono").join(RECEIPT_SINK_DIRNAME);
+        let production = {
+            let _serial = test_sink_root::serial();
+            resolve_sink_dir().ok()
+        };
+        assert_ne!(production.as_deref(), Some(want.as_path()));
+        {
+            let _guard = test_sink_root::Override::install(root.path().to_path_buf());
+            assert_eq!(resolve_sink_dir().unwrap(), want);
+        }
+        assert!(test_sink_root::current().is_none(), "cleared on drop");
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = test_sink_root::Override::install(root.path().to_path_buf());
+            assert_eq!(resolve_sink_dir().unwrap(), want);
+            panic!("unwind with the override installed");
+        });
+        assert!(panicked.is_err());
+        assert!(test_sink_root::current().is_none(), "cleared on unwind");
+        let _serial = test_sink_root::serial();
+        assert_eq!(
+            resolve_sink_dir().ok(),
+            production,
+            "production resolution again"
         );
     }
 
