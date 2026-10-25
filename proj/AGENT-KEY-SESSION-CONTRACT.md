@@ -2,9 +2,9 @@
 
 **Status:** Implemented on Windows; live real-popeye run outstanding (Liam gate 1)
 **Phase:** 126.1 - Agent-Key Session Contract (NONO v0.4.1 sections 3-4, v0.4.2 sections 2-3, v0.4.3 sections 3-9)
-**Date:** 2026-10-24 (corrected after plans 126.1-35 through 126.1-43, the round-3 gap closure; earlier corrections after plans 126.1-24 through 126.1-33 and, on 2026-10-23, 126.1-15 through 126.1-21; the first version was 2026-10-22)
+**Date:** 2026-10-25 (corrected after plans 126.1-45 through 126.1-52, the round-4 gap closure; earlier corrections on 2026-10-24 after plans 126.1-35 through 126.1-43, after plans 126.1-24 through 126.1-33 and, on 2026-10-23, 126.1-15 through 126.1-21; the first version was 2026-10-22)
 **Audience:** the Liam owner (consumer, gate 1) and the spec owner (NONO v0.4.x)
-**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `88b65f2d` (the tree plan 126.1-44 corrects; it contains plans 126.1-35 through 126.1-43)
+**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `1d83acea` (the tree plan 126.1-53 corrects; it contains plans 126.1-45 through 126.1-52)
 
 Every statement below was checked against the code at the cited `file:line` or against the named
 test. Paths are relative to the repo root. `crates/nono-proxy` is the package `nono-sandbox-proxy`,
@@ -26,6 +26,23 @@ Plan 126.1-44 (round 3) re-located every `file:line` citation in the files that 
 `agent_session.rs`, `profile/mod.rs`, `profile/agent_acl.rs`, `supervisor.rs`) by symbol name against
 the commit above. Citations in files those plans did not change were not re-opened. The same rule
 applies: the function and test names are authoritative.
+
+Plan 126.1-53 (round 4) cites the code that plans 126.1-45 through 126.1-52 added or changed
+(`receipt_sink.rs`, `agent_session_files.rs`, `profile/agent_acl.rs`, `profile/agent.rs`,
+`profile/mod.rs`, `exec_strategy_windows/launch.rs`, `agent_session.rs`, the broker's `main.rs`, and in
+`nono-proxy` `config.rs`, `credential.rs`, `reverse.rs`, `capture.rs`, `oauth2.rs`, `spiffe.rs`,
+`server.rs`, `agent_key.rs`) by symbol name, with the line at commit `1d83acea`. Older citations in those
+files that this plan did not rewrite may have moved; the symbol names stay authoritative.
+
+**Structural tests are secondary guards, never proof (R4-A-IN-07).** Several claims below also name a
+structural (source-scanning) test: for example `session_key_zeroize_no_format_with_secret`,
+`user_key_digest_compare_is_constant_time_structurally`, `forward_path_gate_uses_zeroizing_normalizer`,
+`reverse_every_upstream_send_goes_through_helper`, `chain_hold_attached_after_gate_before_resume`,
+`agent_sink_production_steps_provision_first`, `agent_hold_job_single_owner` and the `*_discovery*` and
+`*_allowlisted` scans. Each one only checks the spelling of the source and can be defeated by a
+different spelling. Where a claim is backed by a behavioural or live test, that test is the evidence;
+the structural test is a secondary guard that catches the obvious revert. A claim backed ONLY by a
+structural test says so.
 
 ---
 
@@ -56,7 +73,14 @@ steps in this order; no child process exists during any of them:
    (`validate_agent_profile_self_contained`, `crates/nono-cli/src/profile/mod.rs:3824`; section 6.4).
 2. **Create the per-session directory** `%PROGRAMDATA%\nono\receipts\<sid>\`. The sink directory is
    provisioned first (`provision_then_create`, test `agent_sink_provisioned_before_session_dir`, plan
-   126.1-20), so the first session on a fresh host works. The directory is created atomically with a
+   126.1-20), so the first session on a fresh host works. Since plan 126.1-46 that provisioning step is
+   `ensure_hardened_sink` (`crates/nono-cli/src/agent_session_files.rs:137`, called from
+   `ProductionSteps::create_session_dir`, `agent_session.rs:1591`): a missing sink is created in the
+   hardened shape by the writer itself; an EXISTING sink is classified first and, if it is not hardened
+   (legacy shape, unreadable descriptor, not a directory), the agent session is refused before the mint
+   with no descriptor write at all (no DENY ACE, no label). The receipt-sink model is in the paragraph
+   "The receipt sink and the child" below and in section 6.4 "Receipt sink"; the refusal text is in
+   section 5. The directory is created atomically with a
    protected DACL (`SessionDir::create_in`, `crates/nono-cli/src/agent_session_files.rs:186`, core
    primitive `create_dir_with_protected_dacl`, `crates/nono/src/sandbox/windows.rs`); a pre-existing
    directory or junction is refused, and so is a directory that is not empty right after creation
@@ -84,11 +108,14 @@ steps in this order; no child process exists during any of them:
    buffer with a redacted `Debug` and is what the child-environment and proxy value checks compare
    against (section 2). The proxy's comparison is constant time (`token::constant_time_eq` in
    `CredentialStore::any_loaded_credential_has_digest`, `credential.rs:638`; tests
-   `user_key_digest_constant_time` and the structural guard
-   `user_key_digest_compare_is_constant_time_structurally`, which exists because a behavioural test
-   cannot observe timing). The supervisor's own comparison of a child-environment value
-   (`UserKeyDigest::matches`, `agent_session.rs:317`) is an ordinary array equality and is not
-   constant time (section 2, residuals). On success the console control handler and the panic hook are installed
+   `user_key_digest_constant_time` and the secondary structural guard
+   `user_key_digest_compare_is_constant_time_structurally` (property-keyed since plan 126.1-50, R4-A-IN-07), which exists because a behavioural test
+   cannot observe timing). Since plan 126.1-52 (R4-B-IN-01) the supervisor's own comparison of a
+   child-environment value is constant time too: `UserKeyDigest::matches` (`agent_session.rs:319`)
+   hashes the candidate into a `Zeroizing` buffer and compares with
+   `nono_proxy::token::constant_time_eq` (test `user_key_digest_matches_constant_time`: behaviour
+   rows, plus a secondary structural half that rejects `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
+   `.partial_cmp(`, `.all(` and `.zip(` in any spacing). On success the console control handler and the panic hook are installed
    (`install_ctrl_handler`, `agent_session.rs:1094`).
 4. **Arm the revoke guard** with the session directory (`attach_session`, `agent_session.rs:914`). From
    here every early return drops the guard, which revokes, writes a `Refused` receipt if none exists
@@ -136,7 +163,7 @@ seals the record set, runs the structural DACL check and takes the supervisor's 
 (`write_agent_projections`, `launch.rs:2816`, order: grants, receipt, agent, `seal`,
 `verify_record_dacls`, `hold_records`). Any failure there appends a corrective `Refused` chain record,
 deletes `.agent.json`, rewrites `.receipt.json` as `Refused` (`reconcile_agent_projections`,
-`launch.rs:2876`), and the suspended child is terminated. For an agent session a failed chain write
+`launch.rs:2937`), and the suspended child is terminated. For an agent session a failed chain write
 is itself a refusal, whatever `RequireReceipts` says (section 4).
 
 **Every refusal after the process exists is one record with the real pid (R2-B-WR-02, plan
@@ -158,7 +185,7 @@ and the receipt is absent: exactly one `Refused` record per session. Tests:
 state (granted and sealed flags) is one shared `Arc<Mutex<..>>` across all clones of `SessionDir`, so
 the reconcile after the seal rewrites a projection that still passes `verify_record_dacls`.
 **Residual (rewritten by plan 126.1-41, R3-B-WR-01):** if the corrective chain write itself fails
-(broken sink), the "chained" flag stays unset and `reconcile_agent_projections` (`launch.rs:2876`)
+(broken sink), the "chained" flag stays unset and `reconcile_agent_projections` (`launch.rs:2937`)
 removes `.receipt.json`, so the `Ran` projection written before the failure does not outlive the
 refusal (`.agent.json` is deleted too). `refuse_spawned_child` and `emit_pre_gate_refusal_receipt_in`
 (`launch.rs:3137`) store the child's real pid on the session (`post_spawn_pid`, an `Arc<AtomicU32>`
@@ -171,12 +198,112 @@ the earlier `Ran` record, which is false (the child was terminated before it ran
 written; neither `.receipt.json` nor `.agent.json` exists (section 4 table). Tests:
 `agent_refusal_no_stale_ran_projection`, `agent_refusal_fallback_carries_real_pid`,
 `agent_refusal_fallback_sink_still_down`, `agent_refusal_guard_passes_post_spawn_pid`, and the
-discovery test `agent_refusal_truth_exit_discovery` (which now also asserts that
-`refuse_spawned_child` records the pid before it emits anything).
+secondary discovery guard `agent_refusal_truth_exit_discovery` (which now also asserts that
+`refuse_spawned_child` records the pid before it emits anything). **A projection that cannot be
+rewritten or removed at once (plan 126.1-52, R4-B-WR-04)** no longer outlives the refusal silently:
+`reconcile_agent_projections` (`launch.rs:2937`) falls through from a failed rewrite, and from the
+no-bytes arm, to a bounded removal (`remove_stale_projection_bounded`, `launch.rs:2913`: 5 attempts 50 ms
+apart); a projection that survives is flagged `projection_stale`, one fixed `nono_security` warning is
+logged, and the revoke guard retries the removal at finish without chaining a second `Refused` record.
+The validity rule and the held-file residual are in section 4.
+
+**The receipt sink and the child (D-08, as measured; R4-B-CR-01, plans 126.1-45, 126.1-46, 126.1-47,
+126.1-52).** The earlier statement that "a confined child cannot create, overwrite or delete entries in
+the sink" held on every sink only for create and overwrite. What is true now depends on the sink's
+shape (`SinkShape`, `receipt_sink.rs:426`; classifier `classify_sink_sddl`, `:500`; on-disk reader
+`sink_shape`, `:551`, which fails closed when the owner, DACL or label cannot be read, through
+`nono::read_mandatory_label_ace`, `crates/nono/src/sandbox/windows.rs:3032`):
+
+- **Hardened** (the shape is defined in section 6.4 "Receipt sink"): every chain file is created
+  atomically with its own protected DACL (`create_file_with_protected_dacl`, `windows.rs:2187`; entries
+  `chain_file_entries`, `receipt_sink.rs:600`: SYSTEM full, Administrators full, the writing user read +
+  append `0x0012008D`, OWNER RIGHTS read) and reopened for append only (`ReceiptWriter::new`,
+  `receipt_sink.rs:1473`, refuses to resume a segment of any other owner or DACL shape, checked through
+  the same handle its tail is read from; `write_receipt`, `:1525`, opens with
+  `FILE_APPEND_DATA | SYNCHRONIZE` and never `create`). The writer performs NO descriptor write on a
+  hardened sink: no per-session DENY ACE and no Low label (`ensure_sink_guarded`, `:1097`). Why none is
+  needed: the hardened predicate admits no allow ACE for the child's restricting session SID (or an
+  AppContainer package SID), so the restricted pass already denies the child every write-class right on
+  the sink; the DENY ACE was the only reason the writer needed WRITE_DAC; and a Low label without
+  NO_WRITE_UP would remove the implicit Medium NO_WRITE_UP an unlabelled directory has. `SinkSidGuard`'s
+  drop reads the DACL first and revokes only an ACE for its SID that exists (`impl Drop for SinkSidGuard`,
+  `:1233`), so on a hardened sink it writes nothing either. Measured (plan 126.1-46, live
+  `sink_acl_probe_live_child`, a real `WriteRestricted` `cmd.exe` in three children with a positive
+  control per attempt, non-elevated): every one of the 15 child rows is denied on the writer-created
+  shape, verbatim
+  `sink_acl_probe shape=hardened_ow own_append_denied=true own_overwrite_denied=true own_delete_denied=true own_rename_denied=true own_write_dac_denied=true own_write_owner_denied=true foreign_append_denied=true foreign_overwrite_denied=true foreign_delete_denied=true foreign_rename_denied=true foreign_write_dac_denied=true foreign_write_owner_denied=true sink_write_dac_denied=true sink_write_owner_denied=true sink_create_denied=true other_user_file_mask=0x00000000 other_user_sink_mask=0x001200af child_exits=[0, 0, 0]`.
+  Another local user (Authz evaluation, `sink_acl_probe_other_user_shapes`, run on every test pass) gets
+  0x0 on chain files and only the Users mask `0x001200af` on the sink (no WRITE_DAC, WRITE_OWNER, DELETE
+  or FILE_DELETE_CHILD). The same measurement on an administrator-built tree (`hardened_ba`,
+  `sink_acl_probe_live_root`) is the plan 126.1-53 operator UAT (`126.1-UAT.md`).
+- **Legacy** (every sink provisioned before plan 126.1-45, including this host's real
+  `C:\ProgramData\nono\receipts`, printed `real_sink_shape=Legacy` by the read-only
+  `sink_acl_shape_live_readonly`): the phase-118 per-session DENY ACE and Low label still apply, and the
+  chain files written since plan 126.1-45 are still protected. Measured on the exact copy of that host's
+  ACL (`legacy_real`) and on the withdrawn CR-01 grant (`cr01_grant`): append, overwrite, rename,
+  WRITE_DAC and WRITE_OWNER are denied to the child, but **the child deletes its own and other
+  sessions' chain files** (`own_delete_denied=false`, `foreign_delete_denied=false` on both shapes). The
+  user holds FILE_DELETE_CHILD on a user-owned legacy sink, and a `WRITE_RESTRICTED` token's restricted
+  pass checks only generic-write bits, which hold neither DELETE nor FILE_DELETE_CHILD, so no DENY ACE on
+  the session SID can stop it (measured with a `0x1301ff` DENY ACE, plan 126.1-47). The
+  `other_user_sink_mask` was `0x001201bf` on `legacy_real` (no WRITE_DAC, WRITE_OWNER, DELETE or
+  FILE_DELETE_CHILD for another user) and `0x001f01bf` on `cr01_grant` (another user CAN re-ACL and so
+  delete), which is why that grant is withdrawn (section 6.4).
+- **What closes the legacy delete:** agent sessions refuse a legacy sink (step 2 above), so an agent
+  session's child never runs on one. For every session that wrote a chain record, including non-agent
+  sessions, the supervisor holds that session's own live chain file open without FILE_SHARE_DELETE
+  from after the attestation gate until the job's containment releases it (`ChainFileHold`,
+  `launch.rs:4533`; share mode chosen only in `open_chain_file_hold`, `:4543`: read access,
+  `FILE_SHARE_READ | FILE_SHARE_WRITE`; `hold_session_chain_file`, `:4558`;
+  `attach_session_chain_hold`, `:4575`, called in `finish_spawned_child`, `:4499`, after the gate and
+  before resume under `PostSpawnStage::ChainHold`; owned by `ProcessContainment` and released with the
+  sink guard by `release_containment`, `:216`). The writer still resumes and appends while the file is
+  held (`chain_hold_blocks_delete_keeps_writer_appending`). Measured live on `legacy_real` (plan
+  126.1-52, `sink_acl_probe_live_chain_hold`):
+  `chain_hold_probe shape=legacy_real own_rename_denied=true own_delete_denied=true foreign_delete_succeeded_control=true writer_append_while_held=true child_exits=[0, 0]`,
+  where the positive control shows the same child still deletes an unheld file in that sink. The
+  residual (other sessions' closed chain files on a legacy sink) is in section 8.
+- A failed hold refuses an agent session (it is a post-spawn stage, so one corrective `Refused` record);
+  for a non-agent session it goes through `record_receipt_write_outcome` (the D-04 degrade with a
+  visible warning, or an abort under `RequireReceipts`). A launch with no session id, or whose receipt
+  was not written, has no chain file to hold: a visible degrade for a non-agent session, a refusal for an
+  agent session. A hard kill of the supervisor closes the hold with the process.
+
+Tests: `sink_shape_hardened_variants`, `sink_shape_legacy_variants`,
+`ensure_sink_guarded_hardened_writes_nothing`, `ensure_sink_guarded_creates_missing_sink_hardened`,
+`ensure_sink_guarded_refuses_a_non_directory_sink`, `chain_file_created_protected`,
+`chain_file_resume_refuses_foreign_shape`, `sink_sid_guard_no_write_without_ace`,
+`sink_shape_label_read_failure_is_err`, `protected_file_create_exact_dacl` (core),
+`read_mandatory_label_ace_fails_closed_on_an_unreadable_path` (core), `agent_sink_hardened_required`
+(asserts the legacy descriptor is unchanged and no label written), `agent_sink_hardened_accepted`,
+`agent_files_refused_dir_removed_on_hardened_sink`, `chain_hold_blocks_delete_keeps_writer_appending`,
+`chain_hold_missing_chain_file_is_err`; live (ignored) `sink_acl_probe_live_child`,
+`sink_acl_probe_live_root`, `sink_acl_shape_live_readonly`, `sink_acl_probe_live_chain_hold`. Secondary
+structural guards: `agent_sink_production_steps_provision_first`,
+`chain_hold_attached_after_gate_before_resume`, `agent_hold_job_single_owner` (now three guards:
+`RecordHold`, `SinkSidGuard`, `ChainFileHold`).
+
+**The broker mirror (plan 126.1-46).** `nono-shell-broker` writes its own `<sid>.broker.jsonl` segment
+and cannot use `receipt_sink.rs`. It hand-mirrors the rule (`broker_sink_shape`,
+`crates/nono-shell-broker/src/main.rs:946`, fail-closed label read; `broker_check_chain_file_shape`,
+`:1011`; `ensure_broker_receipt_sink_guarded`, `:1160`: a missing sink is created hardened, a hardened
+sink gets no write, a legacy sink takes the phase-118 path), creates its segment with
+`create_file_with_protected_dacl` and the same four entries, appends only, and reads the DACL before a
+guard revoke. The drift test `broker_sink_rule_matches_cli` (`receipt_sink.rs`) compares the mirrored
+constants, SIDs, trusted list and both entry lists with the CLI's; broker tests
+`broker_chain_file_created_protected`, `broker_resume_refuses_foreign_shape`,
+`broker_hardened_sink_writes_nothing`, `broker_sink_sid_guard_no_write_without_ace`,
+`broker_classifier_mirror_rows`. Residual: the shared `unknown-session.broker.jsonl` (section 8).
+
+**Daemon tenants are not agent sessions.** `nono-agentd`'s `handle_launch` refuses any agent-block
+profile before `launch_agent` (`agent_daemon/control_loop.rs`, D-14; section 5), and the daemon binary
+does not include `agent_session_files` or `exec_strategy_windows`. Its tenant launches keep the
+legacy-tolerant `ensure_sink_guarded` and have no chain-file hold; the AppContainer daemon child on a
+legacy sink was not measured (section 8).
 
 **Revoke.** `finish_agent_session` runs after `execute_direct` and after `execute_supervised_runtime`
 return, before the after-hook and `std::process::exit` (`crates/nono-cli/src/execution_runtime.rs:39`,
-`:754`, `:856`; source-scan gate `agent_wiring_every_exit_site_follows_a_finish_call`). The revoke runs
+`:754`, `:856`; secondary source-scan guard `agent_wiring_every_exit_site_follows_a_finish_call`). The revoke runs
 at most once across `finish`, `Drop`, the console handler and the panic hook (`run_revoke_once`,
 `agent_session.rs:701`), with a 4 s timeout (`agent_key.rs:38`), and writes `<sid>.end.json` with
 `key_revoked` true or false (`write_end_record`, `agent_session.rs:798`). The console handler covers
@@ -202,7 +329,11 @@ leaked (`mem::forget`): the record handles and the sink DENY ACE stay in place u
 exits, and a `nono_security` warning is logged. A session with no hold (a non-agent session) is
 unchanged: the job handle is closed and the sink guard is dropped afterwards, with no terminate or
 drain. A surviving grandchild that loops on deleting the records can therefore no longer outlive the
-hold. Side effect: `execute_direct` / `execute_supervised` can take up to 5 s longer to return if the
+hold. Since plan 126.1-52 the containment also owns the chain-file hold (`ChainFileHold`, above): it is
+released together with the sink guard, as `release_containment`'s tail `(sink, chain)` (sink guard
+first, then the chain hold), after the drain for an agent session and after the job close otherwise,
+and it is leaked with them on a drain timeout. On a hardened sink the sink guard holds no ACE and its
+drop writes nothing (plan 126.1-45). Side effect: `execute_direct` / `execute_supervised` can take up to 5 s longer to return if the
 job does not empty, and agent runs terminate surviving descendants when the main child exits.
 
 **The one exception is the pre-resume refusal (R3-B-IN-01).** `refuse_spawned_child`
@@ -258,8 +389,14 @@ only then revoke and write `.end.json`. They are quiet in the sense that no `tra
 a writer lock on ANY thread they involve: the whole body, the refusal emitter included, runs under a
 no-op dispatcher (`silenced`, `:214`); the revoke worker thread installs one inside its closure; and
 the revoke's tokio runtime installs one on every thread it starts, the blocking pool that DNS
-resolution uses included (`AgentKeyClient::revoke_blocking_quiet`, `crates/nono-proxy/src/agent_key.rs:518`,
-`quiet_runtime`, `:548`). This does not depend on the global subscriber. A foreign `.end.json` is
+resolution uses included (`AgentKeyClient::revoke_blocking_quiet`, `crates/nono-proxy/src/agent_key.rs:531`,
+`quiet_runtime`, `:571`). This does not depend on the global subscriber. Since plan 126.1-51
+(R4-A-IN-01) `revoke_blocking_quiet` honours its `cap` itself: it ends its runtime with
+`shutdown_background()` (`agent_key.rs:535`) instead of dropping it, so a blocking-pool task stuck in
+DNS resolution is detached rather than waited for (test
+`agent_key_quiet_revoke_returns_at_cap_with_stuck_blocking_task`: `Err(Timeout)` within 2 s with a 10 s
+stuck task and a 300 ms cap). The non-quiet `revoke_blocking` (`agent_key.rs:507`, the normal `finish`
+path, not a console-close path) still drops its runtime normally (section 8). A foreign `.end.json` is
 quarantined silently, the `.foreign` file being the evidence. The wait for the revoke worker is a
 channel `recv_timeout`, never a `join` (`run_off_runtime_bounded`, `:222`; `revoke_quiet_bounded`,
 `:239`); a worker that does not answer in time is abandoned and the session is recorded
@@ -289,7 +426,9 @@ hook is bounded even when the worker is stuck.
   not the revoke. Its log output on this path is now suppressed.
 - A revoke worker abandoned at its bound may still complete its request after the handler returned.
   `.end.json` then says `key_revoked: false`, which is the conservative reading (the key may in fact
-  have been revoked).
+  have been revoked). Since plan 126.1-51 the same holds for a blocking-pool resolver thread that
+  `revoke_blocking_quiet` detaches at its cap: it may finish later, and the record stays
+  `key_revoked: false`.
 - Processes that a WriteRestricted child starts through a broker service, outside the job (COM, WMI,
   Task Scheduler), are neither drained nor ended by any of this: section 8.
 
@@ -322,8 +461,10 @@ revoke serializer (`run_lock`), which another holder keeps for at most the 4 s r
   the four triggers. The agent key then stays valid until its TTL expires; no `.end.json` is written;
   the record hold is lost with the process (only the job's kill-on-close remains, section 6.2; every
   handle closes with the supervisor, so it does fire). The sink guard's revoke does not run either, so
-  the session SID's DENY ACE stays on the receipt sink and names a SID that no longer exists
-  (`deferred-items.md`, leaked dead-SID ACEs).
+  on a LEGACY sink the session SID's DENY ACE stays on the receipt sink and names a SID that no longer
+  exists (`deferred-items.md`, leaked dead-SID ACEs; a hardened sink never gets one). The chain-file hold
+  closes with the process, so on a legacy sink a child that is still alive can then delete its own
+  chain file until the job's kill-on-close ends it.
 - The panic hook leaves only TTL expiry when: a double panic occurs, the stack overflows (no hook
   runs), the process aborts directly (`process::abort`), or the panic happens while the registration
   slot or the revoke serializer is held (for example inside the revoke itself), because the hook does
@@ -471,13 +612,27 @@ SPIFFE or AWS credential equal to the user key at the proxy (those paths are cov
 reference walk in item 1). Order: `prepare_sandbox` loads `env_credentials` before
 `refuse_user_key_reuse` runs, so the secret value is read into memory first; the loaded values are
 `Zeroizing` and owned by the prepared sandbox, which is dropped (zeroized) when the refusal
-propagates (`agent_user_key_value_loaded_secrets_zeroized_on_refusal`). The proxy's comparison with route
-credentials is constant time (`token::constant_time_eq`, `credential.rs:638`; plan 126.1-40). The
-supervisor's comparison of a child-environment value (`UserKeyDigest::matches`, `agent_session.rs:317`)
-is a plain `[u8; 32]` equality and is NOT constant time. Residual, accepted: the compared values are
-supplied by the launch configuration and the inherited environment, no child process exists while the
-comparison runs, and a match is a refusal that ends the launch. The `nono-agentd` daemon launch
-path builds its own environment and has no user key.
+propagates (`agent_user_key_value_loaded_secrets_zeroized_on_refusal`). Both digest comparisons are
+constant time: the proxy's comparison with route credentials (`token::constant_time_eq`,
+`credential.rs:638`; plan 126.1-40) and, since plan 126.1-52 (R4-B-IN-01), the supervisor's comparison
+of a child-environment value (`UserKeyDigest::matches`, `agent_session.rs:319`, through
+`nono_proxy::token::constant_time_eq` over a `Zeroizing` candidate digest; test
+`user_key_digest_matches_constant_time`). **Withdrawn:** the earlier residual "the supervisor-side
+compare is a plain `[u8; 32]` equality and is NOT constant time" (former section 8 item; R4-B-IN-01 is
+closed). The `nono-agentd` daemon launch path builds its own environment and has no user key.
+
+**A user key may not share a name with a variable that template expansion reads (plan 126.1-47,
+R4-B-IN-05).** `expand_vars` and its helpers read `HOME`, `XDG_*` and the Windows temp and app-data
+variables and print the expanded path in skip warnings and errors, so `user_key: "env://XDG_CONFIG_HOME"`
+plus `$XDG_CONFIG_HOME/x` in the same file would have printed the key. `validate_user_key`
+(`profile/agent.rs:79`) now refuses an `env://NAME` equal, ASCII case-insensitively, to any entry of
+`TEMPLATE_ENV_NAMES` (`profile/mod.rs:5489`: `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `TMPDIR`,
+`TEMP`, `TMP`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`,
+`XDG_RUNTIME_DIR`, `APPDATA`, `LOCALAPPDATA`, `NONO_TEST_HOME`), with the unchanged
+`user_key_refusal` text (section 5). Tests: `agent_user_key_template_env_refused` (behaviour, including
+case variants); secondary structural guard `template_env_names_cover_expand_vars` (every
+`env::var("..")` name read by `expand_vars`, `resolve_user_config_dir`, `home_dir`, `validated_home`,
+`resolve_home_env`, `validated_tmpdir` and `nono_home_dir` must be listed).
 
 ---
 
@@ -652,63 +807,130 @@ reserving its final length first. Tests: `session_key_zeroize_capacity_stable` (
 `session_key_zeroize_length_overflow_is_a_refusal`,
 `session_key_zeroize_percent_encoding_matches_urlencoding`, `session_key_zeroize_bearer_in_place`.
 
-**Exactly which copies of a credential exist (plan 126.1-40; R3-A-WR-04, R3-A-WR-05).** Earlier text
-said that no `format!`, `replace` or `to_owned` is applied to a credential. That was too strong: the
-`url_path` probe in `validate_substituted_url_path` used `str::replace`, the forward-path gate copied a
-decoded path through plain `String`s, and the structural scan, keyed to field names, saw neither.
+**Exactly which copies of a credential exist (plan 126.1-40; R3-A-WR-04, R3-A-WR-05; completed by plans
+126.1-48, 126.1-49 and 126.1-50, R4-A-WR-02, R4-A-WR-03).** Earlier text said that no `format!`,
+`replace` or `to_owned` is applied to a credential. That was too strong, and the round-3 list was
+incomplete: the `url_path` load check still copied the probe through `path_is_ambiguous`, and the OAuth
+capture, OAuth2 and jwt-bearer paths were never scanned (R4-A-WR-02, R4-A-WR-03). After plans 48 to 50
+every credential-handling file of the crate is scanned, and the list below is complete for this crate.
 What is true now:
 
-- *Fixed.* The `url_path` probe and its baseline are built with `build_header_value`
-  (`validate_substituted_url_path`, `credential.rs:818`), with no `str::replace`. The forward-path gate
-  (`forward_path_matches_policy`, `config.rs:1825`) normalises through `normalize_path_zeroizing`
-  (`config.rs:1648`) over borrowed segments (`resolve_dot_segments_borrowed`, `:1623`): decoded bytes are a
-  `Zeroizing<Vec<u8>>` when urlencoding allocated, invalid UTF-8 goes through an exact-size zeroizing
-  lossy decode (std `from_utf8_lossy` can grow and leave a copy), and the result is a
-  `Zeroizing<String>` reserved at exact size. It returns `None` on allocation failure or size overflow,
-  and the gate treats `None` as a mismatch (fail closed). The comparison stays on the post-splice path
-  (the review's option of checking the pre-splice path was not taken; the check is defence in depth).
-  The buffered OAuth capture response (`read_capped_response`, `reverse.rs:2850`) grows into a NEW
-  `Zeroizing` buffer (`append_zeroizing`, `:2901`) through a `Zeroizing` 8 KiB read buffer, because growing
-  a `Zeroizing<Vec<u8>>` in place freed unzeroed allocations of a response that carries tokens.
-- *Copies that remain* (accepted):
+- *Fixed.* Each item names the mechanism and the behavioural test that proves it (the scanner is a
+  secondary guard, below).
+  1. **`url_path` probe (plan 40).** The probe and its baseline are built with `build_header_value`
+     (`validate_substituted_url_path`, `credential.rs:826`), with no `str::replace`. Tests
+     `credential_load_zeroize_url_path_probe_in_place` (18-row differential against the old logic),
+     `credential_load_zeroize_header_capacity_exact`, `credential_load_zeroize_basic_auth_capacity_exact`.
+  2. **`path_is_ambiguous` is a non-copying consumer of that probe (plan 48, R4-A-WR-02).** It used to
+     copy the credential-bearing probe four times (`to_ascii_lowercase`, `decode_binary`,
+     `from_utf8_lossy`, and `resolve_dot_segments`' `map(str::to_string)` one call deeper). Now
+     (`path_is_ambiguous`, `config.rs:1809`): `#` check and `?` split on the borrowed text; a
+     `windows(3)` + `eq_ignore_ascii_case` compare for `%2e`/`%2f`; one shared zeroizing decode
+     (`decode_path_zeroizing`, `config.rs:1683`, returning `DecodedPath`, `:1636`: `Borrowed(&str)` or
+     `Owned(Zeroizing<String>)`; urlencoding's owned buffer is moved, not copied, and invalid UTF-8 is
+     repaired into an exact-size `Zeroizing<String>`; `None` on a failed reservation is "ambiguous",
+     fail closed); character checks and the `//` + `..` rule over borrowed `split('/')`; and
+     `resolve_dot_segments_borrowed` (`:1616`). The plain-`String` `resolve_dot_segments` is deleted.
+     Tests: `path_is_ambiguous_matches_previous` (92 paths compared one by one with the old body, at
+     least 25 ambiguous and 25 not), `path_is_ambiguous_decode_failure_is_ambiguous`,
+     `decode_path_zeroizing_shapes` (pointer-equal borrow, buffer reuse, exact-size repair).
+  3. **Forward-path gate (plan 40).** `forward_path_matches_policy` (`config.rs:1883`) normalises
+     through `normalize_path_zeroizing` (`config.rs:1726`), which now uses the same
+     `decode_path_zeroizing` and reserves every buffer at exact size; it returns `None` on allocation
+     failure or size overflow, which the gate treats as a mismatch (fail closed). The comparison stays on
+     the post-splice path (defence in depth). Tests `normalize_path_zeroizing_matches_normalize_path`;
+     secondary guard `forward_path_gate_uses_zeroizing_normalizer` (since plan 126.1-50 it rejects any
+     reference to `normalize_path` in any spelling, in the gate and in the normaliser's own body).
+  4. **Buffered capture response read (plan 40).** `read_capped_response` (`reverse.rs:2968`) grows into a
+     NEW `Zeroizing` buffer (`append_zeroizing`, `:3019`) through a `Zeroizing` 8 KiB read buffer.
+  5. **OAuth capture, response side (plan 49, R4-A-WR-03).** `decode_chunked_body` (`reverse.rs:2719`)
+     returns `Zeroizing<Vec<u8>>` at exact size (pass 1 sums the chunk sizes with `checked_add` over the
+     shared parser `walk_chunks`, `:2751`; pass 2 fills a `try_reserve_exact(total)` buffer).
+     `relay_response_with_capture` (`:3078`) parses from a slice of the zeroizing read buffer or of that
+     decode (the old `raw_body.to_vec()` is gone) into `ZeroizeOnDropJson` (`capture.rs:436`), whose
+     `Drop` drains every object (keys zeroized) and zeroizes every string leaf iteratively
+     (`zeroize_json_strings`, `capture.rs:407`), so the parsed value is cleared on success and on every
+     deny return. `rewrite_response_fields` (`capture.rs:192`) MOVES each token into the store
+     (`std::mem::take` into `Zeroizing`), leaving the slot to receive the phantom.
+  6. **OAuth capture, request side (plan 49).** `resolve_request_nonce_fields` (`capture.rs:347`) moves
+     the resolved secret; `resolve_capture_request_body` (`reverse.rs:3427`) returns
+     `Zeroizing<Vec<u8>>` in every arm: a resolved body is held in `ZeroizeOnDropJson` and serialised by
+     `json_to_vec_zeroizing` (`capture.rs:491`: a counting pass, `try_reserve_exact`, then the one
+     `serde_json::to_writer` call in `write_json`, `:508`; `Err` unless capacity equals length), and an
+     unchanged body is an exact-size `Zeroizing` copy (`zeroizing_copy`, `reverse.rs:3461`) of bytes that
+     hold phantoms at most. Tests for items 5 and 6: `decode_chunked_zeroizing_capacity_exact` (14
+     layouts plus 8 malformed bodies with the previous error text), `capture_relay_no_plain_body_copy`
+     (identity, chunked and deny paths; the guard runs exactly once where a value was parsed),
+     `capture_rewrite_moves_token` (the stored token's pointer equals the slot's original buffer),
+     `resolve_capture_request_body_zeroizing`, `json_to_vec_zeroizing_exact`,
+     `zeroize_json_strings_clears_everything`, `zeroize_json_strings_deep_nesting_is_iterative`,
+     `zeroize_on_drop_json_runs_on_early_return`.
+  7. **OAuth2 client-credentials and SPIFFE jwt-bearer exchange (plan 50).** Both grants send through
+     `post_token_request` (`oauth2.rs:262`) and `build_token_http_request` (`:610`): head and body are
+     built into one exact-size zeroizing buffer, the form body by `build_form_body` (`:582`: checked
+     length, `try_reserve_exact`, in-place percent-encoding; no `format!`, no `urlencoding::encode`
+     temporary holds a client secret or assertion), `Content-Length` with `push_decimal`. The response
+     is read through `read_http_response` (`:470`) into `Zeroizing<Vec<u8>>` via `append_zeroizing`;
+     `token_response_body` (`:324`) validates UTF-8 in place; `parse_token_response` (`:655`) holds the
+     JSON in `ZeroizeOnDropJson` and `take_access_token` (`:674`) MOVES the token out into
+     `Zeroizing<String>`. `fetch_token` (`spiffe.rs:73`) copies the JWT-SVID once, at exact size, from
+     the `spiffe_workload` value into `Zeroizing<String>`. Tests: `oauth2_request_body_exact_and_identical`,
+     `oauth2_request_head_exact`, `oauth2_request_wire_bytes_unchanged`, `oauth2_read_response_zeroizing`,
+     `oauth2_access_token_is_moved` (the returned buffer is the slot's own allocation).
+- *Copies that remain* (accepted; this is the complete list for `nono-proxy`):
   1. `KeyMaterial::duplicate_for_route` (`agent_key.rs:109`): `str::to_owned` into a `Zeroizing<String>`,
      exact size, one per injecting route. A copy of the agent key, held in zeroizing memory.
   2. `parse_mint` (`agent_key.rs:262`): serde_json deserialises the key straight into a
      `Zeroizing<String>`; when the JSON string contains escapes serde_json uses an internal scratch
      buffer this crate cannot zeroize. The mint response body is copied into an exact-size `Zeroizing`
-     buffer (`send`, `agent_key.rs:424`), but hyper's original `Bytes` is not zeroized.
-  3. T-126.1-144: copies made outside this crate: the `url::Url` value parsed from the
+     buffer, but hyper's original `Bytes` is not zeroized.
+  3. T-126.1-212: the same serde_json escape scratch buffer during `from_slice` of a captured OAuth
+     response and of an OAuth2 token response (same class as item 2).
+  4. T-126.1-144: copies made outside this crate: the `url::Url` value parsed from the
      credential-bearing upstream URL (`url_path` and `query_param` modes only; the header modes never
-     put the credential in a URL), hyper's `HeaderValue` and I/O buffers, and tokio-rustls record
-     buffers.
-  4. The proxy session token handed to the sandboxed child (the `HTTP_PROXY` URL, the environment
-     values and the `proxy_url` clones in `ProxyHandle::env_vars`) is built into plain `String`s. It
-     is the child's own credential, not an upstream credential, and the child knows it by design.
-  5. A scanner cannot prove the absence of copies (see the guards below).
-  6. `urlencoding::decode_binary` in the `Owned` case returns its own `Vec`: one exact-capacity buffer,
-     wrapped in `Zeroizing` at once, with no copy beyond it.
-  7. The tokio `BufReader` internal buffer (plan 126.1-39, T-126.1-173; below).
-- *The primary guards are behavioural capacity tests; the structural scanner is secondary.* The
-  capacity tests are `credential_load_zeroize_header_capacity_exact` (secret lengths 1, 31, 32, 100 and
-  1000, with the default format and a multi-piece format), `credential_load_zeroize_basic_auth_capacity_exact`,
-  `credential_load_zeroize_url_path_probe_in_place` (an 18-row differential against the old `replace`
-  logic, at least 6 refusals), `normalize_path_zeroizing_matches_normalize_path` (43 paths, plus exact
-  capacity), `forward_path_gate_uses_zeroizing_normalizer` and `session_key_zeroize_capacity_*`
-  (`reverse.rs`). They cover the builders and `CredentialStore::load`, not every path. The multi-piece
-  format matters: with a two-piece format `str::replace` lands on exact capacity by luck, so a revert of
-  `load` would go unnoticed. The scanner `session_key_zeroize_no_format_with_secret` is
-  secondary. It scans the production regions (test items are skipped; it asserts that no `#[test]` is
-  inside a region and panics on an empty one) of `reverse.rs`, `credential.rs`, `session_route.rs`,
-  `config.rs`, `agent_key.rs` and `server.rs` for copy forms applied to terms derived from a credential:
-  `format!`/`format_args!`; `.to_string`/`.to_owned`/`.clone`/`.to_vec`/`.into`/`.into_owned`/`.concat`;
-  `.replace`/`.replacen`/`.join`; `String::from`/`Vec::from`/`Box::from`/`urlencoding::encode`;
-  `push_str`/`extend_from_slice`/`extend`/`insert_str`. Its terms are a fixed name list, bindings
-  initialised from a strong term, bindings declared as `Zeroizing`/`KeyMaterial`, and every parameter
-  and binding of a function that returns one of those; `request` deliberately does not propagate. So the
-  taint follows names, not data flow. Each allowlist entry carries an exact count and a reason (the
-  exact-size builders; a few documented false matches such as error-text formats; the session-token
-  residual of item 4), so one more copy in an allowlisted function fails. A 17-probe self-test asserts
-  exactly one finding per probe.
+     put the credential in a URL), hyper's `HeaderValue` and I/O buffers, tokio and tokio-rustls/rustls
+     record buffers.
+  5. The JWT-SVID inside the `spiffe_workload` crate's own SVID value (crate-external; this crate's one
+     copy is exact-size zeroizing, Fixed item 7).
+  6. `get_or_refresh` (`TokenCache` and `SpiffeAssertionTokenCache`, `oauth2.rs:205`, `:779`) returns an
+     exact-size `Zeroizing` clone of the cached access token on each call.
+  7. `CapturePhantomStore::resolve` (`capture.rs:129`) returns an exact-size `Zeroizing` copy of the stored
+     captured token for each resolution.
+  8. The re-serialised forwarded capture response (`serde_json::to_vec` in
+     `relay_response_with_capture`) is a plain buffer, but by then every token slot holds a phantom. The
+     request body as read from the client holds phantoms only, never real tokens.
+  9. `urlencoding::decode_binary` in the `Owned` case returns its own `Vec`: one exact-capacity buffer,
+     moved into `Zeroizing` at once, with no copy beyond it.
+  10. The tokio `BufReader` internal buffer (plan 126.1-39, T-126.1-173; below).
+  11. The proxy session token handed to the sandboxed child (the `HTTP_PROXY` URL, the environment
+      values and the `proxy_url` clones in `ProxyHandle::env_vars`) is built into plain `String`s. It
+      is the child's own credential, not an upstream credential, and the child knows it by design.
+  12. A scanner cannot prove the absence of copies (see the guards below).
+- *The primary guards are the behavioural capacity, pointer and differential tests named above; the
+  structural scanner is secondary.* The scanner `session_key_zeroize_no_format_with_secret`
+  (`reverse.rs` test module) scans the production regions (test items skipped; it asserts that no
+  `#[test]` is inside a region and panics on an empty one) of all nine files in `SCANNED`
+  (`reverse.rs`, `credential.rs`, `session_route.rs`, `config.rs`, `agent_key.rs`, `server.rs`,
+  `capture.rs`, `oauth2.rs`, `spiffe.rs`) TOGETHER, for copy forms applied to terms derived from a
+  credential: `format!`/`format_args!`; `.to_string`/`.to_owned`/`.clone`/`.to_vec`/`.into`/`.into_owned`/`.concat`;
+  `.replace`/`.replacen`/`.join`/`.repeat`; the case conversions; `String::from`/`Vec::from`/`Box::from`/
+  `urlencoding::encode`/`from_utf8_lossy`/`decode_binary`/`serde_json::to_vec`/`serde_json::to_string`;
+  the `.map(str::to_string)` family; `push_str`/`extend_from_slice`/`extend`/`insert_str`. Since plan
+  126.1-48 it is interprocedural: a credential-valued argument makes the callee's parameter a term, to a
+  fixpoint across all nine files (it panics past 64 rounds), and each finding names its call chain. Its
+  terms are a fixed name list, bindings declared as `Zeroizing`/`KeyMaterial`/`ZeroizeOnDropJson`,
+  every parameter and binding of a function that returns one of those, value-flow renames, and the
+  results of calls that take such a value; `request` deliberately does not propagate. **Limits (do not
+  read more into it):** closures, trait-object and generic dispatch and turbofish calls are not
+  followed; `for` and `match`-arm bindings are not followed; struct fields (`state.session_token`) and
+  the results of non-view method calls are not followed; macros are read as plain text; the capture
+  bytes are terms only through their declared types, so removing a `Zeroizing<..>` annotation blinds it;
+  a binding that only MENTIONS a term stays a local detection term but does not propagate (the narrowed
+  rule of plan 126.1-48, accepted by the operator; the broad rule produced 133 false findings). Each
+  allowlist entry carries an exact count and a reason (exact-size builders, error-text formats, host
+  text, the session-token residual, the `connect_and_send` over-approximation of 9 `format!` sites), so
+  one more copy in an allowlisted function fails. Self-tests: `session_key_zeroize_scanner_detects_callee_copy`,
+  `session_key_zeroize_scanner_detects_new_forms`, `session_key_zeroize_scanner_follows_capture_bytes`.
 
 **Forward HTTP closes and is time-bounded (plan 126.1-33; R2-A-WR-05).** `forward_headers`
 (`server.rs:1225`) drops every name in the shared `HOP_BY_HOP_HEADER_NAMES` list (`reverse.rs:1637`:
@@ -732,9 +954,20 @@ remove or replace it: the upstream request carries exactly one proxy-written `Ho
 authority. Tests: `forward_close_connection_host_nominated`, `forward_close_host_absent_and_case`. The
 upstream request is written in 64 KiB chunks (`write_upstream_request`, `server.rs:1739`,
 `UPSTREAM_WRITE_CHUNK`) under the same `FORWARD_RESPONSE_DEADLINE`, and that deadline starts BEFORE the
-write: an upstream that never reads is cut at 300 s, the relay is skipped, an audit event with status
-502 is recorded and both sockets are dropped (the client sees the connection close with no
-response). The chunking is needed on Windows: a single 15 MiB `write_all` is absorbed whole by the
+write: an upstream that never reads is cut at 300 s and the relay is skipped. **Since plan 126.1-51
+(R4-A-WR-01, R4-A-IN-04)** a forward write that times out OR fails with an I/O error is ONE
+`UpstreamConnectFailed` denial with fixed text ("upstream request write timed out" / "upstream request
+write failed", never the error's `Display`; the log carries only `e.kind()`) and the client gets
+`HTTP/1.1 502 Bad Gateway` with `Content-Length: 0` and `Connection: close`, written under
+`FORWARD_DENY_WRITE_BOUND` = 5 s (`deny_forward_upstream`, `server.rs:1884`; constant `:727`). Before,
+the timeout was recorded as an allowed L7 event with status 502 and no response was sent, and a write
+I/O error escaped through `?` with no audit event and no response. Audit readers can now treat the
+forward and reverse write failures the same way. Every forward `Instant` addition is checked: the relay
+deadline (`server.rs:1761`) and the per-read wake (`:1808`) use `checked_add`, and an unrepresentable
+deadline is refused with one denial "forward response deadline out of range" plus a 502. Tests:
+`forward_upstream_write_error_audited`, `forward_unrepresentable_deadline_refused`,
+`forward_close_upstream_never_reads_deadline` (now asserts the 502 and exactly one Deny with status
+`None`). The chunking is needed on Windows: a single 15 MiB `write_all` is absorbed whole by the
 socket buffers, while a chunked write blocks after about 128 KiB. A client that hangs up mid-response
 now ends the relay loop instead of returning an error, so the one audit event (status seen so far)
 is still recorded. Tests: `forward_close_upstream_never_reads_deadline`,
@@ -761,6 +994,16 @@ blocked in a non-async call would not be preempted (none is known on these paths
 the state within 2 s while the header deadline is 30 s; its old premise, that an idle connection pins
 the state until the deadline, was the bug).
 
+**Accept errors back off, and a connection slot cannot leak (plan 126.1-51; R4-A-IN-02, R4-A-IN-03).**
+`accept_loop` (`server.rs:1053`) delegates to `run_accept_loop` (`:1072`). After an `accept()` error the
+loop waits `ACCEPT_ERROR_BACKOFF` = 100 ms (`:997`) in a `select!` with the shutdown signal, so a
+persistent error no longer spins, and it warns at most once per `ACCEPT_ERROR_LOG_INTERVAL` = 5 s
+(`:1002`, `AcceptErrorLog`, with a saturating "N similar errors suppressed" count). The connection
+count is a drop guard: `ConnectionSlot` (`:1032`) increments `active_connections` in `acquire` and
+decrements it in `Drop`, and the slot moves into the connection task, so a panicking task can no longer
+leak its slot. Tests: `accept_loop_error_backoff` (2 to 15 attempts per second against an always-failing
+accept, at most two warnings, exit within 200 ms of shutdown), `connection_slot_released_on_panic`.
+
 **Reverse exchanges close and are time-bounded (plan 126.1-38; R3-A-WR-03).** Every reverse upstream
 request (plain credential routes, session routes, capture routes and both SPIFFE handlers) always
 carries `Connection: close` (`CONNECTION_CLOSE_LINE`, `reverse.rs:1794`, counted in
@@ -771,11 +1014,12 @@ production value `ReverseBounds::PRODUCTION` is set in one line in `server.rs` (
 
 | What | Bound | Source |
 |---|---|---|
-| Upstream TLS handshake | the connect timeout, 30 s; expiry is a 502 with the fixed text "TLS handshake timed out" | `UPSTREAM_CONNECT_TIMEOUT` `reverse.rs:43`, `connect_upstream_tls` `:2369` |
-| Upstream request write (head, then body in 64 KiB chunks) | the exchange deadline; expiry is a 502 and an `UpstreamConnectFailed` audit event with the fixed reason "upstream request write timed out" | `send_upstream_request` `:128` |
+| DNS resolution of the upstream host, then the TCP connect | **outside the exchange deadline (R4-A-IN-05, deferred).** `check_host` resolves with `tokio::net::lookup_host`, which has no timeout of its own (only the OS resolver's), and `connect_to_resolved` tries each resolved address in turn with the 30 s connect timeout per address. A name that resolves to N black-holed addresses holds a request for up to N x 30 s plus resolver time, then up to 30 s of TLS handshake, on the forward, reverse and session paths alike. Key safety does not depend on it: the session deadline is re-checked with `deadline_passed` immediately before the key is injected, so a slow connect cannot carry an expired key; shutdown cancels the task | `check_host` `crates/nono-proxy/src/filter.rs:94` (`lookup_host` `:96`), `connect_to_resolved` `reverse.rs:2509`, `connect_upstream` `:2198`, re-check `deadline_passed` (`credential.rs:685`) at `reverse.rs:806` |
+| Upstream TLS handshake | the connect timeout, 30 s; expiry is a 502 with the fixed text "TLS handshake timed out" | `UPSTREAM_CONNECT_TIMEOUT` `reverse.rs:43`, `connect_upstream_tls` `:2456` |
+| Upstream request write (head, then body in 64 KiB chunks) | the exchange deadline. Since plan 126.1-51 (R4-A-WR-01) `send_upstream_request` returns a `WriteOutcome` (`Written`, `Failed`, `TimedOut`) and never propagates a write error; the single send path of all three reverse handlers, `write_upstream_or_deny`, closes the upstream and turns `Failed` or `TimedOut` into a 502 and ONE `UpstreamConnectFailed` audit event with the fixed reason "upstream request write failed" or "upstream request write timed out". The upstream's early response to a failed write is not read or relayed (T-126.1-222, accepted) | `send_upstream_request` `:160`, `write_upstream_or_deny` `:194`, `deny_upstream_write` `:216`, `WriteOutcome` `:137`, reasons `UPSTREAM_WRITE_FAILED_REASON` `:126` / `UPSTREAM_WRITE_TIMED_OUT_REASON` `:130` |
 | Each upstream read | idle timeout 300 s | `REVERSE_UPSTREAM_IDLE_TIMEOUT` `:58` |
-| The whole exchange, and each client write | one absolute deadline, 3600 s, and on a session route no later than the agent key's remaining TTL | `REVERSE_RESPONSE_DEADLINE` `:64`, `ReverseBounds::start_exchange` `:90`, `relay_response_streaming` `:2512` |
-| Capture route (buffered response) | min(30 s `CAPTURE_READ_TIMEOUT`, idle) per read, and the overall deadline; denial is 502 `CaptureBufferOrRewriteFailed` | `read_capped_response` `:2850` |
+| The whole exchange, and each client write | one absolute deadline, 3600 s, and on a session route no later than the agent key's remaining TTL | `REVERSE_RESPONSE_DEADLINE` `:64`, `ReverseBounds::start_exchange` `:90`, `relay_response_streaming` `:2599` |
+| Capture route (buffered response) | min(30 s `CAPTURE_READ_TIMEOUT`, idle) per read, and the overall deadline; denial is 502 `CaptureBufferOrRewriteFailed` | `read_capped_response` `:2968` |
 
 `start_exchange` computes the deadline with `checked_add` (an overflow refuses the exchange) and takes
 the key's remaining TTL from `credential_store.seconds_until`, the same source the body-read deadline
@@ -789,9 +1033,21 @@ of the two bounds is an accepted risk (T-126.1-168) and was not measured against
 true remaining TTL by under 1 s; (b) the `send_error` calls on capture-deny paths are small client
 writes with no bound of their own (only the buffered body release is under the deadline); (c) no
 end-to-end test drives a started `ProxyHandle` with a shortened reverse bound (the session FQDN
-cannot be loopback), so the production wiring is covered by reading, not by a test. Tests:
+cannot be loopback), so the production wiring is covered by reading, not by a test; (d) DNS
+resolution and the sequential per-address connects are not under any exchange bound (first table row).
+Wrapping `check_host` and `connect_upstream` in one timeout was not done: in each reverse handler the two
+are separated by the request-body read (which has its own deadline and answers 408) and the capture
+request-body resolution, and the rate-limit gate sits just before `check_host` in an order pinned by
+`reverse_handlers_rate_limit_after_gate_before_check_host` (forward-path gate < rate limit <
+`check_host`). One wrap around the sequence would also bound the body read and change its response, so
+the steps would have to move; that is not cheap and is deferred (`deferred-items.md` "From plan
+126.1-53"). Tests:
 `reverse_close_every_route_sends_connection_close`, `reverse_close_tls_handshake_bounded`,
-`reverse_close_upstream_write_bounded`, `reverse_close_trickle_deadline`,
+`reverse_close_upstream_write_bounded` (now exactly one event with the timed-out reason),
+`reverse_upstream_write_error_audited` (an upstream that resets after the head: 502, exactly one
+`UpstreamConnectFailed` "upstream request write failed"), secondary structural guard
+`reverse_every_upstream_send_goes_through_helper` (exactly one production `send_upstream_request` call,
+inside the helper, and each of the three handlers calls the helper), `reverse_close_trickle_deadline`,
 `reverse_close_idle_bound_ends_stalled_response`, `reverse_close_capture_bounded`,
 `reverse_close_capture_trickle_deadline`, `reverse_close_exchange_window_is_capped_and_checked`,
 `session_route_keepalive_upstream_closes_at_idle`, `session_route_deadline_capped_at_key_ttl`,
@@ -830,16 +1086,20 @@ lives in `scripts/check-release-graph.sh` (LF endings, mode 100755). The step "A
 excludes proxy test-support" in `.github/workflows/ci.yml` runs `bash scripts/check-release-graph.sh`,
 and `release.yml` has a job `release-graph-guard` (ubuntu-latest, checkout of `RELEASE_TAG`) that the
 `build` job `needs`, so a tag or dispatch release cannot build without it (`release`,
-`publish-crates` and `update-homebrew-core` follow `build`). The script runs `cargo tree -p
-nono-sandbox-cli -e normal,build,features -i nono-sandbox-proxy` four times, with `--target all` and
-with `--target x86_64-pc-windows-msvc`, each for the default feature set and for every non-test
-feature of `nono-sandbox-cli` (enumerated from `cargo metadata` with `jq`; the test-only features
-`test-trust-overrides` and `layer-fault-injection` are skipped, and today the enumeration yields
-`system-keyring`). Each run fails if the proxy is absent from the graph (blindness), if the
-enumeration is empty, or if `test-support` appears. A new test-only feature must be added to the skip
-list in the script and the `Cargo.toml` comment. Validated locally only (plan 126.1-43: exit 0 on
-the tree, exit 1 with a deliberate `test-support` edge in `crates/nono-cli/Cargo.toml`, a hard
-failure for a misspelt package name); it has not run on the CI runners.
+`publish-crates` and `update-homebrew-core` follow `build`). Since plan 126.1-53 (R4-A-IN-06) the
+script checks EVERY package the release job builds: `nono-sandbox-cli` and `nono-shell-broker`
+(`release.yml` builds both with `-p`). For each package it runs `cargo tree -p <package> -e
+normal,build,features` with `--target all` and with `--target x86_64-pc-windows-msvc`, each for the
+default feature set and for every non-test feature of that package (enumerated from `cargo metadata`
+with `jq`; the test-only features `test-trust-overrides` and `layer-fault-injection` are skipped). For
+`nono-sandbox-cli` the proxy must be present (`-i nono-sandbox-proxy`; absence is blindness and fails)
+and `test-support` must not appear. For `nono-shell-broker` the proxy may be absent (it has no proxy
+dependency today), the graph must name `nono-shell-broker` itself (an empty graph fails, so the check
+cannot go blind), and no `nono-sandbox-proxy` line may carry `test-support`. A new test-only feature
+must be added to the skip list in the script and the `Cargo.toml` comment. Validated locally only
+(plan 126.1-43: exit 0 on the tree, exit 1 with a deliberate `test-support` edge in
+`crates/nono-cli/Cargo.toml`; plan 126.1-53: exit 1 with a `test-support` proxy dependency added to the
+broker, exit 0 after its removal); it has not run on the CI runners.
 
 **Network egress outside the proxy.** With an active proxy, nono sets the capability network mode to
 `ProxyOnly { port }` (`proxy_runtime.rs`). On Windows that mode is enforced by the existing WFP
@@ -893,6 +1153,8 @@ error. This is harmless because Liam is never launched on a refused session.
 | Supervisor hard-killed while running | yes | yes | no | yes |
 | Pre-gate or unspawned `Refused` chain write failed (no `Ran` record exists) | no | no | yes, if that write succeeds | no |
 | Post-spawn corrective `Refused` chain write failed after the gate chained `Ran` (plan 126.1-41) | no (the `Ran` projection is removed) | no (deleted) | yes | the earlier `Ran` record stays last and is false (the child never ran); the guard's fallback adds a `Refused` record with the real `pid` only if the sink works at finish |
+| Refused at or after the gate while a third party (AV/EDR scanner, same-user reader) holds `.receipt.json` open past every retry and past finish (plan 126.1-52) | yes, but STALE: still the `Ran` bytes, and it fails the validity rule below | no (deleted) | yes | yes, ONE corrective `Refused` record, last |
+| Agent session on a sink that is not hardened (plan 126.1-46) | no | no | no | no (refused at step 2, before the mint) |
 
 The "refused after mint, before the gate" receipt is written by the revoke guard when the session
 directory has no `.receipt.json` yet and no `Refused` record was already chained for the session
@@ -920,7 +1182,7 @@ The launch is refused with the `EnforcementReceiptEmitter` layer, and no `.recei
 
 Sources: `prepare_agent_launch` (`agent_session.rs:1338`), `emit_unspawned_refusal_receipt_in`,
 `emit_unspawned_refusal_receipt_after_mint`, `emit_pre_gate_refusal_receipt_in` (`launch.rs:3137`),
-`reconcile_agent_projections` (`launch.rs:2876`), tests `agent_refusal_e2e_http_500` and the eight
+`reconcile_agent_projections` (`launch.rs:2937`), tests `agent_refusal_e2e_http_500` and the eight
 other `agent_refusal_e2e_*` modes, `agent_files_acl_e2e_refused_session_has_receipt_only`.
 
 **Plain projections and the chained sink (D-05).** The hash-chained sink
@@ -932,6 +1194,33 @@ so `hash_receipt_event(<.receipt.json bytes>)` equals that record's `leaf_hash`
 (`agent_record_receipt_json_hash_equals_chain_leaf_hash`). On a refusal after the
 `Ran` record was written, the chain gains a corrective `Refused` record and `.receipt.json` is rewritten
 to the `Refused` bytes.
+
+**Projection-validity rule (plan 126.1-52, R4-B-WR-04).** A `.receipt.json` is valid only if
+`hash_receipt_event(<.receipt.json bytes>)` equals the `leaf_hash` of the LAST record of the session's
+chain (`<sid>.jsonl`). A projection that hashes to an earlier record is stale and must be ignored; the
+chain's last record is authoritative. Consumers that read `NONO_RECEIPT_PATH` should apply this rule
+whenever they also have the chain.
+
+How a stale projection is avoided: a failed corrective rewrite (`rewrite_receipt_json`,
+`agent_session_files.rs:633`, now `Result<(), ReceiptRewriteError>` with the kinds `TempNotWritten`,
+`SharingViolation`, `AccessDenied`, `Other`; the temp file is removed on a rename failure) and the
+no-bytes arm both fall through to `remove_stale_projection_bounded` (`launch.rs:2913`;
+`STALE_PROJECTION_ATTEMPTS` = 5, `STALE_PROJECTION_RETRY_GAP` = 50 ms; NotFound counts as removed; it
+never reads or logs the file). A projection still present after that sets `projection_stale` on the
+session and logs one fixed `nono_security` warning (`STALE_PROJECTION_WARNING`, `launch.rs:2902`: "a
+stale receipt projection could not be removed after a refused launch; the chain's last record is
+authoritative and the guard retries at finish"). At finish the revoke guard runs the bounded removal
+again (without chaining a second `Refused` record; `refused_chained` still blocks that) and, on the
+normal path, logs one more fixed warning if it still fails. A rename over a projection held without
+FILE_SHARE_DELETE reports `ERROR_ACCESS_DENIED` (5) on Windows 11 build 26200, measured.
+
+**Residual (accepted, T-126.1-224):** a projection held open by a third party past finish stays on
+disk with the stale `Ran` bytes. It fails the validity rule (it hashes to the `Ran` record, not to the
+last `Refused` record), the two `nono_security` warnings mark it, and `.end.json` is still written. No
+field was added to `.end.json` for it. Tests: `agent_refusal_rewrite_blocked_falls_through`,
+`agent_refusal_none_arm_retries_delete`, `agent_refusal_projection_held_past_retries_then_guard`,
+`agent_refusal_projection_held_forever` (asserts the survivor's hash differs from the last record's
+`leaf_hash` and equals the `Ran` record's), `rewrite_receipt_json_rename_failure_cleans_temp`.
 
 **Content-free.** None of the three record types carries key material, `on_behalf_of` or hostnames
 (`crates/nono-cli/tests/receipt_content_free_scan.rs`). The sentinel scan
@@ -980,7 +1269,7 @@ substring match on any phrase quoted below works (plan 126.1-22; tests `agent_ms
 | Unknown `agent_id` (only `liam` is known, A12) | `agent profile: agent.agent_id is not a known agent` | `validate_agent_config`, `profile/agent.rs:530` |
 | `purpose_source` other than `launch_arg` | `agent profile: agent.purpose_source must be "launch_arg" (no other source is supported)` | `profile/agent.rs:534` |
 | `key_ttl_seconds` 0 or above 86400 | `agent profile: agent.key_ttl_seconds must be between 1 and 86400` | `profile/agent.rs:540` |
-| `user_key` empty, malformed, not an `env://NAME` URI, or any other scheme, including a pasted key and `keyring://`; the value is never shown | `agent profile: agent.user_key must be a credential URI using one of: env:// (the value is not shown)` | `user_key_refusal`, `profile/agent.rs:60`, `validate_user_key` `:79`; test `agent_user_key_scheme_allowlist` |
+| `user_key` empty, malformed, not an `env://NAME` URI, or any other scheme, including a pasted key and `keyring://`; or an `env://NAME` whose name is in `TEMPLATE_ENV_NAMES` (compared ASCII case-insensitively, plan 126.1-47, R4-B-IN-05; section 2); the value is never shown | `agent profile: agent.user_key must be a credential URI using one of: env:// (the value is not shown)` | `user_key_refusal`, `profile/agent.rs:60`, `validate_user_key` `:79`, `TEMPLATE_ENV_NAMES` `profile/mod.rs:5489`; tests `agent_user_key_scheme_allowlist`, `agent_user_key_template_env_refused` |
 | Empty `inject_on` | `agent profile: agent.inject_on must name at least one service` | `profile/agent.rs:547` |
 | `inject_on` or `services` key outside gateway/hometown/olive | `agent profile: agent.inject_on contains a service outside {gateway, hometown, olive}` / `agent profile: agent.services contains a key outside {gateway, hometown, olive}` | `profile/agent.rs:553`, `:563` |
 | Services value is a wildcard, IP literal or not a plain domain | `agent profile: agent.services.<svc> must be a concrete domain, not a wildcard` / `... must be a plain domain name, not an IP literal` / `... is not a plain domain name (<class>)` | `profile/agent.rs:502-511` |
@@ -1003,13 +1292,15 @@ substring match on any phrase quoted below works (plan 126.1-22; tests `agent_ms
 | Final resolved profile's agent block differs from the top-level block of the one file named (plan 126.1-24) | `profile '<name>': the agent block of the resolved profile differs from the block declared in the named file; agent blocks are not inheritable and not overridable (fail-secure: not started)` | `check_agent_provenance`, `profile/mod.rs:4398`; test `agent_provenance_final_invariant` |
 | Explicit-file agent profile given as a relative path (plan 126.1-25) | `profile '<value>': a profile with an agent block must be given as an absolute path (a relative path resolves against the working directory, which an agent session can write); pass the full path, or place the profile in the user profile directory and use its name (fail-secure: not started)` | `locate_agent_profile_file`, `profile/mod.rs:3273`; test `agent_origin_relative_explicit_refused` |
 | Agent profile that is a link (symlink, junction, reparse point), whose directory is a link, or that resolves into the package store | `profile '<name>': a profile with an agent block must be a regular file, not a link (symlink, junction or reparse point); point --profile at the real file` / `...the directory holding a profile with an agent block must not be a link (symlink, junction or reparse point); use the real directory path` / `...a profile with an agent block must not resolve into the package store (pack content cannot choose where the user key is sent); copy it to the user profile directory instead` (each ending `(fail-secure: not started)`) | `locate_agent_profile_file`, `profile/mod.rs:3273`; test `agent_origin_link_refused`, `agent_origin_pack_store_path_refused` |
-| Explicit-file agent profile not directly inside the locked-down profile directory, or that directory/file/ancestors fail the owner and DACL test (Windows, plan 126.1-25) | `profile '<name>': a profile with an agent block is trusted only from a locked-down directory (<reason>); the profile directory must be created and owned by Administrators, from an elevated shell, then locked down: icacls C:\ProgramData\nono\profiles /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" (fail-secure: not started)`, where `<reason>` is `it must be a file directly inside <dir>, found <path>`, or names the file, the directory or an ancestor and the owner or the trustee holding write-class rights | `read_trusted_profile`, `profile/agent_acl.rs:294`; tests `agent_acl_*` |
-| Ancestor of the profile directory fails the owner or DACL test (plan 126.1-43, R3-B-WR-05) | ``profile '<name>': a profile with an agent block is trusted only from a locked-down directory (ancestor <path>: <reason>); the directory <anc> (an ancestor of the profile directory) must be owned by Administrators and not writable by other users; from an ELEVATED shell run: takeown /F <anc> /A ; icacls <anc> /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" ; icacls <anc> /grant "*S-1-5-32-545:(CI)(WD,AD)" (fail-secure: not started)``. When the receipt sink lies under that ancestor the remedy continues, before the closing parenthesis, `` ; keep the receipt sink usable by the non-elevated receipt writer: (if <sink> does not exist yet: mkdir <sink>) ; icacls <sink> /grant "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)"``. For a volume root or a direct child of it (`C:\`, `C:\ProgramData`, `C:\Windows`) the remedy is instead `the system directory <anc> fails the ancestor rule; restore its stock owner and ACL from an elevated shell (do not re-own system directories with takeown) and re-run`. The paths in the remedy have the `\\?\` prefix removed (takeown and icacls reject it); the `ancestor <path>:` clause keeps the verbatim path. A failing profile object (file or directory) keeps the previous row's remedy | `refuse`, `refuse_with_sink`, `ancestor_setup_hint`, `profile/agent_acl.rs:261`, `:265`, `:220`; tests `agent_acl_ancestor_hint_names_ancestor`, `agent_acl_ancestor_hint_keeps_sink_rights`, `agent_acl_ancestor_hint_passes_ancestor_rule`, `agent_acl_ancestor_hint_system_directory_not_reowned`; live (ignored) `agent_acl_live_user_owned_ancestor_named`, `agent_acl_live_scratch_root` |
+| Explicit-file agent profile not directly inside the locked-down profile directory, or that directory or file fails the owner and DACL test (Windows, plan 126.1-25; remedy block since plan 126.1-47, R4-B-WR-02) | A multi-line `ProfileParse` text. Line 1, the reason: ``profile '<name>': a profile with an agent block is trusted only from a locked-down directory (<reason>) (fail-secure: not started)``, where `<reason>` is `it must be a file directly inside <dir>, found <path>`, or names the file or the directory and the owner or the trustee holding write-class rights. Line 2, a note: `The profile directory must be owned by Administrators and locked down so that only SYSTEM and Administrators can write to it.` Line 3, the header `Run from an ELEVATED PowerShell, one line at a time:`. Then exactly three command lines: `New-Item -ItemType Directory -Force -Path '<dir>' \| Out-Null`, `takeown /F '<dir>' /A`, `icacls '<dir>' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`. Nothing follows the last command. | `read_trusted_profile`, `profile/agent_acl.rs:419`; `refuse` `:382`; `setup_hint` `:226`; `render_refusal` `:210`; tests `agent_acl_*`, `agent_acl_remedy_block_lines`, `agent_acl_remedy_parses_in_powershell` |
+| Ancestor of the profile directory fails the owner or DACL test (plan 126.1-43, R3-B-WR-05; block form, same-form sink comparison and hardened sink step since plan 126.1-47, R4-B-WR-01, R4-B-WR-02, R4-B-CR-01 fix 1) | A multi-line `ProfileParse` text. Line 1: ``profile '<name>': a profile with an agent block is trusted only from a locked-down directory (ancestor <path>: <reason>) (fail-secure: not started)``. Note: `The directory <anc> (an ancestor of the profile directory) must be owned by Administrators and not writable by other users.` When the receipt sink lies under that ancestor, a second note: `The receipt sink <sink> lies under it and must be hardened too: the last 6 commands below do that, without moving, rewriting or deleting any record.` Then the header `Run from an ELEVATED PowerShell, one line at a time:` and one command per line: `takeown /F '<anc>' /A`, `icacls '<anc>' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`, `icacls '<anc>' /grant "*S-1-5-32-545:(CI)(WD,AD)"`, followed, when the sink lies under the ancestor, by the six receipt-sink setup commands of section 6.4 "Receipt sink" for that sink (9 command lines in all). The sink containment is decided over same-form paths (`same_form`, `profile/agent_acl.rs:264`: canonical when the path exists, otherwise the nearest existing ancestor canonicalized with the rest re-joined; a `..` component or nothing canonicalizable leaves the path unchanged so the sink step is omitted, never widened) compared by component (`sink_is_under`, `:288`), so the verbatim `\\?\` ancestor and the plain sink path now match. For a volume root or a direct child of it (`C:\`, `C:\ProgramData`, `C:\Windows`) the note is `The system directory <anc> fails the ancestor rule. Restore its stock owner and ACL (do not re-own system directories with takeown), then re-run. Its current ACL:` and the only command is the read `icacls '<anc>'`. Every printed path is single-quoted with the `\\?\` prefix removed (`receipt_sink::command_path_text`, `receipt_sink.rs:719`, the one quoting rule); a path holding a quote (ASCII or Unicode), a bracket or a control character prints the note `No commands can be printed for this path: <error>` and no commands. The former sink step, a Users-wide inheritable modify + WRITE_DAC + WRITE_OWNER grant, is withdrawn (R4-B-CR-01). A failing profile object (file or directory) keeps the previous row's remedy | `refuse`, `refuse_with_sink`, `ancestor_setup_hint`, `profile/agent_acl.rs:382`, `:389`, `:300`; tests `agent_acl_ancestor_hint_names_ancestor`, `agent_acl_ancestor_hint_keeps_sink_rights` (checks against `receipt_sink::HARDENED_SINK_USERS_RIGHTS` / `HARDENED_SINK_WRITER_REQUIRED_RIGHTS`, not a test-local copy, R4-B-IN-02), `agent_acl_ancestor_hint_passes_ancestor_rule`, `agent_acl_ancestor_hint_system_directory_not_reowned`, `agent_acl_sink_step_verbatim_ancestor`, `agent_acl_remedy_block_lines`, `agent_acl_remedy_parses_in_powershell` (PowerShell 5.1's own parser over every block kind, and an AST command-name allow-list), `agent_acl_no_broad_sink_grant`; live (ignored) `agent_acl_live_user_owned_ancestor_named`, `agent_acl_live_scratch_root` |
 | Agent block together with `extends`, `session_hooks.before` or `.after`, a non-empty `hooks`, `packs`, or a dynamic token (`@provider:query`) in any of 19 path lists, at the top level or in ANY `platform_overrides.<os>` block (plan 126.1-35, R3-B-CR-02, R3-B-WR-04) | `Profile parse error: profile '<path or bytes>': an agent profile must be self-contained: <field path> is not allowed in a profile with an agent block (no extends, hooks, packs or dynamic tokens; fail-secure: not started)`. `<field path>` is e.g. `extends`, `session_hooks.before`, `hooks`, `packs`, `platform_overrides.windows.session_hooks.before`; for a dynamic token it is followed by ` (dynamic token)`, e.g. `filesystem.read (dynamic token)`. The message names the field path, never a value | `self_contained_refusal`, `check_self_contained`, `validate_agent_profile_self_contained`, `profile/mod.rs:3900` / `:3824`; tests `agent_self_contained_*` (11) |
 | Agent block together with a template token outside the built-ins (a bare `$NAME`, `${...}` or `%NAME%`) in any string value or object key, at the top level, in the agent block or in any `platform_overrides.<os>` block (plan 126.1-36, R3-B-CR-01) | `Profile parse error: profile '<path or bytes>': an agent profile must be self-contained: <field path>: a non-built-in environment template is not allowed (only $WORKDIR, $HOME, $TMPDIR, $UID, $XDG_*, $NONO_CONFIG, $NONO_PACKAGES and a leading ~; fail-secure: not started)`. `<field path>` is e.g. `filesystem.read[0]`, `environment.set_vars.<key>`, `platform_overrides.windows.filesystem.read[0]`; a matching object KEY is reported as `<parent>.<key>` literally, the key text is never echoed; the variable's name and value are never shown | `check_agent_templates`, `profile/mod.rs:3842`; classifier `non_builtin_template_tokens`, `policy.rs:456`; `BUILTIN_TEMPLATE_VARS`, `profile/mod.rs:5350`; tests `agent_template_*`, `template_tokens_*`, `agent_cli_template_*` (built binary) |
 | The same condition reaching path expansion of an agent profile (second line of defence; plan 126.1-36) | `Profile parse error: profile path template rejected: a non-built-in environment template in an agent profile (fail-secure: not started)` | `expand_profile_path`, `capability_ext.rs:145`; tests `expand_profile_path_agent_refuses_without_lookup`, `from_profile_agent_env_template_refused_even_without_parse_rule` |
 | Any profile (not only agent): an error building a capability for a path whose template reads the environment (plan 126.1-36) | `Configuration parse error: Profile path template '<template>' was rejected (the expanded path is not shown because the template reads the environment)`. The skip warning for the same kind of path now ends with the template instead of the expanded path | `shield_env_template`, `profile_path_display`, `capability_ext.rs:180`, `:169`; tests `profile_path_display_template_when_env_sourced`, `shield_env_template_hides_the_expanded_path_only_for_env_templates` |
 | Agent profile under the session's working directory or under a Write/ReadWrite grant (plan 126.1-25) | `agent profile: profile '<path>' declares an agent block but lies under the working directory '<dir>', which a child can write; use an absolute path outside the session's writable directories, or place the profile in the user profile directory (fail-secure: not started)` / `...but lies under '<grant>', which this session grants write access to; a child could rewrite it before the next run; ...` | `validate_agent_profile_location`, `profile/agent.rs:245`; tests `agent_origin_writable_grant_refused`, `agent_origin_workdir_refused` |
+| Agent session on a receipt sink that is not hardened: legacy shape, unreadable descriptor, not a directory, or cannot be inspected (plan 126.1-46, R4-B-CR-01); refused at step 2, before the mint, with no descriptor write | A multi-line `NonoError::Setup` text. Line 1: `receipt sink <dir> is in the legacy (pre-hardening) shape; an agent session requires the hardened sink shape (fail-secure: not started)` (other reasons in place of `is in the legacy (pre-hardening) shape`: `has a descriptor that cannot be read (<error>)`, `is not a directory`, `cannot be inspected (<error>)`). Note: `The commands below bring the sink to the hardened shape; no existing record is moved, rewritten or deleted.` Then the header `Run from an ELEVATED PowerShell, one line at a time:` and the six receipt-sink setup commands of section 6.4 "Receipt sink" for `<dir>`, one per line. A path that cannot be quoted prints `No setup commands can be printed for this path: <error>` and no commands | `ensure_hardened_sink`, `agent_session_files.rs:137`; `hardened_sink_refusal`, `:87`; tests `agent_sink_hardened_required`, `agent_acl_remedy_parses_in_powershell` (parses this block too), `agent_cli_dry_run_exits_zero_and_never_loads_the_user_key` (the real binary on a legacy host) |
+| Guarding the receipt sink fails with a label or DACL error, on the legacy path of a non-agent session or the daemon (plan 126.1-45, R4-B-WR-03) | `Failed to apply integrity label to <path>: <hint> (HRESULT: 0x<code>)` or `Failed to apply DACL grant to <path>: <hint> (HRESULT: 0x<code>)` (the same variant, path and code as the core error), where `<hint>` is: `the receipt sink <sink> is not in the hardened shape, and this account cannot guard it (see proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'). An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running these commands in an elevated PowerShell:` followed by the six setup commands, each on its own line indented four spaces. It never suggests a per-user `(OI)(CI)F` grant and never mentions the user profile or the working directory. **Paste caveat:** the error's own format appends ` (HRESULT: 0x<code>)` to the LAST command line; copy that line without the suffix, or take the block from section 6.4 (recorded in `deferred-items.md` "From plan 126.1-53") | `sink_error_hint`, `receipt_sink.rs:803`; `sink_hint_text`, `:776`; test `sink_hint_is_sink_specific` |
 | A write or read-write capability handle requested for a path inside the receipt sink (any session) | `Sandbox initialization failed: Windows supervisor refused a write handle inside the receipt sink` | `open_windows_supervisor_path`, `crates/nono-cli/src/exec_strategy_windows/supervisor.rs:1406` |
 
 **Proxy responses (HTTP, to the child).** These are wire responses, not process errors.
@@ -1024,6 +1315,7 @@ substring match on any phrase quoted below works (plan 126.1-22; tests `agent_ms
 | Body over the size limit | `413` | `body_or_refuse`, `reverse.rs` |
 | Wrong or missing session token, or an expired key | `401` | `reverse.rs`, `deny_session_expired` `:245` |
 | CONNECT or forward HTTP to an injected host, or to a malformed host in an agent session | `403` | `server.rs:1049` |
+| The upstream request write fails (I/O error) or times out, on any handler: reverse, session route, either SPIFFE handler, or forward HTTP (plan 126.1-51, R4-A-WR-01, R4-A-IN-04) | `502`, plus exactly one `UpstreamConnectFailed` audit denial with the fixed reason `upstream request write failed` or `upstream request write timed out` (forward path: `HTTP/1.1 502 Bad Gateway`, `Content-Length: 0`, `Connection: close`). The upstream's early response, if any, is not relayed | `write_upstream_or_deny` `reverse.rs:194`, `deny_forward_upstream` `server.rs:1884` |
 
 Tests: `agent_profile_*`, `agent_launch_refuses_*` (client and daemon),
 `agent_launch_refusal_is_placed_before_launch_in_handle_launch`, `agent_refusal_*`, the nine
@@ -1132,8 +1424,12 @@ only (the only arm an agent session may use, section 1):
 6. **No write handle into the sink.** A Write or ReadWrite capability request inside
    `%ProgramData%\nono\receipts` is refused for every session, before and after the open
    (`open_windows_supervisor_path`, `supervisor.rs:1406`). Residual: a hard link to a sink file from
-   outside the sink resolves to its outside name; the sink chain files carry a DENY ACE for the session
-   SID, so the child cannot create such a link itself.
+   outside the sink resolves to its outside name. The earlier reason given here ("the sink chain files
+   carry a DENY ACE for the session SID") holds only on a legacy sink: a hardened sink has no DENY ACE,
+   and every chain file instead carries a protected DACL with no allow ACE for the session SID (plan
+   126.1-45). Whether a `WriteRestricted` child can hard-link a chain file under that DACL was not
+   probed; what the child can and cannot do to the chain files on each sink shape is measured in
+   section 1 ("The receipt sink and the child").
 
 **What the records guarantee.** Read-only to the child, not re-ACLable, not deletable or renamable
 while the supervisor lives, and not plantable (creating a file needs FILE_ADD_FILE, which the
@@ -1183,7 +1479,8 @@ TOML is translated to an `agent` object (`AgentConfig`, `profile/agent.rs`, sche
 must also have a body rule in `validate_user_key`, pinned by `agent_user_key_every_scheme_has_body_rule`,
 plan 126.1-26). The reference and value refusals for the same variable are in section 2. The body must be
 `NAME` matching `[A-Za-z_][A-Za-z0-9_]*` and must pass the keystore's dangerous-name check
-(for example `LD_PRELOAD` is refused). `keyring://` is **excluded by measurement**:
+(for example `LD_PRELOAD` is refused), and since plan 126.1-47 it may not be a name in
+`TEMPLATE_ENV_NAMES` (section 2). `keyring://` is **excluded by measurement**:
 `agent_user_key_keyring_live` (2026-10-23, non-elevated Windows 11 host) created a throwaway
 Credential Manager entry and ran a real child on the production path and arm
 (`execute_direct` -> `spawn_windows_child`, gate passed, `WriteRestricted`). The child read the entry
@@ -1217,7 +1514,7 @@ slot and every file at any depth (`PlatformOverride::deserialize`, `:3048`); a b
 agent block, directly or in its override slots, is refused (`reject_agent_in_base`, `:4371`);
 `apply_platform_overrides` (`:4663`) refuses a programmatically built override that carries one and puts
 the profile's own block back after the merge, so an OS override without an agent block no longer deletes
-the user's block. A discovery test fails when any new production site sets an agent field
+the user's block. A secondary discovery guard fails when any new production site sets an agent field
 (`agent_provenance_discovery_every_assignment`, with `agent_provenance_discovery_non_vacuous`). Tests:
 `agent_provenance_override_slot_rejected_at_parse`, `agent_provenance_base_override_refused`,
 `agent_provenance_override_keeps_user_block`, `agent_provenance_programmatic_override_refused`,
@@ -1237,7 +1534,16 @@ the top level AND in each of `platform_overrides.macos`, `.linux` and `.windows`
 block. The rule is `validate_agent_profile_self_contained` (`profile/mod.rs:3824`), which calls
 `check_self_contained` (`:3900`); that function destructures `Profile`, `FilesystemConfig` and
 `PolicyPatchConfig` exhaustively (no `..`), so adding a field without classifying it fails to compile
-(E0027). It is the FIRST validator after the typed deserialize in both parse entry points
+(E0027). Since plan 126.1-47 (R4-B-IN-03) the destructure is self-contained at every level: every
+struct-typed field it used to bind with `_` is bound by name and destructured exhaustively too, with
+one class comment per field (`ProfileMeta`, `SecurityConfig`, `NetworkConfig`, `DiagnosticsConfig` and
+its `DiagnosticsRedaction`, `LinuxConfig`, `SecretsConfig`, `EnvironmentConfig` when present,
+`WorkdirConfig`, `RollbackConfig`, `OpenUrlConfig` when present, `CapabilitiesConfig` and its
+`AipcConfig` when present, `CommandsConfig`: 14 structs). Only scalars, name lists, enums, `agent`
+itself and the resolver-set `agent_source` stay `_`. No nested field qualified for a new refusal
+(none runs host code or names content from outside the file; `environment.set_vars` values are already
+covered by the template rule). Measured: adding one field to each of the 14 structs gave 14 E0027 errors
+inside `check_self_contained`. Test `agent_self_contained_nested_exhaustive`. It is the FIRST validator after the typed deserialize in both parse entry points
 (`parse_profile_text` with the path as the label, `parse_profile_bytes` with `bytes`), so it runs before
 any base is read, before the ACL read, before capabilities are built and before anything is logged.
 Its message is in section 5; it names a field path, never a value. Discovery tests ask, for every
@@ -1354,23 +1660,25 @@ rule is named, with a remedy for that object (R3-B-WR-05).
 
 **Operator setup** (once, from an ELEVATED PowerShell). `C:\ProgramData\nono` ITSELF must meet the
 ancestor rule (points 2 and 4 above), not only `C:\ProgramData\nono\profiles`. `C:\ProgramData` lets
-Users create subfolders, and a folder a user creates there is OWNED BY THAT USER. The receipt sink
-`C:\ProgramData\nono\receipts` is created by the non-elevated supervisor (`create_dir_all`, the first agent
-session included), so a host on which any receipt-emitting nono session ran before this setup has a
-user-owned `C:\ProgramData\nono`. The ancestor rule then refuses every explicit agent profile, correctly
-(that owner could rename `profiles`), and the earlier instruction, which only locked `profiles`, did not
-clear the refusal. On such a host:
+Users create subfolders, and a folder a user creates there is OWNED BY THAT USER. A non-elevated
+supervisor that finds no `C:\ProgramData\nono` creates it (`create_dir_all` of the sink's parent), so a
+host on which any receipt-emitting nono session ran before this setup has a user-owned
+`C:\ProgramData\nono`. The ancestor rule then refuses every explicit agent profile, correctly (that owner
+could rename `profiles`), and the earlier instruction, which only locked `profiles`, did not clear the
+refusal. On such a host:
 
 1. `takeown /F C:\ProgramData\nono /A`, then
    `icacls C:\ProgramData\nono /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`,
    then `icacls C:\ProgramData\nono /grant "*S-1-5-32-545:(CI)(WD,AD)"` (Users keep create-file and
    create-subdirectory, which the ancestor rule tolerates, so the non-elevated supervisor can still
    create `receipts` and the session directories).
-2. Keep the receipt sink usable by the non-elevated receipt writer: `mkdir C:\ProgramData\nono\receipts` if
-   it does not exist, then
-   `icacls C:\ProgramData\nono\receipts /grant "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)"` (modify, plus WRITE_DAC
-   for the per-session DENY ACE and WRITE_OWNER for the label; the Owner does not hold WRITE_OWNER
-   implicitly).
+2. **Receipt sink:** bring `C:\ProgramData\nono\receipts` to the hardened shape with the six commands in
+   "Receipt sink" at the end of this section. **Withdrawn (R4-B-CR-01, plans 126.1-45 to 126.1-47):** the earlier step 2,
+   `icacls C:\ProgramData\nono\receipts /grant "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)"`, gave every local
+   user modify, WRITE_DAC and WRITE_OWNER on the sink and, through inheritance, on every chain file
+   created under it. Another local user could then re-ACL the sink and delete or rewrite any session's
+   records (measured: `other_user_sink_mask=0x001f01bf` on that shape, section 1). Do not run it; a sink
+   that has it is classified Legacy and the commands below replace it.
 3. Create `C:\ProgramData\nono\profiles` (the elevated shell makes Administrators the owner) and lock it
    down with
    `icacls C:\ProgramData\nono\profiles /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"`
@@ -1381,11 +1689,12 @@ clear the refusal. On such a host:
    non-elevated shell is refused.
 
 `C:\` and `C:\ProgramData` are system directories: the code never prints `takeown` for a volume root or a
-direct child of it; it says to restore the stock owner and ACL. The commands above are what the code
-prints (`ancestor_setup_hint`, `agent_acl.rs:220`) and what `agent_acl_ancestor_hint_*` pin. On the
-operator's own host `C:\ProgramData\nono` was already owned by Administrators with a protected DACL
-when plan 126.1-43 inspected it read-only, so the live effect of steps 1 and 2 is exercised on a scratch
-tree only (the plan 126.1-44 operator UAT, recorded in `126.1-UAT.md`). Tests: `agent_origin_*` (15 with the plan 27
+direct child of it; it prints a read of the directory's ACL and says to restore the stock owner and ACL.
+The commands of steps 1 and 3 are what the code prints (`setup_hint`, `ancestor_setup_hint`,
+`agent_acl.rs:226`, `:300`) and what `agent_acl_ancestor_hint_*` pin. On the operator's own host
+`C:\ProgramData\nono` was already owned by Administrators with a protected DACL when plan 126.1-43
+inspected it read-only, so the live effect of steps 1 and 2 is exercised on scratch trees only (the
+plan 126.1-44 and plan 126.1-53 operator UATs, recorded in `126.1-UAT.md`). Tests: `agent_origin_*` (15 with the plan 27
 tests), `agent_acl_operator_exact_acl_accepted`, `agent_acl_default_inherited_programdata_acl_refused`,
 `agent_acl_user_owned_refused`, `agent_acl_creator_owner_present_refused`,
 `agent_acl_users_modify_refused`, `agent_acl_users_write_dac_alone_refused`,
@@ -1414,6 +1723,82 @@ tests), `agent_acl_operator_exact_acl_accepted`, `agent_acl_default_inherited_pr
 The profile also needs an active filtering proxy whose allowlist is non-empty and covers every
 `inject_on` service (`network.allow_domain` or a `network_profile`). The TTL cap of 86400 s is a nono
 choice (`profile/agent.rs:31`).
+
+#### Receipt sink
+
+This is the receipt-sink part of the operator setup (step 2 of "Operator setup" above), and the section that the
+sink-specific hint (`sink_hint_text`, `receipt_sink.rs:776`: "see proj/AGENT-KEY-SESSION-CONTRACT.md
+section 6.4 'Receipt sink'") and the agent-session refusal (section 5) point to.
+
+**The hardened shape** (plan 126.1-45; predicate `classify_sink_sddl`, `receipt_sink.rs:500`, over the
+sink's owner, DACL and label, read by `sink_shape`, `:551`):
+
+- the DACL is protected (its flags are exactly a combination of `P`, `AI` and `AR` and include `P`, so a
+  NULL DACL is never hardened);
+- every allow ACE is for SYSTEM, Administrators or TrustedInstaller (any rights), or for `BUILTIN\Users`
+  with exactly `HARDENED_SINK_USERS_RIGHTS` = `0x001200AF` (`receipt_sink.rs:364`: list, traverse, read
+  attributes and extended attributes, read control, synchronize, add file, add subdirectory) and NO
+  inheritance flags, or is a non-inheritable OWNER RIGHTS ACE with at most read and traverse; an
+  unknown ACE type is Legacy; deny ACEs never disqualify;
+- the owner is SYSTEM, Administrators or TrustedInstaller, or its implicit rights are capped by that
+  OWNER RIGHTS ACE;
+- there is no CREATOR OWNER ACE and no Low mandatory label.
+
+No non-trusted principal holds WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD on a hardened sink
+(asserted at compile time against `HARDENED_SINK_USERS_RIGHTS`). The writer needs only
+`HARDENED_SINK_WRITER_REQUIRED_RIGHTS` (`:381`: add file, add subdirectory, traverse, read attributes,
+read control, synchronize), a subset of the Users mask. Two concrete forms satisfy the predicate: the
+administrator-built sink below (owner Administrators, three protected ACEs: SYSTEM and Administrators
+full and inheritable, Users `0x001200AF` not inheritable; measured as `hardened_ba` by the operator UAT),
+and the sink the writer creates itself (below; owner the creating user, four protected ACEs: the same
+three plus OWNER RIGHTS read/traverse, so the creating user holds no WRITE_DAC; measured as
+`hardened_ow`, section 1).
+
+**The writer creates a missing sink hardened by itself.** When `C:\ProgramData\nono\receipts` does not
+exist, `ensure_sink_guarded` (`receipt_sink.rs:1097`) creates its parent with `create_dir_all` and then
+the sink atomically with the hardened entries (`hardened_sink_entries`, `:574`, through
+`create_dir_with_protected_dacl`); a concurrent creation falls through to classification. The writer
+never holds WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD on a sink it created (tests
+`ensure_sink_guarded_creates_missing_sink_hardened`, `ensure_sink_guarded_hardened_writes_nothing`).
+
+**Agent sessions refuse a legacy sink.** An existing sink in any other shape is Legacy. Non-agent sessions
+keep working on it (the phase-118 DENY ACE and label path), with the residual that a child can delete
+chain files there (section 1, section 8). An agent session is refused before the mint with the setup
+block below (`ensure_hardened_sink`, section 5). On this host the real sink is Legacy, so agent sessions
+are refused here until an administrator runs the setup.
+
+**Setup commands** for `C:\ProgramData\nono\receipts`, exactly as `sink_setup_commands`
+(`receipt_sink.rs:753`) prints them (one command per line; run them in an ELEVATED PowerShell, all at
+once or one line at a time):
+
+```powershell
+New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+takeown /F 'C:\ProgramData\nono\receipts' /A
+icacls 'C:\ProgramData\nono\receipts' /reset
+icacls 'C:\ProgramData\nono\receipts' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)"
+icacls 'C:\ProgramData\nono\receipts' /setintegritylevel M
+```
+
+What each does: create the sink if missing; FREEZE every existing direct child (chain files and
+per-session directories): its inherited ACEs are copied to explicit ones, so its effective access does
+not change when the sink's ACL changes; give the sink to Administrators; reset its ACL; set the
+three-ACE protected DACL; replace any Low label with Medium. **Existing records are frozen, never moved,
+rewritten or deleted, and their effective access is unchanged.** The path in the block is single-quoted
+with any `\\?\` prefix removed; a path holding a quote (ASCII or Unicode), a bracket or a control
+character is refused, not escaped (`command_path_text`, `:719`). The same block, for the sink path in
+question, is printed by every sink-related refusal and hint (section 5). Tests:
+`sink_setup_commands_shape`, `agent_acl_remedy_parses_in_powershell` (PowerShell 5.1's parser); the
+live check of the block on an existing legacy sink that holds records is the plan 126.1-53 operator
+UAT (`126.1-UAT.md`).
+
+**Residual of the migration (accepted):** records written BEFORE plan 126.1-45 keep their creation ACL
+after the freeze. On a user-owned legacy sink that ACL gave the writing user full control through
+CREATOR OWNER, which includes DELETE on the file, and a `WriteRestricted` child's restricted pass does
+not check DELETE; so a same-user child may still delete such a pre-upgrade record after the migration
+(shape `legacy_real`, plan 126.1-46; the migration does not change it, by design: it never rewrites a
+record). Chain files written since plan 126.1-45 carry their own protected DACL and are not deletable by
+the child once the sink is hardened.
 
 ### 6.5 Popeye wire format (A1)
 
@@ -1494,15 +1879,15 @@ measurement.
 | AppContainer ancestor traverse (A3) | Unmeasured. `C:\ProgramData` carries no ALL APPLICATION PACKAGES ACE on this host (static SDDL, `126.1-SPIKE-ACL.md`), so an AppContainer child likely needs a one-time admin traverse grant on the ancestors to read the records. Moot while AppContainer is refused. |
 | Console Ctrl-handler revoke | Never fired by a real console event. It is covered by unit tests that call the handler body (`ctrl_event_body`) over a private slot: `agent_end_record_handler_path_uses_registered_ctx`, `agent_hold_job_console_path_quiet`, `agent_hold_job_close_event_bounds`, `agent_hold_job_close_event_drain_uses_close_bound`. Bounds and residuals (the `run_lock` wait outside the close-event budget, the unbounded console refusal emitter, an abandoned revoke worker recorded as `key_revoked: false`) are in section 1. |
 | Bad `key_id` refusal | Unit level only (`agent_refusal_key_id_uppercase`, `agent_refusal_key_id_short`); the stub cannot script it end to end. |
-| Supervisor hard kill | Leaves TTL expiry as the only revoke; no `.end.json`. It also drops the record hold, so only the job-object kill of the child remains between a still-running child and a delete or rename of its records (6.2); every handle closes with the supervisor, so kill-on-close does fire. The receipt sink's DENY ACE for the session SID is not revoked and stays on the sink, naming a SID that no longer exists. The job-drain rule (section 1) covers every path that runs code; a hard kill runs none. |
-| Record hold and sink DENY ACE leaked after a drain timeout | If the job has not emptied after 5 s the record hold AND the receipt sink's session DENY ACE stay in place until the supervisor exits (both are `mem::forget`-leaked), and the revoke context keeps a duplicate job handle (section 1). The next session is unaffected (new session directory, new SID). |
+| Supervisor hard kill | Leaves TTL expiry as the only revoke; no `.end.json`. It also drops the record hold, so only the job-object kill of the child remains between a still-running child and a delete or rename of its records (6.2); every handle closes with the supervisor, so kill-on-close does fire. The job-drain rule (section 1) covers every path that runs code; a hard kill runs none. On a legacy sink the DENY ACE for the session SID is not revoked and stays, naming a SID that no longer exists (a hardened sink never gets one), and the chain-file hold closes with the supervisor, so a child still alive can delete its own chain file on a legacy sink until kill-on-close ends it. |
+| Record hold, sink guard and chain-file hold leaked after a drain timeout | If the job has not emptied after 5 s the record hold, the receipt sink guard (on a legacy sink, the session DENY ACE) and the chain-file hold stay in place until the supervisor exits (all `mem::forget`-leaked together), and the revoke context keeps a duplicate job handle (section 1). The next session is unaffected (new session directory, new SID, new chain file). |
 | Panic revoke is best effort | The hook does not wait on a lock and takes no tracing writer lock on any thread it involves; its only waits are the job drain, bounded at 2 s, and the revoke worker, bounded at the 4 s revoke timeout plus 0.5 s (6.5 s in all, even with a stuck worker; an abandoned worker is recorded as `key_revoked: false`). A double panic, a stack overflow, a direct abort, or a panic while the registration slot or revoke serializer is held leaves only TTL expiry. A panic before any receipt exists leaves `.end.json` but no chained `Refused` record (the hook skips the post-mint emitter). The console handler, unlike the hook, waits on the revoke serializer (at most the 4 s revoke timeout, which can exceed a close event's 5 s OS deadline). Section 1. |
 | Chain write failure on a refusal path | If no `Ran` record exists, no receipt of any kind is written (no projection, no chained record), only `.end.json` if that succeeds. If the corrective post-spawn `Refused` chain write fails after the gate chained `Ran` (plan 126.1-41), no `.receipt.json` and no `.agent.json` remain, the chain's last record stays the false `Ran` record, and the guard's fallback chains a `Refused` record with the real `pid` (null handles, every live row `Unconfirmed`) only if the sink works again at finish; a sink that stays down leaves the `Ran` record last (section 1, section 4). |
 | Forward-HTTP audit paths | The structured audit event store still records the inbound request path (phantom-redacted, query redacted) for forward HTTP to non-injected hosts (`log_l7_request`) and for non-session routes. Session audit events are path-free only for agent session routes (A-WR-07). |
 | Request head bounds (replaces "Unbounded request line", plan 126.1-31; truncated heads, plan 126.1-39) | Fixed: every head line is read through a byte cap (request line 8 KiB then 414; header block 64 KiB or one LF-less line then 431; non-UTF-8 bytes then 400), the request line passes one strict parser on every path, and a head that ends before the blank line is refused with 400 (section 3 (e)). No head-related residual remains except the unzeroized `BufReader` buffer (T-126.1-173, below). |
 | Forward path: Upgrade/WebSocket removed (plan 126.1-33) | Forward HTTP strips hop-by-hop headers (including `Upgrade`) and sends `Connection: close`, so an upgraded protocol over the forward path no longer works; an origin silent for 30 s, a relay longer than 300 s, or an upstream that does not read the request within that deadline (plan 126.1-37) is cut (section 3). |
 | User-key value check is a whole-value compare (plan 126.1-28) | A child variable embedding the key in a larger string, and an OAuth2 client secret, SPIFFE or AWS credential equal to the user key at the proxy, are not caught by the digest; they are covered only by the reference walk (section 2). |
-| Credential copies that remain (plans 126.1-32, -39, -40; T-126.1-144, T-126.1-173) | The six residual copies of section 3 (e): `KeyMaterial::duplicate_for_route` (exact-size zeroizing, one per route); `parse_mint` (serde_json's scratch buffer on a key with JSON escapes, hyper's un-zeroized response `Bytes`); copies inside the `url` crate, hyper's `HeaderValue` and I/O buffers and tokio-rustls record buffers; the proxy session token in plain `String`s (the child's own credential); the fact that a scanner cannot prove absence of copies (capacity tests are primary); `urlencoding::decode_binary`'s own `Vec`. Plus the tokio `BufReader` internal buffer, which can hold `Proxy-Authorization` bytes and cannot be zeroized (no mutable access; same class as T-126.1-144). |
+| Credential copies that remain (plans 126.1-32, -39, -40, -48, -49, -50; T-126.1-144, T-126.1-173, T-126.1-212) | The complete list of section 3 (e) (12 items): `KeyMaterial::duplicate_for_route` (exact-size zeroizing, one per route); `parse_mint` (serde_json's scratch buffer on a key with JSON escapes, hyper's un-zeroized response `Bytes`); the same serde_json escape scratch buffer when a captured OAuth response or an OAuth2 token response is parsed (T-126.1-212); copies inside `url`, hyper, tokio and tokio-rustls/rustls (T-126.1-144); the JWT-SVID inside the `spiffe_workload` crate's own value; the exact-size `Zeroizing` clones returned by `get_or_refresh`; the exact-size `Zeroizing` copy returned by `CapturePhantomStore::resolve`; the re-serialised forwarded capture response (phantoms only); `urlencoding::decode_binary`'s own `Vec` (moved into `Zeroizing`); the tokio `BufReader` internal buffer (`Proxy-Authorization` bytes, the child's own session token); the proxy session token in plain `String`s; and the fact that a scanner cannot prove absence of copies (the behavioural capacity, pointer and differential tests are primary). |
 | Location rule: user-profile-directory origin (plan 126.1-25) | No owner or ACL test; an agent block there may come from a directory a previous session could write (6.4). |
 | SNI fronting inside a blind CONNECT tunnel (A-WR-01 (d)) | Accepted residual, section 6.1; mitigation is exact allowlist entries, no wildcards over the service zone, no IP literals. |
 | `on_behalf_of` rule is a negative predicate | `[ASSUMED]` until popeye confirms a positive user-principal format (A1). |
@@ -1514,13 +1899,25 @@ measurement.
 | Built-in profiles with an agent block | `policy.rs` now forwards the agent block of an embedded built-in profile and the origin rule refuses it (6.4). No shipped built-in carries one. |
 | `pid = 0` invariant | Test-only check; no runtime guard in `emit_enforcement_receipt`. |
 | Remediation code for mint refusals | `ClearStaleLayerResidue` (WR-14); not specific to agent-key refusals. |
-| Test-only feature in release builds | CI and every release build assert that `nono-sandbox-proxy`'s `test-support` feature is absent from the dependency graph of `nono-sandbox-cli` for every target (`--target all` and `x86_64-pc-windows-msvc`) and for the default and every non-test feature set (`cargo tree -p nono-sandbox-cli -e normal,build,features -i nono-sandbox-proxy`), by running one script, `scripts/check-release-graph.sh`, from the step "Assert release graph excludes proxy test-support" in `ci.yml` and from the `release-graph-guard` job that `build` needs in `release.yml` (section 3). Validated locally only; not yet run on CI runners. |
+| Test-only feature in release builds | CI and every release build assert that `nono-sandbox-proxy`'s `test-support` feature is absent from the dependency graph of EVERY package the release job builds, `nono-sandbox-cli` and `nono-shell-broker` (R4-A-IN-06, plan 126.1-53), for `--target all` and `x86_64-pc-windows-msvc` and for the default and every non-test feature set: for the CLI the proxy must be present and carry no `test-support`; for the broker the proxy may be absent, the broker's own graph must be non-empty, and no proxy line may carry `test-support`. One script, `scripts/check-release-graph.sh`, run from the step "Assert release graph excludes proxy test-support" in `ci.yml` and from the `release-graph-guard` job that `build` needs in `release.yml` (section 3). Validated locally only; not yet run on CI runners. |
 | Broker-spawn reachability for a WriteRestricted child (plan 126.1-42, T-126.1-184 accepted) | Unmeasured: whether a `WriteRestricted` child can ask a broker service (COM activation, WMI, Task Scheduler) to start a process. A process started that way is created by the service, not by the child, so it is not a member of the job: the job drain neither waits for it nor ends it, and the record hold can be released while it is alive. Its token, and therefore its access to the record files (6.2 argues from the child's restricted token), were not measured. Needs a live probe before the claim "the records are protected from everything the child can start" can be made. |
 | Reverse-route bound sizing (plan 126.1-38, T-126.1-168 accepted) | Upstream idle 300 s and overall exchange 3600 s (and, on a session route, the agent key's remaining TTL, with whole-second granularity) were chosen for LLM and SSE streams and were not measured against the real services. A stream that pauses longer than 300 s or runs longer than an hour is cut, with the status seen so far audited (section 3). |
 | Revoke-context job-handle duplicate (plan 126.1-41, R3-B-IN-02) | Kept deliberately for the life of the revoke context: the console handler and panic hook read it lock-free. As a consequence closing the containment's handle is not the last close of the job object and `KILL_ON_JOB_CLOSE` is a backstop only for hard kills and non-agent sessions; the explicit terminate is the guarantee (section 1). |
-| Supervisor-side user-key digest compare is not constant time (plan 126.1-40) | `UserKeyDigest::matches` (`agent_session.rs:317`) compares two `[u8; 32]` with `==`; only the proxy-side compare is constant time. The compared value is launch-supplied and no child exists while it runs (section 2). |
 | Proxy cancellation latency (plan 126.1-37) | Shutdown cancels a connection task at the next poll of its future; a task blocked in a non-async call would not be preempted. None is known on these paths (section 3). |
 | Template-rule side effects (plan 126.1-36) | A literal `%NAME%` anywhere in an agent profile is refused; the capability banner of a non-agent profile still shows the expanded path of a granted environment-sourced path; CLI-flag paths are not shielded (6.4). |
+| Legacy receipt sink: a non-agent session's child can delete OTHER sessions' closed chain files (plans 126.1-46, -47, -52; operator decision 2026-10-25) | Measured on `legacy_real`: the `WriteRestricted` child deletes chain files because the user holds FILE_DELETE_CHILD on a user-owned legacy sink and the restricted pass does not check DELETE or FILE_DELETE_CHILD; no DENY ACE on the session SID can stop it (measured). Each session's OWN live chain file is held without FILE_SHARE_DELETE for the whole run (`ChainFileHold`, measured `own_delete_denied=true`), but other sessions' chain files that are no longer held stay deletable. Migrating the sink with the setup block (section 6.4 "Receipt sink") closes this. Agent sessions are not affected: they refuse a legacy sink. A hard kill of the supervisor releases the hold; a launch with no session id or no written receipt has no hold (a visible degrade for a non-agent session, a refusal for an agent session). |
+| Pre-migration chain records keep their creation ACL (plan 126.1-45) | The setup block freezes existing records (inherited ACEs copied to explicit) and never moves, rewrites or deletes them, so their effective access is unchanged. A record written before plan 126.1-45 on a user-owned legacy sink gave the writing user full control, including DELETE, so a same-user `WriteRestricted` child may still delete it after the migration. Records written since plan 126.1-45 are protected. |
+| Operator-side migration of this host's real sink | `C:\ProgramData\nono\receipts` on the operator's host is Legacy (`sink_acl_shape_live_readonly`, read-only). Until the operator runs the elevated setup block on it (section 6.4 "Receipt sink"), every agent session on that host is refused at step 2 (fail-secure). That step is the operator's call; no test or UAT writes under `C:\ProgramData\nono`. |
+| Squatting a victim's `<session_id>.jsonl` in a hardened sink (plan 126.1-46) | By design another local user may CREATE in a hardened sink (Users hold FILE_ADD_FILE), so they can pre-create `<victim>.jsonl` if they learn the unpredictable session id. The victim's writer then refuses the foreign owner/DACL and degrades visibly (D-04) or, for an agent session, refuses. Denial of service only, not tampering. |
+| Shared `unknown-session.broker.jsonl` (T-126.1-202, accepted) | The broker writes to this shared segment only when it has no safe session id. With per-file DACLs a second user's broker refuses to resume the first user's segment (foreign owner/ACE) and the write degrades visibly. Safe session ids are the normal case. |
+| `nono-agentd` tenant chain files on a legacy sink | Not covered and not measured. Daemon tenants are not agent sessions (D-14 refusal in `handle_launch`); the daemon binary has no chain-file hold and keeps the legacy-tolerant `ensure_sink_guarded`; its child is an AppContainer, whose delete reach on a legacy sink was not probed. |
+| Stale projection held open past finish (plan 126.1-52, T-126.1-224 accepted) | If a third party (AV/EDR scanner, same-user reader) holds `.receipt.json` past the bounded retries at reconcile and at finish, the stale `Ran` projection stays on disk. It fails the projection-validity rule (its hash is not the last chain record's `leaf_hash`), two fixed `nono_security` warnings mark it, and `.end.json` is written (section 4). |
+| Early upstream response on a failed write is discarded (plan 126.1-51, T-126.1-222 accepted) | When the upstream request write fails or times out, any response the upstream already sent is not read or relayed: the client gets a 502 and the one `UpstreamConnectFailed` denial is audited (section 3 (e), section 5). |
+| DNS resolution and per-address connects are outside the exchange bound (R4-A-IN-05, deferred) | `check_host`'s `lookup_host` has no timeout and `connect_to_resolved` tries each address with 30 s, so a request can be held for N x 30 s plus resolver time before the exchange deadline starts. The session deadline is re-checked before injection, so key safety holds; shutdown cancels the task. A single wrap would move the steps whose order `reverse_handlers_rate_limit_after_gate_before_check_host` pins and would also bound the body read (section 3 (e), `deferred-items.md`). |
+| Non-quiet `revoke_blocking` drops its runtime normally (plan 126.1-51) | Only the quiet path (`revoke_blocking_quiet`, console handler and panic hook) returns at its cap with `shutdown_background`; the normal `finish` path's `revoke_blocking` can wait for a stuck blocking-pool resolver task when its runtime drops. It is not on a console-close path. A detached quiet resolver thread may still complete later (`key_revoked: false` stays the conservative record). |
+| No-copy scanner limits (plans 126.1-48 to -50) | The interprocedural scanner does not follow closures, trait-object or generic dispatch, turbofish calls, `for` or `match`-arm bindings, struct fields or non-view method results; macros are text; capture bytes are terms only through their declared types; propagation is narrowed to credential-valued terms (operator-accepted). It is a secondary guard (section 3 (e)). |
+| Sink hint paste caveat (plan 126.1-45) | `sink_hint_text` puts the six setup commands inside a `LabelApplyFailed`/`DaclApplyFailed` error, whose format appends ` (HRESULT: 0x<code>)` to the last command line, so that line cannot be pasted verbatim; the agent-session refusal and the ACL remedies use the clean block (section 5). Recorded for a follow-up in `deferred-items.md`. |
+| Hard link to a chain file on a hardened sink | Not probed. The earlier reason (the DENY ACE) holds on a legacy sink only (6.2 item 6). |
 
 ### Compatibility notes
 
@@ -1550,7 +1947,15 @@ failed corrective write; teardown bounds of 6.5 s (panic hook, CTRL_C, CTRL_BREA
 logoff, shutdown); the ancestor-aware ACL remedy text; profile load refusals for a self-contained or
 template violation in an agent profile (an agent profile that used `extends`, hooks, packs or
 `$NAME` paths stops loading), and, for every profile, environment-sourced path templates printed as
-templates in log lines; new launch refusals (section 5).
+templates in log lines; new launch refusals (section 5). Added by the round-4 gap closure (plans
+126.1-45 to 126.1-52): an agent session is refused on a receipt sink that is not hardened (on a host
+whose sink predates plan 126.1-45 this means every agent session until the elevated setup runs); chain
+files are created with a protected DACL and a resume of a foreign-shaped segment is refused; every ACL
+remedy is a multi-line block (reason line, notes, the header `Run from an ELEVATED PowerShell, one line
+at a time:`, one command per line); a user key may not use a name in `TEMPLATE_ENV_NAMES`; an upstream
+write failure or timeout on any proxy path is a 502 plus one `UpstreamConnectFailed` denial (the
+forward write timeout is no longer an L7 "Succeeded / 502" record); a stale `.receipt.json` can remain
+only when held past finish and is identified by the projection-validity rule (section 4).
 
 ### [ASSUMED] ledger
 

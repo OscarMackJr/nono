@@ -98,7 +98,7 @@ Residuals left by the round-3 gap closure (plans 126.1-35 to 126.1-43). Each is 
 6. **Teardown residuals (plan 42; accepted).** The console handler waits on `run_lock` outside the 4 s close-event budget;
    the refusal emitter on the console path has no bound of its own (it runs before `.end.json`, after the revoke); an
    abandoned revoke worker may still complete and `.end.json` then says `key_revoked: false`.
-7. **The supervisor-side user-key digest compare is not constant time (plan 40).** `UserKeyDigest::matches` uses `==` on
+7. **RESOLVED in plan 126.1-52 (R4-B-IN-01).** `UserKeyDigest::matches` now compares through `nono_proxy::token::constant_time_eq` over a `Zeroizing` candidate (test `user_key_digest_matches_constant_time`); the contract residual is withdrawn. Original text: **The supervisor-side user-key digest compare is not constant time (plan 40).** `UserKeyDigest::matches` uses `==` on
    two `[u8; 32]`; only the proxy-side compare is constant time. The compared value is launch-supplied and no child exists
    while it runs. Follow-up for the round-4 review: decide whether to move it to `token::constant_time_eq` (a one-line
    change in `nono-sandbox-cli`).
@@ -107,6 +107,71 @@ Residuals left by the round-3 gap closure (plans 126.1-35 to 126.1-43). Each is 
    given by CLI flags are not shielded.
 9. **Plan 21 item 3 is still open.** `nono::keystore::load_from_env` still debug-logs the `env://` variable name on a
    successful load. The template rule (plan 36) and the self-contained rule (plan 35) do not change it.
-10. **Operator-side, not code:** `C:\ProgramData\nono` must be owned by Administrators for any explicit agent profile to
+10. **SUPERSEDED by the receipt-sink setup (plan 126.1-53; contract section 6.4 "Operator setup" and "Receipt sink").** The ancestor part below still holds; the sink part is now the hardened-sink setup block, and its live check is the plan 126.1-53 operator UAT. Original text: **Operator-side, not code:** `C:\ProgramData\nono` must be owned by Administrators for any explicit agent profile to
     load (R3-B-WR-05). The remedy is printed by the refusal and written in contract section 6.4; its live effect on a
     scratch tree is the plan 126.1-44 operator UAT.
+
+## From plan 126.1-53 (2026-10-25)
+
+Residuals left by the round-4 gap closure (plans 126.1-45 to 126.1-52). Each is stated, with the same reason, in
+`proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 1, 3 (e), 4, 6.4 "Receipt sink" and 8).
+
+1. **R4-A-IN-05 (DEFERRED, the only round-4 Info not fixed in code): DNS resolution and the per-address TCP connects
+   sit outside every exchange bound.** `check_host` (`crates/nono-proxy/src/filter.rs:94`) resolves with
+   `tokio::net::lookup_host` (no timeout of its own) and `connect_to_resolved` (`reverse.rs:2509`) tries each address in
+   turn at 30 s each, so a request can be held for N x 30 s plus resolver time before the exchange deadline starts.
+   Reason for deferral: in each reverse handler `check_host` and `connect_upstream` are separated by the request-body
+   read (its own deadline, answered 408) and the capture request-body resolution, and the rate-limit gate sits just
+   before `check_host` in an order pinned by `reverse_handlers_rate_limit_after_gate_before_check_host`. A single
+   `timeout(bounds.connect, ..)` around the sequence would move those steps or also bound the body read, so the fix is not
+   cheap (the operator allowed A-IN-05 only "if cheap"). The N x 30 s shape is documented in the contract's bounds table
+   instead. Key safety is unaffected: `deadline_passed` is re-checked immediately before injection. Follow-up: resolve
+   and connect under one bound inside `connect_upstream` (or a pre-resolved, bounded `check_host`), keeping the pinned
+   order.
+2. **Legacy chain records keep their creation ACL (accepted).** The setup block freezes existing records (inherited
+   ACEs copied to explicit) and never moves, rewrites or deletes them, so their effective access is unchanged. A record
+   written before plan 126.1-45 on a user-owned legacy sink gave the writing user full control (DELETE included), so a
+   same-user `WriteRestricted` child may still delete it after the migration. Reason: rewriting or re-ACLing old records
+   is exactly what the migration promises not to do. Follow-up: none, unless an operator chooses to re-ACL archived
+   records by hand.
+3. **Legacy sink, non-agent sessions: other sessions' closed chain files are deletable (accepted, operator decision
+   2026-10-25).** Each session's own live chain file is held without FILE_SHARE_DELETE (plan 126.1-52), but a
+   non-agent child on a legacy sink can still delete chain files that are no longer held. Reason: no DENY ACE can deny
+   DELETE/FILE_DELETE_CHILD to a WRITE_RESTRICTED child (measured, plan 126.1-47); the migration closes it; agent
+   sessions refuse a legacy sink. Follow-up: the operator runs the sink setup.
+4. **The early upstream response on a failed write is discarded (T-126.1-222, accepted).** On a failed or timed-out
+   upstream write the client gets a 502 and one `UpstreamConnectFailed` denial; any response the upstream already sent
+   is not read or relayed. Reason: a failed write means the request may be incomplete, so relaying a response to it
+   would be wrong. Follow-up: none.
+5. **A projection held open past finish (T-126.1-224, accepted).** A third party that holds `.receipt.json` past the
+   bounded retries at reconcile and at finish leaves the stale `Ran` projection on disk. It fails the
+   projection-validity rule (hash != the last chain record's `leaf_hash`), two `nono_security` warnings mark it, and
+   `.end.json` is written. No `.end.json` field was added. Follow-up: none; consumers apply the validity rule.
+6. **The serde_json escape scratch buffer (T-126.1-212, accepted).** `serde_json::from_slice` uses an internal scratch
+   buffer for strings with escapes (the mint response, a captured OAuth response, an OAuth2 token response) that this
+   crate cannot zeroize. Same class as T-126.1-144. Follow-up: none in this repository.
+7. **The shared `unknown-session.broker.jsonl` (T-126.1-202, accepted).** With per-file DACLs a second user's broker
+   refuses to resume the first user's segment and degrades visibly. Safe session ids are the normal case. Follow-up:
+   per-user names for the fallback segment, if this ever matters.
+8. **Operator-side, not code: migrate the real `C:\ProgramData\nono\receipts`.** The operator host's real sink is Legacy
+   (read-only check). Without the elevated setup block (contract section 6.4 "Receipt sink"), every agent session on
+   that host is refused at the sink step (fail-secure). This is the operator's call and is not part of any UAT; no test
+   writes under `C:\ProgramData\nono`.
+9. **Other round-4 residuals, stated in the contract.** The JWT-SVID inside `spiffe_workload`; the exact-size
+   `Zeroizing` clones from `get_or_refresh`; the `CapturePhantomStore::resolve` exact-size `Zeroizing` copy; the
+   no-copy scanner's limits (closures, dispatch, `for`/`match` bindings, struct fields, non-view method results,
+   type-annotation dependence, narrowed propagation); squatting `<victim>.jsonl` in a hardened sink (denial of service
+   only); `nono-agentd` tenants are not agent sessions and their chain-file arm on a legacy sink is not covered and not
+   measured; a hard supervisor kill releases the chain hold; the non-quiet `revoke_blocking` still drops its runtime
+   normally (plan 44 item 6 extends to a detached blocking-pool resolver thread on the quiet path).
+10. **Found while writing the contract (plan 126.1-53, not fixed: Task 1 changes no source).** `sink_hint_text`
+    (`receipt_sink.rs:776`) embeds the six setup commands in a `LabelApplyFailed`/`DaclApplyFailed` hint, and those
+    errors' `Display` appends ` (HRESULT: 0x<code>)` after the hint, i.e. on the last command line, so that line cannot be
+    pasted verbatim (the R4-B-WR-02 class, on the legacy-sink hint path only; the agent-session refusal and the ACL
+    remedies are unaffected). Contract section 5 tells the operator to drop the suffix. Follow-up: end the hint with a
+    prose line, or render the block after the error, with a PowerShell-parser test like
+    `agent_acl_remedy_parses_in_powershell`.
+
+**Round-4 Info disposition.** Every round-4 Info is fixed in code except one: R4-A-IN-05 (item 1). R4-A-IN-01..04 and
+R4-A-IN-07 were fixed in plans 126.1-50/51, R4-B-IN-01..05 in plans 126.1-47 and 126.1-52, and R4-A-IN-06 in plan
+126.1-53 (`scripts/check-release-graph.sh`).
