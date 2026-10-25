@@ -473,6 +473,13 @@ impl AgentKeyClient {
     /// [`Self::revoke`] with an explicit timeout (the quiet teardown paths cap it
     /// to fit the OS's console-close deadline).
     async fn revoke_within(&self, key_id: &str, timeout: Duration) -> Result<(), AgentKeyError> {
+        #[cfg(test)]
+        if let Some(stuck) = STUCK_BLOCKING_TASK.with(std::cell::Cell::get) {
+            // Stand-in for a `getaddrinfo` stuck in the blocking pool.
+            drop(tokio::task::spawn_blocking(move || {
+                std::thread::sleep(stuck)
+            }));
+        }
         if key_id.is_empty()
             || !key_id
                 .bytes()
@@ -514,13 +521,29 @@ impl AgentKeyClient {
     /// dispatcher, and so does every thread the runtime starts (the blocking
     /// pool that hyper-util's DNS resolution uses included, through
     /// `on_thread_start`). This holds whatever the global subscriber is.
+    ///
+    /// The function itself returns at `cap` (R4-A-IN-01): the runtime is shut
+    /// down with `shutdown_background`, so a blocking-pool task still running
+    /// (a `getaddrinfo` stuck on an unreachable DNS server) is detached rather
+    /// than waited for. That resolver thread may finish later on its own; it
+    /// is silenced and holds no credential.
     /// Must NOT be called from inside a tokio runtime thread.
     pub fn revoke_blocking_quiet(&self, key_id: &str, cap: Duration) -> Result<(), AgentKeyError> {
         tracing::dispatcher::with_default(&tracing::dispatcher::Dispatch::none(), || {
             let rt = quiet_runtime()?;
-            rt.block_on(self.revoke_within(key_id, self.revoke_timeout.min(cap)))
+            let res = rt.block_on(self.revoke_within(key_id, self.revoke_timeout.min(cap)));
+            rt.shutdown_background();
+            res
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set on the thread calling `revoke_within`, it first spawns a
+    /// blocking-pool task that sleeps this long (R4-A-IN-01 test hook).
+    static STUCK_BLOCKING_TASK: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -830,6 +853,43 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the cap did not bound the revoke"
+        );
+        let _ = stop_tx.send(());
+    }
+
+    /// R4-A-IN-01: a blocking-pool task stuck for 10 s (standing in for a
+    /// `getaddrinfo` on an unreachable DNS server) does not hold the quiet
+    /// revoke past its cap: the runtime is shut down in the background.
+    #[test]
+    fn agent_key_quiet_revoke_returns_at_cap_with_stuck_blocking_task() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                tx.send(PopeyeStub::spawn(StubMode::Timeout).await).unwrap();
+                while matches!(
+                    stop_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        });
+        let stub = rx.recv().unwrap();
+        let c = client(&stub).with_timeouts(Duration::from_secs(30), Duration::from_secs(30));
+        STUCK_BLOCKING_TASK.with(|s| s.set(Some(Duration::from_secs(10))));
+        let start = std::time::Instant::now();
+        let res = c.revoke_blocking_quiet("abc-123", Duration::from_millis(300));
+        let elapsed = start.elapsed();
+        STUCK_BLOCKING_TASK.with(|s| s.set(None));
+        assert!(matches!(res, Err(AgentKeyError::Timeout)), "{res:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the quiet revoke waited for the stuck blocking task: {elapsed:?}"
         );
         let _ = stop_tx.send(());
     }

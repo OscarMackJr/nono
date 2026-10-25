@@ -992,53 +992,112 @@ pub(crate) async fn start_inner(
     })
 }
 
+/// Pause after a failed `accept()` (R4-A-IN-02). `EMFILE`/`ENFILE` leave the
+/// listener readable, so without a pause the loop would spin at full CPU.
+const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// At most one accept-error warning per interval; the rest are counted and
+/// reported in the next warning (R4-A-IN-02), so a persistent error cannot
+/// flood the log (or an on-disk `--log-file`).
+const ACCEPT_ERROR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Rate limiter for the accept-error warning.
+#[derive(Default)]
+struct AcceptErrorLog {
+    last_warn: Option<tokio::time::Instant>,
+    suppressed: u64,
+}
+
+impl AcceptErrorLog {
+    /// Record one accept error at `now`. Returns `Some(suppressed)` when a
+    /// warning is due (with the count suppressed since the last one), `None`
+    /// when this error is only counted.
+    fn record(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        let due = self
+            .last_warn
+            .is_none_or(|t| now.saturating_duration_since(t) >= ACCEPT_ERROR_LOG_INTERVAL);
+        if due {
+            self.last_warn = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+/// One `active_connections` slot, released when the guard drops (R4-A-IN-03),
+/// so a connection task that panics cannot leak it. The guard owns the
+/// task's `Arc<ProxyState>`, which satisfies `tokio::spawn`'s `'static`.
+struct ConnectionSlot(Arc<ProxyState>);
+
+impl ConnectionSlot {
+    /// Take a slot: the increment and the guard are created together.
+    fn acquire(state: Arc<ProxyState>) -> Self {
+        state.active_connections.fetch_add(1, Ordering::Relaxed);
+        ConnectionSlot(state)
+    }
+
+    fn state(&self) -> &Arc<ProxyState> {
+        &self.0
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Accept loop: listen for connections until shutdown.
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<ProxyState>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
+    let listener = &listener;
+    let conn_rx = shutdown_rx.clone();
+    run_accept_loop(
+        move || listener.accept(),
+        |stream, addr| spawn_connection(stream, addr, &state, &conn_rx),
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// The accept loop over an injected `accept` (the test seam for R4-A-IN-02).
+/// Every accepted connection goes to `on_accept`. After an accept error the
+/// loop waits [`ACCEPT_ERROR_BACKOFF`] (or until shutdown) before accepting
+/// again, and warns at most once per [`ACCEPT_ERROR_LOG_INTERVAL`].
+async fn run_accept_loop<A, F, S, H>(
+    mut accept: A,
+    mut on_accept: H,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = std::io::Result<(S, std::net::SocketAddr)>>,
+    H: FnMut(S, std::net::SocketAddr),
+{
+    let mut errors = AcceptErrorLog::default();
     loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = accept() => {
                 match result {
-                    Ok((stream, addr)) => {
-                        // Connection limit enforcement
-                        let max = state.config.max_connections;
-                        if max > 0 {
-                            let current = state.active_connections.load(Ordering::Relaxed);
-                            if current >= max {
-                                warn!("Connection limit reached ({}/{}), rejecting {}", current, max, addr);
-                                // Drop the stream (connection refused)
-                                drop(stream);
-                                continue;
+                    Ok((stream, addr)) => on_accept(stream, addr),
+                    Err(e) => {
+                        if let Some(suppressed) = errors.record(tokio::time::Instant::now()) {
+                            warn!(
+                                "Accept error: {} ({} similar errors suppressed)",
+                                e, suppressed
+                            );
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            () = wait_for_shutdown(&mut shutdown_rx) => {
+                                info!("Proxy server shutting down");
+                                return;
                             }
                         }
-                        state.active_connections.fetch_add(1, Ordering::Relaxed);
-
-                        debug!("Accepted connection from {}", addr);
-                        let state = Arc::clone(&state);
-                        let mut conn_shutdown = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            // Shutdown cancels this connection on whatever
-                            // path it is on (tunnel, relay, session route):
-                            // the losing future is dropped, which closes its
-                            // sockets and releases this task's `Arc<ProxyState>`.
-                            tokio::select! {
-                                result = handle_connection(stream, &state) => {
-                                    if let Err(e) = result {
-                                        debug!("Connection handler error: {}", e);
-                                    }
-                                }
-                                () = wait_for_shutdown(&mut conn_shutdown) => {
-                                    debug!("Connection cancelled by proxy shutdown");
-                                }
-                            }
-                            state.active_connections.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Accept error: {}", e);
                     }
                 }
             }
@@ -1048,6 +1107,51 @@ async fn accept_loop(
             }
         }
     }
+}
+
+/// Enforce the connection limit and spawn the task serving one accepted
+/// connection. The task holds a [`ConnectionSlot`] for its whole life.
+fn spawn_connection(
+    stream: tokio::net::TcpStream,
+    addr: std::net::SocketAddr,
+    state: &Arc<ProxyState>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    // Connection limit enforcement
+    let max = state.config.max_connections;
+    if max > 0 {
+        let current = state.active_connections.load(Ordering::Relaxed);
+        if current >= max {
+            warn!(
+                "Connection limit reached ({}/{}), rejecting {}",
+                current, max, addr
+            );
+            // Drop the stream (connection refused)
+            drop(stream);
+            return;
+        }
+    }
+    let slot = ConnectionSlot::acquire(Arc::clone(state));
+
+    debug!("Accepted connection from {}", addr);
+    let mut conn_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        // Shutdown cancels this connection on whatever path it is on
+        // (tunnel, relay, session route): the losing future is dropped,
+        // which closes its sockets; dropping `slot` then releases the slot
+        // and this task's `Arc<ProxyState>`, also on a panic.
+        tokio::select! {
+            result = handle_connection(stream, slot.state()) => {
+                if let Err(e) = result {
+                    debug!("Connection handler error: {}", e);
+                }
+            }
+            () = wait_for_shutdown(&mut conn_shutdown) => {
+                debug!("Connection cancelled by proxy shutdown");
+            }
+        }
+        drop(slot);
+    });
 }
 
 /// Resolve when shutdown is signalled: the value is `true`, or the sender is
@@ -6839,6 +6943,111 @@ mod tests {
             slots_released(&weak).await,
             "a refused deadline must not panic the task and leak its slot"
         );
+        handle.shutdown();
+    }
+
+    /// Log capture for the accept-loop warning count.
+    #[derive(Clone, Default)]
+    struct AcceptLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for AcceptLogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AcceptLogCapture {
+        type Writer = AcceptLogCapture;
+        fn make_writer(&'a self) -> AcceptLogCapture {
+            self.clone()
+        }
+    }
+
+    /// R4-A-IN-02: an `accept()` that fails on every call (as `EMFILE` does)
+    /// cannot spin the loop or flood the log, and a shutdown during the
+    /// backoff ends the loop promptly. Driven through `run_accept_loop`, the
+    /// loop `accept_loop` runs over the real listener.
+    #[tokio::test]
+    async fn accept_loop_error_backoff() {
+        let cap = AcceptLogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(cap.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let accept = move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async {
+                // A real accept polls the listener; yield like it would.
+                tokio::task::yield_now().await;
+                Err::<((), std::net::SocketAddr), _>(std::io::Error::other("simulated EMFILE"))
+            }
+        };
+        let (tx, rx) = watch::channel(false);
+        let driver = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let n = attempts.load(Ordering::Relaxed);
+            let stop_at = std::time::Instant::now();
+            tx.send(true).unwrap();
+            (n, stop_at)
+        };
+        let ((), (n, stop_at)) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                run_accept_loop(accept, |(), _| panic!("no connection is accepted"), rx),
+                driver
+            )
+        })
+        .await
+        .expect("the accept loop must end on shutdown");
+        let stop = stop_at.elapsed();
+        assert!(
+            (2..=15).contains(&n),
+            "accepts attempted in 1 s: {n} (the backoff must pace them)"
+        );
+        assert!(
+            stop < std::time::Duration::from_millis(200),
+            "shutdown during the backoff took {stop:?}"
+        );
+        let log = String::from_utf8_lossy(&cap.0.lock().unwrap()).into_owned();
+        let warns = log.matches("Accept error").count();
+        assert!(
+            (1..=2).contains(&warns),
+            "accept-error warnings in 1 s: {warns}\n{log}"
+        );
+    }
+
+    /// R4-A-IN-03: a connection task that panics while holding its slot
+    /// still releases it.
+    #[tokio::test]
+    async fn connection_slot_released_on_panic() {
+        let (handle, _creds) = forward_close_proxy().await;
+        let state = handle.state_weak().upgrade().expect("state alive");
+        let start = state.active_connections.load(Ordering::Relaxed);
+        let slot = ConnectionSlot::acquire(Arc::clone(&state));
+        assert_eq!(
+            state.active_connections.load(Ordering::Relaxed),
+            start + 1,
+            "non-vacuity: the slot is taken"
+        );
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            panic!("simulated handler panic");
+        });
+        let joined = task.await;
+        assert!(joined.is_err_and(|e| e.is_panic()), "the task must panic");
+        assert_eq!(
+            state.active_connections.load(Ordering::Relaxed),
+            start,
+            "a panicking connection task leaked its slot"
+        );
+        drop(state);
         handle.shutdown();
     }
 
