@@ -121,16 +121,48 @@ impl ExchangeBounds {
     }
 }
 
+/// Fixed audit and log reason for an upstream request write that failed with
+/// an I/O error (R4-A-WR-01). Shared with the forward path.
+pub(crate) const UPSTREAM_WRITE_FAILED_REASON: &str = "upstream request write failed";
+
+/// Fixed audit and log reason for an upstream request write that missed the
+/// exchange deadline. Shared with the forward path.
+pub(crate) const UPSTREAM_WRITE_TIMED_OUT_REASON: &str = "upstream request write timed out";
+
+/// Outcome of writing a request to the upstream. An I/O error is an outcome,
+/// never a `?`-propagated `Err`: the head (and so any injected credential)
+/// may already have reached the upstream, so the caller must still audit and
+/// answer (R4-A-WR-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    /// The whole request was written and flushed.
+    Written,
+    /// The write failed with an I/O error (reset, broken pipe, ...).
+    Failed,
+    /// The exchange deadline passed before the write completed.
+    TimedOut,
+}
+
+impl WriteOutcome {
+    /// The fixed denial reason for an unwritten request, `None` when written.
+    pub(crate) fn denial_reason(self) -> Option<&'static str> {
+        match self {
+            WriteOutcome::Written => None,
+            WriteOutcome::Failed => Some(UPSTREAM_WRITE_FAILED_REASON),
+            WriteOutcome::TimedOut => Some(UPSTREAM_WRITE_TIMED_OUT_REASON),
+        }
+    }
+}
+
 /// Write the upstream request (head, then body in 64 KiB chunks so the
 /// deadline applies under backpressure on every platform) under the exchange
-/// deadline. `Ok(true)` when fully written; `Ok(false)` when the deadline
-/// passed first. No content is logged.
+/// deadline. Only the error kind is logged; no content is logged.
 async fn send_upstream_request<W: tokio::io::AsyncWrite + Unpin>(
     upstream: &mut W,
     head: &[u8],
     body: &[u8],
     bounds: &ExchangeBounds,
-) -> Result<bool> {
+) -> WriteOutcome {
     const CHUNK: usize = 64 * 1024;
     let write = async {
         upstream.write_all(head).await?;
@@ -140,11 +172,41 @@ async fn send_upstream_request<W: tokio::io::AsyncWrite + Unpin>(
         upstream.flush().await
     };
     match tokio::time::timeout_at(bounds.deadline, write).await {
-        Ok(Ok(())) => Ok(true),
-        Ok(Err(e)) => Err(e.into()),
+        Ok(Ok(())) => WriteOutcome::Written,
+        Ok(Err(e)) => {
+            debug!("Upstream request write failed: {:?}", e.kind());
+            WriteOutcome::Failed
+        }
         Err(_) => {
             debug!("Upstream request write hit the exchange deadline");
-            Ok(false)
+            WriteOutcome::TimedOut
+        }
+    }
+}
+
+/// The one way a reverse handler sends its request upstream (R4-A-WR-01).
+/// On `Written` the upstream stream is handed back for the response relay.
+/// On `Failed` or `TimedOut` the upstream is closed first, then the client is
+/// answered 502 and exactly one `UpstreamConnectFailed` denial is audited
+/// with fixed reason text, and `None` is returned: the caller returns. The
+/// early upstream response of a failed write is deliberately not read or
+/// relayed (T-126.1-222).
+async fn write_upstream_or_deny<W: tokio::io::AsyncWrite + Unpin>(
+    mut upstream: W,
+    head: &[u8],
+    body: &[u8],
+    bounds: &ExchangeBounds,
+    stream: &mut TcpStream,
+    audit_log: Option<&audit::SharedAuditLog>,
+    service: &str,
+) -> Result<Option<W>> {
+    let outcome = send_upstream_request(&mut upstream, head, body, bounds).await;
+    match outcome.denial_reason() {
+        None => Ok(Some(upstream)),
+        Some(reason) => {
+            drop(upstream);
+            deny_upstream_write(stream, audit_log, service, reason).await?;
+            Ok(None)
         }
     }
 }
@@ -155,8 +217,9 @@ async fn deny_upstream_write(
     stream: &mut TcpStream,
     audit_log: Option<&audit::SharedAuditLog>,
     service: &str,
+    reason: &'static str,
 ) -> Result<()> {
-    warn!("Upstream request write timed out for service '{}'", service);
+    warn!("{} for service '{}'", reason, service);
     audit::log_denied(
         audit_log,
         audit::ProxyMode::Reverse,
@@ -167,7 +230,7 @@ async fn deny_upstream_write(
         },
         service,
         0,
-        "upstream request write timed out",
+        reason,
     );
     send_error(stream, 502, "Bad Gateway").await
 }
@@ -713,7 +776,7 @@ pub(crate) async fn handle_reverse_proxy(
         ctx.bounds.connect,
     )
     .await;
-    let mut tls_stream = match upstream_result {
+    let tls_stream = match upstream_result {
         Ok(s) => s,
         Err(e) => {
             warn!("Upstream connection failed: {}", e);
@@ -779,11 +842,19 @@ pub(crate) async fn handle_reverse_proxy(
     let session_remaining = session_deadline
         .map(|deadline| Duration::from_secs(ctx.credential_store.seconds_until(deadline)));
     let exchange = ctx.bounds.start_exchange(session_remaining)?;
-    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
-        drop(tls_stream);
-        deny_upstream_write(stream, ctx.audit_log, &service).await?;
+    let Some(mut tls_stream) = write_upstream_or_deny(
+        tls_stream,
+        request.as_bytes(),
+        &body,
+        &exchange,
+        stream,
+        ctx.audit_log,
+        &service,
+    )
+    .await?
+    else {
         return Ok(());
-    }
+    };
 
     // OAuth capture (SEC-02, D-01r): a route with `capture` configured is
     // buffered and rewritten by `relay_response_with_capture` instead of
@@ -1075,7 +1146,7 @@ async fn handle_spiffe_route(
         ctx.bounds.connect,
     )
     .await;
-    let mut tls_stream = match upstream_result {
+    let tls_stream = match upstream_result {
         Ok(s) => s,
         Err(e) => {
             warn!("Upstream connection failed: {}", e);
@@ -1122,11 +1193,19 @@ async fn handle_spiffe_route(
     })?;
 
     let exchange = ctx.bounds.start_exchange(None)?;
-    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
-        drop(tls_stream);
-        deny_upstream_write(stream, ctx.audit_log, service).await?;
+    let Some(mut tls_stream) = write_upstream_or_deny(
+        tls_stream,
+        request.as_bytes(),
+        &body,
+        &exchange,
+        stream,
+        ctx.audit_log,
+        service,
+    )
+    .await?
+    else {
         return Ok(());
-    }
+    };
 
     // OAuth capture (SEC-02, D-01r, T-114-18): this route's SPIFFE-bearer
     // auth source must not determine whether its RESPONSE is buffered and
@@ -1394,7 +1473,7 @@ async fn handle_spiffe_assertion_credential(
         ctx.bounds.connect,
     )
     .await;
-    let mut tls_stream = match upstream_result {
+    let tls_stream = match upstream_result {
         Ok(s) => s,
         Err(e) => {
             warn!("Upstream connection failed: {}", e);
@@ -1451,11 +1530,19 @@ async fn handle_spiffe_assertion_credential(
     })?;
 
     let exchange = ctx.bounds.start_exchange(None)?;
-    if !send_upstream_request(&mut tls_stream, request.as_bytes(), &body, &exchange).await? {
-        drop(tls_stream);
-        deny_upstream_write(stream, ctx.audit_log, service).await?;
+    let Some(mut tls_stream) = write_upstream_or_deny(
+        tls_stream,
+        request.as_bytes(),
+        &body,
+        &exchange,
+        stream,
+        ctx.audit_log,
+        service,
+    )
+    .await?
+    else {
         return Ok(());
-    }
+    };
 
     // Unconditional `return` on `Some` so a capture-declared route can
     // never fall through into the unbuffered streaming loop below (D-06 for
@@ -10645,6 +10732,9 @@ mod reverse_close_tests {
         StallAfterStatus,
         /// Complete the handshake and never read the request.
         NeverRead,
+        /// Read the request head, then reset the TCP connection (zero linger
+        /// and drop) while the proxy is still writing the body.
+        ResetAfterHead,
     }
 
     struct Up {
@@ -10713,6 +10803,11 @@ mod reverse_close_tests {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf).into_owned());
+                    if matches!(shape, Shape::ResetAfterHead) {
+                        let _ = tls.get_ref().0.set_zero_linger();
+                        drop(tls);
+                        return;
+                    }
                     match shape {
                         Shape::KeepAlive => {
                             let _ = tls
@@ -10739,7 +10834,7 @@ mod reverse_close_tests {
                             let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n").await;
                             let _ = tls.flush().await;
                         }
-                        Shape::NoHandshake | Shape::NeverRead => {}
+                        Shape::NoHandshake | Shape::NeverRead | Shape::ResetAfterHead => {}
                     }
                     // Hold the socket open: this is the keep-alive shape.
                     std::future::pending::<()>().await;
@@ -11064,12 +11159,127 @@ mod reverse_close_tests {
             "{:?}",
             out.response
         );
-        assert!(
-            out.audit.iter().any(|e| e.denial_category
-                == Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed)),
-            "{:?}",
+        assert_single_write_denial(&out, "upstream request write timed out");
+    }
+
+    /// Exactly one audit event, an `UpstreamConnectFailed` denial carrying
+    /// the fixed `reason`.
+    fn assert_single_write_denial(out: &Out, reason: &str) {
+        assert_eq!(
+            out.audit.len(),
+            1,
+            "exactly one audit event: {:?}",
             out.audit
         );
+        let e = &out.audit[0];
+        assert_eq!(
+            e.denial_category,
+            Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed),
+            "{e:?}"
+        );
+        assert_eq!(e.reason.as_deref(), Some(reason), "{e:?}");
+    }
+
+    /// R4-A-WR-01: an upstream that reads the head (which carries the injected
+    /// credential) and then resets the connection mid-body is audited once
+    /// and the client is answered 502; the handler does not error out.
+    #[tokio::test]
+    async fn reverse_upstream_write_error_audited() {
+        let body = vec![b'a'; 10 * 1024 * 1024];
+        let out = run(
+            Shape::ResetAfterHead,
+            false,
+            quick(5_000, 5_000, 10_000),
+            &body,
+        )
+        .await;
+        assert_eq!(out.heads.len(), 1, "non-vacuity: the head reached upstream");
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert_single_write_denial(&out, "upstream request write failed");
+    }
+
+    /// Production source of reverse.rs: every top-level `#[cfg(test)]` item
+    /// is removed. `\x7d` is a closing brace, spelled so the payload surface
+    /// scan's brace counter stays balanced.
+    fn production_text() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("reverse.rs");
+        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i] == "#[cfg(test)]" {
+                i += 1;
+                while i < lines.len() && lines[i].starts_with("#[") {
+                    i += 1;
+                }
+                if i < lines.len() && lines[i].ends_with(';') {
+                    i += 1;
+                    continue;
+                }
+                while i < lines.len() && lines[i] != "\x7d" {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            out.push_str(lines[i]);
+            out.push('\n');
+            i += 1;
+        }
+        out
+    }
+
+    /// R4-A-WR-01 structural pin: the only `send_upstream_request(` call in
+    /// production code is the one inside `write_upstream_or_deny`, and each
+    /// of the three reverse handlers sends through that helper.
+    #[test]
+    fn reverse_every_upstream_send_goes_through_helper() {
+        let prod = production_text();
+        assert!(
+            prod.contains("async fn handle_reverse_proxy(")
+                && !prod.contains("mod reverse_close_tests"),
+            "non-vacuity: the stripper keeps production code and drops tests"
+        );
+        let body_of = |sig: &str| -> String {
+            let start = prod
+                .find(sig)
+                .unwrap_or_else(|| panic!("handler or helper not found: {sig}"));
+            let rest = &prod[start..];
+            let end = rest
+                .find("\n\x7d\n")
+                .unwrap_or_else(|| panic!("no end of body: {sig}"));
+            rest[..end].to_string()
+        };
+        let needle = "send_upstream_request(";
+        let helper = body_of("async fn write_upstream_or_deny<");
+        assert_eq!(helper.matches(needle).count(), 1, "the helper sends once");
+        assert_eq!(
+            prod.matches(needle).count(),
+            helper.matches(needle).count(),
+            "every production send_upstream_request call must be the helper's"
+        );
+        let handlers = [
+            "pub(crate) async fn handle_reverse_proxy(",
+            "async fn handle_spiffe_route(",
+            "async fn handle_spiffe_assertion_credential(",
+        ];
+        let mut found = 0usize;
+        for h in handlers {
+            let body = body_of(h);
+            assert!(
+                body.contains("write_upstream_or_deny("),
+                "{h} must send through write_upstream_or_deny"
+            );
+            found += 1;
+        }
+        assert_eq!(found, 3, "no handler found");
     }
 
     #[test]

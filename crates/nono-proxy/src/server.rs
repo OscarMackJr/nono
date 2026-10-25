@@ -678,7 +678,7 @@ impl ProxyState {
     fn forward_idle_timeout(&self) -> std::time::Duration {
         #[cfg(test)]
         {
-            std::time::Duration::from_millis(self.forward_idle_timeout_ms.load(Ordering::SeqCst))
+            test_override_duration(self.forward_idle_timeout_ms.load(Ordering::SeqCst))
         }
         #[cfg(not(test))]
         {
@@ -690,12 +690,26 @@ impl ProxyState {
     fn forward_response_deadline(&self) -> std::time::Duration {
         #[cfg(test)]
         {
-            std::time::Duration::from_millis(self.forward_deadline_ms.load(Ordering::SeqCst))
+            test_override_duration(self.forward_deadline_ms.load(Ordering::SeqCst))
         }
         #[cfg(not(test))]
         {
             FORWARD_RESPONSE_DEADLINE
         }
+    }
+}
+
+/// Test-only: read back a forward timeout override. `u64::MAX` is what
+/// `set_forward_timeouts_for_test` stores for a duration it cannot express
+/// in milliseconds, so it reads back as `Duration::MAX` (R4-A-IN-04): a
+/// `Duration::MAX` override must reach the `checked_add` refusal instead of
+/// silently becoming a far but representable bound.
+#[cfg(test)]
+fn test_override_duration(ms: u64) -> std::time::Duration {
+    if ms == u64::MAX {
+        std::time::Duration::MAX
+    } else {
+        std::time::Duration::from_millis(ms)
     }
 }
 
@@ -706,6 +720,15 @@ const FORWARD_UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::
 /// Longest the forward path keeps one response relay alive overall
 /// (R2-A-WR-05), so a trickling upstream cannot pin a connection slot.
 const FORWARD_RESPONSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Bound on writing the forward path's 502 to the client after the upstream
+/// request was not written (R4-A-WR-01), so a client that never reads cannot
+/// pin the task on the denial itself.
+const FORWARD_DENY_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Fixed audit reason when the forward relay deadline cannot be represented
+/// as an `Instant` (R4-A-IN-04). Reachable only through the test override.
+const FORWARD_DEADLINE_OUT_OF_RANGE_REASON: &str = "forward response deadline out of range";
 
 /// Start the proxy server.
 ///
@@ -1626,25 +1649,48 @@ async fn handle_forward_http(
     // R2-A-WR-05 / R3-A-WR-02: the whole exchange, upstream WRITE included, is
     // bounded by one overall deadline that starts BEFORE the write, and every
     // upstream read by an idle timeout. An origin that accepts and never reads
-    // therefore cannot pin this task through a blocked write. On expiry both
-    // sockets are closed (by return/drop) and the audit event below records
-    // the status seen so far (502 if nothing arrived). No content is logged.
+    // therefore cannot pin this task through a blocked write. No content is
+    // logged. R4-A-IN-04: the deadline is computed with `checked_add`; an
+    // unrepresentable one is refused (502 + one denial), never a panic.
     let idle = state.forward_idle_timeout();
-    let relay_deadline = tokio::time::Instant::now() + state.forward_response_deadline();
+    let Some(relay_deadline) =
+        tokio::time::Instant::now().checked_add(state.forward_response_deadline())
+    else {
+        drop(upstream);
+        return deny_forward_upstream(
+            stream,
+            state.audit_log.as_ref(),
+            &host,
+            port,
+            FORWARD_DEADLINE_OUT_OF_RANGE_REASON,
+        )
+        .await;
+    };
 
-    let upstream_written = match tokio::time::timeout_at(
+    // R4-A-WR-01: an upstream write I/O error is handled like its timeout.
+    // The head may already have reached the origin, so both are audited as an
+    // `UpstreamConnectFailed` denial with fixed text and answered 502. The
+    // early upstream response of a failed write is not read (T-126.1-222).
+    let outcome = match tokio::time::timeout_at(
         relay_deadline,
         write_upstream_request(&mut upstream, &request_bytes),
     )
     .await
     {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => return Err(e.into()),
+        Ok(Ok(())) => reverse::WriteOutcome::Written,
+        Ok(Err(e)) => {
+            debug!("forward-http upstream request write failed: {:?}", e.kind());
+            reverse::WriteOutcome::Failed
+        }
         Err(_) => {
             debug!("forward-http response deadline reached while writing to upstream");
-            false
+            reverse::WriteOutcome::TimedOut
         }
     };
+    if let Some(reason) = outcome.denial_reason() {
+        drop(upstream);
+        return deny_forward_upstream(stream, state.audit_log.as_ref(), &host, port, reason).await;
+    }
 
     // Stream the response back to the client without buffering, tracking the
     // upstream status code for the audit record (mirrors the reverse-proxy
@@ -1653,48 +1699,45 @@ async fn handle_forward_http(
     let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
-    if upstream_written {
-        loop {
-            let read = tokio::time::timeout_at(
-                relay_deadline.min(tokio::time::Instant::now() + idle),
-                upstream.read(&mut response_buf),
-            )
-            .await;
-            let n = match read {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    debug!("forward-http upstream read error: {}", e);
-                    break;
-                }
-                Err(_) => {
-                    debug!("forward-http upstream idle timeout or response deadline reached");
-                    break;
-                }
-            };
-
-            if first_chunk {
-                status_code = reverse::parse_response_status(&response_buf[..n]);
-                first_chunk = false;
+    loop {
+        let wake = tokio::time::Instant::now()
+            .checked_add(idle)
+            .map_or(relay_deadline, |t| t.min(relay_deadline));
+        let read = tokio::time::timeout_at(wake, upstream.read(&mut response_buf)).await;
+        let n = match read {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                debug!("forward-http upstream read error: {:?}", e.kind());
+                break;
             }
+            Err(_) => {
+                debug!("forward-http upstream idle timeout or response deadline reached");
+                break;
+            }
+        };
 
-            let write = tokio::time::timeout_at(relay_deadline, async {
-                stream.write_all(&response_buf[..n]).await?;
-                stream.flush().await
-            })
-            .await;
-            match write {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    // The client went away mid-response. The request was already
-                    // sent upstream, so it must still be audited (R3-A-IN-07).
-                    debug!("forward-http client write error: {}", e);
-                    break;
-                }
-                Err(_) => {
-                    debug!("forward-http response deadline reached while writing to client");
-                    break;
-                }
+        if first_chunk {
+            status_code = reverse::parse_response_status(&response_buf[..n]);
+            first_chunk = false;
+        }
+
+        let write = tokio::time::timeout_at(relay_deadline, async {
+            stream.write_all(&response_buf[..n]).await?;
+            stream.flush().await
+        })
+        .await;
+        match write {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // The client went away mid-response. The request was already
+                // sent upstream, so it must still be audited (R3-A-IN-07).
+                debug!("forward-http client write error: {:?}", e.kind());
+                break;
+            }
+            Err(_) => {
+                debug!("forward-http response deadline reached while writing to client");
+                break;
             }
         }
     }
@@ -1726,6 +1769,42 @@ async fn handle_forward_http(
         },
     );
 
+    Ok(())
+}
+
+/// Refuse a forward exchange whose request was not (fully) written upstream,
+/// or whose deadline is unrepresentable: one `UpstreamConnectFailed` denial
+/// with the fixed `reason`, then a 502 written under
+/// [`FORWARD_DENY_WRITE_BOUND`]. A client write failure here is only logged
+/// by kind; the denial is already recorded.
+async fn deny_forward_upstream(
+    stream: &mut tokio::net::TcpStream,
+    audit_log: Option<&audit::SharedAuditLog>,
+    host: &str,
+    port: u16,
+    reason: &'static str,
+) -> Result<()> {
+    warn!("forward-http: {} for {}:{}", reason, host, port);
+    audit::log_denied(
+        audit_log,
+        audit::ProxyMode::Reverse,
+        nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed,
+        &audit::EventContext::default(),
+        host,
+        port,
+        reason,
+    );
+    let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let write = tokio::time::timeout(FORWARD_DENY_WRITE_BOUND, async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await;
+    match write {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => debug!("forward-http 502 write failed: {:?}", e.kind()),
+        Err(_) => debug!("forward-http 502 write timed out"),
+    }
     Ok(())
 }
 
@@ -6600,13 +6679,16 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(4),
             "closed too late"
         );
-        let events = handle.drain_audit_events();
+        // R4-A-IN-04: the write timeout is a denial with fixed text and the
+        // client is answered 502 (it was an allowed L7 event with status 502
+        // and no response before plan 51).
         assert!(
-            events
-                .iter()
-                .any(|e| e.target == "127.0.0.1" && e.status == Some(502)),
-            "the contacted request must be audited: {events:?}"
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 502"),
+            "{:?}",
+            String::from_utf8_lossy(&response)
         );
+        let events = handle.drain_audit_events();
+        assert_single_forward_write_denial(&events, "upstream request write timed out");
         let state = weak.upgrade().expect("state alive");
         assert_eq!(
             state.active_connections.load(Ordering::Relaxed),
@@ -6614,6 +6696,149 @@ mod tests {
             "the connection slot must be released"
         );
         drop(state);
+        handle.shutdown();
+    }
+
+    /// Exactly one audit event for 127.0.0.1: an `UpstreamConnectFailed`
+    /// denial with the fixed `reason`, and no L7 (allowed) record.
+    fn assert_single_forward_write_denial(events: &[nono::undo::NetworkAuditEvent], reason: &str) {
+        let mine: Vec<_> = events.iter().filter(|e| e.target == "127.0.0.1").collect();
+        assert_eq!(mine.len(), 1, "exactly one audit event: {events:?}");
+        let e = mine[0];
+        assert_eq!(e.decision, nono::undo::NetworkAuditDecision::Deny, "{e:?}");
+        assert_eq!(
+            e.denial_category,
+            Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed),
+            "{e:?}"
+        );
+        assert_eq!(e.reason.as_deref(), Some(reason), "{e:?}");
+        assert_eq!(e.status, None, "not an L7 success record: {e:?}");
+    }
+
+    /// Wait (bounded) until the proxy has released every connection slot.
+    async fn slots_released(weak: &std::sync::Weak<ProxyState>) -> bool {
+        for _ in 0..50 {
+            let Some(state) = weak.upgrade() else {
+                return true;
+            };
+            if state.active_connections.load(Ordering::Relaxed) == 0 {
+                return true;
+            }
+            drop(state);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// R4-A-WR-01: an origin that reads the request head and then resets the
+    /// connection while the body is being written gets the request audited
+    /// once as a denial, and the client is answered 502.
+    #[tokio::test]
+    async fn forward_upstream_write_error_audited() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<bool>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = head_tx.send(buf.windows(4).any(|w| w == b"\r\n\r\n"));
+                let _ = sock.set_zero_linger();
+                drop(sock);
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let body_len = 10 * 1024 * 1024;
+        let head = format!(
+            "POST http://127.0.0.1:{origin_port}/r HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let body = vec![b'a'; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < body_len {
+            client.write_all(&body).await.unwrap();
+            sent += body.len();
+        }
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_to_end(&mut response),
+        )
+        .await;
+        assert!(read.is_ok(), "the proxy must answer and close");
+        assert!(
+            head_rx.await.unwrap(),
+            "non-vacuity: the head reached the origin"
+        );
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 502"),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        let events = handle.drain_audit_events();
+        assert_single_forward_write_denial(&events, "upstream request write failed");
+        assert!(
+            slots_released(&weak).await,
+            "the connection slot must be released"
+        );
+        handle.shutdown();
+    }
+
+    /// R4-A-IN-04: an unrepresentable relay deadline is refused (502 and one
+    /// denial), never a panic, and the connection slot is released.
+    #[tokio::test]
+    async fn forward_unrepresentable_deadline_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(std::time::Duration::MAX, std::time::Duration::MAX);
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{origin_port}/d HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut response),
+        )
+        .await;
+        assert!(read.is_ok(), "the proxy must answer and close");
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 502"),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        let events = handle.drain_audit_events();
+        assert_single_forward_write_denial(&events, "forward response deadline out of range");
+        assert!(
+            slots_released(&weak).await,
+            "a refused deadline must not panic the task and leak its slot"
+        );
         handle.shutdown();
     }
 
