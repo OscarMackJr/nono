@@ -2106,24 +2106,87 @@ mod tests {
     /// Structural guard (R3-A-WR-04): the forward-path gate normalizes both
     /// credential-bearing paths through the zeroizing normalizer, never the
     /// plain-String `normalize_path`.
+    ///
+    /// R4-A-IN-07: the check keys on the property, not a spelling. The
+    /// zeroizing calls are counted with whitespace removed, and the plain
+    /// normalizer is any reference
+    /// to the identifier `normalize_path` (a call in any spacing, a path
+    /// `crate::config::normalize_path`, a fn pointer). The zeroizing
+    /// normalizer's own body must not reference it either, so a wrapper that
+    /// delegates to the plain one fails. Secondary guard: the contract does
+    /// not cite it as proof.
     #[test]
     fn forward_path_gate_uses_zeroizing_normalizer() {
         let src = include_str!("config.rs");
-        let start = src
-            .find(concat!("pub(crate) fn forward_path_matches_", "policy("))
-            .expect("fn present");
-        let rest = &src[start..];
-        // The closing brace line of the fn, spelled without a literal brace
-        // in column 0 so the production-region scanner cannot trip on it.
-        let end = rest.find(concat!("\n", "\x7d", "\n")).expect("fn end");
-        let body = &rest[..end];
-        assert_eq!(
-            body.matches("normalize_path_zeroizing(").count(),
-            2,
-            "{body}"
+        let gate = fn_body(
+            src,
+            concat!("pub(crate) fn forward_path_matches_", "policy("),
         );
-        let plain = body.replace("normalize_path_zeroizing(", "");
-        assert!(!plain.contains("normalize_path("), "{body}");
+        let gate_collapsed = collapse_ws(gate);
+        assert_eq!(
+            gate_collapsed.matches("normalize_path_zeroizing(").count(),
+            2,
+            "{gate}"
+        );
+        assert!(!references_plain_normalizer(gate), "{gate}");
+
+        let normalizer = fn_body(src, concat!("pub(crate) fn normalize_path_", "zeroizing("));
+        assert!(
+            !references_plain_normalizer(normalizer),
+            "the zeroizing normalizer delegates to normalize_path: {normalizer}"
+        );
+
+        // The matcher under test is the one above: a delegating wrapper and
+        // respellings of the plain call are flagged; the real call is not.
+        let delegating = concat!(
+            "fn normalize_path_zeroizing(p: &str) -> Option<Zeroizing<String>> ",
+            "\x7b Some(Zeroizing::new(normalize_path(p))) \x7d"
+        );
+        for probe in [
+            delegating,
+            "let n = normalize_path (p);",
+            "let n = crate::config::normalize_path(p);",
+            "let n = paths.map(normalize_path);",
+            "let n = normalize_path\n    (p);",
+            "return normalize_path(p);",
+        ] {
+            assert!(
+                references_plain_normalizer(probe),
+                "matcher missed {probe:?}"
+            );
+        }
+        assert!(!references_plain_normalizer(
+            "let n = normalize_path_zeroizing(p)?;"
+        ));
+    }
+
+    /// Text of the fn whose header starts with `header`, through its closing
+    /// brace line in column 0 (spelled without a literal brace in column 0 so
+    /// the production-region scanner cannot trip on it).
+    fn fn_body<'a>(src: &'a str, header: &str) -> &'a str {
+        let start = src.find(header).expect("fn present");
+        let rest = &src[start..];
+        let end = rest.find(concat!("\n", "\x7d", "\n")).expect("fn end");
+        &rest[..end]
+    }
+
+    fn collapse_ws(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// Whether `text` references the identifier `normalize_path` itself (not
+    /// `normalize_path_zeroizing` or any other identifier that merely starts
+    /// or ends with it). Identifier boundaries are read on the raw text:
+    /// whitespace is already a boundary (`normalize_path (p)`), and removing
+    /// it would merge `return normalize_path` into one identifier.
+    fn references_plain_normalizer(text: &str) -> bool {
+        const IDENT: &str = "normalize_path";
+        let bytes = text.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        text.match_indices(IDENT).any(|(at, _)| {
+            let end = at + IDENT.len();
+            (at == 0 || !is_ident(bytes[at - 1])) && (end >= bytes.len() || !is_ident(bytes[end]))
+        })
     }
 
     #[test]

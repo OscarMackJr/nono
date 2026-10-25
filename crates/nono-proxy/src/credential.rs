@@ -1669,8 +1669,35 @@ mod tests {
         assert!(!store.any_loaded_credential_has_digest(&one_bit));
     }
 
+    /// Short-circuiting comparison forms found in `body` after every
+    /// whitespace character is removed, so a respelling (`a==b`, `a ==b`,
+    /// `.iter()` and `.zip(` on separate lines) is the same text as the
+    /// canonical form. The forms are the property "a compare that can stop
+    /// at the first differing byte": `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
+    /// `.partial_cmp(`, and element-wise `.all(` / `.zip(` folds.
+    fn short_circuit_compare_forms(body: &str) -> Vec<&'static str> {
+        const FORBIDDEN: &[&str] = &[
+            "==",
+            "!=",
+            ".eq(",
+            ".ne(",
+            ".cmp(",
+            ".partial_cmp(",
+            ".all(",
+            ".zip(",
+        ];
+        let collapsed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        FORBIDDEN
+            .iter()
+            .copied()
+            .filter(|f| collapsed.contains(f))
+            .collect()
+    }
+
     /// Structural guard: the digest compare is `token::constant_time_eq`, not a
-    /// short-circuiting `==`/`!=` (R3-A-IN-05).
+    /// short-circuiting compare in any spelling (R3-A-IN-05, R4-A-IN-07). A
+    /// secondary guard: `any_loaded_credential_has_digest_*` behaviour tests
+    /// are the primary ones, and the contract does not cite this as proof.
     #[test]
     fn user_key_digest_compare_is_constant_time_structurally() {
         let src = include_str!("credential.rs");
@@ -1681,6 +1708,36 @@ mod tests {
         let end = rest.find(concat!("\n    ", "\x7d", "\n")).expect("fn end");
         let body = &rest[..end];
         assert!(body.contains("constant_time_eq("), "{body}");
-        assert!(!body.contains(" == ") && !body.contains(" != "), "{body}");
+        let found = short_circuit_compare_forms(body);
+        assert!(
+            found.is_empty(),
+            "short-circuit compare {found:?} in {body}"
+        );
+
+        // The matcher under test is the one above: every bad spelling, one
+        // per line, is flagged; the constant-time call is not.
+        let bad = [
+            "a==b",
+            "a ==b",
+            "a.eq(&b)",
+            "d[..].eq(&x[..])",
+            "a.iter().zip(b).all(|(x, y)| x == y)",
+            "a != b",
+            "a.cmp(&b)",
+            "a.ne(&b)",
+        ];
+        for probe in bad {
+            assert!(
+                !short_circuit_compare_forms(probe).is_empty(),
+                "matcher missed {probe:?}"
+            );
+        }
+        // Split across lines and spaces, still the same form.
+        assert!(!short_circuit_compare_forms("d.iter()\n    .zip(x)").is_empty());
+        assert!(!short_circuit_compare_forms("d\n    .eq (&x)").is_empty());
+        assert!(
+            short_circuit_compare_forms("crate::token::constant_time_eq(&d[..], &digest[..])")
+                .is_empty()
+        );
     }
 }

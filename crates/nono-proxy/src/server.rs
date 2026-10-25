@@ -2656,15 +2656,17 @@ mod tests {
     }
 
     /// Send `request` through a forward proxy to the echo origin and return
-    /// what the origin received (lowercase-insensitive callers split lines).
-    async fn forward_pin_roundtrip(build: impl FnOnce(u16, &str) -> String) -> String {
+    /// the origin's port and what the origin received (lowercase-insensitive
+    /// callers split lines).
+    async fn forward_pin_roundtrip(build: impl FnOnce(u16, &str) -> String) -> (u16, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (origin_addr, origin_rx) = spawn_echo_origin().await;
         let (handle, creds) = forward_close_proxy().await;
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
             .await
             .unwrap();
-        let request = build(origin_addr.port(), &creds);
+        let origin_port = origin_addr.port();
+        let request = build(origin_port, &creds);
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         tokio::time::timeout(
@@ -2679,7 +2681,7 @@ mod tests {
             .expect("origin must see the request")
             .unwrap();
         handle.shutdown();
-        received
+        (origin_port, received)
     }
 
     fn lines_named(received: &str, name_lower: &str) -> Vec<String> {
@@ -2698,15 +2700,24 @@ mod tests {
     /// forward path (HTTP/1.0 included).
     #[tokio::test]
     async fn forward_close_connection_host_nominated() {
-        let received = forward_pin_roundtrip(|port, creds| {
+        let (port, received) = forward_pin_roundtrip(|port, creds| {
             format!(
                 "GET http://127.0.0.1:{port}/n HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: host\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
             )
         })
         .await;
+        // R4-A-IN-07: exactly the pinned origin's Host, its real port
+        // included, not just the `127.0.0.1:` prefix.
         let hosts = lines_named(&received, "host");
-        assert_eq!(hosts.len(), 1, "{received:?}");
-        assert!(hosts[0].starts_with("Host: 127.0.0.1:"), "{received:?}");
+        assert_eq!(
+            hosts,
+            vec![format!("Host: 127.0.0.1:{port}")],
+            "{received:?}"
+        );
+        assert!(
+            received.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")),
+            "{received:?}"
+        );
         assert!(received.starts_with("GET /n HTTP/1.0"), "{received:?}");
     }
 
@@ -2714,22 +2725,25 @@ mod tests {
     /// still give exactly one pinned Host and correct framing.
     #[tokio::test]
     async fn forward_close_host_absent_and_case() {
-        let received = forward_pin_roundtrip(|port, creds| {
+        let (port, received) = forward_pin_roundtrip(|port, creds| {
             format!(
                 "POST http://127.0.0.1:{port}/a HTTP/1.1\r\nConnection: HOST, Content-Length\r\nProxy-Authorization: Basic {creds}\r\nContent-Length: 3\r\n\r\nabc"
             )
         })
         .await;
         let hosts = lines_named(&received, "host");
-        assert_eq!(hosts.len(), 1, "{received:?}");
-        assert!(hosts[0].starts_with("Host: 127.0.0.1:"), "{received:?}");
+        assert_eq!(
+            hosts,
+            vec![format!("Host: 127.0.0.1:{port}")],
+            "{received:?}"
+        );
         assert_eq!(
             lines_named(&received, "content-length"),
             vec!["Content-Length: 3".to_string()],
             "{received:?}"
         );
 
-        let received = forward_pin_roundtrip(|port, creds| {
+        let (_, received) = forward_pin_roundtrip(|port, creds| {
             format!(
                 "GET http://127.0.0.1:{port}/b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCONNECTION: hOsT\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
             )
