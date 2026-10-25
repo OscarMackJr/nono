@@ -8114,7 +8114,10 @@ mod session_key_zeroize_tests {
     //   (declared Zeroizing/KeyMaterial/load_secret, or any binding of a fn
     //   returning zeroizing memory), propagated parameters, and bindings
     //   whose initializer's VALUE is one of those (`let p = probe;`,
-    //   `let v = x.header_value.as_str();`, `let path = path.split('?')..`).
+    //   `let v = x.header_value.as_str();`, `let path = path.split('?')..`)
+    //   or is a FUNCTION call with such an argument (`let d =
+    //   decode_path_zeroizing(path)?;`: the callee may return the value or a
+    //   view of it; every part of a destructured result is a term).
     //   A binding that only MENTIONS a term (`let state = Arc::new(ProxyState
     //   { session_token, .. })`, `let host = upstream_url.host_str()`) is a
     //   detection term in its own fn but does not propagate: a struct that
@@ -8136,7 +8139,8 @@ mod session_key_zeroize_tests {
     //
     // Limits: closures and trait-object / generic dispatch are not followed
     // (a call is resolved by name only), nor turbofish calls `f::<T>(..)`,
-    // `for` loop bindings, or values returned from a call; macros are text
+    // `for` loop bindings, or the result of a non-view METHOD call on a term
+    // (`url.host_str()`); macros are text
     // (call sites and forms inside macro arguments are read like code, no
     // macro body is expanded). An `if let` / `while let` binding derives
     // only from its scrutinee, a `let .. else` only from its initializer.
@@ -8198,6 +8202,13 @@ mod session_key_zeroize_tests {
         ("agent_key.rs", "request", ".extend_from_slice(", 2, "Authorization value built in a Zeroizing buffer reserved at scheme+1+key"),
         ("agent_key.rs", "send", ".to_vec()", 1, "exact-size Zeroizing copy of the mint response body; the hyper Bytes it is copied from is the T-126.1-144 residual"),
         ("server.rs", "read_ahead_copy", ".extend_from_slice(", 1, "exact-size Zeroizing copy (capacity == read_ahead.len())"),
+        ("reverse.rs", "validate_http_upstream_target", ".to_string()", 1, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("reverse.rs", "validate_http_upstream_target", "format!(", 1, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("reverse.rs", "format_host_header", "format!(", 2, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("reverse.rs", "format_host_header", ".to_string()", 1, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("reverse.rs", "connect_upstream_tls", ".to_string()", 5, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("reverse.rs", "connect_to_resolved", ".to_string()", 1, "host text: `upstream_host` is one part of the resolve_upstream_target(.., &transformed_path, &upstream_url) tuple, so the call result propagates to every part; the credential rides only in the path/query part (upstream_path_full), never the host"),
+        ("agent_key.rs", "duplicate_for_route", ".to_owned()", 1, "documented residual: str::to_owned into a Zeroizing<String>, exact size (to_owned allocates len), one per injecting route"),
         ("server.rs", "start_inner", ".clone()", 1, "Zeroizing<String> clone of the proxy session token into shared state: exact-size, zeroizing"),
         ("server.rs", "env_vars", "format!(", 1, "proxy session token delivered to the sandboxed child in HTTP_PROXY: the child's own credential, plain String by design (residual)"),
         ("server.rs", "env_vars", ".clone()", 3, "copies of the proxy URL (carries the session token) for the child's env: by design (residual)"),
@@ -8809,7 +8820,11 @@ mod session_key_zeroize_tests {
             if s.is_empty() {
                 return true;
             }
-            if let Some(r) = s.strip_prefix('?').or_else(|| s.strip_prefix(')')) {
+            if let Some(r) = s
+                .strip_prefix('?')
+                .or_else(|| s.strip_prefix(')'))
+                .or_else(|| s.strip_prefix(".await"))
+            {
                 s = r.trim_start();
                 continue;
             }
@@ -8856,6 +8871,52 @@ mod session_key_zeroize_tests {
         }
     }
 
+    /// Strong terms (fixed plus `extra`) that reach the value of `expr`
+    /// through a FUNCTION call: `expr` is `path::to::f(args)` (behind `&` /
+    /// `*`, optionally followed by [`VIEW_METHODS`], `?` and `.await`) and an
+    /// argument's value is a term. The callee may hand back the credential
+    /// or a view of it (`decode_path_zeroizing(path)?`), so the result
+    /// propagates. A method call on a term (`url.host_str()`) is not this
+    /// form: only [`VIEW_METHODS`] keep the receiver's value.
+    fn call_flow_terms(expr: &str, extra: &[String]) -> Vec<String> {
+        let code = expr.trim().trim_end_matches(';').trim_end();
+        let code = code.trim_start_matches(['&', '*']).trim_start();
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        loop {
+            let s = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if i == s {
+                return Vec::new();
+            }
+            if code[i..].starts_with("::") {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if i >= bytes.len() || bytes[i] != b'(' {
+            return Vec::new();
+        }
+        let inner = balanced(code, i);
+        let after = &code[i + inner.len() + 2..];
+        if !view_suffix(after) {
+            return Vec::new();
+        }
+        let (inner, _) = blank_literals(inner);
+        let mut out = Vec::new();
+        for arg in split_top_level(&inner) {
+            for t in value_flow_terms(&arg, extra) {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
     /// The propagation set of a fn: `seed` (declared and propagated
     /// parameters) plus every binding that is type-derived (declared
     /// `Zeroizing<`/`KeyMaterial`/`load_secret(`, or any binding of a fn
@@ -8885,7 +8946,8 @@ mod session_key_zeroize_tests {
                     continue;
                 }
                 let (rhs_code, _) = blank_literals(rhs);
-                let flow = value_flow_terms(&rhs_code, &terms);
+                let mut flow = value_flow_terms(&rhs_code, &terms);
+                flow.extend(call_flow_terms(&rhs_code, &terms));
                 let typed = zero_fn
                     || SECRET_DECLS
                         .iter()
@@ -9879,6 +9941,31 @@ mod session_key_zeroize_tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         let to_self = src.replace("B::h(&secret)", "Self::h(&secret)");
         assert!(secret_copy_findings("probe.rs", &to_self).is_empty());
+
+        // The R4-A-WR-02 shape: the copy happens in a helper reached through
+        // the RESULT of a call on the credential (a decode), then a view.
+        let src = src_lines(&[
+            "fn seg_copy(t: &str) \x7b",
+            "    let v: Vec<String> = t.split('/').map(str::to_string).collect();",
+            "\x7d",
+            "fn check(path: &str) \x7b",
+            "    let decoded = decode(path)?;",
+            "    let text = decoded.as_str();",
+            "    seg_copy(text);",
+            "\x7d",
+            "fn load() \x7b",
+            "    check(&probe);",
+            "\x7d",
+        ]);
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].func, "seg_copy");
+        assert_eq!(found[0].form, ".map(str::to_string)");
+        assert!(found[0].chain.contains("probe.rs load"), "{found:#?}");
+        assert!(
+            found[0].chain.contains("probe.rs check(path)"),
+            "{found:#?}"
+        );
 
         // Across files, and recursion converges.
         let caller = src_lines(&["fn c2() \x7b", "    r(&secret);", "\x7d"]);
