@@ -12,6 +12,20 @@
 //! included in any `Debug`/`Display`/log/audit output — see
 //! [`CapturePhantomStore`]'s manual `Debug` impl.
 //!
+//! On the way through the proxy (R4-A-WR-03) a real token is never copied
+//! into a plain buffer by this crate's capture path:
+//! - response side: `reverse.rs` parses the body straight from the zeroizing
+//!   read buffer, or from the exact-size zeroizing chunked decode, into a
+//!   [`ZeroizeOnDropJson`]; [`rewrite_response_fields`] MOVES each token out
+//!   of its slot into the store (`std::mem::take`, no clone);
+//! - request side: [`resolve_request_nonce_fields`] moves the resolved secret
+//!   into the guarded value, and [`json_to_vec_zeroizing`] serializes it into
+//!   an exact-size zeroizing buffer.
+//!
+//! The guard zeroizes every string and object key on drop. Residuals:
+//! serde_json's internal scratch buffer for escaped strings while parsing,
+//! and the re-serialized forwarded response (it holds phantoms only).
+//!
 //! See `crates/nono-proxy/src/config.rs`'s `CaptureConfig` for the
 //! declarative per-route configuration surface this module serves, and
 //! `proj/ADR-114-oauth-capture-disposition.md` for why this fork-native
@@ -189,7 +203,9 @@ pub fn rewrite_response_fields(
         let Value::String(real_str) = slot else {
             continue;
         };
-        let real = Zeroizing::new(real_str.clone().into_bytes());
+        // Move the real token out of its slot (no `.clone()`): the slot is
+        // left an empty String and then receives the phantom (R4-A-WR-03).
+        let real = Zeroizing::new(std::mem::take(real_str).into_bytes());
         let phantom = store.mint(real, admitted_consumers.clone())?;
         let phantom_value = match field.kind {
             CaptureResponseFieldKind::Opaque => phantom,
@@ -342,11 +358,19 @@ pub fn resolve_request_nonce_fields(
         let Value::String(current) = slot else {
             continue;
         };
-        let Some(real) = store.resolve(current, consumer) else {
+        let Some(mut real) = store.resolve(current, consumer) else {
             continue;
         };
-        let Ok(real_str) = String::from_utf8(real.to_vec()) else {
-            continue;
+        // Move the resolved secret's buffer into the JSON value (no plain
+        // copy, R4-A-WR-03). The value is held in a `ZeroizeOnDropJson` by
+        // the caller. On invalid UTF-8 the bytes are zeroized.
+        let real_str = match String::from_utf8(std::mem::take(&mut *real)) {
+            Ok(s) => s,
+            Err(e) => {
+                let mut bytes = e.into_bytes();
+                bytes.zeroize();
+                continue;
+            }
         };
         *current = real_str;
         resolved_count = resolved_count.saturating_add(1);
@@ -467,15 +491,22 @@ impl std::io::Write for CountingWriter {
 pub(crate) fn json_to_vec_zeroizing(v: &Value) -> Result<Zeroizing<Vec<u8>>> {
     let fail = |what: &str| ProxyError::HttpParse(format!("JSON serialization failed: {what}"));
     let mut counter = CountingWriter(0);
-    serde_json::to_writer(&mut counter, v).map_err(|_| fail("size pass"))?;
+    write_json(&mut counter, v).map_err(|_| fail("size pass"))?;
     let mut out: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     out.try_reserve_exact(counter.0)
         .map_err(|_| fail("reservation"))?;
-    serde_json::to_writer(&mut *out, v).map_err(|_| fail("write pass"))?;
+    write_json(&mut *out, v).map_err(|_| fail("write pass"))?;
     if out.len() != counter.0 || out.capacity() != out.len() {
         return Err(fail("buffer was not exact-size"));
     }
     Ok(out)
+}
+
+/// The one serde_json write behind both passes of [`json_to_vec_zeroizing`]
+/// (one call site, so the payload-surface scan pins one site). The
+/// `serde_json::Error` is discarded by the caller: it can echo the value.
+fn write_json<W: std::io::Write>(writer: W, v: &Value) -> serde_json::Result<()> {
+    serde_json::to_writer(writer, v)
 }
 
 #[cfg(test)]
@@ -618,6 +649,34 @@ mod tests {
             rewrite_response_fields(&mut body, &fields, &store, HashSet::new()).unwrap();
         assert_eq!(rewritten.len(), 2);
         assert_ne!(body["access_token"], body["refresh_token"]);
+    }
+
+    /// R4-A-WR-03: the real token is MOVED out of its JSON slot into the
+    /// store: the stored buffer is the slot's own allocation (same pointer),
+    /// so no plain copy was made and freed. The slot then holds the phantom.
+    #[test]
+    fn capture_rewrite_moves_token() {
+        let store = CapturePhantomStore::new();
+        let mut body = serde_json::json!({ "access_token": "real-access-token-value" });
+        let slot_ptr = body["access_token"].as_str().unwrap().as_ptr();
+        let rewritten = rewrite_response_fields(
+            &mut body,
+            &[opaque_field("access_token")],
+            &store,
+            HashSet::from(["consumer-a".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(rewritten, vec!["access_token".to_string()]);
+        let phantom = body["access_token"].as_str().unwrap().to_string();
+        assert_ne!(phantom, "real-access-token-value");
+        let entries = store.entries.lock().unwrap();
+        let entry = entries.get(&phantom).unwrap();
+        assert_eq!(entry.real.as_slice(), b"real-access-token-value");
+        assert_eq!(
+            entry.real.as_ptr(),
+            slot_ptr,
+            "the stored token must be the slot's own buffer, not a copy"
+        );
     }
 
     #[test]

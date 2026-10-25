@@ -3037,8 +3037,9 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
 
     // Step 1: bounded read (D-05). Cap-exceeded, timeout, and upstream
     // read errors are ALL denied here — never a partial or unrewritten
-    // body released.
-    let raw = match read_capped_response(
+    // body released. `raw` is the zeroizing read buffer: every view of the
+    // body below borrows it, none copies it (R4-A-WR-03).
+    let raw: Zeroizing<Vec<u8>> = match read_capped_response(
         tls_stream,
         cap,
         CAPTURE_READ_TIMEOUT.min(bounds.idle),
@@ -3096,10 +3097,12 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
         return Ok(());
     }
 
-    // Step 4: chunked decode, if present.
-    let body_bytes = if header_facts.chunked {
+    // Step 4: chunked decode, if present. R4-A-WR-03: no plain-heap copy of
+    // the body. A non-chunked body is parsed straight from the zeroizing
+    // read buffer; a chunked one from the exact-size zeroizing decode.
+    let decoded: Option<Zeroizing<Vec<u8>>> = if header_facts.chunked {
         match decode_chunked_body(raw_body) {
-            Ok(decoded) => decoded,
+            Ok(decoded) => Some(decoded),
             Err(e) => {
                 // Safe to log: `decode_chunked_body` guarantees every `Err`
                 // it returns carries offsets/lengths only, never response
@@ -3111,8 +3114,9 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             }
         }
     } else {
-        Zeroizing::new(raw_body.to_vec())
+        None
     };
+    let body_bytes: &[u8] = decoded.as_deref().map_or(raw_body, Vec::as_slice);
 
     // Step 5: parse as JSON. An unparseable body on a capture-declared
     // route cannot be safety-inspected, so it must not be forwarded.
@@ -3121,8 +3125,12 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     // even at `debug!` — serde_json error messages can echo fragments of
     // the offending input, and the offending input here is a response body
     // that may hold a real OAuth token.
-    let mut body: Value = match serde_json::from_slice(&body_bytes) {
-        Ok(v) => v,
+    //
+    // R4-A-WR-03: the parsed value holds the real tokens (and response-
+    // derived object keys) until the rewrite; the guard zeroizes every
+    // string and key on every exit path below, deny paths included.
+    let mut body = match serde_json::from_slice::<Value>(body_bytes) {
+        Ok(v) => crate::capture::ZeroizeOnDropJson::new(v),
         Err(_) => {
             deny("response body on a capture-declared route is not parseable JSON").await;
             send_error(stream, 502, "Bad Gateway").await?;
@@ -3173,7 +3181,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
 
     // Step 8: re-serialize and reassemble. Content-Length is recomputed
     // from the ACTUAL rewritten body, never the original.
-    let rewritten_body = match serde_json::to_vec(&body) {
+    let rewritten_body = match serde_json::to_vec(&*body) {
         Ok(bytes) => bytes,
         Err(e) => {
             // Safe to log: a serialization failure on an already-parsed,
@@ -3324,21 +3332,30 @@ async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
 ///
 /// No call in this function's path ever logs, audits, or otherwise
 /// records the real resolved value.
+///
+/// R4-A-WR-03: the result is a `Zeroizing` buffer at its exact size in every
+/// arm. A resolved body is serialized by `json_to_vec_zeroizing` (never a
+/// growing plain buffer) from a value held in `ZeroizeOnDropJson`; the caller
+/// writes it upstream as-is and takes `Content-Length` from its length.
 fn resolve_capture_request_body(
     body: &[u8],
     capture: Option<&crate::config::CaptureConfig>,
     capture_store: &crate::capture::CapturePhantomStore,
     consumer: &str,
-) -> Vec<u8> {
+) -> Zeroizing<Vec<u8>> {
     let Some(capture) = capture else {
-        return body.to_vec();
+        return zeroizing_copy(body);
     };
     if capture.request_nonce_fields.is_empty() {
-        return body.to_vec();
+        return zeroizing_copy(body);
     }
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return body.to_vec();
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return zeroizing_copy(body);
     };
+    // R4-A-WR-03: once resolved, the value holds the real secret. The guard
+    // zeroizes it on every exit; the resolved bytes are serialized into an
+    // exact-size zeroizing buffer, never a growing plain one.
+    let mut value = crate::capture::ZeroizeOnDropJson::new(parsed);
     let resolved_count = crate::capture::resolve_request_nonce_fields(
         &mut value,
         &capture.request_nonce_fields,
@@ -3346,9 +3363,16 @@ fn resolve_capture_request_body(
         consumer,
     );
     if resolved_count == 0 {
-        return body.to_vec();
+        return zeroizing_copy(body);
     }
-    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+    crate::capture::json_to_vec_zeroizing(&value).unwrap_or_else(|_| zeroizing_copy(body))
+}
+
+/// An exact-size zeroizing copy of a request body that was not resolved
+/// (it carries phantoms at most, never a real captured token), so every
+/// arm of [`resolve_capture_request_body`] returns the same zeroizing type.
+fn zeroizing_copy(bytes: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(bytes.to_vec())
 }
 
 #[cfg(test)]
@@ -3748,6 +3772,110 @@ mod capture_relay_tests {
             received_str.to_lowercase().contains("content-length:"),
             "Content-Length must be present and recomputed for the rewritten body; got: {received_str}"
         );
+    }
+
+    fn leak_response(head: &str, body: &[u8]) -> &'static [u8] {
+        let mut out = head.as_bytes().to_vec();
+        out.extend_from_slice(body);
+        Box::leak(out.into_boxed_slice())
+    }
+
+    fn json_walks() -> usize {
+        crate::capture::JSON_ZEROIZE_WALKS.with(std::cell::Cell::get)
+    }
+
+    /// R4-A-WR-03: the capture relay parses the body from the zeroizing read
+    /// buffer (identity) or the zeroizing decode (chunked), holds the parsed
+    /// value in a `ZeroizeOnDropJson`, and the guard runs exactly once per
+    /// parsed response, on the success path and on the deny paths. The
+    /// forwarded bytes are unchanged in shape: phantoms in, real token only
+    /// in the store.
+    #[tokio::test]
+    async fn capture_relay_no_plain_body_copy() {
+        let body: &[u8] = br#"{"access_token":"real-secret-token-value","unrelated":"keep"}"#;
+        let identity = leak_response(
+            &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            body,
+        );
+        let mut chunked_body = Vec::new();
+        chunked_body.extend_from_slice(format!("{:x}\r\n", 20).as_bytes());
+        chunked_body.extend_from_slice(&body[..20]);
+        chunked_body.extend_from_slice(format!("\r\n{:x}\r\n", body.len() - 20).as_bytes());
+        chunked_body.extend_from_slice(&body[20..]);
+        chunked_body.extend_from_slice(b"\r\n0\r\n\r\n");
+        let chunked = leak_response(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            &chunked_body,
+        );
+        for (name, upstream) in [("identity", identity), ("chunked", chunked)] {
+            let capture = capture_config_with_field("access_token");
+            let store = crate::capture::CapturePhantomStore::new();
+            let before = json_walks();
+            let (result, received) =
+                run_relay_with_capture(upstream, &capture, &store, "testroute").await;
+            result.unwrap();
+            assert_eq!(json_walks() - before, 1, "{name}: the guard must run once");
+            let text = String::from_utf8(received).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200"), "{name}: {text}");
+            assert!(!text.contains("real-secret-token-value"), "{name}: {text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("transfer-encoding"),
+                "{name}: {text}"
+            );
+            let (_, forwarded) = text.split_once("\r\n\r\n").unwrap();
+            let v: Value = serde_json::from_str(forwarded).unwrap();
+            assert_eq!(v["unrelated"], serde_json::json!("keep"), "{name}");
+            let phantom = v["access_token"].as_str().unwrap();
+            let real = store.resolve(phantom, "testroute").unwrap();
+            assert_eq!(real.as_slice(), b"real-secret-token-value", "{name}");
+        }
+
+        // Deny path after parsing: an unconfigured token field. The guard
+        // still runs once.
+        let capture = crate::config::CaptureConfig {
+            response_fields: vec![],
+            request_nonce_fields: vec![],
+            max_response_bytes: None,
+        };
+        let store = crate::capture::CapturePhantomStore::new();
+        let before = json_walks();
+        let (result, received) =
+            run_relay_with_capture(identity, &capture, &store, "testroute").await;
+        result.unwrap();
+        assert_eq!(
+            json_walks() - before,
+            1,
+            "backstop deny: the guard must run"
+        );
+        assert!(String::from_utf8(received)
+            .unwrap()
+            .starts_with("HTTP/1.1 502"));
+
+        // Deny paths before parsing: nothing was parsed, so there is no
+        // value to zeroize (the bytes are in the zeroizing read buffer).
+        let not_json = leak_response("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n", b"not json");
+        let bad_chunks = leak_response(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"zz\r\nhello\r\n0\r\n\r\n",
+        );
+        for (name, upstream) in [("unparseable", not_json), ("bad chunked", bad_chunks)] {
+            let capture = capture_config_with_field("access_token");
+            let store = crate::capture::CapturePhantomStore::new();
+            let before = json_walks();
+            let (result, received) =
+                run_relay_with_capture(upstream, &capture, &store, "testroute").await;
+            result.unwrap();
+            assert_eq!(json_walks() - before, 0, "{name}");
+            assert!(
+                String::from_utf8(received)
+                    .unwrap()
+                    .starts_with("HTTP/1.1 502"),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4420,12 +4548,12 @@ mod capture_egress_tests {
         };
         let json_body = br#"{"code_verifier":"whatever"}"#.to_vec();
         assert_eq!(
-            resolve_capture_request_body(&json_body, None, &store, "testservice"),
+            *resolve_capture_request_body(&json_body, None, &store, "testservice"),
             json_body,
             "capture: None must forward the body unchanged"
         );
         assert_eq!(
-            resolve_capture_request_body(
+            *resolve_capture_request_body(
                 &json_body,
                 Some(&capture_no_fields),
                 &store,
@@ -4437,7 +4565,7 @@ mod capture_egress_tests {
         let non_json_body = b"not json at all".to_vec();
         let capture_with_fields = capture_with_nonce_field("code_verifier");
         assert_eq!(
-            resolve_capture_request_body(
+            *resolve_capture_request_body(
                 &non_json_body,
                 Some(&capture_with_fields),
                 &store,
@@ -4446,6 +4574,52 @@ mod capture_egress_tests {
             non_json_body,
             "a non-JSON body must be forwarded unchanged, never dropped or panicked on"
         );
+    }
+
+    /// R4-A-WR-03: a resolved body is serialized into an exact-size
+    /// zeroizing buffer whose bytes equal serde_json's own output; an
+    /// unresolved body comes back byte-for-byte, also exact-size.
+    #[test]
+    fn resolve_capture_request_body_zeroizing() {
+        let store = crate::capture::CapturePhantomStore::new();
+        let mut admitted = HashSet::new();
+        admitted.insert("testservice".to_string());
+        let real = "real-nonce-value-".repeat(9);
+        let phantom = store
+            .mint(Zeroizing::new(real.clone().into_bytes()), admitted)
+            .unwrap();
+        let capture = capture_with_nonce_field("code_verifier");
+        for extra in [
+            "",
+            "x",
+            "a much longer unrelated value to change the size class",
+        ] {
+            let body = serde_json::json!({
+                "code_verifier": phantom,
+                "unrelated": extra,
+                "n": [1, 2, 3]
+            })
+            .to_string()
+            .into_bytes();
+            let resolved =
+                resolve_capture_request_body(&body, Some(&capture), &store, "testservice");
+            let expected = serde_json::to_vec(&serde_json::json!({
+                "code_verifier": real,
+                "unrelated": extra,
+                "n": [1, 2, 3]
+            }))
+            .unwrap();
+            assert_eq!(resolved.as_slice(), expected.as_slice());
+            assert_eq!(resolved.capacity(), resolved.len(), "not exact-size");
+        }
+        // Unresolved: the original bytes, exact-size.
+        let body = br#"{"code_verifier":"not-a-known-phantom"}"#.to_vec();
+        let unchanged = resolve_capture_request_body(&body, Some(&capture), &store, "testservice");
+        assert_eq!(unchanged.as_slice(), body.as_slice());
+        assert_eq!(unchanged.capacity(), unchanged.len());
+        let none = resolve_capture_request_body(&body, None, &store, "testservice");
+        assert_eq!(none.as_slice(), body.as_slice());
+        assert_eq!(none.capacity(), none.len());
     }
 
     // ========================================================================
@@ -8261,7 +8435,10 @@ mod session_key_zeroize_tests {
     //   declaration mentions `Zeroizing<`/`KeyMaterial`/`load_secret(`, and
     //   every binding and parameter of a function that RETURNS `Zeroizing`
     //   memory (so a plain copy made while building a zeroizing buffer is seen
-    //   whatever it is called);
+    //   whatever it is called); a `ZeroizeOnDropJson` binding is a term too
+    //   (R4-A-WR-03: a parsed body holding real captured tokens), and a
+    //   `let` pattern is split from its type at a single `:` only, so
+    //   `let Value::String(s) = slot` binds `s`;
     // * interprocedural: a call `f(.., a_i, ..)` (free, `Self::`/`Type::`
     //   qualified, or a method call whose receiver is parameter 0) to a fn
     //   defined in a scanned file, where `a_i` mentions a PROPAGATION term of
@@ -8289,14 +8466,15 @@ mod session_key_zeroize_tests {
     //   and the per-element path forms (.map(str::to_string)/
     //   .map(String::from)/.map(ToString::to_string)/.map(ToOwned::to_owned)),
     //   String::from/Vec::from/Box::from/urlencoding::encode/from_utf8_lossy/
-    //   decode_binary arguments (decode_binary is allowed only in the
-    //   zeroizing wrapper), and push_str/extend_from_slice/extend/insert_str
+    //   decode_binary/serde_json::to_vec/serde_json::to_string arguments
+    //   (decode_binary is allowed only in the zeroizing wrapper), and push_str/extend_from_slice/extend/insert_str
     //   with a term as argument or receiver, which is a finding unless the
     //   enclosing fn is an allowlisted exact-size builder.
     //
     // Limits: closures and trait-object / generic dispatch are not followed
     // (a call is resolved by name only), nor turbofish calls `f::<T>(..)`,
-    // `for` loop bindings, or the result of a non-view METHOD call on a term
+    // `for` loop bindings, `match` arm bindings (a JSON value's
+    // `Value::Object(map)` arm), or the result of a non-view METHOD call on a term
     // (`url.host_str()`); macros are text
     // (call sites and forms inside macro arguments are read like code, no
     // macro body is expanded). An `if let` / `while let` binding derives
@@ -8329,8 +8507,16 @@ mod session_key_zeroize_tests {
         "probe",
     ];
 
-    /// Declaration text that makes the bound name a term.
-    const SECRET_DECLS: &[&str] = &["Zeroizing<", "KeyMaterial", "load_secret("];
+    /// Declaration text that makes the bound name a term. `ZeroizeOnDropJson`
+    /// (R4-A-WR-03) holds a parsed body that carries real captured tokens:
+    /// its binding propagates into the capture.rs functions it is passed to,
+    /// and through `value_at_path_mut(body, ..)` to the token slot.
+    const SECRET_DECLS: &[&str] = &[
+        "Zeroizing<",
+        "KeyMaterial",
+        "load_secret(",
+        "ZeroizeOnDropJson",
+    ];
 
     /// Reviewed sites. Each entry is `(file, fn, form, count, reason)`. A
     /// finding group `(file, fn, form)` is allowed only when its size equals
@@ -8355,6 +8541,11 @@ mod session_key_zeroize_tests {
         ("reverse.rs", "transform_query_param", ".push_str(", 6, "exact-size Zeroizing builder (total precomputed)"),
         ("reverse.rs", "append_zeroizing", ".extend_from_slice(", 2, "growth by a NEW Zeroizing buffer; the old one is zeroized on drop"),
         ("reverse.rs", "decode_chunked_body", ".extend_from_slice(", 1, "second pass fills a Zeroizing buffer reserved at the first pass's checked chunk total (decode_chunked_zeroizing_capacity_exact)"),
+        ("reverse.rs", "relay_response_with_capture", "serde_json::to_vec(", 1, "re-serialized forwarded response: after rewrite and the backstop it holds phantoms, never a real token (named residual, contract by 126.1-53)"),
+        ("reverse.rs", "relay_response_with_capture", "format!(", 2, "response head: the upstream status line (header text, not the body) and the rewritten body's integer length"),
+        ("reverse.rs", "relay_response_with_capture", ".push_str(", 1, "appends the Content-Length line, whose only body-derived part is the integer length"),
+        ("reverse.rs", "relay_response_with_capture", ".clone()", 1, "rewritten_paths: the route's configured dot-paths returned by rewrite_response_fields, config text, never response bytes"),
+        ("reverse.rs", "zeroizing_copy", ".to_vec()", 1, "exact-size Zeroizing copy (to_vec allocates len) of an unresolved request body, which holds phantoms at most"),
         ("reverse.rs", "walk_chunks", "format!(", 2, "error text formats byte offsets and lengths only, never chunk bytes (SECRET-HYGIENE INVARIANT; decode_chunked_zeroizing_capacity_exact pins the texts)"),
         ("reverse.rs", "transform_url_path", "format!(", 4, "error text formats the path_pattern/replacement TEMPLATES, never the credential"),
         ("reverse.rs", "read_capped_response", "format!(", 1, "error text formats the integer cap"),
@@ -9083,6 +9274,21 @@ mod session_key_zeroize_tests {
         out
     }
 
+    /// Split a `let` pattern from its type annotation at the first single
+    /// `:`. A path pattern's `::` is not an annotation: splitting there read
+    /// `let Value::String(real_str) = slot` as pattern `Value`, so the
+    /// binding was never a term (found by plan 126.1-49).
+    fn split_type_annotation(pat_ty: &str) -> (&str, &str) {
+        let bytes = pat_ty.as_bytes();
+        for (k, &b) in bytes.iter().enumerate() {
+            let double = bytes.get(k + 1) == Some(&b':') || (k > 0 && bytes[k - 1] == b':');
+            if b == b':' && !double {
+                return (&pat_ty[..k], &pat_ty[k + 1..]);
+            }
+        }
+        (pat_ty, "")
+    }
+
     /// The propagation set of a fn: `seed` (declared and propagated
     /// parameters) plus every binding that is type-derived (declared
     /// `Zeroizing<`/`KeyMaterial`/`load_secret(`, or any binding of a fn
@@ -9107,7 +9313,7 @@ mod session_key_zeroize_tests {
                 }
                 let stmt = &text[at..let_end(text, at)];
                 let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
-                let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
+                let (pat, ty) = split_type_annotation(&pat_ty[4..]);
                 if pat.contains("Err(") {
                     continue;
                 }
@@ -9160,7 +9366,7 @@ mod session_key_zeroize_tests {
                 let stmt_end = let_end(text, at);
                 let stmt = &text[at..stmt_end];
                 let (pat_ty, rhs) = stmt.split_once('=').unwrap_or((stmt, ""));
-                let (pat, ty) = pat_ty[4..].split_once(':').unwrap_or((&pat_ty[4..], ""));
+                let (pat, ty) = split_type_annotation(&pat_ty[4..]);
                 let (rhs_code, _) = blank_literals(rhs);
                 let derived = strong_terms(&rhs_code, &terms);
                 // A refutable `Err(..)` pattern binds an error, not the value.
@@ -9741,6 +9947,8 @@ mod session_key_zeroize_tests {
             "urlencoding::encode(",
             "from_utf8_lossy(",
             "decode_binary(",
+            "serde_json::to_vec(",
+            "serde_json::to_string(",
         ] {
             let mut from = 0;
             while let Some(pos) = prod[from..].find(call) {
@@ -9854,6 +10062,7 @@ mod session_key_zeroize_tests {
         ("config.rs", include_str!("config.rs")),
         ("agent_key.rs", include_str!("agent_key.rs")),
         ("server.rs", include_str!("server.rs")),
+        ("capture.rs", include_str!("capture.rs")),
     ];
 
     #[test]
@@ -9895,6 +10104,19 @@ mod session_key_zeroize_tests {
             "the url_path probe consumer received no term: {:?}",
             stats.receivers
         );
+        // R4-A-WR-03: the capture path's token holders receive terms.
+        for consumer in [
+            "capture.rs rewrite_response_fields",
+            "capture.rs value_at_path_mut",
+            "capture.rs resolve_request_nonce_fields",
+            "capture.rs json_to_vec_zeroizing",
+        ] {
+            assert!(
+                stats.receivers.iter().any(|r| r == consumer),
+                "{consumer} received no term: {:?}",
+                stats.receivers
+            );
+        }
         let problems = allowlist_problems(&all, COPY_ALLOWLIST);
         assert!(problems.is_empty(), "secret copies: {problems:#?}");
         let stale = stale_entries(&all, COPY_ALLOWLIST);
@@ -10153,6 +10375,76 @@ mod session_key_zeroize_tests {
 
     /// One probe per new copy form (R4-A-WR-02), each on its own line, each
     /// giving exactly one finding of that form.
+    /// R4-A-WR-03: the capture path's bytes are terms. A `Zeroizing<` read
+    /// buffer makes its slices terms (value flow through indexing), and a
+    /// `ZeroizeOnDropJson` binding propagates into the fn it is passed to and
+    /// through a function call's result to the token slot it returns.
+    #[test]
+    fn session_key_zeroize_scanner_follows_capture_bytes() {
+        // Response body: a slice of the zeroizing read buffer, copied.
+        let src = probe_src(
+            "relay",
+            &[
+                "let raw: Zeroizing<Vec<u8>> = read(stream);",
+                "let raw_body = &raw[start..];",
+                "let copied = raw_body.to_vec();",
+            ],
+        );
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].form, ".to_vec()");
+        assert_eq!(found[0].func, "relay");
+        // Without the zeroizing type the read buffer is not a term.
+        let plain = src.replace(": Zeroizing<Vec<u8>>", "");
+        assert!(secret_copy_findings("probe.rs", &plain).is_empty());
+
+        // Token slot: guard -> rewrite(body) -> slot_at(body, ..) -> clone.
+        let src = src_lines(&[
+            "fn slot_at<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Value> \x7b",
+            "    Some(root)",
+            "\x7d",
+            "fn rewrite(body: &mut Value, path: &str) \x7b",
+            "    let Some(slot) = slot_at(body, path) else \x7b",
+            "        return;",
+            "    \x7d;",
+            "    let Value::String(real_str) = slot else \x7b",
+            "        return;",
+            "    \x7d;",
+            "    let real = Zeroizing::new(real_str.clone().into_bytes());",
+            "\x7d",
+            "fn relay(v: Value) \x7b",
+            "    let mut body = ZeroizeOnDropJson::new(v);",
+            "    rewrite(&mut body, path);",
+            "\x7d",
+        ]);
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].form, ".clone()");
+        assert_eq!(found[0].func, "rewrite");
+        assert!(
+            found[0].chain.contains("probe.rs relay")
+                && found[0].chain.contains("probe.rs rewrite(body)"),
+            "{found:#?}"
+        );
+        // The move is clean, and so is a value that is not in the guard.
+        let moved = src.replace("real_str.clone()", "std::mem::take(real_str)");
+        assert!(secret_copy_findings("probe.rs", &moved).is_empty());
+        let unguarded = src.replace("ZeroizeOnDropJson::new(v)", "v");
+        assert!(secret_copy_findings("probe.rs", &unguarded).is_empty());
+
+        // Serializing a guarded value with serde_json is a copy.
+        let src = probe_src(
+            "resolve",
+            &[
+                "let value = ZeroizeOnDropJson::new(parsed);",
+                "let out = serde_json::to_vec(&*value);",
+            ],
+        );
+        let found = secret_copy_findings("probe.rs", &src);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].form, "serde_json::to_vec(");
+    }
+
     #[test]
     fn session_key_zeroize_scanner_detects_new_forms() {
         let probes: &[(&str, &str)] = &[
@@ -10191,6 +10483,14 @@ mod session_key_zeroize_tests {
             (
                 "let a: Vec<String> = secret.split('/').map(ToOwned::to_owned).collect();",
                 ".map(ToOwned::to_owned)",
+            ),
+            (
+                "let a = serde_json::to_vec(&secret);",
+                "serde_json::to_vec(",
+            ),
+            (
+                "let a = serde_json::to_string(&secret);",
+                "serde_json::to_string(",
             ),
         ];
         for (line, form) in probes {

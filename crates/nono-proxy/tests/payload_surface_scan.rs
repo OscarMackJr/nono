@@ -3,7 +3,8 @@
 //! `crates/nono-proxy/src/capture.rs` for every call site that parses or
 //! re-serializes an HTTP request/response body as JSON via
 //! `serde_json::from_slice` / `serde_json::from_str` / `serde_json::to_vec`
-//! / `serde_json::to_string`, outside `#[cfg(test)]` modules.
+//! / `serde_json::to_string` / `serde_json::to_writer`, outside
+//! `#[cfg(test)]` modules.
 //!
 //! **This is a class-based scan, never a by-name allow-list.** The scanner
 //! (`payload_touching_sites`) discovers matches by the literal call-pattern
@@ -73,7 +74,7 @@ fn read_capture_source() -> String {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
-/// The four `serde_json` call shapes this scan treats as "touches an HTTP
+/// The five `serde_json` call shapes this scan treats as "touches an HTTP
 /// request/response body as JSON" — `(literal substring to match, short
 /// call-kind label recorded on a hit)`. See the module doc-comment's
 /// Honest scope limit for what this deliberately does NOT cover.
@@ -82,6 +83,9 @@ const CALL_PATTERNS: &[(&str, &str)] = &[
     ("serde_json::from_str", "from_str"),
     ("serde_json::to_vec", "to_vec"),
     ("serde_json::to_string", "to_string"),
+    // R4-A-WR-03 (plan 126.1-49): the exact-size zeroizing serializer
+    // writes through `to_writer`, so the class includes it.
+    ("serde_json::to_writer", "to_writer"),
 ];
 
 /// Extracts the identifier immediately following the first `fn ` token on
@@ -230,7 +234,11 @@ const KNOWN_SITES: &[(&str, &str)] = &[
     // resolves a minted phantom back to its real captured token in the
     // outbound request body.
     ("resolve_capture_request_body", "from_slice"),
-    ("resolve_capture_request_body", "to_vec"),
+    // `crates/nono-proxy/src/capture.rs::write_json` -- the one write
+    // behind `json_to_vec_zeroizing`, the resolved request body's
+    // re-serialization (R4-A-WR-03, plan 126.1-49: moved out of
+    // `resolve_capture_request_body` into an exact-size zeroizing buffer).
+    ("write_json", "to_writer"),
     // `crates/nono-proxy/src/capture.rs::jwt_shaped_phantom` -- a benign
     // JWT-claim-payload construction, NOT a request/response body rewrite.
     // RESEARCH.md's class-defining property explicitly excludes "a JWT
