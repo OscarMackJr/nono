@@ -242,6 +242,27 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
     // source) never appears.
     let lt = text(&live);
     assert!(
+        !lt.contains(USER_KEY_VAR),
+        "the user-key source must not be shown: {lt}"
+    );
+    // Plan 126.1-46 (R4-B-CR-01, operator decision): on a host whose REAL
+    // machine sink is still in the legacy shape, an agent session is refused
+    // at the sink step, BEFORE the mint (fail-secure: not started), so the
+    // user-key step cannot be reached here. The refusal must then be exactly
+    // that one, and the user-key step is proven on a hardened host (plan
+    // 126.1-53 UAT).
+    if lt.contains("an agent session requires the hardened sink shape (fail-secure: not started)") {
+        assert!(
+            !lt.contains("agent.user_key could not be loaded"),
+            "a sink refusal comes before the user-key load: {lt}"
+        );
+        eprintln!(
+            "agent_cli_dry_run: the real machine sink is legacy on this host; the control run was \
+             refused at the sink step (the user-key step is covered by the hardened-host UAT)"
+        );
+        return;
+    }
+    assert!(
         lt.contains("agent.user_key could not be loaded from its env:// source"),
         "the control run must fail at the user-key load: {lt}"
     );
