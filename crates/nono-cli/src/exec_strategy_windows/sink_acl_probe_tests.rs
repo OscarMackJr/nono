@@ -1074,4 +1074,94 @@ mod probe {
         }
         assert_eq!(read(&dir), before, "the read-only probe changed the sink");
     }
+
+    /// Operator-only (plan 126.1-53 UAT, `scripts/uat-126.1-r5-sink.ps1 -Phase
+    /// prepare`): seed a PRE-UPGRADE record set in the legacy scratch sink
+    /// `NONO_R5_SINK_ROOT\receipts`, so the verify phase can show that the
+    /// elevated setup block freezes existing records (content and effective
+    /// ACL unchanged, nothing moved or deleted):
+    /// - `legacy-0001.jsonl`: one valid chain record (its bytes come from the
+    ///   real `ReceiptWriter` in a staging directory), written into the sink
+    ///   as a NEW file so it takes the sink's INHERITED DACL, the shape every
+    ///   chain file had before plan 126.1-45;
+    /// - `legacy-0001\`: one per-session directory holding a projection, also
+    ///   inherited.
+    ///
+    /// Then prints the setup block for that sink, one `PASTE| <command>` line
+    /// per command, which the script prints between its paste markers.
+    /// Refuses an elevated token, a root under `<ProgramData>\nono` (compared
+    /// by component), a sink that is not Legacy, and an existing seed.
+    #[test]
+    #[ignore = "operator: seeds NONO_R5_SINK_ROOT\\receipts for the plan 126.1-53 UAT; run \
+                NON-elevated, through scripts/uat-126.1-r5-sink.ps1 -Phase prepare"]
+    fn sink_acl_seed_legacy() {
+        use sha2::{Digest, Sha256};
+
+        assert!(
+            !super::super::is_admin_process(),
+            "seed NON-elevated: a pre-upgrade record was created by the non-elevated writer"
+        );
+        let root = PathBuf::from(
+            std::env::var_os("NONO_R5_SINK_ROOT").expect("NONO_R5_SINK_ROOT must be set"),
+        );
+        assert!(
+            root.is_absolute(),
+            "NONO_R5_SINK_ROOT must be absolute: {}",
+            root.display()
+        );
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let real_nono = nono::known_folder_program_data().unwrap().join("nono");
+        if let Ok(canonical_nono) = std::fs::canonicalize(&real_nono) {
+            assert!(
+                !canonical_root.starts_with(&canonical_nono),
+                "refusing to seed under the real {} (the UAT never writes there)",
+                real_nono.display()
+            );
+        }
+        let sink = root.join("receipts");
+        assert_eq!(
+            sink_shape(&sink).unwrap(),
+            SinkShape::Legacy,
+            "{} must be a user-created (legacy) scratch sink before the elevated setup",
+            sink.display()
+        );
+        let id = "legacy-0001";
+        let record = sink.join(format!("{id}.jsonl"));
+        let session_dir = sink.join(id);
+        assert!(
+            !record.exists() && !session_dir.exists(),
+            "{} is already seeded; remove the scratch tree (elevated) and re-run",
+            sink.display()
+        );
+
+        let staging = tempfile::tempdir().unwrap();
+        let staged = chain_file(staging.path(), id);
+        let bytes = std::fs::read(&staged).unwrap();
+        // A NEW file: it inherits the sink's ACL, as before plan 126.1-45.
+        std::fs::write(&record, &bytes).unwrap();
+        std::fs::create_dir(&session_dir).unwrap();
+        let projection = session_dir.join(format!("{id}.receipt.json"));
+        std::fs::write(
+            &projection,
+            serde_json::to_vec(&sample_receipt(id)).unwrap(),
+        )
+        .unwrap();
+
+        let record_sddl = nono::owner_dacl_sddl(&record).unwrap();
+        let dacl = &record_sddl[record_sddl.find("D:").unwrap()..];
+        assert!(
+            !dacl.starts_with("D:P") && dacl.contains("ID;"),
+            "the seeded record must carry an inherited, unprotected DACL: {record_sddl}"
+        );
+        let digest = Sha256::digest(&bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "sink_acl_seed record={} sha256={hex} session_dir={} record_sddl={record_sddl}",
+            record.display(),
+            session_dir.display()
+        );
+        for command in sink_setup_commands(&sink).unwrap() {
+            println!("PASTE| {command}");
+        }
+    }
 }

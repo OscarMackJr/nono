@@ -18,8 +18,14 @@
 # Exit codes: 0 = every check PASS, 1 = a check FAILED or the harness could not
 # run, 2 = refused because the shell is elevated.
 #
-# Side effect (from the test itself): the live launch writes a chain record to the
-# machine receipt sink %ProgramData%\nono\receipts\e2e-live-acl-0001.jsonl.
+# Plan 126.1-53: the live tests chain into a SCRATCH sink, never the machine sink.
+# The script creates $env:TEMP\nono-r5-live-<pid>, sets NONO_LIVE_SINK_ROOT to it (the
+# tests' cfg(test) sink override, plan 126.1-46: the sink is <root>\nono\receipts,
+# auto-created hardened by the writer), and removes the variable and the scratch root at
+# exit. A hardened sink that holds chain files cannot be removed non-elevated (by
+# design); the script then prints the elevated Remove-Item for it. The real
+# C:\ProgramData\nono\receipts is only READ: its entry count and newest LastWriteTime
+# are recorded before and after, and the check `real_sink_untouched` requires them equal.
 
 $ErrorActionPreference = 'Stop'
 # cargo writes progress to stderr; never promote that to a terminating error.
@@ -69,13 +75,35 @@ $head = (& git rev-parse --short HEAD 2>$null)
 Write-Host ("Repo:     {0}" -f $repoRoot)
 Write-Host ("HEAD:     {0}" -f $head)
 
-# Chain file in the machine receipt sink; the live run appends a record to it.
+# READ-only snapshot of the real machine sink: entry count and newest LastWriteTime.
 $programData = [Environment]::GetFolderPath('CommonApplicationData')
-$chainPath = Join-Path $programData ("nono\receipts\{0}.jsonl" -f $SessionId)
+$realSink = Join-Path $programData 'nono\receipts'
+function Get-RealSinkSnapshot {
+    if (-not (Test-Path -LiteralPath $realSink)) { return 'absent' }
+    $items = @(Get-ChildItem -LiteralPath $realSink -Force -ErrorAction SilentlyContinue)
+    $newest = 0
+    foreach ($i in $items) { if ($i.LastWriteTimeUtc.Ticks -gt $newest) { $newest = $i.LastWriteTimeUtc.Ticks } }
+    $self = (Get-Item -LiteralPath $realSink -Force).LastWriteTimeUtc.Ticks
+    return ("entries={0} newest={1} dir={2}" -f $items.Count, $newest, $self)
+}
+$realBefore = Get-RealSinkSnapshot
+
+# Scratch sink root for the live tests (plan 126.1-53).
+$scratchRoot = Join-Path $env:TEMP ("nono-r5-live-{0}" -f $PID)
+New-Item -ItemType Directory -Force -Path $scratchRoot | Out-Null
+$savedLiveRoot = $env:NONO_LIVE_SINK_ROOT
+$env:NONO_LIVE_SINK_ROOT = $scratchRoot
+Write-Host ("Scratch sink root (NONO_LIVE_SINK_ROOT): {0}" -f $scratchRoot)
+Write-Host ("Real sink (read only): {0} [{1}]" -f $realSink, $realBefore)
+
+# Chain file in the scratch receipt sink; the live run appends a record to it.
+$chainPath = Join-Path $scratchRoot ("nono\receipts\{0}.jsonl" -f $SessionId)
 $chainLinesBefore = 0
 if (Test-Path -LiteralPath $chainPath) {
     $chainLinesBefore = @(Get-Content -LiteralPath $chainPath | Where-Object { $_.Trim() -ne '' }).Count
 }
+$exitCode = 1
+try {
 
 # ---------------------------------------------------------------------------
 # 2. Run the live test
@@ -143,7 +171,7 @@ $writeOk = $ranOk
 $allOk = (Write-Check 'Both write attempts denied' $writeOk 'append to receipt and agent record and create-in-dir all denied; control file written (asserted inside the passing test)') -and $allOk
 
 # Hash: the receipt projection the child saw hashes to the leaf_hash of the chain
-# record this run appended to the machine sink.
+# record this run appended to the scratch sink.
 $hashOk = $false
 $hashDetail = 'no measurement line'
 if ($measure) {
@@ -199,7 +227,7 @@ $allOk = (Write-Check 'token_arm recorded' $armOk $(if ($measure) { $measure.tok
 # The real child starts a delete-looping grandchild with the same token and
 # exits; ProcessContainment must keep the record hold until the job is empty.
 # The test prints its measurement line BEFORE its assertions, and appends a
-# unique-session chain record (e2e-gc-<pid>-<epoch>) to the machine sink.
+# unique-session chain record (e2e-gc-<pid>-<epoch>) to the scratch sink.
 $GcTestName = 'agent_files_acl_live_grandchild'
 $gcLogPath = Join-Path $env:TEMP ("uat-126.1-req-end-25-gc-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 Write-Host ""
@@ -261,10 +289,25 @@ $afterOk = $false
 if ($null -ne $gcAfter) { $afterParsed = 0; if ([int]::TryParse($gcAfter, [ref]$afterParsed)) { $afterOk = ($afterParsed -ge 1) } }
 $allOk = (Write-Check 'Grandchild outlived the main child (heartbeats_after_main_exit>=1)' $afterOk $(if ($null -eq $gcAfter) { 'field missing from the measurement line' } else { "heartbeats_after_main_exit=$gcAfter" })) -and $allOk
 
+$realAfter = Get-RealSinkSnapshot
+$allOk = (Write-Check 'real_sink_untouched' ($realBefore -eq $realAfter) ("{0} (before {1}, after {2})" -f $realSink, $realBefore, $realAfter)) -and $allOk
+
 Write-Host ""
 if ($allOk) {
     Write-Host "RESULT: PASS (all checks). Full cargo output: $logPath"
-    exit 0
+    $exitCode = 0
+} else {
+    Write-Host "RESULT: FAIL (see FAIL rows above). Full cargo output: $logPath"
+    $exitCode = 1
 }
-Write-Host "RESULT: FAIL (see FAIL rows above). Full cargo output: $logPath"
-exit 1
+} finally {
+    $env:NONO_LIVE_SINK_ROOT = $savedLiveRoot
+    Remove-Item -Recurse -Force -LiteralPath $scratchRoot -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $scratchRoot) {
+        Write-Host ""
+        Write-Host "Scratch residue: the writer-created hardened sink holds chain files, which a non-elevated"
+        Write-Host "user cannot delete (by design). ELEVATED cleanup:"
+        Write-Host ("  Remove-Item -Recurse -Force -LiteralPath '{0}'" -f $scratchRoot)
+    }
+}
+exit $exitCode

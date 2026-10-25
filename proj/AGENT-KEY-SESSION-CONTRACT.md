@@ -376,7 +376,13 @@ appends `main_exit_marker=<bool> heartbeats_after_main_exit=<n>` and the script 
 `main_exit_marker=true` and `>= 1`. The count proves survival past the main child's exit, not for how
 long. The two live probes are serialised by a process-wide lock (`live_probe_serial`) because the
 revoke slot is process-global. Unit test
-`agent_files_acl_probe_counts_only_liveness_after_main_exit`.
+`agent_files_acl_probe_counts_only_liveness_after_main_exit`. Since plans 126.1-52 and 126.1-53 the
+sampler decodes the job list soundly (`job_ids_from_buffer`, `offset_of!` base pointer, bounded reads)
+and only a COMPLETE sample is a measurement: a sample the buffer could not hold (`ERROR_MORE_DATA`, or
+more ids listed than it holds) fails the probe as "too many processes", never as "none"; a sample with
+fewer ids listed than the job counts as assigned, without overflow, caught a process entering or
+leaving the job and is skipped (the line prints `racing_samples_skipped=<n>`; one live run had 58). Test
+`job_process_ids_offset_and_more_data`.
 
 **Console handler and panic hook drain the job first, and stay quiet on every thread (plan 126.1-29;
 plan 126.1-42, R3-B-WR-02, R3-B-IN-03).** `attach_job` (`agent_session.rs:611`, reached through
