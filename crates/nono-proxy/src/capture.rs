@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Number of random bytes used to mint a phantom identifier (256 bits of
 /// entropy, mirroring `token.rs::TOKEN_BYTES`).
@@ -355,6 +355,130 @@ pub fn resolve_request_nonce_fields(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test-only hook: how many times [`zeroize_json_strings`] has run on
+    /// this thread, so a test can prove a [`ZeroizeOnDropJson`] guard ran on
+    /// an early-return (deny) path.
+    pub(crate) static JSON_ZEROIZE_WALKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Test-only hook: object keys zeroized by [`zeroize_json_strings`] on
+    /// this thread (a freed key cannot be inspected afterwards).
+    pub(crate) static JSON_ZEROIZED_KEYS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Zeroize every string value AND every object key in `v` (R4-A-WR-03).
+///
+/// Object keys are response-derived and a hostile upstream can put a real
+/// token in one (`{"<REAL TOKEN>":1}`), so they are zeroized too. A
+/// `serde_json::Map` key cannot be mutated in place, so every object is
+/// DRAINED: each key is moved out, zeroized and freed. The value is
+/// FLATTENED: afterwards `v` is one array holding every leaf, the string
+/// leaves zeroized (empty) and the numbers, bools and nulls unchanged in
+/// count. Flat, so dropping it never recurses.
+///
+/// The walk is iterative (an explicit stack of owned values), so hostile
+/// deep nesting cannot overflow the call stack (T-126.1-213). The stacks
+/// hold `Value` handles, never string bytes.
+pub(crate) fn zeroize_json_strings(v: &mut Value) {
+    #[cfg(test)]
+    JSON_ZEROIZE_WALKS.with(|c| c.set(c.get().saturating_add(1)));
+    let mut stack: Vec<Value> = vec![std::mem::take(v)];
+    let mut leaves: Vec<Value> = Vec::new();
+    while let Some(item) = stack.pop() {
+        match item {
+            Value::String(mut s) => {
+                s.zeroize();
+                leaves.push(Value::String(s));
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => {
+                for (mut key, value) in map {
+                    key.zeroize();
+                    #[cfg(test)]
+                    JSON_ZEROIZED_KEYS.with(|c| c.set(c.get().saturating_add(1)));
+                    stack.push(value);
+                }
+            }
+            scalar => leaves.push(scalar),
+        }
+    }
+    *v = Value::Array(leaves);
+}
+
+/// A parsed JSON value that may hold real tokens: every string value and
+/// object key is zeroized when the guard is dropped, on every exit path of
+/// its owner (deny paths included). See [`zeroize_json_strings`].
+pub(crate) struct ZeroizeOnDropJson(Value);
+
+impl ZeroizeOnDropJson {
+    /// Take ownership of `value`; it is zeroized when the guard drops.
+    pub(crate) fn new(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for ZeroizeOnDropJson {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizeOnDropJson {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeOnDropJson {
+    fn drop(&mut self) {
+        zeroize_json_strings(&mut self.0);
+    }
+}
+
+/// A writer that only counts the bytes written to it (checked arithmetic).
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::other("serialized JSON size overflow"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialize `v` into a `Zeroizing` buffer allocated at its exact final size
+/// (R4-A-WR-03): a counting first pass sizes it, `try_reserve_exact`
+/// reserves it, and `to_writer` fills it. serde_json's own `to_vec` grows its
+/// buffer by reallocation, which frees unzeroed partial copies of a body
+/// that may hold a real token.
+///
+/// # Errors
+/// `ProxyError::HttpParse` if serialization fails, the size overflows, the
+/// reservation fails, or the buffer grew (`capacity != len`) — never with
+/// any byte of `v` in the message.
+pub(crate) fn json_to_vec_zeroizing(v: &Value) -> Result<Zeroizing<Vec<u8>>> {
+    let fail = |what: &str| ProxyError::HttpParse(format!("JSON serialization failed: {what}"));
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, v).map_err(|_| fail("size pass"))?;
+    let mut out: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(counter.0)
+        .map_err(|_| fail("reservation"))?;
+    serde_json::to_writer(&mut *out, v).map_err(|_| fail("write pass"))?;
+    if out.len() != counter.0 || out.capacity() != out.len() {
+        return Err(fail("buffer was not exact-size"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -585,5 +709,106 @@ mod tests {
             body["code_verifier"],
             serde_json::json!("not-a-known-phantom")
         );
+    }
+
+    #[test]
+    fn json_to_vec_zeroizing_exact() {
+        let long = "x".repeat(1000);
+        let values = vec![
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!(""),
+            serde_json::json!("quote\" backslash\\ newline\n control\u{1} tab\t"),
+            serde_json::json!("h\u{e9}llo \u{2713} \u{1f600}"),
+            serde_json::json!(12345),
+            serde_json::json!(-1.5e10),
+            serde_json::json!({"a": {"b": [1, 2, {"c": "d"}]}, "e": null, "f": true}),
+            serde_json::json!([1, "two", 3.0, false, null]),
+            serde_json::json!({"access_token": long, "n": 7}),
+        ];
+        for v in &values {
+            let got = json_to_vec_zeroizing(v).unwrap();
+            assert_eq!(got.as_slice(), serde_json::to_vec(v).unwrap().as_slice());
+            assert_eq!(got.capacity(), got.len(), "not exact-size for {v}");
+        }
+    }
+
+    /// Counts of (strings, numbers, bools, nulls, objects) in `v`.
+    fn leaf_counts(v: &Value) -> (usize, usize, usize, usize, usize) {
+        let mut c = (0, 0, 0, 0, 0);
+        let mut stack = vec![v];
+        while let Some(x) = stack.pop() {
+            match x {
+                Value::String(_) => c.0 += 1,
+                Value::Number(_) => c.1 += 1,
+                Value::Bool(_) => c.2 += 1,
+                Value::Null => c.3 += 1,
+                Value::Array(a) => stack.extend(a.iter()),
+                Value::Object(m) => {
+                    c.4 += 1;
+                    stack.extend(m.values());
+                }
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn zeroize_json_strings_clears_everything() {
+        let mut v = serde_json::json!({
+            "access_token": "real-access",
+            "<REAL TOKEN AS KEY>": {"refresh_token": "real-refresh", "n": [1, 2.5, -3]},
+            "list": ["a", {"k": "v"}, true, false, null],
+            "e": null,
+            "num": 42
+        });
+        let (strings, numbers, bools, nulls, objects) = leaf_counts(&v);
+        assert_eq!(objects, 3);
+        assert_eq!((strings, numbers, bools, nulls), (4, 4, 2, 2));
+        let keys_before = JSON_ZEROIZED_KEYS.with(std::cell::Cell::get);
+        zeroize_json_strings(&mut v);
+        let keys = JSON_ZEROIZED_KEYS.with(std::cell::Cell::get) - keys_before;
+        // 5 top-level keys + 2 in the token-keyed object + 1 in the list's.
+        assert_eq!(keys, 8, "every object key must be zeroized");
+        // Flattened: one array of leaves, no object remains.
+        let Value::Array(leaves) = &v else {
+            panic!("the walk must leave a flat array, got {v}");
+        };
+        assert!(leaves.iter().all(|l| !l.is_array() && !l.is_object()));
+        assert_eq!(leaf_counts(&v), (strings, numbers, bools, nulls, 0));
+        for leaf in leaves {
+            if let Value::String(s) = leaf {
+                assert!(s.is_empty(), "a string survived the walk");
+            }
+        }
+    }
+
+    /// Hostile nesting: the walk is iterative and leaves a flat value, so
+    /// neither the walk nor the drop recurses.
+    #[test]
+    fn zeroize_json_strings_deep_nesting_is_iterative() {
+        let mut v = Value::String("leaf".to_string());
+        for _ in 0..200_000 {
+            v = Value::Array(vec![v]);
+        }
+        zeroize_json_strings(&mut v);
+        assert_eq!(v, serde_json::json!([""]));
+    }
+
+    fn deny_after_parse(v: Value) -> Result<()> {
+        let guard = ZeroizeOnDropJson::new(v);
+        if guard.get("access_token").is_some() {
+            return Err(ProxyError::HttpParse("denied".to_string()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zeroize_on_drop_json_runs_on_early_return() {
+        let before = JSON_ZEROIZE_WALKS.with(std::cell::Cell::get);
+        assert!(deny_after_parse(serde_json::json!({"access_token": "real"})).is_err());
+        assert_eq!(JSON_ZEROIZE_WALKS.with(std::cell::Cell::get) - before, 1);
+        assert!(deny_after_parse(serde_json::json!({"other": "x"})).is_ok());
+        assert_eq!(JSON_ZEROIZE_WALKS.with(std::cell::Cell::get) - before, 2);
     }
 }

@@ -2629,9 +2629,40 @@ pub fn find_header_end(raw: &[u8]) -> Option<usize> {
 /// (they carry no response content); the bytes are not, and are NEVER
 /// truncated-and-included either — a truncated token prefix is still a
 /// secret leak.
-pub fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
+pub fn decode_chunked_body(body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    // R4-A-WR-03: two passes, so the decoded body (which may carry a real
+    // token) is never grown by reallocation, which would free unzeroed
+    // partial copies. Pass 1 validates every chunk header and CRLF and sums
+    // the chunk sizes with `checked_add`; pass 2 fills a `Zeroizing` buffer
+    // reserved at exactly that total.
+    let overflow =
+        || ProxyError::HttpParse("malformed chunked response: chunk size overflow".to_string());
+    let mut total = 0usize;
+    walk_chunks(body, |chunk| {
+        total = total.checked_add(chunk.len()).ok_or_else(overflow)?;
+        Ok(())
+    })?;
+    let mut out: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(total)
+        .map_err(|_| ProxyError::HttpParse("chunked response too large to buffer".to_string()))?;
+    walk_chunks(body, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    if out.len() != total {
+        return Err(ProxyError::HttpParse(
+            "malformed chunked response: inconsistent chunk sizes".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// The chunk framing parser behind [`decode_chunked_body`]: calls `on_chunk`
+/// with each chunk's data, in order, and returns the first framing error.
+/// Error texts carry byte offsets and lengths only (the SECRET-HYGIENE
+/// INVARIANT on [`decode_chunked_body`]).
+fn walk_chunks(body: &[u8], mut on_chunk: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let mut pos = 0usize;
-    let mut out = Vec::new();
     loop {
         let Some(line_end_rel) = body
             .get(pos..)
@@ -2675,10 +2706,10 @@ pub fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
                 "malformed chunked response: missing terminating CRLF after chunk data".to_string(),
             ));
         }
-        out.extend_from_slice(&body[pos..end]);
+        on_chunk(&body[pos..end])?;
         pos = end_plus_crlf;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Header facts relevant to OAuth-capture buffering, parsed from the raw
@@ -3066,7 +3097,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     }
 
     // Step 4: chunked decode, if present.
-    let body_bytes: Vec<u8> = if header_facts.chunked {
+    let body_bytes = if header_facts.chunked {
         match decode_chunked_body(raw_body) {
             Ok(decoded) => decoded,
             Err(e) => {
@@ -3080,7 +3111,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             }
         }
     } else {
-        raw_body.to_vec()
+        Zeroizing::new(raw_body.to_vec())
     };
 
     // Step 5: parse as JSON. An unparseable body on a capture-declared
@@ -3342,7 +3373,7 @@ mod capture_relay_tests {
     fn capture_decode_chunked_body_reassembles_two_chunks() {
         let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let decoded = decode_chunked_body(chunked).expect("well-formed chunked body must decode");
-        assert_eq!(decoded, b"hello world");
+        assert_eq!(decoded.as_slice(), b"hello world");
     }
 
     #[test]
@@ -3363,6 +3394,132 @@ mod capture_relay_tests {
     fn capture_decode_chunked_body_fails_closed_on_chunk_size_overflow() {
         let chunked = b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n";
         assert!(decode_chunked_body(chunked).is_err());
+    }
+
+    /// The decoder before R4-A-WR-03 (one growing pass), kept verbatim as
+    /// the reference for `decode_chunked_zeroizing_capacity_exact`.
+    fn decode_chunked_body_previous(body: &[u8]) -> Result<Vec<u8>> {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        loop {
+            let Some(line_end_rel) = body
+                .get(pos..)
+                .and_then(|rest| rest.windows(2).position(|w| w == b"\r\n"))
+            else {
+                return Err(ProxyError::HttpParse(
+                    "malformed chunked response: missing chunk-size line terminator".to_string(),
+                ));
+            };
+            let line_end = pos + line_end_rel;
+            let line_len = line_end.saturating_sub(pos);
+            let size_hex = std::str::from_utf8(&body[pos..line_end])
+                .map_err(|_| {
+                    ProxyError::HttpParse(format!(
+                        "malformed chunked response: chunk-size line at byte offset {pos} \
+                         ({line_len} bytes) is not valid UTF-8; value redacted"
+                    ))
+                })?
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                ProxyError::HttpParse(format!(
+                    "malformed chunked response: chunk-size line at byte offset {pos} \
+                     ({line_len} bytes) is not a valid hex chunk size; value redacted"
+                ))
+            })?;
+            pos = line_end + 2;
+            if size == 0 {
+                break;
+            }
+            let end = pos.checked_add(size).ok_or_else(|| {
+                ProxyError::HttpParse("malformed chunked response: chunk size overflow".to_string())
+            })?;
+            let end_plus_crlf = end.checked_add(2).ok_or_else(|| {
+                ProxyError::HttpParse("malformed chunked response: chunk size overflow".to_string())
+            })?;
+            if end_plus_crlf > body.len() || &body[end..end_plus_crlf] != b"\r\n" {
+                return Err(ProxyError::HttpParse(
+                    "malformed chunked response: missing terminating CRLF after chunk data"
+                        .to_string(),
+                ));
+            }
+            out.extend_from_slice(&body[pos..end]);
+            pos = end_plus_crlf;
+        }
+        Ok(out)
+    }
+
+    /// Chunked encoding of `sizes` (chunk i filled with byte `b'a' + i % 26`),
+    /// with an optional chunk extension on every size line.
+    fn chunked_of(sizes: &[usize], ext: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, n) in sizes.iter().enumerate() {
+            out.extend_from_slice(format!("{n:x}{ext}\r\n").as_bytes());
+            let fill = b'a' + u8::try_from(i % 26).unwrap();
+            out.extend(std::iter::repeat_n(fill, *n));
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[test]
+    fn decode_chunked_zeroizing_capacity_exact() {
+        let layouts: Vec<(&str, Vec<u8>)> = vec![
+            ("one chunk", chunked_of(&[5], "")),
+            ("two chunks", chunked_of(&[5, 6], "")),
+            ("many small chunks", chunked_of(&[1; 50], "")),
+            ("chunk extension", chunked_of(&[5, 3], ";x=y")),
+            ("size 1", chunked_of(&[1], "")),
+            ("size 255", chunked_of(&[255], "")),
+            ("size 4096", chunked_of(&[4096], "")),
+            ("size 70000", chunked_of(&[70000], "")),
+            ("zero-length body", chunked_of(&[], "")),
+            ("mixed sizes", chunked_of(&[3, 300, 7, 4096, 1], "")),
+            ("ten 255-byte chunks", chunked_of(&[255; 10], "")),
+            (
+                "upper-case hex",
+                b"1A\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n".to_vec(),
+            ),
+            ("padded size", b" 5 \r\nhello\r\n0\r\n\r\n".to_vec()),
+            (
+                "trailer after last chunk",
+                b"5\r\nhello\r\n0\r\nX-T: y\r\n\r\n".to_vec(),
+            ),
+        ];
+        assert!(layouts.len() >= 12);
+        for (name, body) in &layouts {
+            let got = decode_chunked_body(body).unwrap();
+            let want = decode_chunked_body_previous(body).unwrap();
+            assert_eq!(got.as_slice(), want.as_slice(), "{name}: bytes differ");
+            assert_eq!(got.capacity(), got.len(), "{name}: not exact-size");
+        }
+        let malformed: Vec<(&str, Vec<u8>)> = vec![
+            ("non-hex size", b"zz\r\nhello\r\n0\r\n\r\n".to_vec()),
+            ("truncated data", b"5\r\nhel".to_vec()),
+            (
+                "size overflow",
+                b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n".to_vec(),
+            ),
+            (
+                "size too long",
+                b"fffffffffffffffff\r\nhello\r\n0\r\n\r\n".to_vec(),
+            ),
+            ("no line terminator", b"5".to_vec()),
+            (
+                "non-UTF-8 size line",
+                b"\xff\r\nhello\r\n0\r\n\r\n".to_vec(),
+            ),
+            ("bad CRLF after data", b"5\r\nhelloXX0\r\n\r\n".to_vec()),
+            ("missing last chunk", chunked_of(&[5], "")[..10].to_vec()),
+        ];
+        for (name, body) in &malformed {
+            let got = decode_chunked_body(body).unwrap_err().to_string();
+            let want = decode_chunked_body_previous(body).unwrap_err().to_string();
+            assert_eq!(got, want, "{name}: error text changed");
+        }
     }
 
     #[test]
@@ -8197,6 +8354,8 @@ mod session_key_zeroize_tests {
         ("reverse.rs", "write_upstream_request", ".push_str(", 18, "request head assembled into a buffer reserved at upstream_request_len"),
         ("reverse.rs", "transform_query_param", ".push_str(", 6, "exact-size Zeroizing builder (total precomputed)"),
         ("reverse.rs", "append_zeroizing", ".extend_from_slice(", 2, "growth by a NEW Zeroizing buffer; the old one is zeroized on drop"),
+        ("reverse.rs", "decode_chunked_body", ".extend_from_slice(", 1, "second pass fills a Zeroizing buffer reserved at the first pass's checked chunk total (decode_chunked_zeroizing_capacity_exact)"),
+        ("reverse.rs", "walk_chunks", "format!(", 2, "error text formats byte offsets and lengths only, never chunk bytes (SECRET-HYGIENE INVARIANT; decode_chunked_zeroizing_capacity_exact pins the texts)"),
         ("reverse.rs", "transform_url_path", "format!(", 4, "error text formats the path_pattern/replacement TEMPLATES, never the credential"),
         ("reverse.rs", "read_capped_response", "format!(", 1, "error text formats the integer cap"),
         ("agent_key.rs", "request", ".extend_from_slice(", 2, "Authorization value built in a Zeroizing buffer reserved at scheme+1+key"),

@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Buffer subtracted from `expires_in` to refresh before the token actually
 /// expires. Avoids edge cases where a token expires between check and use.
@@ -309,7 +309,7 @@ fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
         return Ok(Zeroizing::new(raw_body.to_string()));
     }
 
-    let decoded = crate::reverse::decode_chunked_body(raw_body.as_bytes()).map_err(|_| {
+    let mut decoded = crate::reverse::decode_chunked_body(raw_body.as_bytes()).map_err(|_| {
         ProxyError::OAuth2Exchange(
             "malformed chunked token response from token endpoint".to_string(),
         )
@@ -320,7 +320,11 @@ fn token_response_body(response_bytes: Vec<u8>) -> Result<Zeroizing<String>> {
             MAX_TOKEN_RESPONSE
         )));
     }
-    let decoded_str = String::from_utf8(decoded).map_err(|_| {
+    // R4-A-WR-03: move the zeroizing decode's buffer into the String (no
+    // copy); on invalid UTF-8 the bytes come back and are zeroized.
+    let decoded_str = String::from_utf8(std::mem::take(&mut *decoded)).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        bytes.zeroize();
         ProxyError::OAuth2Exchange("token endpoint returned non-UTF-8 response".to_string())
     })?;
     Ok(Zeroizing::new(decoded_str))
