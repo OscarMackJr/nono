@@ -8708,12 +8708,17 @@ mod session_key_zeroize_tests {
     /// Propagation runs from strong terms only: `request` is the whole parsed
     /// request, and a value derived from it is not thereby a credential.
     fn strong_terms(text: &str, extra: &[String]) -> Vec<String> {
-        SECRET_TERMS
+        let mut out: Vec<String> = Vec::new();
+        for t in SECRET_TERMS
             .iter()
             .map(|t| (*t).to_string())
             .chain(extra.iter().cloned())
-            .filter(|t| t != "request" && occurs(text, t))
-            .collect()
+        {
+            if t != "request" && occurs(text, &t) && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// Methods that return the receiver's own bytes (a view or a copy of
