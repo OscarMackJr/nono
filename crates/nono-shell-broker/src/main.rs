@@ -39,7 +39,10 @@ mod broker {
     use std::path::PathBuf;
 
     use nono::{NonoError, OwnedHandle, Result as NonoResult};
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ENVVAR_NOT_FOUND, HANDLE};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, ERROR_ENVVAR_NOT_FOUND, ERROR_FILE_EXISTS, HANDLE,
+    };
     use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
     use windows_sys::Win32::Security::{TOKEN_ADJUST_DEFAULT, TOKEN_QUERY};
     use windows_sys::Win32::System::Console::AllocConsole;
@@ -723,17 +726,437 @@ mod broker {
         Ok(base.join("nono").join("receipts"))
     }
 
-    /// D-08's both-not-either guard (DENY ACE + unconditional `NO_READ_UP`
-    /// mandatory label), hand-rolled from core primitives — mirrors
-    /// `receipt_sink.rs::ensure_sink_guarded`'s mask values exactly.
-    /// Idempotent: safe to reapply even if `nono.exe`'s own receipt write
-    /// (Plan 118-07) already guarded this directory for this launch.
+    // ── Hardened-sink mirror (Phase 126.1 plan 46, R4-B-CR-01) ──
+    //
+    // SOURCE OF TRUTH: `crates/nono-cli/src/receipt_sink.rs` (`SinkShape`,
+    // `classify_sink_sddl`, `hardened_sink_entries`, `chain_file_entries`,
+    // `check_chain_file_shape`). This crate cannot depend on nono-cli, and
+    // the trustee rule is policy, so it stays out of the policy-free core
+    // library (CLAUDE.md). The constants below are hand-mirrored;
+    // `receipt_sink::tests::broker_sink_rule_matches_cli` reads this file and
+    // fails on any difference.
+
+    /// Mirror of `HARDENED_SINK_USERS_RIGHTS`.
+    const MIRROR_USERS_RIGHTS: u32 = 0x0012_00AF;
+    /// Mirror of `HARDENED_SINK_OWNER_RIGHTS_MAX`.
+    const MIRROR_OWNER_RIGHTS_MAX: u32 = 0x0012_00A9;
+    /// Mirror of `CHAIN_FILE_USER_RIGHTS`.
+    const MIRROR_CHAIN_FILE_USER_RIGHTS: u32 = 0x0012_008D;
+    /// Mirror of `CHAIN_FILE_OWNER_RIGHTS`.
+    const MIRROR_CHAIN_FILE_OWNER_RIGHTS: u32 = 0x0012_0089;
+    /// Mirror of `CHAIN_FILE_APPEND_ACCESS`.
+    const MIRROR_CHAIN_FILE_APPEND_ACCESS: u32 = 0x0010_0004;
+    /// Mirror of `MEDIUM_INTEGRITY_RID`.
+    const MIRROR_MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+    const MIRROR_SYSTEM_SID: &str = "S-1-5-18";
+    const MIRROR_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    const MIRROR_USERS_SID: &str = "S-1-5-32-545";
+    const MIRROR_OWNER_RIGHTS_SID: &str = "S-1-3-4";
+    const MIRROR_TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    /// Mirror of `TRUSTED_SINK_SIDS`.
+    const MIRROR_TRUSTED_SIDS: [&str; 3] = [
+        MIRROR_SYSTEM_SID,
+        MIRROR_ADMINISTRATORS_SID,
+        MIRROR_TRUSTED_INSTALLER_SID,
+    ];
+
+    /// Mirror of `SinkShape`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BrokerSinkShape {
+        Hardened,
+        Legacy,
+    }
+
+    /// One parsed ACE (mirror of `SddlAce`).
+    struct MirrorAce<'a> {
+        ace_type: &'a str,
+        flags: &'a str,
+        rights: &'a str,
+        trustee: &'a str,
+    }
+
+    fn mirror_alias_to_sid(trustee: &str) -> &str {
+        match trustee {
+            "SY" => MIRROR_SYSTEM_SID,
+            "BA" => MIRROR_ADMINISTRATORS_SID,
+            "BU" => MIRROR_USERS_SID,
+            "OW" => MIRROR_OWNER_RIGHTS_SID,
+            other => other,
+        }
+    }
+
+    fn mirror_is_trusted_sid(trustee: &str) -> bool {
+        MIRROR_TRUSTED_SIDS.contains(&mirror_alias_to_sid(trustee))
+    }
+
+    fn mirror_split_owner_dacl(sddl: &str) -> Option<(&str, &str)> {
+        let rest = sddl.strip_prefix("O:")?;
+        let dacl_at = rest.find("D:")?;
+        let owner_end = rest.find("G:").filter(|g| *g < dacl_at).unwrap_or(dacl_at);
+        let owner = &rest[..owner_end];
+        if owner.is_empty() {
+            return None;
+        }
+        Some((owner, &rest[dacl_at..]))
+    }
+
+    fn mirror_dacl_flags_protected(flags: &str) -> bool {
+        let mut rest = flags;
+        let mut protected = false;
+        while !rest.is_empty() {
+            if let Some(r) = rest.strip_prefix('P') {
+                protected = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("AI").or_else(|| rest.strip_prefix("AR")) {
+                rest = r;
+            } else {
+                return false;
+            }
+        }
+        protected
+    }
+
+    fn mirror_parse_dacl_sddl(
+        sddl: &str,
+    ) -> std::result::Result<(&str, Vec<MirrorAce<'_>>), String> {
+        let body = sddl
+            .strip_prefix("D:")
+            .ok_or_else(|| format!("not a DACL SDDL: {sddl}"))?;
+        let (flags, mut rest) = match body.find('(') {
+            Some(i) => (&body[..i], &body[i..]),
+            None => (body, ""),
+        };
+        let mut aces = Vec::new();
+        while !rest.is_empty() {
+            let inner = rest
+                .strip_prefix('(')
+                .ok_or_else(|| "malformed ACE list".to_string())?;
+            let close = inner
+                .find(')')
+                .ok_or_else(|| "unterminated ACE".to_string())?;
+            let ace = &inner[..close];
+            if ace.contains('(') {
+                return Err("nested parenthesis in an ACE (conditional ACE)".to_string());
+            }
+            let fields: Vec<&str> = ace.split(';').collect();
+            if fields.len() != 6 {
+                return Err(format!("ACE with {} fields: ({ace})", fields.len()));
+            }
+            aces.push(MirrorAce {
+                ace_type: fields[0],
+                flags: fields[1],
+                rights: fields[2],
+                trustee: fields[5],
+            });
+            rest = &inner[close + 1..];
+        }
+        Ok((flags, aces))
+    }
+
+    /// Mirror of `sddl_rights_to_mask`; unknown symbols are every right.
+    fn mirror_sddl_rights_to_mask(rights: &str) -> u32 {
+        if let Some(hex) = rights
+            .strip_prefix("0x")
+            .or_else(|| rights.strip_prefix("0X"))
+        {
+            return u32::from_str_radix(hex, 16).unwrap_or(u32::MAX);
+        }
+        let bytes = rights.as_bytes();
+        if bytes.is_empty() || bytes.len() & 1 == 1 {
+            return u32::MAX;
+        }
+        let mut mask = 0u32;
+        for pair in bytes.chunks(2) {
+            mask |= match pair {
+                b"FA" => 0x001F_01FF,
+                b"FR" => 0x0012_0089,
+                b"FW" => 0x0012_0116,
+                b"FX" => 0x0012_00A0,
+                b"GA" => 0x1000_0000,
+                b"GR" => 0x8000_0000,
+                b"GW" => 0x4000_0000,
+                b"GX" => 0x2000_0000,
+                b"RC" => 0x0002_0000,
+                b"SD" => 0x0001_0000,
+                b"WD" => 0x0004_0000,
+                b"WO" => 0x0008_0000,
+                b"CC" => 0x0000_0001,
+                b"DC" => 0x0000_0002,
+                b"LC" => 0x0000_0004,
+                b"SW" => 0x0000_0008,
+                b"RP" => 0x0000_0010,
+                b"WP" => 0x0000_0020,
+                b"DT" => 0x0000_0040,
+                b"LO" => 0x0000_0080,
+                b"CR" => 0x0000_0100,
+                _ => u32::MAX,
+            };
+        }
+        mask
+    }
+
+    /// Mirror of `classify_sink_sddl`.
+    fn broker_classify_sink_sddl(sddl: &str, has_low_label: bool) -> BrokerSinkShape {
+        if has_low_label {
+            return BrokerSinkShape::Legacy;
+        }
+        let Some((owner, dacl)) = mirror_split_owner_dacl(sddl) else {
+            return BrokerSinkShape::Legacy;
+        };
+        let Ok((flags, aces)) = mirror_parse_dacl_sddl(dacl) else {
+            return BrokerSinkShape::Legacy;
+        };
+        if !mirror_dacl_flags_protected(flags) {
+            return BrokerSinkShape::Legacy;
+        }
+        let mut owner_capped = false;
+        for ace in &aces {
+            match ace.ace_type {
+                "D" => continue,
+                "A" => {}
+                _ => return BrokerSinkShape::Legacy,
+            }
+            if mirror_is_trusted_sid(ace.trustee) {
+                continue;
+            }
+            let sid = mirror_alias_to_sid(ace.trustee);
+            let mask = mirror_sddl_rights_to_mask(ace.rights);
+            if !ace.flags.is_empty() {
+                return BrokerSinkShape::Legacy;
+            }
+            if sid == MIRROR_USERS_SID && mask == MIRROR_USERS_RIGHTS {
+                continue;
+            }
+            if sid == MIRROR_OWNER_RIGHTS_SID && mask & !MIRROR_OWNER_RIGHTS_MAX == 0 {
+                owner_capped = true;
+                continue;
+            }
+            return BrokerSinkShape::Legacy;
+        }
+        if mirror_is_trusted_sid(owner) || owner_capped {
+            BrokerSinkShape::Hardened
+        } else {
+            BrokerSinkShape::Legacy
+        }
+    }
+
+    /// Mirror of `sink_shape`: `Err` when the owner, DACL or label cannot be
+    /// read (never Legacy-by-default, never "no label").
+    fn broker_sink_shape(dir: &std::path::Path) -> NonoResult<BrokerSinkShape> {
+        use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
+        let sddl = nono::owner_dacl_sddl(dir)?;
+        let has_low_label = matches!(
+            nono::read_mandatory_label_ace(dir)?,
+            Some((rid, _, flags))
+                if rid < MIRROR_MEDIUM_INTEGRITY_RID && u32::from(flags) & INHERIT_ONLY_ACE == 0
+        );
+        Ok(broker_classify_sink_sddl(&sddl, has_low_label))
+    }
+
+    /// Mirror of `hardened_sink_entries`.
+    fn broker_hardened_sink_entries() -> Vec<nono::ProtectedAce> {
+        vec![
+            nono::ProtectedAce {
+                sid: MIRROR_SYSTEM_SID.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: true,
+            },
+            nono::ProtectedAce {
+                sid: MIRROR_ADMINISTRATORS_SID.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: true,
+            },
+            nono::ProtectedAce {
+                sid: MIRROR_USERS_SID.to_string(),
+                mask: MIRROR_USERS_RIGHTS,
+                inherit: false,
+            },
+            nono::ProtectedAce {
+                sid: MIRROR_OWNER_RIGHTS_SID.to_string(),
+                mask: MIRROR_OWNER_RIGHTS_MAX,
+                inherit: false,
+            },
+        ]
+    }
+
+    /// Mirror of `chain_file_entries`: SY full, BA full, the writing user
+    /// read + append, OWNER RIGHTS read; none inheritable.
+    fn broker_chain_file_entries(user_sid: &str) -> Vec<nono::ProtectedAce> {
+        vec![
+            nono::ProtectedAce {
+                sid: MIRROR_SYSTEM_SID.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            nono::ProtectedAce {
+                sid: MIRROR_ADMINISTRATORS_SID.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            nono::ProtectedAce {
+                sid: user_sid.to_string(),
+                mask: MIRROR_CHAIN_FILE_USER_RIGHTS,
+                inherit: false,
+            },
+            nono::ProtectedAce {
+                sid: MIRROR_OWNER_RIGHTS_SID.to_string(),
+                mask: MIRROR_CHAIN_FILE_OWNER_RIGHTS,
+                inherit: false,
+            },
+        ]
+    }
+
+    /// Mirror of `check_chain_file_shape`.
+    fn broker_check_chain_file_shape(
+        sddl: &str,
+        user_sid: &str,
+    ) -> std::result::Result<(), String> {
+        let (owner, dacl) = mirror_split_owner_dacl(sddl)
+            .ok_or_else(|| "not an owner+DACL descriptor".to_string())?;
+        let owner_sid = mirror_alias_to_sid(owner);
+        if owner_sid != user_sid
+            && owner_sid != MIRROR_SYSTEM_SID
+            && owner_sid != MIRROR_ADMINISTRATORS_SID
+        {
+            return Err(format!("owner {owner} is not the current user"));
+        }
+        let (flags, aces) = mirror_parse_dacl_sddl(dacl)?;
+        if !mirror_dacl_flags_protected(flags) {
+            return Err("the DACL is not protected".to_string());
+        }
+        let mut want: Vec<(String, u32)> = broker_chain_file_entries(user_sid)
+            .into_iter()
+            .map(|e| (e.sid, e.mask))
+            .collect();
+        if aces.len() != want.len() {
+            return Err(format!(
+                "{} ACEs, expected exactly {}",
+                aces.len(),
+                want.len()
+            ));
+        }
+        for ace in &aces {
+            if ace.ace_type != "A" || !ace.flags.is_empty() {
+                return Err(format!(
+                    "unexpected ACE type/flags {:?}/{:?}",
+                    ace.ace_type, ace.flags
+                ));
+            }
+            let key = (
+                mirror_alias_to_sid(ace.trustee).to_string(),
+                mirror_sddl_rights_to_mask(ace.rights),
+            );
+            match want.iter().position(|w| *w == key) {
+                Some(i) => {
+                    want.swap_remove(i);
+                }
+                None => {
+                    return Err(format!(
+                        "unexpected ACE for {} with rights {}",
+                        ace.trustee, ace.rights
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `true` when `dir`'s DACL holds any ACE (allow or deny) for `sid`.
+    fn broker_sink_dacl_has_ace_for(dir: &std::path::Path, sid: &str) -> NonoResult<bool> {
+        let sddl = nono::owner_dacl_sddl(dir)?;
+        let (_, dacl) = mirror_split_owner_dacl(&sddl).ok_or_else(|| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: unexpected descriptor shape on {}",
+                dir.display()
+            ))
+        })?;
+        let (_, aces) = mirror_parse_dacl_sddl(dacl).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: cannot parse the DACL of {}: {e}",
+                dir.display()
+            ))
+        })?;
+        Ok(aces.iter().any(|a| mirror_alias_to_sid(a.trustee) == sid))
+    }
+
+    /// Open an existing broker segment for READ, check its owner and exact
+    /// protected DACL through THAT handle, then read it through the same
+    /// handle (no check-then-reopen window). `Ok(None)` when it does not
+    /// exist.
+    fn broker_read_existing_segment(
+        file_path: &std::path::Path,
+        user_sid: &str,
+    ) -> NonoResult<Option<String>> {
+        use std::io::Read as _;
+        let mut file = match std::fs::OpenOptions::new().read(true).open(file_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(NonoError::Snapshot(format!(
+                    "broker receipt sink: failed to open existing sink file {} to resume its \
+                     chain: {e}",
+                    file_path.display()
+                )))
+            }
+        };
+        let sddl = nono::owner_dacl_sddl_of_file(&file, file_path)?;
+        broker_check_chain_file_shape(&sddl, user_sid).map_err(|reason| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: refusing to resume {}: its owner/DACL is not the \
+                 protected chain-file shape ({reason})",
+                file_path.display()
+            ))
+        })?;
+        let mut existing = String::new();
+        file.read_to_string(&mut existing).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: failed to read existing sink file {} to resume its \
+                 chain: {e}",
+                file_path.display()
+            ))
+        })?;
+        Ok(Some(existing))
+    }
+
+    /// The `(head, next sequence)` to resume from (Phase 118 review CR-02).
+    /// Fails CLOSED if the tail record cannot be parsed.
+    fn broker_resume_point(
+        existing: &str,
+        file_path: &std::path::Path,
+    ) -> NonoResult<([u8; 32], u64)> {
+        match existing.lines().rev().find(|l| !l.trim().is_empty()) {
+            Some(last_line) => {
+                let last: BrokerReceiptRecordTail =
+                    serde_json::from_str(last_line).map_err(|e| {
+                        NonoError::Snapshot(format!(
+                            "broker receipt sink: refusing to append to {} — its last record \
+                             could not be parsed (truncated or corrupt): {e}",
+                            file_path.display()
+                        ))
+                    })?;
+                Ok((*last.chain_head.as_bytes(), last.sequence.saturating_add(1)))
+            }
+            None => Ok(([0u8; 32], 0)),
+        }
+    }
+
+    /// Mirror of `receipt_sink.rs::ensure_sink_guarded` (plan 46):
+    ///
+    /// - **Missing:** create the parent, then the sink ATOMICALLY in the
+    ///   hardened shape (the creating user never holds WRITE_DAC, WRITE_OWNER,
+    ///   DELETE or FILE_DELETE_CHILD on it). A concurrent creator winning the
+    ///   race falls through to classification.
+    /// - **Hardened:** NO descriptor write at all (no DENY ACE, no label).
+    /// - **Legacy:** D-08's both-not-either guard (DENY ACE + unconditional
+    ///   `NO_READ_UP` mandatory label), mask values mirroring
+    ///   `receipt_sink.rs` exactly. Idempotent.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the directory cannot be created, if a DENY ACE
-    /// cannot be applied for a `Some` SID, or if the mandatory label cannot
-    /// be applied.
+    /// Returns `Err` if the directory cannot be created, exists but is not a
+    /// directory, has an unreadable descriptor or label, or (legacy shape) a
+    /// DENY ACE or the mandatory label cannot be applied.
     fn ensure_broker_receipt_sink_guarded(
         dir: &std::path::Path,
         package_sid: Option<&str>,
@@ -748,12 +1171,41 @@ mod broker {
         const LABEL_MASK: u32 =
             SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
 
-        std::fs::create_dir_all(dir).map_err(|e| {
-            NonoError::Snapshot(format!(
-                "broker receipt sink: failed to create sink directory {}: {e}",
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        NonoError::Snapshot(format!(
+                            "broker receipt sink: failed to create the sink's parent directory \
+                             {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                match nono::create_dir_with_protected_dacl(dir, &broker_hardened_sink_entries()) {
+                    Ok(()) => {}
+                    Err(NonoError::DaclApplyFailed { hresult, .. })
+                        if hresult == ERROR_ALREADY_EXISTS => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => {
+                return Err(NonoError::Snapshot(format!(
+                    "broker receipt sink: cannot inspect sink directory {}: {e}",
+                    dir.display()
+                )))
+            }
+        }
+        if !dir.is_dir() {
+            return Err(NonoError::Snapshot(format!(
+                "broker receipt sink: sink path {} exists but is not a directory",
                 dir.display()
-            ))
-        })?;
+            )));
+        }
+        if broker_sink_shape(dir)? == BrokerSinkShape::Hardened {
+            return Ok(());
+        }
         if let Some(sid) = package_sid {
             nono::deny_sid_on_path(dir, sid, DENY_MASK)?;
         }
@@ -846,16 +1298,35 @@ mod broker {
     }
 
     impl Drop for BrokerSinkSidGuard {
+        /// Plan 46: READ FIRST (mirror of `SinkSidGuard::drop`). Revoke only
+        /// when the sink's DACL holds an ACE for this SID; on a hardened sink
+        /// (where nothing is applied) this performs no DACL write. A read
+        /// failure warns and skips the revoke: a stale DENY ACE is
+        /// fail-secure.
         fn drop(&mut self) {
-            if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
-                tracing::warn!(
-                    dir = %self.dir.display(),
-                    sid = %self.sid,
-                    error = %e,
-                    "broker: failed to revoke this session's sink DENY ACE on session end; it \
-                     may remain on the sink directory's DACL (Phase 118 review CR-05, third \
-                     producer)"
-                );
+            match broker_sink_dacl_has_ace_for(&self.dir, &self.sid) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
+                        tracing::warn!(
+                            dir = %self.dir.display(),
+                            sid = %self.sid,
+                            error = %e,
+                            "broker: failed to revoke this session's sink DENY ACE on session \
+                             end; it may remain on the sink directory's DACL (Phase 118 review \
+                             CR-05, third producer)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %self.dir.display(),
+                        sid = %self.sid,
+                        error = %e,
+                        "broker: could not read the sink directory's DACL on session end, so \
+                         this session's DENY ACE (if any) was not revoked (Phase 118 review CR-05)"
+                    );
+                }
             }
         }
     }
@@ -947,42 +1418,36 @@ mod broker {
             };
             let file_path = sink_dir.join(format!("{safe_id}.broker.jsonl"));
 
-            let (head, sequence) = match std::fs::read_to_string(&file_path) {
-                Ok(existing) => match existing.lines().rev().find(|l| !l.trim().is_empty()) {
-                    Some(last_line) => {
-                        let last: BrokerReceiptRecordTail = serde_json::from_str(last_line)
-                            .map_err(|e| {
-                                NonoError::Snapshot(format!(
-                                    "broker receipt sink: refusing to append to {} — its last \
-                                     record could not be parsed (truncated or corrupt): {e}",
+            // Plan 46 (R4-B-CR-01): a new segment is created ATOMICALLY with
+            // its own protected DACL (the CLI's chain-file entries); an
+            // existing one is shape-checked through the handle its tail is
+            // read from, and any other shape is refused, never resumed.
+            let user_sid = nono::current_user_sid_string()?;
+            let (head, sequence) = match broker_read_existing_segment(&file_path, &user_sid)? {
+                Some(existing) => broker_resume_point(&existing, &file_path)?,
+                None => match nono::create_file_with_protected_dacl(
+                    &file_path,
+                    &broker_chain_file_entries(&user_sid),
+                    MIRROR_CHAIN_FILE_APPEND_ACCESS,
+                ) {
+                    Ok(_file) => ([0u8; 32], 0),
+                    Err(NonoError::DaclApplyFailed { hresult, .. })
+                        if hresult == ERROR_FILE_EXISTS || hresult == ERROR_ALREADY_EXISTS =>
+                    {
+                        match broker_read_existing_segment(&file_path, &user_sid)? {
+                            Some(existing) => broker_resume_point(&existing, &file_path)?,
+                            None => {
+                                return Err(NonoError::Snapshot(format!(
+                                    "broker receipt sink: sink file {} vanished while being \
+                                     created",
                                     file_path.display()
-                                ))
-                            })?;
-                        (*last.chain_head.as_bytes(), last.sequence.saturating_add(1))
+                                )))
+                            }
+                        }
                     }
-                    None => ([0u8; 32], 0),
+                    Err(e) => return Err(e),
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => ([0u8; 32], 0),
-                Err(e) => {
-                    return Err(NonoError::Snapshot(format!(
-                        "broker receipt sink: failed to read existing sink file {} to resume its \
-                         chain: {e}",
-                        file_path.display()
-                    )))
-                }
             };
-
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&file_path)
-                .map(|_file| ())
-                .map_err(|e| {
-                    NonoError::Snapshot(format!(
-                        "broker receipt sink: failed to create/open sink file {}: {e}",
-                        file_path.display()
-                    ))
-                })?;
             Ok(Self {
                 head,
                 sequence,
@@ -1029,9 +1494,11 @@ mod broker {
             })?;
             line.push(b'\n');
 
+            // Append only, never `create`: `new` created the segment with its
+            // protected DACL, and the handle never holds FILE_WRITE_DATA.
             let mut file = std::fs::OpenOptions::new()
-                .create(true)
                 .append(true)
+                .access_mode(MIRROR_CHAIN_FILE_APPEND_ACCESS)
                 .open(&self.file_path)
                 .map_err(|e| {
                     NonoError::Snapshot(format!(
@@ -3449,6 +3916,258 @@ mod broker {
                 baseline_ace_count,
                 "CR-05 class assertion: N distinct SIDs applied then revoked must leave the \
                  DACL's ACE count exactly where it started — never growing without bound"
+            );
+        }
+    }
+
+    /// Phase 126.1 plan 46 (R4-B-CR-01): the broker's hardened-sink mirror
+    /// gets the plan-45 tests of the CLI model it mirrors.
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod hardened_sink_mirror_tests {
+        use super::*;
+
+        const TEST_PACKAGE_SID: &str = "S-1-15-2-46-46-46-46-46-46-46-1";
+
+        fn sample_receipt() -> nono::EnforcementReceipt {
+            nono::EnforcementReceipt {
+                schema_version: nono::RECEIPT_SCHEMA_VERSION,
+                session_id: "mirror-session".to_string(),
+                pid: 4646,
+                entry_path: nono::EntryPath::Broker,
+                token_arm: None,
+                outcome: nono::SessionOutcome::Ran,
+                layers: Vec::new(),
+            }
+        }
+
+        fn descriptor_snapshot(path: &std::path::Path) -> (String, Option<(u32, u32, u8)>) {
+            (
+                nono::owner_dacl_sddl(path).unwrap(),
+                nono::read_mandatory_label_ace(path).unwrap(),
+            )
+        }
+
+        /// A missing `<tmp>/programdata/receipts`, auto-created hardened. It
+        /// stays EMPTY so the parent tempdir can remove it.
+        fn auto_created_sink(parent: &std::path::Path) -> PathBuf {
+            let sink = parent.join("programdata").join("receipts");
+            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+            sink
+        }
+
+        #[derive(Clone, Default)]
+        struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn capture_logs(f: impl FnOnce()) -> String {
+            let buf = LogBuf::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::with_default(subscriber, f);
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        #[test]
+        fn broker_chain_file_created_protected() {
+            let sink = tempfile::tempdir().unwrap();
+            let id = "mirror-protected";
+            let mut writer = BrokerReceiptWriter::new(id, sink.path()).unwrap();
+            for _ in 0..3 {
+                writer.write_receipt(&sample_receipt()).unwrap();
+            }
+            let path = sink.path().join(format!("{id}.broker.jsonl"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+
+            let user = nono::current_user_sid_string().unwrap();
+            let sddl = nono::owner_dacl_sddl(&path).unwrap();
+            let dacl = &sddl[sddl.find("D:").unwrap()..];
+            assert!(dacl.starts_with("D:P"), "protected: {sddl}");
+            assert!(!dacl.contains("ID;"), "no inherited ACE: {sddl}");
+            assert_eq!(dacl.matches("(A;").count(), 4, "{sddl}");
+            for ace in [
+                "(A;;FA;;;SY)".to_string(),
+                "(A;;FA;;;BA)".to_string(),
+                format!("(A;;0x12008d;;;{user})"),
+                "(A;;FR;;;OW)".to_string(),
+            ] {
+                assert!(dacl.contains(&ace), "{ace} missing: {sddl}");
+            }
+            // Append only on disk: a FILE_WRITE_DATA open is denied.
+            let write = std::fs::OpenOptions::new().write(true).open(&path);
+            assert_eq!(write.map(|_| ()).unwrap_err().raw_os_error(), Some(5));
+            // A second writer resumes the chain through the shape check.
+            let mut again = BrokerReceiptWriter::new(id, sink.path()).unwrap();
+            assert_eq!(again.sequence, 3);
+            again.write_receipt(&sample_receipt()).unwrap();
+        }
+
+        #[test]
+        fn broker_resume_refuses_foreign_shape() {
+            let sink = tempfile::tempdir().unwrap();
+
+            // Inherited DACL (plain write).
+            let inherited = "mirror-inherited";
+            std::fs::write(sink.path().join(format!("{inherited}.broker.jsonl")), b"").unwrap();
+            let err = BrokerReceiptWriter::new(inherited, sink.path()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("not the protected chain-file shape"),
+                "{err}"
+            );
+
+            // Protected, but with an extra allow ACE.
+            let extra = "mirror-extra-ace";
+            let user = nono::current_user_sid_string().unwrap();
+            let mut entries = broker_chain_file_entries(&user);
+            entries.push(nono::ProtectedAce {
+                sid: "S-1-1-0".to_string(),
+                mask: 0x0012_0089,
+                inherit: false,
+            });
+            drop(
+                nono::create_file_with_protected_dacl(
+                    &sink.path().join(format!("{extra}.broker.jsonl")),
+                    &entries,
+                    MIRROR_CHAIN_FILE_APPEND_ACCESS,
+                )
+                .unwrap(),
+            );
+            let err = BrokerReceiptWriter::new(extra, sink.path()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("not the protected chain-file shape"),
+                "{err}"
+            );
+
+            // Positive control: the exact shape resumes.
+            let good = "mirror-good-shape";
+            drop(
+                nono::create_file_with_protected_dacl(
+                    &sink.path().join(format!("{good}.broker.jsonl")),
+                    &broker_chain_file_entries(&user),
+                    MIRROR_CHAIN_FILE_APPEND_ACCESS,
+                )
+                .unwrap(),
+            );
+            BrokerReceiptWriter::new(good, sink.path()).expect("the exact shape resumes");
+        }
+
+        #[test]
+        fn broker_hardened_sink_writes_nothing() {
+            let parent = tempfile::tempdir().unwrap();
+            let sink = auto_created_sink(parent.path());
+            assert_eq!(broker_sink_shape(&sink).unwrap(), BrokerSinkShape::Hardened);
+            let before = descriptor_snapshot(&sink);
+            assert!(before.1.is_none(), "the auto-create writes no label");
+            let user = nono::current_user_sid_string().unwrap();
+            let dacl = &before.0[before.0.find("D:").unwrap()..];
+            assert!(
+                !dacl.contains(&user),
+                "the creating user holds no ACE of its own: {}",
+                before.0
+            );
+            ensure_broker_receipt_sink_guarded(&sink, Some(TEST_PACKAGE_SID)).unwrap();
+            assert_eq!(descriptor_snapshot(&sink), before, "no DENY ACE, no label");
+            assert!(!broker_sink_dacl_has_ace_for(&sink, TEST_PACKAGE_SID).unwrap());
+            // Measured: the creating user cannot re-ACL its own auto-created sink.
+            assert!(nono::revoke_sid_on_path(&sink, TEST_PACKAGE_SID).is_err());
+
+            // A plain tempdir (inherited DACL) is Legacy and still gets both guards.
+            let legacy = tempfile::tempdir().unwrap();
+            assert_eq!(
+                broker_sink_shape(legacy.path()).unwrap(),
+                BrokerSinkShape::Legacy
+            );
+            ensure_broker_receipt_sink_guarded(legacy.path(), Some(TEST_PACKAGE_SID)).unwrap();
+            assert!(broker_sink_dacl_has_ace_for(legacy.path(), TEST_PACKAGE_SID).unwrap());
+            assert!(nono::read_mandatory_label_ace(legacy.path())
+                .unwrap()
+                .is_some());
+            nono::revoke_sid_on_path(legacy.path(), TEST_PACKAGE_SID).unwrap();
+        }
+
+        #[test]
+        fn broker_sink_sid_guard_no_write_without_ace() {
+            // Hardened: no revoke attempt (it would be denied and warn).
+            let parent = tempfile::tempdir().unwrap();
+            let sink = auto_created_sink(parent.path());
+            assert!(
+                nono::revoke_sid_on_path(&sink, TEST_PACKAGE_SID).is_err(),
+                "precondition: a revoke write on the hardened sink is denied, so any attempt logs"
+            );
+            let before = descriptor_snapshot(&sink);
+            let logs = capture_logs(|| {
+                drop(BrokerSinkSidGuard::new(
+                    sink.clone(),
+                    TEST_PACKAGE_SID.to_string(),
+                ));
+            });
+            assert!(logs.is_empty(), "nothing logged: {logs}");
+            assert_eq!(descriptor_snapshot(&sink), before);
+
+            // Legacy with the ACE applied: drop removes it.
+            let legacy = tempfile::tempdir().unwrap();
+            ensure_broker_receipt_sink_guarded(legacy.path(), Some(TEST_PACKAGE_SID)).unwrap();
+            assert!(broker_sink_dacl_has_ace_for(legacy.path(), TEST_PACKAGE_SID).unwrap());
+            drop(BrokerSinkSidGuard::new(
+                legacy.path().to_path_buf(),
+                TEST_PACKAGE_SID.to_string(),
+            ));
+            assert!(!broker_sink_dacl_has_ace_for(legacy.path(), TEST_PACKAGE_SID).unwrap());
+        }
+
+        /// The mirrored classifier agrees with the CLI's on the same rows
+        /// (the CLI's `sink_shape_*_variants` cover the full table).
+        #[test]
+        fn broker_classifier_mirror_rows() {
+            let base = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)";
+            let user = "S-1-5-21-1-2-3-1001";
+            for (sddl, want) in [
+                (format!("O:BAD:P{base}"), BrokerSinkShape::Hardened),
+                (
+                    format!("O:{user}D:P{base}(A;;0x1200a9;;;OW)"),
+                    BrokerSinkShape::Hardened,
+                ),
+                (format!("O:{user}D:P{base}"), BrokerSinkShape::Legacy),
+                (format!("O:BAD:{base}"), BrokerSinkShape::Legacy),
+                (
+                    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)".to_string(),
+                    BrokerSinkShape::Legacy,
+                ),
+                (
+                    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;0x1f01ff;;;BU)".to_string(),
+                    BrokerSinkShape::Legacy,
+                ),
+                (
+                    format!("O:BAD:P{base}(A;OICI;FA;;;CO)"),
+                    BrokerSinkShape::Legacy,
+                ),
+                (
+                    "O:BAD:NO_ACCESS_CONTROL".to_string(),
+                    BrokerSinkShape::Legacy,
+                ),
+            ] {
+                assert_eq!(broker_classify_sink_sddl(&sddl, false), want, "{sddl}");
+            }
+            assert_eq!(
+                broker_classify_sink_sddl(&format!("O:BAD:P{base}"), true),
+                BrokerSinkShape::Legacy,
+                "a Low label is Legacy"
             );
         }
     }

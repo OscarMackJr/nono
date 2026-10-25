@@ -296,8 +296,8 @@ use std::sync::Mutex;
 use nono::undo::ContentHash;
 use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
-    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, low_integrity_label_ace,
-    owner_dacl_sddl, owner_dacl_sddl_of_file, try_set_mandatory_label, EnforcementReceipt,
+    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, owner_dacl_sddl,
+    owner_dacl_sddl_of_file, read_mandatory_label_ace, try_set_mandatory_label, EnforcementReceipt,
     NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
 };
 use serde::{Deserialize, Serialize};
@@ -448,12 +448,15 @@ fn alias_to_sid(trustee: &str) -> &str {
     }
 }
 
+/// The principals that may hold rights beyond the Users mask on a hardened
+/// sink, and may own it. `nono-shell-broker` mirrors this list by hand
+/// (`MIRROR_TRUSTED_SIDS`); `tests::broker_sink_rule_matches_cli` fails on any
+/// difference.
+const TRUSTED_SINK_SIDS: [&str; 3] = [SYSTEM_SID, ADMINISTRATORS_SID, TRUSTED_INSTALLER_SID];
+
 /// SYSTEM, Administrators or TrustedInstaller (alias or full SID).
 fn is_trusted_sid(trustee: &str) -> bool {
-    matches!(
-        alias_to_sid(trustee),
-        SYSTEM_SID | ADMINISTRATORS_SID | TRUSTED_INSTALLER_SID
-    )
+    TRUSTED_SINK_SIDS.contains(&alias_to_sid(trustee))
 }
 
 /// Split an `O:<owner>D:<dacl>` SDDL (the [`nono::owner_dacl_sddl`] shape)
@@ -540,17 +543,25 @@ fn classify_sink_sddl(sddl: &str, has_low_label: bool) -> SinkShape {
 
 /// Read `dir`'s owner, DACL and mandatory label and classify them.
 ///
-/// The label is read with the same `READ_CONTROL` the owner+DACL read just
-/// proved held; [`nono::low_integrity_label_ace`] reports "no label" on a
-/// read failure, which this treats as no Low label.
-///
 /// # Errors
 ///
-/// `Err` (never `Legacy`-by-default) when the owner or DACL cannot be read.
+/// `Err` (never `Legacy`-by-default, and never "no label") when the owner,
+/// the DACL or the mandatory label cannot be read (plan 46: the label read
+/// fails closed through [`nono::read_mandatory_label_ace`]).
 pub(crate) fn sink_shape(dir: &Path) -> Result<SinkShape> {
+    sink_shape_with(dir, read_mandatory_label_ace)
+}
+
+/// [`sink_shape`] with the label reader injected, so the fail-closed label
+/// rule is testable (a readable DACL and an unreadable label need the same
+/// `READ_CONTROL`, so no on-disk object separates them).
+fn sink_shape_with(
+    dir: &Path,
+    read_label: impl FnOnce(&Path) -> Result<Option<(u32, u32, u8)>>,
+) -> Result<SinkShape> {
     let sddl = owner_dacl_sddl(dir)?;
     let has_low_label = matches!(
-        low_integrity_label_ace(dir),
+        read_label(dir)?,
         Some((rid, _, flags)) if rid < MEDIUM_INTEGRITY_RID && u32::from(flags) & INHERIT_ONLY_ACE == 0
     );
     Ok(classify_sink_sddl(&sddl, has_low_label))
@@ -2200,6 +2211,199 @@ mod tests {
         let sink = parent.join("programdata").join("receipts");
         ensure_sink_guarded(&sink, None, None).unwrap();
         sink
+    }
+
+    /// Plan 46 residual from plan 45: a label read failure is an `Err` from
+    /// `sink_shape`, never "no Low label". Injected, because a readable DACL
+    /// and an unreadable label need the same READ_CONTROL.
+    #[test]
+    fn sink_shape_label_read_failure_is_err() {
+        let parent = tempdir().unwrap();
+        let sink = auto_created_sink(parent.path());
+        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+        let failing = |p: &Path| -> Result<Option<(u32, u32, u8)>> {
+            Err(NonoError::LabelApplyFailed {
+                path: p.to_path_buf(),
+                hresult: 5,
+                hint: "injected label read failure".to_string(),
+            })
+        };
+        let err = sink_shape_with(&sink, failing).unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        // Positive control: the same sink with a readable "no label" is Hardened.
+        assert_eq!(
+            sink_shape_with(&sink, |_| Ok(None)).unwrap(),
+            SinkShape::Hardened
+        );
+    }
+
+    /// Value of `const NAME: <ty> = <value>;` in `src`, whitespace removed.
+    fn mirrored_const(src: &str, name: &str) -> String {
+        let key = format!("const {name}:");
+        let at = src
+            .find(&key)
+            .unwrap_or_else(|| panic!("broker mirror constant {name} is missing"));
+        let rest = &src[at + key.len()..];
+        let eq = rest.find('=').unwrap();
+        let semi = eq + rest[eq..].find(';').unwrap();
+        rest[eq + 1..semi].split_whitespace().collect::<String>()
+    }
+
+    fn mirrored_u32(src: &str, name: &str) -> u32 {
+        let v = mirrored_const(src, name).replace('_', "");
+        let hex = v
+            .strip_prefix("0x")
+            .unwrap_or_else(|| panic!("{name} = {v} is not hex"));
+        u32::from_str_radix(hex, 16).unwrap()
+    }
+
+    fn mirrored_str(src: &str, name: &str) -> String {
+        let v = mirrored_const(src, name);
+        v.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("{name} = {v} is not a string literal"))
+            .to_string()
+    }
+
+    /// Plan 46 (R4-B-CR-01): the broker (the third chain-file producer)
+    /// hand-mirrors this file's rule; any difference in the Users rights, the
+    /// OWNER RIGHTS cap, the chain-file masks, the append access, the SIDs or
+    /// the trusted-SID list fails here.
+    #[test]
+    fn broker_sink_rule_matches_cli() {
+        let broker = include_str!("../../nono-shell-broker/src/main.rs");
+        for (name, want) in [
+            ("MIRROR_USERS_RIGHTS", HARDENED_SINK_USERS_RIGHTS),
+            ("MIRROR_OWNER_RIGHTS_MAX", HARDENED_SINK_OWNER_RIGHTS_MAX),
+            ("MIRROR_CHAIN_FILE_USER_RIGHTS", CHAIN_FILE_USER_RIGHTS),
+            ("MIRROR_CHAIN_FILE_OWNER_RIGHTS", CHAIN_FILE_OWNER_RIGHTS),
+            ("MIRROR_CHAIN_FILE_APPEND_ACCESS", CHAIN_FILE_APPEND_ACCESS),
+            ("MIRROR_MEDIUM_INTEGRITY_RID", MEDIUM_INTEGRITY_RID),
+        ] {
+            assert_eq!(
+                mirrored_u32(broker, name),
+                want,
+                "{name} differs from receipt_sink.rs"
+            );
+        }
+        for (name, want) in [
+            ("MIRROR_SYSTEM_SID", SYSTEM_SID),
+            ("MIRROR_ADMINISTRATORS_SID", ADMINISTRATORS_SID),
+            ("MIRROR_USERS_SID", USERS_SID),
+            ("MIRROR_OWNER_RIGHTS_SID", OWNER_RIGHTS_SID),
+            ("MIRROR_TRUSTED_INSTALLER_SID", TRUSTED_INSTALLER_SID),
+        ] {
+            assert_eq!(
+                mirrored_str(broker, name),
+                want,
+                "{name} differs from receipt_sink.rs"
+            );
+        }
+        // The trusted list: each named constant resolved to its value.
+        let list = mirrored_const(broker, "MIRROR_TRUSTED_SIDS");
+        let inner = list.strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+        let mut got: Vec<String> = inner
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| mirrored_str(broker, n))
+            .collect();
+        let mut want: Vec<String> = TRUSTED_SINK_SIDS.iter().map(|s| s.to_string()).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(
+            got, want,
+            "MIRROR_TRUSTED_SIDS differs from TRUSTED_SINK_SIDS"
+        );
+
+        // The entry lists: the broker builds them from these constants, with
+        // the CLI's inherit flags (sink: SY/BA inheritable, Users/OW not;
+        // chain file: nothing inheritable).
+        let sink_entries = &broker[broker.find("fn broker_hardened_sink_entries").unwrap()..];
+        let sink_entries =
+            &sink_entries[..sink_entries.find("fn broker_chain_file_entries").unwrap()];
+        let compact: String = sink_entries.split_whitespace().collect();
+        let cli: Vec<(String, u32, bool)> = hardened_sink_entries()
+            .into_iter()
+            .map(|e| (e.sid, e.mask, e.inherit))
+            .collect();
+        assert_eq!(cli.len(), 4);
+        for (sid_const, mask_expr, inherit) in [
+            (
+                "MIRROR_SYSTEM_SID",
+                "nono::PROTECTED_ACE_FULL_CONTROL",
+                true,
+            ),
+            (
+                "MIRROR_ADMINISTRATORS_SID",
+                "nono::PROTECTED_ACE_FULL_CONTROL",
+                true,
+            ),
+            ("MIRROR_USERS_SID", "MIRROR_USERS_RIGHTS", false),
+            ("MIRROR_OWNER_RIGHTS_SID", "MIRROR_OWNER_RIGHTS_MAX", false),
+        ] {
+            let needle = format!("sid:{sid_const}.to_string(),mask:{mask_expr},inherit:{inherit},");
+            assert!(
+                compact.contains(&needle),
+                "broker sink entry {needle} missing"
+            );
+            let sid = mirrored_str(broker, sid_const);
+            assert!(
+                cli.iter().any(|(s, _, i)| *s == sid && *i == inherit),
+                "CLI sink entry for {sid} inherit={inherit} missing"
+            );
+        }
+        let chain = &broker[broker.find("fn broker_chain_file_entries").unwrap()..];
+        let chain = &chain[..chain.find("fn broker_check_chain_file_shape").unwrap()];
+        let compact: String = chain.split_whitespace().collect();
+        assert_eq!(compact.matches("inherit:false,").count(), 4, "{compact}");
+        for needle in [
+            "sid:MIRROR_SYSTEM_SID.to_string(),mask:nono::PROTECTED_ACE_FULL_CONTROL,",
+            "sid:MIRROR_ADMINISTRATORS_SID.to_string(),mask:nono::PROTECTED_ACE_FULL_CONTROL,",
+            "sid:user_sid.to_string(),mask:MIRROR_CHAIN_FILE_USER_RIGHTS,",
+            "sid:MIRROR_OWNER_RIGHTS_SID.to_string(),mask:MIRROR_CHAIN_FILE_OWNER_RIGHTS,",
+        ] {
+            assert!(
+                compact.contains(needle),
+                "broker chain entry {needle} missing"
+            );
+        }
+        let user = "S-1-5-21-1-2-3-1001";
+        let cli_chain: Vec<(String, u32, bool)> = chain_file_entries(user)
+            .into_iter()
+            .map(|e| (e.sid, e.mask, e.inherit))
+            .collect();
+        assert_eq!(
+            cli_chain,
+            vec![
+                (SYSTEM_SID.to_string(), PROTECTED_ACE_FULL_CONTROL, false),
+                (
+                    ADMINISTRATORS_SID.to_string(),
+                    PROTECTED_ACE_FULL_CONTROL,
+                    false
+                ),
+                (user.to_string(), CHAIN_FILE_USER_RIGHTS, false),
+                (OWNER_RIGHTS_SID.to_string(), CHAIN_FILE_OWNER_RIGHTS, false),
+            ],
+            "the CLI chain-file entries changed: update the broker mirror and this test"
+        );
+        assert_eq!(
+            cli,
+            vec![
+                (SYSTEM_SID.to_string(), PROTECTED_ACE_FULL_CONTROL, true),
+                (
+                    ADMINISTRATORS_SID.to_string(),
+                    PROTECTED_ACE_FULL_CONTROL,
+                    true
+                ),
+                (USERS_SID.to_string(), HARDENED_SINK_USERS_RIGHTS, false),
+                (
+                    OWNER_RIGHTS_SID.to_string(),
+                    HARDENED_SINK_OWNER_RIGHTS_MAX,
+                    false
+                ),
+            ],
+            "the CLI sink entries changed: update the broker mirror and this test"
+        );
     }
 
     #[test]

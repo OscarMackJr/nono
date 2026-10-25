@@ -77,6 +77,86 @@ fn err(msg: impl AsRef<str>) -> NonoError {
     NonoError::Snapshot(format!("agent_session_files: {}", msg.as_ref()))
 }
 
+/// The refusal an agent session gets on a sink that is not hardened (plan
+/// 46, R4-B-CR-01): a reason line ending "(fail-secure: not started)", a
+/// header line, then the
+/// [`sink_setup_commands`](crate::receipt_sink::sink_setup_commands), one per
+/// line, with no prose on a command line.
+fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
+    let mut text = format!(
+        "receipt sink {} {reason}; an agent session requires the hardened sink shape \
+         (fail-secure: not started)",
+        dir.display()
+    );
+    match crate::receipt_sink::sink_setup_commands(dir) {
+        Ok(commands) => {
+            text.push_str(
+                "\nRun these commands in an elevated PowerShell to bring the sink to the \
+                 hardened shape (no existing record is moved, rewritten or deleted):",
+            );
+            for command in commands {
+                text.push('\n');
+                text.push_str(&command);
+            }
+        }
+        Err(e) => {
+            text.push_str("\nNo setup commands can be printed for this path: ");
+            text.push_str(&e.to_string());
+        }
+    }
+    NonoError::Setup(text)
+}
+
+/// Require a HARDENED receipt sink (plan 46, R4-B-CR-01): the agent-session
+/// provisioning step.
+///
+/// - A missing sink is created hardened (the auto-create of
+///   [`ensure_sink_guarded`](crate::receipt_sink::ensure_sink_guarded)), then
+///   classified.
+/// - An existing sink is classified FIRST, so a Legacy sink is refused
+///   without any descriptor write (no DENY ACE, no label).
+/// - A sink whose descriptor cannot be read is refused.
+///
+/// Non-agent sessions keep the legacy behaviour of
+/// [`ensure_sink_guarded`](crate::receipt_sink::ensure_sink_guarded).
+///
+/// Lives here, not in `receipt_sink.rs`: that file is path-included by
+/// `nono-agentd`, which does not run agent sessions, and its rule is that
+/// nothing in it serves one binary only.
+///
+/// # Errors
+///
+/// `NonoError::Setup` with [`hardened_sink_refusal`]'s text when the sink is
+/// Legacy, unreadable or not a directory; the auto-create error otherwise.
+pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::receipt_sink::ensure_sink_guarded(dir, None, None)?;
+        }
+        Err(e) => {
+            return Err(hardened_sink_refusal(
+                dir,
+                &format!("cannot be inspected ({e})"),
+            ))
+        }
+        Ok(_) => {}
+    }
+    if !dir.is_dir() {
+        return Err(hardened_sink_refusal(dir, "is not a directory"));
+    }
+    match crate::receipt_sink::sink_shape(dir) {
+        Ok(crate::receipt_sink::SinkShape::Hardened) => Ok(()),
+        Ok(crate::receipt_sink::SinkShape::Legacy) => Err(hardened_sink_refusal(
+            dir,
+            "is in the legacy (pre-hardening) shape",
+        )),
+        Err(e) => Err(hardened_sink_refusal(
+            dir,
+            &format!("has a descriptor that cannot be read ({e})"),
+        )),
+    }
+}
+
 /// The three record paths plus the directory, computed without touching disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPaths {
@@ -240,10 +320,39 @@ impl SessionDir {
         match result {
             Ok(()) => Ok(this),
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&created);
+                // Plan 46 (F-1): on a hardened sink the user holds neither
+                // DELETE on this directory nor FILE_DELETE_CHILD on the sink,
+                // so a plain `remove_dir_all` would leave it behind. Still
+                // best-effort (the refusal stands either way), but visible.
+                if let Err(cleanup) = this.discard_unsealed() {
+                    tracing::warn!(
+                        dir = %created.display(),
+                        error = %cleanup,
+                        "agent session directory refused but could not be removed"
+                    );
+                }
                 Err(e)
             }
         }
+    }
+
+    /// Remove this session directory while it is still UNSEALED (plan 46,
+    /// F-1). Before the seal the owner still holds implicit WRITE_DAC on the
+    /// directory, so this grants the current user DELETE on THIS directory
+    /// only and then removes it. The sink is never widened.
+    ///
+    /// # Errors
+    ///
+    /// `Err` if the directory is sealed (no WRITE_DAC left), is not a plain
+    /// directory, or the grant or the removal fails.
+    pub fn discard_unsealed(&self) -> Result<()> {
+        let state = self.lock_state();
+        if state.sealed {
+            return Err(err("refusing to discard a sealed session directory"));
+        }
+        let entries = self.dir_entries_for(&state.child_sids);
+        drop(state);
+        remove_unsealed_dir(&self.paths.dir, entries, &self.user_sid)
     }
 
     /// The computed record paths.
@@ -579,6 +688,34 @@ impl SessionDir {
     pub fn granted_child_sids(&self) -> Vec<String> {
         self.child_sids_snapshot()
     }
+}
+
+/// Grant `user_sid` DELETE on the unsealed directory `dir` (its protected DACL
+/// re-applied as `entries` plus that one ACE), then remove it. A reparse
+/// point or non-directory is refused before any DACL write, so the grant can
+/// only land on the directory this process created.
+fn remove_unsealed_dir(dir: &Path, mut entries: Vec<ProtectedAce>, user_sid: &str) -> Result<()> {
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_REPARSE_POINT};
+
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        err(format!(
+            "cannot inspect the session directory to remove it: {e}"
+        ))
+    })?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(err(
+            "refusing to remove the session directory: it is not a plain directory",
+        ));
+    }
+    entries.push(ProtectedAce {
+        sid: user_sid.to_string(),
+        mask: DELETE,
+        inherit: false,
+    });
+    apply_protected_dacl(dir, &entries)?;
+    std::fs::remove_dir_all(dir)
+        .map_err(|e| err(format!("cannot remove the session directory: {e}")))
 }
 
 /// Supervisor-held read handles on `<sid>.receipt.json` and `<sid>.agent.json`
@@ -1028,6 +1165,38 @@ mod tests {
             "a non-empty new directory must be refused"
         );
         assert!(!s.path().join("sess3b").exists(), "and removed");
+    }
+
+    /// Plan 46 (F-1): the same refusal on a HARDENED sink (no DELETE on the
+    /// session dir, no FILE_DELETE_CHILD on the sink) still removes the
+    /// directory, and the sink is not widened.
+    #[test]
+    fn agent_files_refused_dir_removed_on_hardened_sink() {
+        let root = tempfile::tempdir().unwrap();
+        let sink = root.path().join("receipts");
+        crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
+        assert_eq!(
+            crate::receipt_sink::sink_shape(&sink).unwrap(),
+            crate::receipt_sink::SinkShape::Hardened
+        );
+        let sink_before = nono::owner_dacl_sddl(&sink).unwrap();
+        let planted = SessionDir::create_in_with_hook(&sink, "sess3h", |d| {
+            std::fs::write(d.join("sess3h.end.json"), b"x").unwrap();
+        });
+        assert!(
+            planted.is_err(),
+            "a non-empty new directory must be refused"
+        );
+        assert!(!sink.join("sess3h").exists(), "and removed");
+        assert_eq!(nono::owner_dacl_sddl(&sink).unwrap(), sink_before);
+
+        // A sealed directory can no longer be discarded (plain tempdir sink,
+        // so the tempdir's own FILE_DELETE_CHILD still cleans it up).
+        let s = self::sink();
+        let dir = SessionDir::create_in(s.path(), "sess3s").unwrap();
+        dir.seal().unwrap();
+        assert!(dir.discard_unsealed().is_err());
+        assert!(s.path().join("sess3s").is_dir());
     }
 
     #[test]

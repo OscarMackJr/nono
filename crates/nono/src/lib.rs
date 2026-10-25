@@ -112,8 +112,8 @@ pub use sandbox::windows::{
     grant_sid_read_on_path, grant_sid_traverse_on_path, grant_sid_write_on_path,
     known_folder_program_data, label_mask_for_access_mode, low_integrity_label_ace,
     low_integrity_label_and_mask, package_sid_to_string, path_has_write_owner,
-    path_is_owned_by_current_user, revoke_sid_on_path, try_set_mandatory_label,
-    AppContainerProfile, OwnedAppContainerSid, OwnedHandle,
+    path_is_owned_by_current_user, read_mandatory_label_ace, revoke_sid_on_path,
+    try_set_mandatory_label, AppContainerProfile, OwnedAppContainerSid, OwnedHandle,
 };
 #[cfg(target_os = "windows")]
 pub use sandbox::windows::{

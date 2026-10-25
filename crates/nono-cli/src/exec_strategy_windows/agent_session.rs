@@ -1496,7 +1496,9 @@ impl AgentLaunchSteps for ProductionSteps<'_> {
         provision_then_create(
             &crate::receipt_sink::resolve_sink_dir()?,
             session_id,
-            |d| crate::receipt_sink::ensure_sink_guarded(d, None, None),
+            // Plan 46 (R4-B-CR-01): an agent session requires a HARDENED
+            // sink; a legacy or unreadable one is refused before the mint.
+            crate::agent_session_files::ensure_hardened_sink,
             SessionDir::create_in,
         )
     }
@@ -2728,7 +2730,8 @@ mod tests {
         assert!(!sink.join("sess-prov-3").exists());
     }
 
-    /// The production steps provision through the guarded sink setup.
+    /// The production steps provision through the HARDENED sink requirement
+    /// (plan 46), never the bare legacy-tolerant guard.
     #[test]
     fn agent_sink_production_steps_provision_first() {
         // The first occurrence of each needle is the production code; this
@@ -2740,11 +2743,79 @@ mod tests {
         let tail = &src[start..];
         let create = tail.find("fn create_session_dir").unwrap();
         let f = &tail[create..];
-        let ensure_at = f.find("ensure_sink_guarded").unwrap();
         let create_at = f.find("SessionDir::create_in").unwrap();
         let mint_at = f.find("fn mint").unwrap();
+        let ensure_at = f.find("agent_session_files::ensure_hardened_sink").unwrap();
         assert!(ensure_at < create_at && create_at < mint_at, "{f}");
         assert!(f[..mint_at].contains("provision_then_create("));
+        assert!(
+            !f[..mint_at].contains("ensure_sink_guarded"),
+            "the agent path must not use the legacy-tolerant guard: {f}"
+        );
+    }
+
+    /// Plan 46 (R4-B-CR-01): a legacy-shaped sink refuses the agent session
+    /// before the session directory exists, with the sink-specific remedy.
+    #[test]
+    fn agent_sink_hardened_required() {
+        // A plain tempdir has an inherited, unprotected DACL: Legacy.
+        let sink = tempfile::tempdir().unwrap();
+        assert_eq!(
+            crate::receipt_sink::sink_shape(sink.path()).unwrap(),
+            crate::receipt_sink::SinkShape::Legacy
+        );
+        let before = nono::owner_dacl_sddl(sink.path()).unwrap();
+        let err = provision_then_create(
+            sink.path(),
+            "sess-legacy-1",
+            crate::agent_session_files::ensure_hardened_sink,
+            SessionDir::create_in,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        let shown = sink.path().display().to_string();
+        assert!(text.contains(&shown), "{text}");
+        let reason = text.lines().next().unwrap();
+        assert!(
+            reason.ends_with("(fail-secure: not started)"),
+            "reason line: {reason}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        for command in crate::receipt_sink::sink_setup_commands(sink.path()).unwrap() {
+            assert!(
+                lines.iter().any(|l| *l == command),
+                "missing command line {command:?} in {text}"
+            );
+        }
+        assert!(!sink.path().join("sess-legacy-1").exists());
+        // Refused without any descriptor write.
+        assert_eq!(nono::owner_dacl_sddl(sink.path()).unwrap(), before);
+        assert!(nono::low_integrity_label_ace(sink.path()).is_none());
+    }
+
+    /// Plan 46: a missing sink is created hardened, accepted, and the session
+    /// directory is created inside it.
+    #[test]
+    fn agent_sink_hardened_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let sink = root.path().join("receipts");
+        let dir = provision_then_create(
+            &sink,
+            "sess-hardened-1",
+            crate::agent_session_files::ensure_hardened_sink,
+            SessionDir::create_in,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::receipt_sink::sink_shape(&sink).unwrap(),
+            crate::receipt_sink::SinkShape::Hardened
+        );
+        assert!(dir.paths().dir.is_dir());
+        // The writer holds no DELETE on the session dir and no
+        // FILE_DELETE_CHILD on the hardened sink; the unsealed-dir discard
+        // (F-1) is the only way it can remove it again.
+        dir.discard_unsealed().unwrap();
+        assert!(!sink.join("sess-hardened-1").exists());
     }
 
     // -- Plan 126.1-10: launch orchestration (agent_wiring_*) ----------------

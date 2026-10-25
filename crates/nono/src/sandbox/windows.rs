@@ -3016,6 +3016,20 @@ fn low_integrity_label_rid(path: &Path) -> Option<u32> {
 /// from an effective one the OS actually evaluates.
 #[must_use]
 pub fn low_integrity_label_ace(path: &Path) -> Option<(u32, u32, u8)> {
+    read_mandatory_label_ace(path).ok().flatten()
+}
+
+/// Fail-closed variant of [`low_integrity_label_ace`]: `Ok(None)` only when
+/// the label was READ and there is no SACL or no mandatory-label ACE; a
+/// failed read (`GetNamedSecurityInfoW` error) is `Err`, never "no label".
+///
+/// Phase 126.1 plan 46: the receipt-sink shape check must not mistake an
+/// unreadable label for an absent one.
+///
+/// # Errors
+///
+/// `Err` when the label cannot be read.
+pub fn read_mandatory_label_ace(path: &Path) -> Result<Option<(u32, u32, u8)>> {
     let wide_path: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -3040,11 +3054,19 @@ pub fn low_integrity_label_ace(path: &Path) -> Option<(u32, u32, u8)> {
         )
     };
     if status != 0 {
-        return None;
+        return Err(NonoError::LabelApplyFailed {
+            path: path.to_path_buf(),
+            hresult: status,
+            hint: format!(
+                "GetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) returned 0x{status:08X} while \
+                 reading the mandatory label of {}",
+                path.display()
+            ),
+        });
     }
     let _sd_guard = OwnedSecurityDescriptor(security_descriptor);
     if sacl.is_null() {
-        return None;
+        return Ok(None);
     }
 
     let ace_count = unsafe {
@@ -3094,16 +3116,16 @@ pub fn low_integrity_label_ace(path: &Path) -> Option<(u32, u32, u8)> {
         if rid.is_null() {
             continue;
         }
-        return Some((
+        return Ok(Some((
             unsafe {
                 // SAFETY: `rid` was just checked for non-null and points into the ACE buffer.
                 *rid
             },
             mask,
             header.AceFlags,
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 /// Reads back the **effective** mandatory-label ACE on `path`, returning
@@ -4263,6 +4285,26 @@ mod tests {
             mask, SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
             "ReadWrite mode mask must be NO_EXECUTE_UP only per D-01; got 0x{mask:X}"
         );
+    }
+
+    /// Phase 126.1 plan 46: an unreadable label is an `Err` from the
+    /// fail-closed reader, while the legacy reader still reports `None`; a
+    /// readable unlabelled object is `Ok(None)` and a labelled one `Ok(Some)`.
+    #[test]
+    fn read_mandatory_label_ace_fails_closed_on_an_unreadable_path() {
+        let dir = tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist");
+        assert!(read_mandatory_label_ace(&missing).is_err());
+        assert!(low_integrity_label_ace(&missing).is_none());
+
+        let file = dir.path().join("unlabelled.txt");
+        std::fs::write(&file, "x").expect("write file");
+        assert!(matches!(read_mandatory_label_ace(&file), Ok(None)));
+        try_set_mandatory_label(&file, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)
+            .expect("try_set_mandatory_label must succeed");
+        let read = read_mandatory_label_ace(&file).expect("label readable");
+        assert_eq!(read, low_integrity_label_ace(&file));
+        assert!(read.is_some());
     }
 
     #[test]
