@@ -160,11 +160,21 @@ Residuals left by the round-4 gap closure (plans 126.1-45 to 126.1-52). Each is 
 9. **Other round-4 residuals, stated in the contract.** The JWT-SVID inside `spiffe_workload`; the exact-size
    `Zeroizing` clones from `get_or_refresh`; the `CapturePhantomStore::resolve` exact-size `Zeroizing` copy; the
    no-copy scanner's limits (closures, dispatch, `for`/`match` bindings, struct fields, non-view method results,
-   type-annotation dependence, narrowed propagation); squatting `<victim>.jsonl` in a hardened sink (denial of service
-   only); `nono-agentd` tenants are not agent sessions and their chain-file arm on a legacy sink is not covered and not
+   type-annotation dependence, narrowed propagation); squatting `<victim>.jsonl` in a hardened sink (**corrected by
+   plan 126.1-71, R5-B-WR-03:** the original "denial of service only" was false. Session ids are listable by every
+   local user, and before plan 126.1-62 another user could plant a well-formed `<sid>.broker.jsonl` that
+   `nono receipt verify` reported as verified, i.e. ADD records to a victim's session. Since plan 126.1-62 a planted
+   segment fails verify as foreign, foreign writer or not-produced; what remains is denial of service plus a whole
+   session planted under an unused id, which verifies with the planter's writer SID); `nono-agentd` tenants are not agent sessions and their chain-file arm on a legacy sink is not covered and not
    measured; a hard supervisor kill releases the chain hold; the non-quiet `revoke_blocking` still drops its runtime
    normally (plan 44 item 6 extends to a detached blocking-pool resolver thread on the quiet path).
-10. **Found while writing the contract (plan 126.1-53, not fixed: Task 1 changes no source).** `sink_hint_text`
+10. **RESOLVED in plan 126.1-58 (1f4d124e; R5-B-IN-03, R5-C-IN-12).** Every printed block ends on the prose line
+    `REMEDY_TERMINATOR`, so the ` (HRESULT: 0x..)` suffix and the `RequireReceipts` wrapping land on prose; the hint
+    names one of four causes; `sink_hint_parses_in_powershell` runs 30 forms (2 sinks x 5 errors x bare, wrapped and
+    rendered) through PowerShell 5.1's parser with no `HRESULT` on a command line; the `RequireReceipts` abort has its
+    own render arm. Rendered last line of a label/DACL error: `End of the elevated commands; nothing on or after this
+    line is a command. Re-run nono once every line above has completed. (HRESULT: 0x00000005)`. Contract section 5
+    and section 8 withdraw the paste caveat. Original text: **Found while writing the contract (plan 126.1-53, not fixed: Task 1 changes no source).** `sink_hint_text`
     (`receipt_sink.rs:776`) embeds the six setup commands in a `LabelApplyFailed`/`DaclApplyFailed` hint, and those
     errors' `Display` appends ` (HRESULT: 0x<code>)` after the hint, i.e. on the last command line, so that line cannot be
     pasted verbatim (the R4-B-WR-02 class, on the legacy-sink hint path only; the agent-session refusal and the ACL
@@ -195,3 +205,156 @@ R4-A-IN-07 were fixed in plans 126.1-50/51, R4-B-IN-01..05 in plans 126.1-47 and
    `transform_query_param`. Perturbation: a production `Url::parse` added above `transform_query_param` (line ~5492)
    fails `wr01_structural_all_upstream_parses_are_gated` (`left: 2 right: 1`). Reading config.rs past its first
    `#[cfg(test)]` exposed its production `Url::parse` in `forward_path_matches_policy`, now reviewed and allowlisted.
+
+## From plan 126.1-71 (2026-10-26)
+
+Residuals and decisions left by the round-6 gap closure (plans 126.1-54 to 126.1-70) of the round-5 review. Each is
+stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 1, 3 (e), 4, 5, 6.4 "Receipt sink",
+8 and the compatibility notes). Each item has a reason and a follow-up.
+
+### Decisions taken unattended (operator said "run unattended", 2026-10-25)
+
+1. **Broad-grant refusal ON (plan 126.1-57).** A Legacy sink on which Everyone, Authenticated Users, Users or
+   Interactive holds any `REACL_OR_DELETE_CLASS` right is refused with no write, for every session, by the guard and
+   by the writer (CLI and broker). Reason: on that shape any local user can re-ACL and delete records, so receipts
+   written there would look authoritative while being removable by anyone (measured `other_user_sink_mask=0x001f01bf`
+   on `cr01_grant`). Follow-up: none; the operator migrates the sink.
+2. **Owner rule = current user only (plan 126.1-55).** A sink capped by OWNER RIGHTS is Hardened only if its owner is
+   the CURRENT user (or a trusted SID); another user's capped sink is `Legacy(ForeignOwner)`. Reason: a foreign
+   owner's retained WRITE_DAC handle cannot be ruled out from the descriptor (premise 3 measured). Consequence: a
+   writer-created sink is Hardened for its creator only. Follow-up: on multi-user hosts the operator brings the sink
+   to the administrator-built form.
+3. **Verify FAILS a missing expected broker segment (plan 126.1-62).** The broker segment is expected only when the
+   LAST primary record is `Ran` with `BrokerLaunch`/`BrokerLaunchNoPty` (decided from the record, no schema change).
+   Reason: the broker segment writer has existed since 2026-08-16 (`70ebe6ee`), so a missing segment means a writer
+   bug or a deletion, not "never produced". Measured read-only over the operator host's real sink: 396 sessions,
+   371 OK (315 primary-only LEGACY, 39 LEGACY primary+broker same owner, 17 protected) and **25 FAIL**: the
+   2026-09-05..09-08 sessions whose last record is `BrokerLaunchNoPty` `Ran` with no broker segment. Kept
+   fail-closed. Follow-up (operator): investigate those 25 sessions (writer bug or deletion); do not relax the rule.
+4. **Pre-plan-45 segments get the LEGACY verdict (plan 126.1-62).** `LEGACY (unprotected segment: chain checked,
+   provenance limited to the owner)`, verify passes; mixed protected/legacy FAILS. Reason: failing all history would
+   make verify useless on every upgraded host, while a "protected" verdict would be false for an unprotected DACL.
+   Follow-up: none.
+5. **The gate's writes to the real sink are a recorded footprint.** The test gate's integration binaries write
+   receipts to `C:\ProgramData\nono\receipts` by design (`resolve_sink_dir` refuses relocation in a non-test
+   build). Reason: relocating would need a production override, which the phase refuses. Follow-up: every round
+   records the before/after deep snapshot (item 21 below for this round).
+
+### Residuals (accepted unless stated)
+
+6. **Admin-side TOCTOU in the setup block (plan 126.1-58, T-126.1-252).** The `throw` link checks run before the
+   `takeown`/`icacls` lines; a swap of the parent or sink for a link between them gets elevated commands applied to
+   the link's target, and a `throw` stops only its own pasted line. Reason: a pasted PowerShell block cannot hold a
+   handle across lines. Follow-up: only if it matters, ship the setup as one elevated script that opens no-follow
+   handles, or a signed helper.
+7. **Retained handles (plans 126.1-54, -55).** A handle opened with WRITE_DAC/WRITE_OWNER/DELETE on the sink, its
+   parent or a record BEFORE the sink reached the hardened shape keeps that access (premise 3,
+   `retained_handle_reacl_succeeded=true`); no DACL change revokes it. For a sink an administrator did not create,
+   the setup notes offer replacing it with a fresh one. Same-user variant (T-126.1-239, plan-checker info 10): a
+   current-user-capped sink is Hardened for that user even if one of that user's own processes kept a pre-cap
+   WRITE_DAC handle; deliberately wider than review fix 2, because only same-user processes from before the cap can
+   hold one. Follow-up: none in code; operator replaces non-admin sinks if it matters.
+8. **The serde_json escape scratch buffer (T-126.1-212, unchanged).** Since plan 126.1-63 it is the ONLY copy left on
+   the token-bearing JSON parse (`parse_json_zeroizing` zeroizes the trailing-data, mid-parse and duplicate-key
+   drops; the backstop copies no key). Reason: internal to serde_json. Follow-up: none in this repository.
+9. **Request-side and mint parses are out of the zeroizing-parse class (plan 126.1-63).** `resolve_capture_request_body`
+   parses client bytes (phantoms only), `parse_mint` deserialises straight into `Zeroizing<String>` (contract 3 (e)
+   copies item 2), and the SPIFFE claims parses carry no upstream credential. Reason: none of them holds a real
+   upstream token in a plain `Value`. Follow-up: none, unless one of them starts to.
+10. **A projection held open past finish (T-126.1-224, unchanged in kind, widened to `.agent.json`).** A held
+    `.receipt.json` keeps the stale `Ran` bytes (fails the validity rule) and a held `.agent.json` survives; two
+    fixed `nono_security` warnings mark it, both now asserted. Every other held/released state ends with a correct
+    `Refused` projection (plan 126.1-66). Follow-up: none; consumers apply the validity rule.
+11. **Legacy sink, non-agent sessions: other sessions' CLOSED segments are deletable (53 #3, unchanged; operator
+    decision 2026-10-25 kept).** Each session's own live CLI segment (until the job is empty, plan 126.1-67) and the
+    broker's own live segment (until its child's wait returns, plan 126.1-61) are held; closed ones are not. Also:
+    the PTY broker arm is still NOT refused on a Legacy sink (non-agent only), measured live: without the hold the
+    Low-IL child deleted and renamed its own live broker segment. Follow-up: the operator migrates the sink;
+    optionally refuse the PTY arm on Legacy.
+12. **WR-14 stays open, unchanged.** `NonoError::remediation()` still maps every `LayerAttestationFailed` to
+    `ClearStaleLayerResidue`. Plan 126.1-58 added a named operator-render arm for `EnforcementReceiptEmitter`
+    instead of changing the core mapping. Follow-up: the WR-14 decision itself (core remediation per layer).
+13. **The D-04 degrade path logs the remedy inside ONE multi-line `tracing::warn!` record (R5-C-IN-12 remainder).**
+    The block ends on the prose terminator, so it pastes, but a log viewer shows a multi-line record. Reason: the
+    error is the record's last field by design (one record per degrade). Follow-up: none unless a log consumer
+    needs one line per record.
+14. **Expected-broker FAILED policy (item 3)** is a consumer-visible behaviour change, listed again here for the
+    compatibility notes (plan-checker warning 6), together with: the distinct `LEGACY (...)` verdict and
+    `provenance: legacy-unprotected`; mixed provenance FAILS; four sink-hint causes ending on a prose terminator;
+    the `RequireReceipts` render line; Legacy warning once per sink path per process (the long-lived `nono-agentd`
+    once per sink path per lifetime, a restart warns again); the broad-grant refusal; the reparse-point refusal;
+    non-agent sessions that wrote a chain record now drain (terminate descendants) before release; the proxy's
+    collision refusals, `expires_in` clamp, capture client-write audit and bounded reverse 502; `SINK_ENV_NAMES`
+    refused as user-key sources.
+15. **Operator-side: migrate the real `C:\ProgramData\nono\receipts` (53 #8, unchanged).** The real sink is
+    `Legacy(Descriptor)` (read only). Until the operator runs the 12-line block on it, every agent session on this
+    host is refused at step 2. The operator's call; no test or UAT writes there.
+16. **Hold identity is shape plus session tail, not a file index (plan 126.1-67).** `MetadataExt::file_index` is
+    unstable on Rust 1.82, and threading the gate's creating handle out would touch about twelve gate test call sites.
+    A same-user unsandboxed substitute is out of the threat model; the sandboxed child cannot create in the sink.
+    Follow-up: a file-ID compare once `file_index` is stable (or via `GetFileInformationByHandle` on both handles).
+17. **`nono-agentd` tenant chain files are not covered (plan 52 carry-forward, unchanged).** No chain-file hold, the
+    legacy-tolerant guard, an AppContainer child whose delete reach on a legacy sink was never probed. Reason: daemon
+    tenants are not agent sessions (D-14). Follow-up: a live probe and, if needed, the same hold in the daemon.
+18. **The order in which the OS closes the job handle and the chain-hold handle at process death is undefined
+    (plan 126.1-67).** If the supervisor is ended during a console close, a job process that has not yet died is not
+    ordered against the hold release. For agent sessions the handler has already terminated and drained the job
+    (0.5 s bound); non-agent sessions install no close handler. Follow-up: none practical (OS behaviour).
+19. **Line-anchored structural cuts that remain (plan 126.1-69 carry-forward).** Exactly these, at 36a51111:
+    `full.find("\n#[cfg(test)]")` at `crates/nono-proxy/tests/spiffe_integration.rs:196`;
+    `split("#[cfg(test)]\nmod tests")` at `crates/nono-cli/src/proxy_runtime.rs:2336`;
+    `split("#[cfg(test)]\n#[allow(clippy::unwrap_used)]\nmod tests")` at `execution_runtime.rs:1175`;
+    `split("\n#[cfg(test)]\nmod tests")` at `dynamic_tokens.rs:2218` and `:2424`; and
+    `split("\n#[cfg(test)]\nmod tests {")` at `capability_ext.rs:4015`. Reason they were left: they are anchored to a
+    line start (and most to the test-module header), which a doc comment cannot match (the round-6 defect class was a
+    doc comment's `#[cfg(test)]` text ending the scan). Residual:
+    an EARLIER top-level `#[cfg(test)]` item ends the scan early (blind below it), and production code below the test
+    module is not scanned. Follow-up: route them through `cfg_test_regions::production_code` (CLI) and one shared,
+    lexer-based helper for the proxy.
+20. **Verify does not check** hard-link counts, `EntryPath::Broker` on broker records, or the in-record `session_id`
+    against the file name (plan 126.1-62). A whole session planted under an unused id by another account verifies as
+    protected with that account's writer SID (printed). Follow-up: the in-record `session_id` check is cheap.
+21. **Gate footprint on the real sink (this round).** Recorded by plan 126.1-71 Task 2 below.
+
+### Upstream-relevant finding (disclosure held)
+
+22. **Capture backstop path-collision bypass in shipped code (plan 126.1-63, 0d61e08a).** The old
+    `reject_unrewritten_token_fields` built string paths, so three response shapes passed it with a real token left
+    unrewritten: a dotted key (`"a.b"` vs nested `a`,`b`), an array element vs a key named `list[0]`, and an EMPTY key.
+    The empty-key shape, `{"access_token":"P","":{"access_token":"REAL"}}`, worked against the DEFAULT `access_token`
+    capture configuration: the proxy forwarded `REAL` to the sandboxed child unrewritten. Fixed in the fork (borrowed
+    key stack, empty components never match; tests `backstop_*_collision_denied`). If the upstream project carries
+    the same string-path backstop, it is affected. **The push hold for GHSA-9r8q stays in force; do not publish this
+    analysis (`.planning/` is public on push) until the operator decides on disclosure.** Follow-up (operator):
+    check upstream's `capture.rs` and decide whether to report it privately alongside GHSA-9r8q.
+
+### Records
+
+23. **Plan 126.1-65: the `config.rs` WR-01 `Url::parse` allowlist entry was reviewed and confirmed by the
+    orchestrator.** Its one production parse is in `forward_path_matches_policy`: it parses the CONFIGURED
+    `route_upstream` (not request input) and returns `false` (fail closed) on a parse error; its one production
+    caller is `resolve_upstream_target`. The whole-file production scan exposed it; it is not a new ungated upstream
+    parse.
+24. **Plans 126.1-66/67: the console-close budget.** `CLOSE_PATH_BOUNDED_WAITS_MILLIS` = 500 (drain) + 3000 (revoke
+    cap) + 500 (join margin) + 400 (stale retry, 2 x 4 x 50 ms) = 4400 ms, and a compile-time assert requires
+    4400 + `CLOSE_PATH_MIN_SLACK_MILLIS` (500) < 5000 (OS deadline); actual slack 600 ms. Hold identity = protected
+    shape + session tail through the held handle. Drain-before-release: `release_session_guards` drains whenever a
+    record hold OR a chain hold is present, non-agent sessions included, and the drain runs on the main thread, off
+    the close handler's clock. Teardown cost measured: median 34 µs per release on an empty job (30 µs before),
+    whole-launch median 137.1 ms (134.7 ms before); worst case `JOB_DRAIN_BOUND` = 5 s.
+25. **Plan 126.1-68: 20 structs destructured exhaustively in `check_self_contained`** (Profile, ProfileMeta,
+    SecurityConfig, NetworkConfig, CustomCredentialDef, DiagnosticsConfig, DiagnosticsRedaction, LinuxConfig,
+    SecretsConfig, EnvironmentConfig, WorkdirConfig, RollbackConfig, OpenUrlConfig, CapabilitiesConfig, AipcConfig,
+    CommandsConfig, SessionHooks, HooksConfig, FilesystemConfig, PolicyPatchConfig); SessionHook and HookConfig are
+    refused wholesale. **Watch items (not covered):** `SystemRoot`/`windir` are read on the agent `nono run` path
+    and were not audited for printed text (in neither `TEMPLATE_ENV_NAMES` nor `SINK_ENV_NAMES`); a future
+    supervisor `cmd://` capture path absorbed from upstream would let `CustomCredentialDef.credential_key` run host
+    code and would NOT fail to compile (no field is added) - revisit its (d) class then. Credential-manager schemes
+    (`op://`, `bw://`, `apple-password://`) run only a fixed binary; whether that is acceptable while the user key is
+    in the supervisor environment is an operator call.
+26. **8.3 CI runners (plan 126.1-57).** Every sink path is brought to long form before the no-follow walk; not yet
+    observed on a real GitHub runner with an 8.3 `%TEMP%`. Follow-up: watch the first Windows CI run.
+27. **Load-sensitive tests.** `output::tests::attestation_downgrade_banner_cold_vs_warm_dedup_marker_latency`
+    (timing) and `receipt_sink::tests::writer_holds_sink_and_parent` (post-drop rename denied once under full-suite
+    load, likely the EDR; plan 126.1-69 added a bounded retry on the post-drop renames only). A failure of the
+    latter now means the while-held check or 5 denials, both real signals.
