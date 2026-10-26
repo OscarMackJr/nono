@@ -1330,11 +1330,17 @@ mod broker {
     }
 
     /// Mirror of `HeldVerdict`: the verdict read from the held sink, the
-    /// owner+DACL SDDL it was read from, and the holds themselves.
+    /// owner+DACL SDDL it was read from, the first walked ancestor carrying a
+    /// broad grant, and the holds themselves.
     #[derive(Debug)]
     struct BrokerHeldVerdict {
         verdict: BrokerSinkVerdict,
         sddl: String,
+        /// Mirror of `HeldVerdict::broad_ancestor` (plan 126.1-73,
+        /// R6-B-IN-02): the first walked ancestor, top-down, on which
+        /// [`broker_broad_principal_can_reacl_or_delete`] holds, computed for
+        /// every verdict and also under the test-only trusted-chain seam.
+        broad_ancestor: Option<PathBuf>,
         held: BrokerHeldSink,
     }
 
@@ -1408,9 +1414,17 @@ mod broker {
                 verdict = broker_legacy(BrokerLegacyReason::UntrustedAncestor(ancestor.clone()));
             }
         }
+        // The broad-grant rule over every walked ancestor (plan 126.1-73):
+        // not skipped by the trusted-chain seam, which covers the Ancestor
+        // rule only.
+        let broad_ancestor = walked
+            .iter()
+            .find(|(_, ancestor_sddl)| broker_broad_principal_can_reacl_or_delete(ancestor_sddl))
+            .map(|(ancestor, _)| ancestor.clone());
         Ok(BrokerHeldVerdict {
             verdict,
             sddl,
+            broad_ancestor,
             held: BrokerHeldSink {
                 path: long,
                 _sink: sink,
@@ -1912,14 +1926,63 @@ mod broker {
                 ),
             }
         }
+
+        /// Mirror of `SinkHintCause::broad_ancestor_first_sentence` (plan
+        /// 126.1-73): the BroadGrant cause's ancestor form.
+        fn broad_ancestor_first_sentence(shown: &str, ancestor: &str) -> String {
+            format!(
+                "any local user can re-ACL or delete records on this sink; nono does not write \
+                 there. An ancestor of the receipt sink {shown}, {ancestor}, \
+                 {MIRROR_BROAD_GRANT_ANCESTOR_REFUSAL}."
+            )
+        }
     }
 
     /// Mirror of `sink_hint_text`: the cause's first sentence, the pointer,
     /// the prose notes, the header, one command per line, then the
     /// terminator. Never a per-user grant, never the user profile.
     fn broker_sink_hint_text(sink: &std::path::Path, cause: BrokerSinkHintCause) -> String {
-        let mut text = cause.first_sentence(&sink.display().to_string());
+        broker_render_sink_hint(
+            sink,
+            cause.first_sentence(&sink.display().to_string()),
+            None,
+        )
+    }
+
+    /// Mirror of `broad_ancestor_hint_text` (plan 126.1-73): the ancestor
+    /// first sentence, then, when the ancestor is not the sink's parent
+    /// (compared by component), the above-the-parent note; the commands are
+    /// the unchanged setup block.
+    fn broker_broad_ancestor_hint_text(
+        sink: &std::path::Path,
+        ancestor: &std::path::Path,
+    ) -> String {
+        let shown_ancestor = ancestor.display().to_string();
+        let first = BrokerSinkHintCause::broad_ancestor_first_sentence(
+            &sink.display().to_string(),
+            &shown_ancestor,
+        );
+        let is_parent = sink
+            .parent()
+            .is_some_and(|parent| mirror_same_path_by_component(parent, ancestor));
+        let note =
+            (!is_parent).then(|| format!("{shown_ancestor}{MIRROR_BROAD_GRANT_ABOVE_PARENT_NOTE}"));
+        broker_render_sink_hint(sink, first, note.as_deref())
+    }
+
+    /// Mirror of `render_sink_hint`: `first`, the pointer, an optional extra
+    /// prose line, the setup block's notes, then the block.
+    fn broker_render_sink_hint(
+        sink: &std::path::Path,
+        first: String,
+        extra_note: Option<&str>,
+    ) -> String {
+        let mut text = first;
         text.push_str(MIRROR_SINK_HINT_POINTER);
+        if let Some(note) = extra_note {
+            text.push('\n');
+            text.push_str(note);
+        }
         match broker_sink_setup_block(sink) {
             Ok(block) => {
                 for note in &block.notes {
@@ -1959,12 +2022,17 @@ mod broker {
     }
 
     /// Mirror of `broad_grant_error`: the broad-grant refusal with its
-    /// remedy.
-    fn broker_broad_grant_error(sink: &std::path::Path) -> NonoError {
-        NonoError::Snapshot(format!(
-            "broker receipt sink: {}",
-            broker_sink_hint_text(sink, BrokerSinkHintCause::BroadGrant)
-        ))
+    /// remedy; `ancestor` names the ancestor carrying the broad grant (plan
+    /// 126.1-73), `None` when it is on the sink itself.
+    fn broker_broad_grant_error(
+        sink: &std::path::Path,
+        ancestor: Option<&std::path::Path>,
+    ) -> NonoError {
+        let hint = match ancestor {
+            Some(ancestor) => broker_broad_ancestor_hint_text(sink, ancestor),
+            None => broker_sink_hint_text(sink, BrokerSinkHintCause::BroadGrant),
+        };
+        NonoError::Snapshot(format!("broker receipt sink: {hint}"))
     }
 
     /// One error of each cause, built by the production mapping functions
@@ -1974,7 +2042,7 @@ mod broker {
         let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path, or run nono from a working \
                          directory under your user profile (USERPROFILE)"
             .to_string();
-        vec![
+        let mut errors = vec![
             (
                 BrokerSinkHintCause::CreateFailed,
                 broker_sink_error_hint(
@@ -2022,9 +2090,19 @@ mod broker {
             ),
             (
                 BrokerSinkHintCause::BroadGrant,
-                broker_broad_grant_error(sink),
+                broker_broad_grant_error(sink, None),
             ),
-        ]
+        ];
+        // Plan 126.1-73: the ancestor form, for the parent and for an
+        // ancestor above it.
+        let mut ancestors = sink.ancestors().skip(1);
+        for ancestor in [ancestors.next(), ancestors.next()].into_iter().flatten() {
+            errors.push((
+                BrokerSinkHintCause::BroadGrant,
+                broker_broad_grant_error(sink, Some(ancestor)),
+            ));
+        }
+        errors
     }
 
     /// Mirror of `receipt_sink.rs::ensure_sink_guarded` (plans 46 and
@@ -2238,10 +2316,15 @@ mod broker {
     /// ([`broker_broad_principal_can_reacl_or_delete`]) is refused, with no
     /// write, with the BroadGrant remedy.
     fn broker_refuse_broad_grant(held: &BrokerHeldVerdict) -> NonoResult<()> {
-        if held.verdict.0 == BrokerSinkShape::Legacy
-            && broker_broad_principal_can_reacl_or_delete(&held.sddl)
-        {
-            return Err(broker_broad_grant_error(held.held.path()));
+        if held.verdict.0 != BrokerSinkShape::Legacy {
+            return Ok(());
+        }
+        if broker_broad_principal_can_reacl_or_delete(&held.sddl) {
+            return Err(broker_broad_grant_error(held.held.path(), None));
+        }
+        // Plan 126.1-73 (R6-B-IN-02): a broad grant on any walked ancestor.
+        if let Some(ancestor) = &held.broad_ancestor {
+            return Err(broker_broad_grant_error(held.held.path(), Some(ancestor)));
         }
         Ok(())
     }
@@ -2251,6 +2334,15 @@ mod broker {
     const MIRROR_BROAD_GRANT_REFUSAL: &str = "grants Everyone, Authenticated Users, Users or \
          Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to \
          write receipts into it";
+
+    /// Mirror of `BROAD_GRANT_ANCESTOR_REFUSAL` (plan 126.1-73).
+    const MIRROR_BROAD_GRANT_ANCESTOR_REFUSAL: &str = "grants Everyone, Authenticated Users, \
+         Users or Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); \
+         refusing to write receipts into the sink";
+
+    /// Mirror of `BROAD_GRANT_ABOVE_PARENT_NOTE` (plan 126.1-73).
+    const MIRROR_BROAD_GRANT_ABOVE_PARENT_NOTE: &str = " is above the sink's parent; the \
+         commands below do not change it: restore its stock ACL first.";
 
     /// Mirror of `LEGACY_SINK_WARNING`: the Legacy-sink warning text.
     const MIRROR_LEGACY_SINK_WARNING: &str = "the receipt sink is in the legacy (pre-hardening) \
@@ -5535,6 +5627,93 @@ mod broker {
             );
         }
 
+        /// Mirror of `broad_grant_ancestor_refused` (plan 126.1-73,
+        /// R6-B-IN-02): a hardened sink under a user-created ancestor given
+        /// `Everyone:(DE)` (icacls, non-elevated) is refused by the broker
+        /// guard and writer, naming the ancestor with the mirrored text, and
+        /// nothing is written. Positive control: the same tree without the
+        /// ACE has no broad ancestor and is not refused by the broad rule.
+        #[test]
+        fn broker_broad_grant_ancestor_refused() {
+            for grant in [true, false] {
+                let scratch = tempfile::tempdir().unwrap();
+                let root = long_form(scratch.path());
+                let anc = root.join("anc");
+                std::fs::create_dir(&anc).unwrap();
+                if grant {
+                    let status = std::process::Command::new("icacls")
+                        .arg(&anc)
+                        .args(["/grant", "*S-1-1-0:(DE)", "/Q"])
+                        .stdout(std::process::Stdio::null())
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "icacls must add Everyone:(DE)");
+                }
+                assert_eq!(
+                    broker_broad_principal_can_reacl_or_delete(&descriptor_and_labels(&anc).0),
+                    grant,
+                    "precondition: the ancestor's broad grant"
+                );
+                let sink = anc.join("receipts");
+                nono::create_dir_with_protected_dacl(&sink, &broker_hardened_sink_entries())
+                    .unwrap();
+                let before = descriptor_and_labels(&sink);
+                assert!(
+                    !broker_broad_principal_can_reacl_or_delete(&before.0),
+                    "precondition: the sink itself carries no broad grant"
+                );
+                let named = format!(
+                    ", {}, {MIRROR_BROAD_GRANT_ANCESTOR_REFUSAL}.",
+                    anc.display()
+                );
+
+                let held = broker_held_sink_verdict(&sink).unwrap();
+                // The first user-owned ancestor, top-down, is above %TEMP%.
+                assert!(
+                    matches!(
+                        held.verdict.1,
+                        BrokerLegacyReason::UntrustedAncestor(ref first) if anc.starts_with(first)
+                    ),
+                    "grant={grant}: {:?}",
+                    held.verdict
+                );
+                if !grant {
+                    assert_eq!(held.broad_ancestor, None, "control: no broad ancestor");
+                    assert!(broker_refuse_broad_grant(&held).is_ok());
+                    continue;
+                }
+                drop(held);
+                let err = ensure_broker_receipt_sink_guarded(&sink, None).unwrap_err();
+                let text = err.to_string();
+                assert!(
+                    text.contains(&named),
+                    "the guard names the ancestor: {text}"
+                );
+                assert!(
+                    text.lines()
+                        .next()
+                        .unwrap()
+                        .contains(phrase_of(BrokerSinkHintCause::BroadGrant)),
+                    "{text}"
+                );
+                assert!(
+                    !text.contains(MIRROR_BROAD_GRANT_ABOVE_PARENT_NOTE),
+                    "{text}"
+                );
+                let err = BrokerReceiptWriter::new("broad-grant-ancestor", &sink).unwrap_err();
+                assert!(err.to_string().contains(&named), "the writer too: {err}");
+                assert_eq!(
+                    descriptor_and_labels(&sink),
+                    before,
+                    "SDDL and labels before = after"
+                );
+                assert!(
+                    std::fs::read_dir(&sink).unwrap().next().is_none(),
+                    "no chain file was created"
+                );
+            }
+        }
+
         /// Mirror of `race_classified_not_adopted` (R5-B-IN-04): a Legacy
         /// directory planted between the sink's NotFound and its create is
         /// classified with the full verdict (and its reason), not adopted as
@@ -5606,23 +5785,30 @@ mod broker {
             }
         }
 
-        /// `@@ <cause> <sink>` sections of the hint-texts file (the CLI test's
-        /// reader).
-        fn hint_text_sections(file: &str) -> Vec<(String, PathBuf, String)> {
-            let mut out: Vec<(String, PathBuf, Vec<&str>)> = Vec::new();
+        /// `@@ <cause> <sink>` or `@@ BroadGrant <sink> | <ancestor>` (plan
+        /// 126.1-73).
+        type HintSection = (String, PathBuf, Option<PathBuf>, String);
+
+        /// The sections of the hint-texts file (the CLI test's reader).
+        fn hint_text_sections(file: &str) -> Vec<HintSection> {
+            let mut out: Vec<(String, PathBuf, Option<PathBuf>, Vec<&str>)> = Vec::new();
             for line in file.lines() {
                 if let Some(header) = line.strip_prefix("@@ ") {
-                    let (cause, sink) = header.split_once(' ').unwrap();
-                    out.push((cause.to_string(), PathBuf::from(sink), Vec::new()));
+                    let (cause, rest) = header.split_once(' ').unwrap();
+                    let (sink, ancestor) = match rest.split_once(" | ") {
+                        Some((sink, ancestor)) => (sink, Some(PathBuf::from(ancestor))),
+                        None => (rest, None),
+                    };
+                    out.push((cause.to_string(), PathBuf::from(sink), ancestor, Vec::new()));
                 } else {
                     out.last_mut()
                         .unwrap_or_else(|| panic!("a body line before any @@ header: {line}"))
-                        .2
+                        .3
                         .push(line);
                 }
             }
             out.into_iter()
-                .map(|(cause, sink, body)| (cause, sink, body.join("\n")))
+                .map(|(cause, sink, ancestor, body)| (cause, sink, ancestor, body.join("\n")))
                 .collect()
         }
 
@@ -5694,11 +5880,23 @@ mod broker {
         #[test]
         fn broker_hint_matches_cli_texts() {
             let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
-            assert!(sections.len() >= 5, "blind: {} sections", sections.len());
+            assert!(sections.len() >= 7, "blind: {} sections", sections.len());
             let mut causes = std::collections::BTreeSet::new();
-            for (cause, sink, body) in &sections {
+            let mut ancestor_forms = 0usize;
+            for (cause, sink, ancestor, body) in &sections {
                 causes.insert(cause.clone());
-                let got = broker_sink_hint_text(sink, cause_named(cause));
+                let got = match ancestor {
+                    Some(ancestor) => {
+                        assert_eq!(
+                            cause_named(cause),
+                            BrokerSinkHintCause::BroadGrant,
+                            "{cause}"
+                        );
+                        ancestor_forms += 1;
+                        broker_broad_ancestor_hint_text(sink, ancestor)
+                    }
+                    None => broker_sink_hint_text(sink, cause_named(cause)),
+                };
                 assert_eq!(
                     &got,
                     body,
@@ -5707,6 +5905,7 @@ mod broker {
                 );
             }
             assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+            assert_eq!(ancestor_forms, 2, "both BroadGrant ancestor forms covered");
         }
 
         /// Mirror of `sink_hint_cause_specific` and `sink_hint_ends_with_prose`:
@@ -5729,8 +5928,8 @@ mod broker {
             let errors = broker_sink_cause_errors(&sink);
             assert_eq!(
                 errors.len(),
-                5,
-                "blind: one error per cause plus the Io read"
+                7,
+                "blind: one error per cause plus the Io read and the two BroadGrant ancestor forms"
             );
             let mut seen = std::collections::BTreeSet::new();
             for (cause, err) in &errors {

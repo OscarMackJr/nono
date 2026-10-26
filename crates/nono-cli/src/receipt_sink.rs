@@ -822,6 +822,20 @@ const BROAD_GRANT_REFUSAL: &str = "grants Everyone, Authenticated Users, Users o
      right to re-ACL, re-own, rename or delete it (a broad grant); refusing to write receipts \
      into it";
 
+/// The broad-grant refusal's ancestor form (plan 126.1-73, R6-B-IN-02): the
+/// broad grant is on an ancestor of the sink, named before this text.
+/// Mirrored by the broker (`MIRROR_BROAD_GRANT_ANCESTOR_REFUSAL`).
+const BROAD_GRANT_ANCESTOR_REFUSAL: &str = "grants Everyone, Authenticated Users, Users or \
+     Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to \
+     write receipts into the sink";
+
+/// The note an ancestor broad grant carries when that ancestor is above the
+/// sink's parent (the setup block changes only the sink and its parent),
+/// after the ancestor's path. Mirrored by the broker
+/// (`MIRROR_BROAD_GRANT_ABOVE_PARENT_NOTE`).
+const BROAD_GRANT_ABOVE_PARENT_NOTE: &str = " is above the sink's parent; the commands below do \
+     not change it: restore its stock ACL first.";
+
 /// Whether two paths name the same object, by component (plan 126.1-56):
 /// a verbatim prefix (`\\?\C:`, `\\?\UNC\`) compares equal to its plain
 /// form, the drive letter and every `Normal` component compare ASCII
@@ -928,11 +942,18 @@ impl HeldSink {
 }
 
 /// A [`SinkVerdict`] read from the held sink, with the owner+DACL SDDL it
-/// was read from and the holds themselves.
+/// was read from, the first walked ancestor carrying a broad grant, and the
+/// holds themselves.
 #[derive(Debug)]
 pub(crate) struct HeldVerdict {
     pub(crate) verdict: SinkVerdict,
     sddl: String,
+    /// The first walked ancestor, top-down, on which
+    /// [`broad_principal_can_reacl_or_delete`] holds (plan 126.1-73,
+    /// R6-B-IN-02). The broad-grant rule is separate from the Ancestor rule,
+    /// so this is computed for every verdict, Legacy leaf or not, and also
+    /// under the test-only trusted-chain seam.
+    broad_ancestor: Option<PathBuf>,
     pub(crate) held: HeldSink,
 }
 
@@ -975,9 +996,16 @@ fn sink_verdict_with(
             verdict = SinkVerdict::legacy(LegacyReason::UntrustedAncestor(ancestor.clone()));
         }
     }
+    // The broad-grant rule over every walked ancestor (plan 126.1-73): not
+    // skipped by the trusted-chain seam, which covers the Ancestor rule only.
+    let broad_ancestor = walked
+        .iter()
+        .find(|(_, ancestor_sddl)| broad_principal_can_reacl_or_delete(ancestor_sddl))
+        .map(|(ancestor, _)| ancestor.clone());
     Ok(HeldVerdict {
         verdict,
         sddl,
+        broad_ancestor,
         held: HeldSink {
             path: long,
             _sink: sink,
@@ -1486,6 +1514,18 @@ impl SinkHintCause {
             ),
         }
     }
+
+    /// The BroadGrant cause's second first-sentence form (plan 126.1-73,
+    /// R6-B-IN-02): the broad grant is on `ancestor`, an ancestor of the
+    /// sink. Same lead as [`SinkHintCause::BroadGrant`]'s own form, so the
+    /// cause stays one cause.
+    fn broad_ancestor_first_sentence(shown: &str, ancestor: &str) -> String {
+        format!(
+            "any local user can re-ACL or delete records on this sink; nono does not write \
+             there. An ancestor of the receipt sink {shown}, {ancestor}, \
+             {BROAD_GRANT_ANCESTOR_REFUSAL}."
+        )
+    }
 }
 
 /// The sink-specific remedy text (R4-B-WR-03, plan 126.1-58): the cause's
@@ -1495,8 +1535,38 @@ impl SinkHintCause {
 /// Never suggests a per-user grant and never mentions the user profile or
 /// the working directory.
 fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
-    let mut text = cause.first_sentence(&sink.display().to_string());
+    render_sink_hint(
+        sink,
+        cause.first_sentence(&sink.display().to_string()),
+        None,
+    )
+}
+
+/// The BroadGrant hint for a broad grant on `ancestor`, an ancestor of
+/// `sink` (plan 126.1-73): the ancestor first sentence, then, when the
+/// ancestor is not the sink's parent (compared by component), a prose line
+/// saying the commands below do not change it. The commands are the
+/// unchanged setup block.
+fn broad_ancestor_hint_text(sink: &Path, ancestor: &Path) -> String {
+    let shown_ancestor = ancestor.display().to_string();
+    let first =
+        SinkHintCause::broad_ancestor_first_sentence(&sink.display().to_string(), &shown_ancestor);
+    let is_parent = sink
+        .parent()
+        .is_some_and(|parent| same_path_by_component(parent, ancestor));
+    let note = (!is_parent).then(|| format!("{shown_ancestor}{BROAD_GRANT_ABOVE_PARENT_NOTE}"));
+    render_sink_hint(sink, first, note.as_deref())
+}
+
+/// A sink hint: `first` (the cause's first sentence), the pointer, an
+/// optional extra prose line, the setup block's notes, then the block.
+fn render_sink_hint(sink: &Path, first: String, extra_note: Option<&str>) -> String {
+    let mut text = first;
     text.push_str(SINK_HINT_POINTER);
+    if let Some(note) = extra_note {
+        text.push('\n');
+        text.push_str(note);
+    }
     match sink_setup_block(sink) {
         Ok(block) => {
             for note in &block.notes {
@@ -1570,20 +1640,24 @@ fn descriptor_unreadable_error(err: NonoError, dir: &Path) -> NonoError {
 }
 
 /// The broad-grant refusal (plan 126.1-57) with its remedy (plan 126.1-58,
-/// plan checker warning 8).
-fn broad_grant_error(sink: &Path) -> NonoError {
-    NonoError::Snapshot(format!(
-        "receipt_sink: {}",
-        sink_hint_text(sink, SinkHintCause::BroadGrant)
-    ))
+/// plan checker warning 8). `ancestor` names the ancestor that carries the
+/// broad grant (plan 126.1-73); `None` when it is on the sink itself.
+fn broad_grant_error(sink: &Path, ancestor: Option<&Path>) -> NonoError {
+    let hint = match ancestor {
+        Some(ancestor) => broad_ancestor_hint_text(sink, ancestor),
+        None => sink_hint_text(sink, SinkHintCause::BroadGrant),
+    };
+    NonoError::Snapshot(format!("receipt_sink: {hint}"))
 }
 
 /// One error of each cause, built by the production mapping functions, for
-/// the hint tests (receipt_sink and `main.rs`'s PowerShell parser test).
+/// the hint tests (receipt_sink and `main.rs`'s PowerShell parser test):
+/// the four causes, the Io read form, and the BroadGrant ancestor form for
+/// the sink's parent and grandparent (plan 126.1-73).
 #[cfg(test)]
 pub(crate) fn sink_cause_errors(sink: &Path) -> Vec<(SinkHintCause, NonoError)> {
     let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path".to_string();
-    vec![
+    let mut errors = vec![
         (
             SinkHintCause::CreateFailed,
             sink_error_hint(
@@ -1629,8 +1703,18 @@ pub(crate) fn sink_cause_errors(sink: &Path) -> Vec<(SinkHintCause, NonoError)> 
                 SinkHintCause::LegacyGuardFailed,
             ),
         ),
-        (SinkHintCause::BroadGrant, broad_grant_error(sink)),
-    ]
+        (SinkHintCause::BroadGrant, broad_grant_error(sink, None)),
+    ];
+    // Plan 126.1-73: the ancestor form, for the parent and for an ancestor
+    // above it (the second carries the above-the-parent note).
+    let mut ancestors = sink.ancestors().skip(1);
+    for ancestor in [ancestors.next(), ancestors.next()].into_iter().flatten() {
+        errors.push((
+            SinkHintCause::BroadGrant,
+            broad_grant_error(sink, Some(ancestor)),
+        ));
+    }
+    errors
 }
 
 /// Resolve the receipt sink directory: `%PROGRAMDATA%\nono\receipts`.
@@ -2006,10 +2090,19 @@ pub(crate) fn held_sink_verdict_unhinted(dir: &Path) -> Result<HeldVerdict> {
 }
 
 /// Refuse a Legacy sink that carries a broad grant
-/// ([`broad_principal_can_reacl_or_delete`]), with the BroadGrant remedy.
+/// ([`broad_principal_can_reacl_or_delete`]) on itself or on any walked
+/// ancestor (plan 126.1-73, R6-B-IN-02), with the BroadGrant remedy. The
+/// sink's own grant is reported first; otherwise the first broad ancestor,
+/// top-down, is named.
 fn refuse_broad_grant(held: &HeldVerdict) -> Result<()> {
-    if held.verdict.shape == SinkShape::Legacy && broad_principal_can_reacl_or_delete(&held.sddl) {
-        return Err(broad_grant_error(held.held.path()));
+    if held.verdict.shape != SinkShape::Legacy {
+        return Ok(());
+    }
+    if broad_principal_can_reacl_or_delete(&held.sddl) {
+        return Err(broad_grant_error(held.held.path(), None));
+    }
+    if let Some(ancestor) = &held.broad_ancestor {
+        return Err(broad_grant_error(held.held.path(), Some(ancestor)));
     }
     Ok(())
 }
@@ -2821,7 +2914,7 @@ mod tests {
     use super::*;
     use nono::{EntryPath, LayerAttestationStatus, LayerId, LayerReceiptRow, SessionOutcome};
     use std::os::windows::ffi::OsStrExt;
-    use tempfile::tempdir;
+    use tempfile::{tempdir, TempDir};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -4083,6 +4176,14 @@ mod tests {
         for (name, want) in [
             ("MIRROR_LEGACY_SINK_WARNING", LEGACY_SINK_WARNING),
             ("MIRROR_BROAD_GRANT_REFUSAL", BROAD_GRANT_REFUSAL),
+            (
+                "MIRROR_BROAD_GRANT_ANCESTOR_REFUSAL",
+                BROAD_GRANT_ANCESTOR_REFUSAL,
+            ),
+            (
+                "MIRROR_BROAD_GRANT_ABOVE_PARENT_NOTE",
+                BROAD_GRANT_ABOVE_PARENT_NOTE,
+            ),
             ("MIRROR_REMEDY_HEADER", REMEDY_HEADER),
             ("MIRROR_REMEDY_TERMINATOR", REMEDY_TERMINATOR),
             ("MIRROR_SINK_HINT_POINTER", SINK_HINT_POINTER),
@@ -4906,6 +5007,194 @@ mod tests {
         );
     }
 
+    /// Plan 126.1-73 fixture: `<scratch>\anc` (user-created), optionally given
+    /// an explicit `Everyone:(DE)` ACE (icacls, non-elevated: the owner's
+    /// WRITE_DAC), and the sink `<scratch>\anc\receipts` created in the
+    /// hardened shape under it (`hardened` false: a plain directory). The
+    /// sink's own descriptor never carries a broad grant.
+    fn broad_ancestor_tree(grant: bool, hardened: bool) -> (TempDir, PathBuf, PathBuf) {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let anc = root.join("anc");
+        std::fs::create_dir(&anc).unwrap();
+        if grant {
+            let status = std::process::Command::new("icacls")
+                .arg(&anc)
+                .args(["/grant", "*S-1-1-0:(DE)", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls must add Everyone:(DE)");
+        }
+        let sink = anc.join(RECEIPT_SINK_DIRNAME);
+        if hardened {
+            create_dir_with_protected_dacl(&sink, &hardened_sink_entries()).unwrap();
+        } else {
+            std::fs::create_dir(&sink).unwrap();
+        }
+        assert_eq!(
+            broad_principal_can_reacl_or_delete(&sink_descriptor_and_labels(&anc).0),
+            grant,
+            "precondition: the ancestor's broad grant is on disk exactly when asked"
+        );
+        assert!(
+            !broad_principal_can_reacl_or_delete(&sink_descriptor_and_labels(&sink).0),
+            "precondition: the sink itself carries no broad grant"
+        );
+        (scratch, anc, sink)
+    }
+
+    /// Plan 126.1-73 (R6-B-IN-02): a hardened sink under a user-created
+    /// ancestor that grants Everyone DELETE is Legacy(UntrustedAncestor) and
+    /// is refused by the guard and the writer, naming that ancestor, with the
+    /// BroadGrant first sentence, and with nothing written: the sink's owner,
+    /// DACL and label ACEs are unchanged and no chain file is created.
+    #[test]
+    fn broad_grant_ancestor_refused() {
+        let (_scratch, anc, sink) = broad_ancestor_tree(true, true);
+        let before = sink_descriptor_and_labels(&sink);
+
+        let err = ensure_sink_guarded(&sink, None, None).unwrap_err();
+        let text = err.to_string();
+        let shown = anc.display().to_string();
+        assert!(
+            text.contains(&format!(", {shown}, {BROAD_GRANT_ANCESTOR_REFUSAL}.")),
+            "the refusal names the ancestor: {text}"
+        );
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .contains(phrase_of(SinkHintCause::BroadGrant)),
+            "the BroadGrant first sentence: {text}"
+        );
+        assert!(
+            !text.contains(BROAD_GRANT_ABOVE_PARENT_NOTE),
+            "the ancestor is the sink's parent: no above-the-parent note: {text}"
+        );
+        let err = ReceiptWriter::new("broad-grant-ancestor".to_string(), &sink).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!(", {shown}, {BROAD_GRANT_ANCESTOR_REFUSAL}.")),
+            "the writer refuses too: {err}"
+        );
+        let after = sink_descriptor_and_labels(&sink);
+        assert_eq!(after, before, "owner+DACL SDDL and label ACEs unchanged");
+        assert!(after.1.is_empty(), "no label was written: {:?}", after.1);
+        assert!(
+            !after.0.contains("(D;"),
+            "no DENY ACE was written: {}",
+            after.0
+        );
+        assert!(
+            std::fs::read_dir(&sink).unwrap().next().is_none(),
+            "no chain file was created"
+        );
+    }
+
+    /// Plan 126.1-73 positive control: the same tree WITHOUT the Everyone
+    /// ACE is still Legacy(UntrustedAncestor) (the user owns `anc`), but the
+    /// broad rule does not fire: no broad ancestor, and any error is not the
+    /// BroadGrant one.
+    #[test]
+    fn broad_grant_ancestor_control() {
+        let (_scratch, anc, sink) = broad_ancestor_tree(false, true);
+        let held = held_sink_verdict(&sink).unwrap();
+        // The first user-owned ancestor, top-down, is the profile directory
+        // above %TEMP%, not `anc`.
+        assert!(
+            matches!(
+                held.verdict.reason,
+                LegacyReason::UntrustedAncestor(ref first) if anc.starts_with(first)
+            ),
+            "a user-owned ancestor makes the sink Legacy: {:?}",
+            held.verdict
+        );
+        assert_eq!(held.broad_ancestor, None, "no broad ancestor");
+        assert!(refuse_broad_grant(&held).is_ok());
+        drop(held);
+        if let Err(err) = ensure_sink_guarded(&sink, None, None) {
+            let text = err.to_string();
+            assert!(
+                !text.contains(phrase_of(SinkHintCause::BroadGrant))
+                    && !text.contains("broad grant"),
+                "not the BroadGrant refusal: {text}"
+            );
+        }
+    }
+
+    /// Plan 126.1-73: the broad-grant rule over the ancestors is a separate
+    /// rule, so the test-only trusted-chain seam (which skips the Ancestor
+    /// rule) does not skip it: a Legacy(Descriptor) plain-directory sink under
+    /// the broad ancestor is refused, naming the ancestor.
+    #[test]
+    fn broad_grant_ancestor_refused_under_seam() {
+        let (scratch, anc, sink) = broad_ancestor_tree(true, false);
+        let _seam = trusted_chain(&long_form(scratch.path()));
+        let held = held_sink_verdict(&sink).unwrap();
+        assert_eq!(
+            held.verdict,
+            SinkVerdict::legacy(LegacyReason::Descriptor),
+            "the seam skipped the Ancestor rule; the leaf reason stands"
+        );
+        assert_eq!(held.broad_ancestor.as_deref(), Some(anc.as_path()));
+        drop(held);
+        let before = sink_descriptor_and_labels(&sink);
+        let err = ensure_sink_guarded(&sink, None, None).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(", {}, ", anc.display())),
+            "{err}"
+        );
+        assert_eq!(sink_descriptor_and_labels(&sink), before, "nothing written");
+    }
+
+    /// Plan 126.1-73: the BroadGrant cause's two first-sentence forms. The
+    /// sink's own grant names no ancestor; an ancestor that is the sink's
+    /// parent is named with no note; one above the parent is named and
+    /// followed by the above-the-parent note on the next line. All three
+    /// carry the same lead phrase and the whole setup block.
+    #[test]
+    fn broad_grant_ancestor_hint_forms() {
+        let sink = PathBuf::from(r"C:\ProgramData\nono\receipts");
+        let commands = sink_setup_commands(&sink).unwrap();
+        let own = broad_grant_error(&sink, None).to_string();
+        let parent = broad_grant_error(&sink, Some(Path::new(r"C:\ProgramData\nono"))).to_string();
+        let above = broad_grant_error(&sink, Some(Path::new(r"C:\ProgramData"))).to_string();
+        for text in [&own, &parent, &above] {
+            assert!(
+                text.lines()
+                    .next()
+                    .unwrap()
+                    .contains(phrase_of(SinkHintCause::BroadGrant)),
+                "{text}"
+            );
+            let lines: Vec<&str> = text.lines().collect();
+            for command in &commands {
+                assert!(lines.contains(&command.as_str()), "{command}: {text}");
+            }
+        }
+        assert!(!own.contains("An ancestor of"), "{own}");
+        assert!(
+            parent.lines().next().unwrap().contains(
+                r"An ancestor of the receipt sink C:\ProgramData\nono\receipts, C:\ProgramData\nono, "
+            ),
+            "{parent}"
+        );
+        assert!(!parent.contains(BROAD_GRANT_ABOVE_PARENT_NOTE), "{parent}");
+        assert_eq!(
+            above.lines().nth(1),
+            Some(format!(r"C:\ProgramData{BROAD_GRANT_ABOVE_PARENT_NOTE}").as_str()),
+            "{above}"
+        );
+        // The verbatim spelling of the parent is still the parent.
+        let verbatim =
+            broad_grant_error(&sink, Some(Path::new(r"\\?\C:\ProgramData\nono"))).to_string();
+        assert!(
+            !verbatim.contains(BROAD_GRANT_ABOVE_PARENT_NOTE),
+            "{verbatim}"
+        );
+    }
+
     /// R5-B-IN-04: a Legacy directory planted between the sink's NotFound
     /// and its create is classified with the full verdict (and its reason),
     /// not adopted as the hardened create.
@@ -5100,8 +5389,8 @@ mod tests {
         let errors = sink_cause_errors(&sink);
         assert_eq!(
             errors.len(),
-            5,
-            "blind: one error per cause plus the Io read"
+            7,
+            "blind: one error per cause plus the Io read and the two BroadGrant ancestor forms"
         );
         let mut seen = std::collections::BTreeSet::new();
         for (cause, err) in &errors {
@@ -5186,21 +5475,29 @@ mod tests {
     /// with `@@ <cause> <sink>`; the body is every line up to the next one.
     const SINK_HINT_TEXTS_FILE: &str = include_str!("sink_hint_texts.txt");
 
-    fn hint_text_sections(file: &str) -> Vec<(String, PathBuf, String)> {
-        let mut out: Vec<(String, PathBuf, Vec<&str>)> = Vec::new();
+    /// `@@ <cause> <sink>` or, for the BroadGrant ancestor form (plan
+    /// 126.1-73), `@@ BroadGrant <sink> | <ancestor>`.
+    type HintSection = (String, PathBuf, Option<PathBuf>, String);
+
+    fn hint_text_sections(file: &str) -> Vec<HintSection> {
+        let mut out: Vec<(String, PathBuf, Option<PathBuf>, Vec<&str>)> = Vec::new();
         for line in file.lines() {
             if let Some(header) = line.strip_prefix("@@ ") {
-                let (cause, sink) = header.split_once(' ').unwrap();
-                out.push((cause.to_string(), PathBuf::from(sink), Vec::new()));
+                let (cause, rest) = header.split_once(' ').unwrap();
+                let (sink, ancestor) = match rest.split_once(" | ") {
+                    Some((sink, ancestor)) => (sink, Some(PathBuf::from(ancestor))),
+                    None => (rest, None),
+                };
+                out.push((cause.to_string(), PathBuf::from(sink), ancestor, Vec::new()));
             } else {
                 out.last_mut()
                     .unwrap_or_else(|| panic!("a body line before any @@ header: {line}"))
-                    .2
+                    .3
                     .push(line);
             }
         }
         out.into_iter()
-            .map(|(cause, sink, body)| (cause, sink, body.join("\n")))
+            .map(|(cause, sink, ancestor, body)| (cause, sink, ancestor, body.join("\n")))
             .collect()
     }
 
@@ -5220,11 +5517,19 @@ mod tests {
     #[test]
     fn sink_hint_texts_match_file() {
         let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
-        assert!(sections.len() >= 5, "blind: {} sections", sections.len());
+        assert!(sections.len() >= 7, "blind: {} sections", sections.len());
         let mut causes = std::collections::BTreeSet::new();
-        for (cause, sink, body) in &sections {
+        let mut ancestor_forms = 0usize;
+        for (cause, sink, ancestor, body) in &sections {
             causes.insert(cause.clone());
-            let got = sink_hint_text(sink, cause_named(cause));
+            let got = match ancestor {
+                Some(ancestor) => {
+                    assert_eq!(cause_named(cause), SinkHintCause::BroadGrant, "{cause}");
+                    ancestor_forms += 1;
+                    broad_ancestor_hint_text(sink, ancestor)
+                }
+                None => sink_hint_text(sink, cause_named(cause)),
+            };
             assert_eq!(
                 &got,
                 body,
@@ -5233,6 +5538,7 @@ mod tests {
             );
         }
         assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+        assert_eq!(ancestor_forms, 2, "both BroadGrant ancestor forms covered");
     }
 
     /// Plan 126.1-58: the CLI's block for `C:\ProgramData\nono\receipts`
