@@ -2699,6 +2699,167 @@ pub fn open_directory_no_follow_read(path: &Path) -> Result<std::fs::File> {
     )
 }
 
+/// The normalized path the open handle names (`GetFinalPathNameByHandleW`,
+/// `FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`). The result usually carries the
+/// `\\?\` prefix.
+///
+/// # Errors
+///
+/// The OS error when the path cannot be read, or an error when the path kept
+/// growing across three reads.
+#[cfg(target_os = "windows")]
+pub fn final_path_of_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+
+    let mut buf: Vec<u16> = vec![0; 512];
+    for _ in 0..3 {
+        let capacity = u32::try_from(buf.len())
+            .map_err(|_| std::io::Error::other("final path buffer too large"))?;
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call, and `buf` is a writable buffer of exactly `capacity` u16s.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = usize::try_from(written)
+            .map_err(|_| std::io::Error::other("final path length overflow"))?;
+        if written < buf.len() {
+            buf.truncate(written);
+            return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        buf.resize(written, 0);
+    }
+    Err(std::io::Error::other(
+        "final path kept growing while it was read",
+    ))
+}
+
+/// Strips a Win32 verbatim prefix: `\\?\UNC\server\share` becomes
+/// `\\server\share` and `\\?\C:\x` becomes `C:\x`. Any other path is returned
+/// unchanged.
+#[cfg(target_os = "windows")]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let verbatim_unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+    if wide.starts_with(&verbatim_unc) {
+        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
+        out.extend_from_slice(&wide[verbatim_unc.len()..]);
+        return PathBuf::from(OsString::from_wide(&out));
+    }
+    if wide.starts_with(&verbatim) {
+        return PathBuf::from(OsString::from_wide(&wide[verbatim.len()..]));
+    }
+    path.to_path_buf()
+}
+
+/// Whether `a` and `b` name the same path, by component: the prefix and the
+/// root must match exactly (std normalizes the drive letter's case), each
+/// `Normal` component is compared ASCII case-insensitively, and the
+/// component counts must agree. A verbatim `\\?\` prefix is stripped from
+/// both first.
+#[cfg(target_os = "windows")]
+fn same_path_by_component(a: &Path, b: &Path) -> bool {
+    let a = strip_verbatim_prefix(a);
+    let b = strip_verbatim_prefix(b);
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(Component::Normal(x)), Some(Component::Normal(y))) => {
+                if !x.eq_ignore_ascii_case(y) {
+                    return false;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Opens every ancestor of `path` TOP-DOWN (the volume root first, the parent
+/// of `path` last) with [`open_directory_no_follow_read`], and returns each
+/// ancestor with its owner + DACL SDDL read BY HANDLE.
+///
+/// Why top-down and one open per component: `FILE_FLAG_OPEN_REPARSE_POINT`
+/// stops only at the LAST component of the path it is given, so a junction
+/// at an intermediate component would be followed silently by a path-based
+/// read. Opening each component as the last one refuses a junction or
+/// symbolic link at ANY component when that component is opened. Each handle
+/// is then checked with [`final_path_of_handle`]: the final path must equal
+/// the walked path by component (a verbatim prefix stripped, `Normal`
+/// components compared ASCII case-insensitively, prefix and root exactly);
+/// otherwise the walk fails with "an ancestor resolves elsewhere".
+///
+/// Callers must pass an ABSOLUTE, LONG-FORM path (a known folder, or a path
+/// already in long form): an 8.3 short-name component never equals its final
+/// path, so the walk fails closed on it by design. `path` itself is not
+/// opened.
+///
+/// This is a mechanism only: it applies no rule, knows no trusted SID and no
+/// sink path. The caller classifies the returned SDDL (the library stays
+/// policy-free).
+///
+/// # Errors
+///
+/// `NonoError::Io` for a relative path, a failed open (including a reparse
+/// point or a non-directory at any ancestor), an unreadable final path, or an
+/// ancestor that resolves elsewhere; `NonoError::DaclApplyFailed` when a
+/// descriptor cannot be read (from [`owner_dacl_sddl_of_file`]).
+#[cfg(target_os = "windows")]
+pub fn walk_ancestors_no_follow(path: &Path) -> Result<Vec<(PathBuf, String)>> {
+    if !path.is_absolute() {
+        return Err(NonoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "walk_ancestors_no_follow needs an absolute path, got {}",
+                path.display()
+            ),
+        )));
+    }
+    let mut ancestors: Vec<&Path> = path.ancestors().skip(1).collect();
+    ancestors.reverse();
+    let mut out = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        let handle = open_directory_no_follow_read(ancestor)?;
+        let final_path = final_path_of_handle(&handle)
+            .map_err(|e| reading_error(&format!("the final path of {}", ancestor.display()), &e))?;
+        if !same_path_by_component(&final_path, ancestor) {
+            return Err(NonoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "an ancestor resolves elsewhere: {} opens as {}",
+                    ancestor.display(),
+                    final_path.display()
+                ),
+            )));
+        }
+        let sddl = owner_dacl_sddl_of_file(&handle, ancestor)?;
+        out.push((ancestor.to_path_buf(), sddl));
+    }
+    Ok(out)
+}
+
 /// Returns the SDDL SID string of the user in the current process token.
 ///
 /// # Errors
@@ -8007,5 +8168,201 @@ mod no_follow_tests {
         let err = result.unwrap_err();
         assert!(err.to_string().contains("malformed SACL"), "{err}");
         assert!(err.to_string().contains("reading"), "{err}");
+    }
+}
+
+/// Phase 126.1 plan 54 Task 2: the final path by handle and the top-down,
+/// no-follow ancestor walk.
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod ancestor_walk_tests {
+    use super::{
+        final_path_of_handle, open_directory_no_follow_read, owner_dacl_sddl,
+        same_path_by_component, strip_verbatim_prefix, walk_ancestors_no_follow,
+    };
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Path, PathBuf};
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn system32_exe(name: &str) -> PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("windir"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        system_root.join("System32").join(format!("{name}.exe"))
+    }
+
+    fn make_junction(link: &Path, target: &Path) {
+        let output = Command::new(system32_exe("cmd"))
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A scratch root under %TEMP% and its LONG-FORM, non-verbatim path (the
+    /// walk's documented input form).
+    fn long_form_root() -> (TempDir, PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("walk-test-")
+            .tempdir()
+            .unwrap();
+        let long = strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap());
+        (dir, long)
+    }
+
+    #[test]
+    fn final_path_of_handle_matches() {
+        let (_guard, root) = long_form_root();
+        let dir = root.join("final");
+        std::fs::create_dir(&dir).unwrap();
+        let handle = open_directory_no_follow_read(&dir).unwrap();
+        let final_path = final_path_of_handle(&handle).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        assert!(
+            same_path_by_component(&final_path, &canonical),
+            "{} vs {}",
+            final_path.display(),
+            canonical.display()
+        );
+        // Negative control: a sibling does not compare equal.
+        assert!(!same_path_by_component(&final_path, &root.join("other")));
+    }
+
+    #[test]
+    fn walk_top_down_order() {
+        let (_guard, root) = long_form_root();
+        let leaf = root.join("a").join("b").join("c");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let walked = walk_ancestors_no_follow(&leaf).unwrap();
+        let mut expected: Vec<PathBuf> = leaf.ancestors().skip(1).map(Path::to_path_buf).collect();
+        expected.reverse();
+        let got: Vec<PathBuf> = walked.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(got, expected);
+        assert!(
+            matches!(got[0].components().next_back(), Some(Component::RootDir)),
+            "first entry is the volume root: {}",
+            got[0].display()
+        );
+        assert_eq!(got.last().unwrap(), &root.join("a").join("b"));
+        for (path, sddl) in &walked {
+            assert!(
+                sddl.starts_with("O:") && sddl.contains("D:"),
+                "{}: {sddl}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn walk_refuses_intermediate_junction() {
+        let (_guard, root) = long_form_root();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("x")).unwrap();
+        let junction = root.join("j");
+        make_junction(&junction, &real);
+        let through = junction.join("x").join("leaf");
+        // The old by-path read follows the junction and succeeds.
+        owner_dacl_sddl(&junction.join("x")).unwrap();
+        let err = walk_ancestors_no_follow(&through).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("reparse point"), "{text}");
+        assert!(text.contains(&junction.display().to_string()), "{text}");
+        // Positive control: the same tree through the real directory walks.
+        walk_ancestors_no_follow(&real.join("x").join("leaf")).unwrap();
+    }
+
+    #[test]
+    fn walk_refuses_relative_path() {
+        assert!(walk_ancestors_no_follow(Path::new(r"a\b\c")).is_err());
+    }
+
+    /// Secondary structural guard: the walk compares every ancestor's final
+    /// path (by handle) with the walked path, by component.
+    #[test]
+    fn walk_compares_final_path() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn walk_ancestors_no_follow(")
+            .expect("walk present");
+        let body = &source[start..];
+        let end = body.find("\n\x7d\n").expect("walk body ends");
+        let body = &body[..end];
+        assert!(
+            body.contains("open_directory_no_follow_read(ancestor)"),
+            "{body}"
+        );
+        assert!(body.contains("final_path_of_handle(&handle)"), "{body}");
+        assert!(
+            body.contains("same_path_by_component(&final_path, ancestor)"),
+            "{body}"
+        );
+        assert!(body.contains("owner_dacl_sddl_of_file(&handle"), "{body}");
+        let compare = include_str!("windows.rs");
+        let start = compare
+            .find("fn same_path_by_component(")
+            .expect("compare present");
+        let compare = &compare[start..];
+        let compare = &compare[..compare.find("\n\x7d\n").expect("compare ends")];
+        assert!(compare.contains(".components()"), "{compare}");
+        assert!(compare.contains("eq_ignore_ascii_case"), "{compare}");
+    }
+
+    /// The 8.3 short name of `long` (the last component only), or `None` when
+    /// the volume has no short name for it.
+    fn short_name_of(long: &Path) -> Option<std::ffi::OsString> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is a nul-terminated UTF-16 buffer and `buf` is a
+        // writable buffer of exactly 1024 u16s.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let written = usize::try_from(written).unwrap();
+        if written == 0 || written >= buf.len() {
+            return None;
+        }
+        buf.truncate(written);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        let name = short.file_name()?.to_os_string();
+        let long_name = long.file_name()?;
+        if name.eq_ignore_ascii_case(long_name) {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    #[test]
+    fn walk_short_name_fails_closed() {
+        let (_guard, root) = long_form_root();
+        let long = root.join("longdirectoryname-walk-probe");
+        std::fs::create_dir_all(long.join("x")).unwrap();
+        let Some(short) = short_name_of(&long) else {
+            let volume = root
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            println!("walk_short_name_fails_closed: SKIPPED (8.3 names disabled on {volume})");
+            return;
+        };
+        println!("walk_short_name_fails_closed: RAN (short name {short:?})");
+        let through_short = root.join(&short).join("x");
+        let err = walk_ancestors_no_follow(&through_short).unwrap_err();
+        assert!(err.to_string().contains("resolves elsewhere"), "{err}");
+        // Positive control: the same tree under its long-form path walks.
+        walk_ancestors_no_follow(&long.join("x")).unwrap();
     }
 }

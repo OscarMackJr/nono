@@ -118,9 +118,10 @@ pub use sandbox::windows::{
 #[cfg(target_os = "windows")]
 pub use sandbox::windows::{
     apply_protected_dacl, create_dir_with_protected_dacl, create_file_with_protected_dacl,
-    current_user_sid_string, dacl_to_sddl, mandatory_label_aces_of_file, open_directory_holding,
-    open_directory_no_follow_read, owner_dacl_sddl, owner_dacl_sddl_of_file, MandatoryLabelAce,
-    ProtectedAce, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
+    current_user_sid_string, dacl_to_sddl, final_path_of_handle, mandatory_label_aces_of_file,
+    open_directory_holding, open_directory_no_follow_read, owner_dacl_sddl,
+    owner_dacl_sddl_of_file, walk_ancestors_no_follow, MandatoryLabelAce, ProtectedAce,
+    OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
 };
 // AgentRegistry and AgentClassification are available on all platforms
 // (classify returns NotAnAgent on non-Windows; insert works everywhere).
