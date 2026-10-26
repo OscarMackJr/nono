@@ -118,6 +118,12 @@ pub(crate) fn drain_job(job: HANDLE, bound: Duration, ops: &impl JobOps) -> bool
     }
 }
 
+/// Fixed `nono_security` text when a session job did not empty within
+/// [`JOB_DRAIN_BOUND`] (plan 126.1-67: generalised from the agent-only text,
+/// since a non-agent session holding its chain file drains too).
+const JOB_DRAIN_TIMEOUT_WARNING: &str = "the session job did not empty within the drain bound; \
+     held session files stay held until supervisor exit";
+
 /// R2-B-CR-02 / R3-B-WR-03: terminate the job, wait for it to empty, close
 /// our handle, and only then release the session-lifetime guards: `hold`
 /// first, then `sink` (the receipt-sink DENY ACE revoke). When the job does
@@ -150,7 +156,7 @@ pub(crate) fn drain_job_then_release<H, G>(
     } else {
         tracing::warn!(
             target: "nono_security",
-            "agent job did not empty within the drain bound; the session records and the receipt sink deny ACE stay held until supervisor exit"
+            "{JOB_DRAIN_TIMEOUT_WARNING}"
         );
         std::mem::forget(hold);
         std::mem::forget(sink);
@@ -209,18 +215,26 @@ impl ProcessContainment {
     }
 }
 
-/// What `ProcessContainment::drop` does with the job and the guards: with a
-/// hold, drain then release (hold, then sink guard); without one, exactly the
-/// historical close-only behaviour followed by the sink guard drop, so
-/// non-agent sessions drain exactly as before.
+/// What `ProcessContainment::drop` does with the job and the guards: with
+/// `drain`, terminate, drain (bounded), close, then release (hold, then the
+/// sink tail), or leak both on a drain timeout; without it, exactly the
+/// historical close-only behaviour followed by the sink tail drop.
+///
+/// Plan 126.1-67 (R5-C-IN-10, R5-B-IN-02): the caller drains whenever a
+/// record hold OR a chain-file hold is present, so a session's held files
+/// are released only once nothing in its job can still use them (a
+/// grandchild alive after `KILL_ON_JOB_CLOSE` starts can no longer delete
+/// the chain file in that window). A session with neither keeps the
+/// close-only release.
 pub(crate) fn release_containment<H, G>(
     job: HANDLE,
     hold: Option<H>,
     sink: Option<G>,
+    drain: bool,
     bound: Duration,
     ops: &impl JobOps,
 ) {
-    if hold.is_some() {
+    if drain {
         drain_job_then_release(job, hold, sink, bound, ops);
     } else {
         ops.close(job);
@@ -252,14 +266,31 @@ impl Drop for ProcessContainment {
             drop(chain);
             return;
         }
-        // Plan 126.1-52 addendum: the chain-file hold travels with the sink
-        // guard (same release point, same leak on a drain timeout); the tuple
-        // drops the sink guard first, then the chain hold.
-        let tail = (sink.is_some() || chain.is_some()).then_some((sink, chain));
         // `self.job` was returned by CreateJobObjectW and is owned by this
         // struct; `release_containment` closes it exactly once.
-        release_containment(self.job, hold, tail, JOB_DRAIN_BOUND, &Win32JobOps);
+        release_session_guards(self.job, hold, sink, chain, JOB_DRAIN_BOUND, &Win32JobOps);
     }
+}
+
+/// The guard release of `ProcessContainment::drop`, generic over the guards
+/// and the [`JobOps`] so the tests drive the decision with fakes.
+///
+/// Plan 126.1-52 addendum: the chain-file hold travels with the sink guard
+/// (same release point, same leak on a drain timeout); the tuple drops the
+/// sink guard first, then the chain hold. Plan 126.1-67 (R5-C-IN-10,
+/// R5-B-IN-02): a chain hold drains the job first, as a record hold does,
+/// for non-agent sessions too.
+pub(crate) fn release_session_guards<H, G, C>(
+    job: HANDLE,
+    hold: Option<H>,
+    sink: Option<G>,
+    chain: Option<C>,
+    bound: Duration,
+    ops: &impl JobOps,
+) {
+    let drain = hold.is_some() || chain.is_some();
+    let tail = (sink.is_some() || chain.is_some()).then_some((sink, chain));
+    release_containment(job, hold, tail, drain, bound, ops);
 }
 
 /// Phase 126.1 plan 29: give the agent session's revoke guard a duplicated
@@ -11651,6 +11682,7 @@ mod agent_hold_job_tests {
             std::ptr::null_mut(),
             Some(DropFlag(Rc::clone(&log))),
             Some(SinkFlag(Rc::clone(&log))),
+            true,
             Duration::from_secs(5),
             &ops,
         );
@@ -11677,6 +11709,7 @@ mod agent_hold_job_tests {
             std::ptr::null_mut(),
             Some(DropFlag(Rc::clone(&log))),
             Some(SinkFlag(Rc::clone(&log))),
+            true,
             Duration::from_millis(60),
             &ops,
         );
@@ -11698,6 +11731,7 @@ mod agent_hold_job_tests {
             std::ptr::null_mut(),
             None,
             Some(SinkFlag(Rc::clone(&log))),
+            false,
             Duration::from_secs(5),
             &ops,
         );
@@ -11729,6 +11763,106 @@ mod agent_hold_job_tests {
         let ops = FakeOps::new(&log, &[0]);
         release_containment::<DropFlag, SinkFlag>(
             std::ptr::null_mut(),
+            None,
+            None,
+            false,
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(*log.borrow(), vec!["close"], "close only, no terminate");
+    }
+
+    struct ChainFlag(Log);
+    impl Drop for ChainFlag {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("chain-dropped");
+        }
+    }
+
+    /// Plan 126.1-67 (R5-C-IN-10): a session with a chain hold and no record
+    /// hold (every non-agent session that wrote a chain record) drains the
+    /// job before the chain hold is released; on a drain timeout the chain
+    /// hold is leaked with the sink guard.
+    #[test]
+    fn release_drains_when_chain_hold_present() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[2, 0]);
+        release_session_guards(
+            std::ptr::null_mut(),
+            None::<DropFlag>,
+            None::<SinkFlag>,
+            Some(ChainFlag(Rc::clone(&log))),
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec!["terminate", "query", "query", "close", "chain-dropped"]
+        );
+
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[0]);
+        release_session_guards(
+            std::ptr::null_mut(),
+            None::<DropFlag>,
+            Some(SinkFlag(Rc::clone(&log))),
+            Some(ChainFlag(Rc::clone(&log))),
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "terminate",
+                "query",
+                "close",
+                "sink-dropped",
+                "chain-dropped"
+            ]
+        );
+
+        // A job that never empties: both stay held (0 drops), close still runs.
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[1]);
+        release_session_guards(
+            std::ptr::null_mut(),
+            None::<DropFlag>,
+            Some(SinkFlag(Rc::clone(&log))),
+            Some(ChainFlag(Rc::clone(&log))),
+            Duration::from_millis(60),
+            &ops,
+        );
+        let log = log.borrow();
+        let drops = log.iter().filter(|e| e.ends_with("-dropped")).count();
+        assert_eq!(
+            drops, 0,
+            "a drain timeout must keep the chain hold: {log:?}"
+        );
+        assert_eq!(log.first(), Some(&"terminate"), "{log:?}");
+        assert_eq!(log.last(), Some(&"close"), "close still runs: {log:?}");
+    }
+
+    /// Plan 126.1-67: a session with neither a record hold nor a chain hold
+    /// keeps the historical close-only release (no terminate, no query).
+    #[test]
+    fn release_close_only_without_holds() {
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[0]);
+        release_session_guards(
+            std::ptr::null_mut(),
+            None::<DropFlag>,
+            Some(SinkFlag(Rc::clone(&log))),
+            None::<ChainFlag>,
+            Duration::from_secs(5),
+            &ops,
+        );
+        assert_eq!(*log.borrow(), vec!["close", "sink-dropped"]);
+
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[0]);
+        release_session_guards::<DropFlag, SinkFlag, ChainFlag>(
+            std::ptr::null_mut(),
+            None,
             None,
             None,
             Duration::from_secs(5),
@@ -11768,7 +11902,72 @@ mod agent_hold_job_tests {
         let containment = create_process_containment(None, None).unwrap();
         containment.attach_record_hold(hold);
 
-        let mut cmd: Vec<u16> = std::ffi::OsStr::new("cmd.exe /c ping -n 30 127.0.0.1")
+        let pi = spawn_in_job(&containment, "cmd.exe /c ping -n 30 127.0.0.1");
+
+        // While the containment lives the records cannot be deleted.
+        assert!(std::fs::remove_file(&dir.paths().receipt).is_err());
+        assert!(std::fs::remove_file(&dir.paths().agent).is_err());
+
+        drop(containment);
+
+        let waited = unsafe {
+            // SAFETY: `pi.hProcess` is a live process handle owned by this test.
+            WaitForSingleObject(pi.hProcess, 1000)
+        };
+        assert_eq!(waited, 0, "WAIT_OBJECT_0: the process must be dead");
+        // Only now are the records deletable.
+        std::fs::remove_file(&dir.paths().receipt).unwrap();
+        std::fs::remove_file(&dir.paths().agent).unwrap();
+        unsafe {
+            // SAFETY: both handles are owned by this test and closed once.
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    }
+
+    /// Plan 126.1-67 (plan checker info 13): how long `ProcessContainment`'s
+    /// release takes for a session holding its chain file once its only
+    /// process has exited (the normal non-agent teardown). 5 real jobs;
+    /// prints only.
+    #[test]
+    #[ignore = "live: measures the containment release of 5 real jobs (plan 126.1-67)"]
+    fn chain_hold_release_latency_live() {
+        let sink = tempfile::tempdir().unwrap();
+        let mut runs_us: Vec<u128> = Vec::new();
+        for n in 0..5 {
+            let sid = format!("chain-hold-latency-{n}");
+            crate::receipt_sink::ReceiptWriter::new(sid.clone(), sink.path())
+                .unwrap()
+                .write_receipt(&build_unspawned_refusal_receipt(&sid))
+                .unwrap();
+            let containment = create_process_containment(None, None).unwrap();
+            let pi = spawn_in_job(&containment, "cmd.exe /c exit 0");
+            let waited = unsafe {
+                // SAFETY: `pi.hProcess` is a live process handle owned by this test.
+                WaitForSingleObject(pi.hProcess, 10_000)
+            };
+            assert_eq!(waited, 0, "the child must exit");
+            containment.attach_chain_hold(hold_session_chain_file(sink.path(), &sid).unwrap());
+            let started = std::time::Instant::now();
+            drop(containment);
+            runs_us.push(started.elapsed().as_micros());
+            unsafe {
+                // SAFETY: both handles are owned by this test and closed once.
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+        }
+        let mut sorted = runs_us.clone();
+        sorted.sort_unstable();
+        println!(
+            "chain_hold_release_latency runs_us={runs_us:?} median_us={}",
+            sorted[2]
+        );
+    }
+
+    /// Create `cmdline` suspended, put it in `containment`'s job, resume it.
+    fn spawn_in_job(containment: &ProcessContainment, cmdline: &str) -> PROCESS_INFORMATION {
+        let mut cmd: Vec<u16> = std::ffi::OsStr::new(cmdline)
             .encode_wide()
             .chain(Some(0))
             .collect();
@@ -11798,28 +11997,9 @@ mod agent_hold_job_tests {
             )
         };
         assert_ne!(created, 0, "CreateProcessW failed");
-        apply_process_handle_to_containment(&containment, pi.hProcess).unwrap();
+        apply_process_handle_to_containment(containment, pi.hProcess).unwrap();
         resume_contained_process(pi.hProcess, pi.hThread).unwrap();
-
-        // While the containment lives the records cannot be deleted.
-        assert!(std::fs::remove_file(&dir.paths().receipt).is_err());
-        assert!(std::fs::remove_file(&dir.paths().agent).is_err());
-
-        drop(containment);
-
-        let waited = unsafe {
-            // SAFETY: `pi.hProcess` is a live process handle owned by this test.
-            WaitForSingleObject(pi.hProcess, 1000)
-        };
-        assert_eq!(waited, 0, "WAIT_OBJECT_0: the process must be dead");
-        // Only now are the records deletable.
-        std::fs::remove_file(&dir.paths().receipt).unwrap();
-        std::fs::remove_file(&dir.paths().agent).unwrap();
-        unsafe {
-            // SAFETY: both handles are owned by this test and closed once.
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
+        pi
     }
 
     /// Plan 126.1-52 addendum: while the session's chain file is held, no

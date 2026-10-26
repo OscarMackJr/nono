@@ -362,7 +362,19 @@ mod probe {
     /// child's: the legacy guard denies it on the sink, as production does.
     fn legacy(root: &Path, cr01: bool, session_sid: Option<&str>) -> Fixture {
         let name = if cr01 { "cr01_grant" } else { "legacy_real" };
-        let parent = root.join(name);
+        legacy_at(&root.join(name), name, cr01, session_sid)
+    }
+
+    /// The `legacy` shapes with the ProgramData-like `parent` given (plan
+    /// 126.1-67: the real-launch test needs the sink at the test sink root's
+    /// own `<root>\nono\receipts`).
+    fn legacy_at(
+        parent: &Path,
+        name: &'static str,
+        cr01: bool,
+        session_sid: Option<&str>,
+    ) -> Fixture {
+        let parent = parent.to_path_buf();
         std::fs::create_dir_all(&parent).unwrap();
         set_protected_dacl_sddl(&parent, PROGRAMDATA_LIKE_PARENT_SDDL);
         let sink = parent.join("receipts");
@@ -1041,6 +1053,180 @@ mod probe {
         );
         assert!(own_delete_denied, "the held chain file was deleted: {line}");
         assert!(own_rename_denied, "the held chain file was renamed: {line}");
+    }
+
+    /// One real NON-agent launch through the production `execute_direct`
+    /// path (the same `ExecConfig` shape the live agent tests use: a session
+    /// SID plus the AppContainer moniker and package SID, with no agent
+    /// session). Returns the exit code (or the error text) and the wall time
+    /// of the whole launch, teardown included.
+    fn real_nonagent_launch(
+        session_id: &str,
+        session_sid: &str,
+        script: &str,
+    ) -> (std::result::Result<i32, String>, std::time::Duration) {
+        let cmd_exe = system32().join("cmd.exe");
+        let command: Vec<std::ffi::OsString> = vec![
+            cmd_exe.clone().into_os_string(),
+            "/s".into(),
+            "/c".into(),
+            script.into(),
+        ];
+        let caps = nono::CapabilitySet::new();
+        let cwd = std::env::temp_dir();
+        let app_container_name = crate::exec_strategy::generate_app_container_name();
+        let package_sid = nono::package_sid_to_string(
+            &nono::derive_app_container_sid(&app_container_name).unwrap(),
+        )
+        .unwrap();
+        let config = super::super::ExecConfig {
+            command: &command,
+            resolved_program: &cmd_exe,
+            caps: &caps,
+            env_vars: Vec::new(),
+            cap_file: None,
+            current_dir: &cwd,
+            session_sid: Some(session_sid.to_string()),
+            app_container_name: Some(app_container_name),
+            package_sid: Some(package_sid),
+            interactive_shell: false,
+            session_token: None,
+            cap_pipe_rendezvous_path: None,
+            allowed_env_vars: None,
+            denied_env_vars: None,
+            prefers_low_il_broker: false,
+            interpreters: Vec::new(),
+            agent_session: None,
+        };
+        let started = std::time::Instant::now();
+        let result = crate::exec_strategy::execute_direct(
+            &config,
+            &crate::launch_runtime::ResourceLimits::default(),
+            Some(session_id),
+        );
+        (result.map_err(|e| e.to_string()), started.elapsed())
+    }
+
+    /// A non-elevated `%TEMP%` scratch root in long form, and the
+    /// `legacy_real` sink built at the test sink root's own
+    /// `<root>\nono\receipts` (so `resolve_sink_dir` under the override is
+    /// that sink), guarded for `session_sid`.
+    fn legacy_launch_root(
+        prefix: &str,
+        session_sid: &str,
+    ) -> (tempfile::TempDir, PathBuf, Fixture) {
+        assert!(
+            !super::super::is_admin_process(),
+            "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+        );
+        let owned = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let root =
+            nono::long_path_name(owned.path()).unwrap_or_else(|_| owned.path().to_path_buf());
+        let fixture = legacy_at(&root.join("nono"), "legacy_real", false, Some(session_sid));
+        (owned, root, fixture)
+    }
+
+    /// Remove the scratch root, or print where it is.
+    fn close_scratch(owned: tempfile::TempDir, what: &str) {
+        let path = owned.path().to_path_buf();
+        if let Err(e) = owned.close() {
+            println!(
+                "{what} scratch root NOT removed ({e}): {} (cleanup: Remove-Item -Recurse -Force \
+                 -LiteralPath '{}')",
+                path.display(),
+                path.display()
+            );
+        }
+    }
+
+    /// Plan 126.1-67 (R5-C-IN-04): a REAL non-agent launch through the
+    /// production spawn path holds its own chain file against its own child.
+    /// The sink is the `legacy_real` shape (plan 46: the WriteRestricted child
+    /// deletes any unheld chain file there) at the scratch test sink root. The
+    /// child runs `del /q <sink>\*.jsonl`: the session's own chain file
+    /// (written by the gate, held by `finish_spawned_child`) survives, and the
+    /// planted, unheld `probe-foreign.jsonl` is deleted (positive control: the
+    /// delete right exists, so the survival is the hold's). Nothing is
+    /// written under `C:\ProgramData` (the resolved sink is asserted under the
+    /// scratch root by component).
+    #[test]
+    #[ignore = "live: a real non-agent launch on a legacy_real scratch sink; run from a \
+                non-elevated PowerShell (plan 126.1-67)"]
+    fn chain_hold_live_real_launch() {
+        let session_sid = super::super::generate_session_sid();
+        let (owned, root, fixture) = legacy_launch_root("nono-chainhold-launch-", &session_sid);
+        let session_id = format!("20261026-000067-{}", std::process::id());
+        let own_chain = fixture.sink.join(format!("{session_id}.jsonl"));
+        let script = format!("del /q {}\\*.jsonl & exit 0", path_text(&fixture.sink));
+        let (exit, line) = {
+            let _override = test_sink_root::Override::install(root.clone());
+            let resolved = resolve_sink_dir().unwrap();
+            assert!(
+                resolved.starts_with(&root),
+                "the test sink root override is not active: {}",
+                resolved.display()
+            );
+            assert_eq!(
+                resolved, fixture.sink,
+                "the launch must chain into the fixture"
+            );
+            assert!(fixture.foreign.exists(), "the control file was not planted");
+            let (exit, _) = real_nonagent_launch(&session_id, &session_sid, &script);
+            let own_chain_survived = std::fs::read_to_string(&own_chain)
+                .map(|text| text.contains(&session_id))
+                .unwrap_or(false);
+            let foreign_deleted = !fixture.foreign.exists();
+            let line = format!(
+                "chain_hold_launch_probe shape={} own_chain_survived={own_chain_survived} \
+                 foreign_deleted_control={foreign_deleted} child_exit={}",
+                fixture.name,
+                exit.as_ref()
+                    .map_or_else(|e| format!("<err: {e}>"), i32::to_string)
+            );
+            println!("{line}");
+            (exit, line)
+        };
+        close_scratch(owned, "chain_hold_launch_probe");
+        assert!(exit.is_ok(), "the real launch failed: {line}");
+        assert!(
+            line.contains("foreign_deleted_control=true"),
+            "positive control failed (the unheld file was not deleted): the probe is blind: {line}"
+        );
+        assert!(
+            line.contains("own_chain_survived=true"),
+            "the session's own chain file was deleted by its child: {line}"
+        );
+    }
+
+    /// Plan 126.1-67 (plan checker info 13): the wall time of a normal
+    /// non-agent launch of `cmd /c exit 0` (teardown included), 5 runs,
+    /// through the same production path and scratch sink. Prints only.
+    #[test]
+    #[ignore = "live: measures 5 real non-agent launches on a scratch sink; run from a \
+                non-elevated PowerShell (plan 126.1-67)"]
+    fn chain_hold_teardown_latency_live() {
+        let session_sid = super::super::generate_session_sid();
+        let (owned, root, _fixture) = legacy_launch_root("nono-chainhold-latency-", &session_sid);
+        let mut runs_ms = Vec::new();
+        {
+            let _override = test_sink_root::Override::install(root.clone());
+            assert!(resolve_sink_dir().unwrap().starts_with(&root));
+            for n in 0..5 {
+                let session_id = format!("20261026-000167-{}{n}", std::process::id());
+                let (exit, elapsed) = real_nonagent_launch(&session_id, &session_sid, "exit 0");
+                assert_eq!(exit, Ok(0), "run {n}");
+                runs_ms.push(elapsed.as_secs_f64() * 1000.0);
+            }
+        }
+        close_scratch(owned, "chain_hold_teardown_latency");
+        let mut sorted = runs_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let shown: Vec<String> = runs_ms.iter().map(|ms| format!("{ms:.1}")).collect();
+        println!(
+            "chain_hold_launch_latency runs_ms=[{}] median_ms={:.1}",
+            shown.join(", "),
+            sorted[2]
+        );
     }
 
     /// Operator-only (plan 126.1-53 UAT): the same probe over the elevated
