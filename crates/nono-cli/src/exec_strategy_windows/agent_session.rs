@@ -2908,7 +2908,7 @@ mod tests {
         // A plain tempdir has an inherited, unprotected DACL: Legacy.
         let sink = tempfile::tempdir().unwrap();
         assert_eq!(
-            crate::receipt_sink::sink_shape(sink.path()).unwrap(),
+            crate::receipt_sink::sink_shape(sink.path()).unwrap().shape,
             crate::receipt_sink::SinkShape::Legacy
         );
         let before = nono::owner_dacl_sddl(sink.path()).unwrap();
@@ -2954,7 +2954,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            crate::receipt_sink::sink_shape(&sink).unwrap(),
+            crate::receipt_sink::sink_shape(&sink).unwrap().shape,
             crate::receipt_sink::SinkShape::Hardened
         );
         assert!(dir.paths().dir.is_dir());

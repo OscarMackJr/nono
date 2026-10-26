@@ -325,7 +325,7 @@ mod probe {
     fn hardened_ow(root: &Path, files_in_sink: bool) -> Fixture {
         let sink = root.join("hardened_ow").join("receipts");
         ensure_sink_guarded(&sink, None, None).unwrap();
-        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
         let files = if files_in_sink {
             sink.clone()
         } else {
@@ -361,7 +361,7 @@ mod probe {
             assert!(status.success(), "the CR-01 grant must apply");
         }
         ensure_sink_guarded(&sink, session_sid, None).unwrap();
-        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Legacy);
+        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Legacy);
         Fixture {
             name,
             own: chain_file(&sink, "probe-own"),
@@ -1032,7 +1032,7 @@ mod probe {
         );
         let sink = root.join("receipts");
         assert_eq!(
-            sink_shape(&sink).unwrap(),
+            sink_shape(&sink).unwrap().shape,
             SinkShape::Hardened,
             "{} is not hardened",
             sink.display()
@@ -1120,7 +1120,7 @@ mod probe {
         }
         let sink = root.join("receipts");
         assert_eq!(
-            sink_shape(&sink).unwrap(),
+            sink_shape(&sink).unwrap().shape,
             SinkShape::Legacy,
             "{} must be a user-created (legacy) scratch sink before the elevated setup",
             sink.display()

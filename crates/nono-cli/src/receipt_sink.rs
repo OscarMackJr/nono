@@ -14,11 +14,30 @@
 //!   read control, synchronize, add file, add subdirectory) and NO
 //!   inheritance flags, or is a non-inheritable OWNER RIGHTS ACE with
 //!   read/traverse only;
-//! - the owner is a trusted SID, or its implicit rights are capped by that
-//!   OWNER RIGHTS ACE;
-//! - there is no CREATOR OWNER ACE, and no Low mandatory label.
+//! - the owner is a trusted SID, or it is the CURRENT user and its implicit
+//!   rights are capped by that OWNER RIGHTS ACE (plan 126.1-55, R5-B-CR-01
+//!   fix 2): a capped sink owned by another user is Legacy, because the cap
+//!   stops only NEW `WRITE_DAC` opens and that user may hold a handle from
+//!   before the cap (plan 54 premise 3);
+//! - there is no CREATOR OWNER ACE;
+//! - EVERY mandatory-label ACE is read (plan 126.1-55, R5-B-IN-01): any label
+//!   below Medium, inherit-only or not, is Legacy (an inheritable Low label
+//!   reaches every chain file, plan 54 premise 4), and so is any effective
+//!   label without `NO_WRITE_UP`. No label is fine (implicit Medium,
+//!   `NO_WRITE_UP`).
 //!
-//! Deny ACEs never disqualify. Anything else is [`SinkShape::Legacy`].
+//! Deny ACEs never disqualify. Anything else is [`SinkShape::Legacy`], with a
+//! fixed [`LegacyReason`]. SDDL aliases (SY, BA, BU, OW, WD, AU, IU, CO) are
+//! normalized to full SIDs before any comparison. The sink is opened
+//! no-follow and every read goes through that handle, so a junction at the
+//! sink path is an error, never classified through. The rule is pinned as
+//! data in `sink_rule_rows.txt`.
+//!
+//! **Accepted residual (contract section 8, plan 71):** a sink capped to the
+//! current user is Hardened for that user even if one of that user's OWN
+//! processes kept a `WRITE_DAC` handle from before the cap. Only same-user
+//! processes from before the cap can hold one, and the current user is not
+//! the attacker this rule defends against.
 //!
 //! **Why the writer needs no descriptor write on it.** The WriteRestricted
 //! child's only restricting SID is its per-session SID, and an AppContainer
@@ -296,9 +315,10 @@ use std::sync::Mutex;
 use nono::undo::ContentHash;
 use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
-    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, owner_dacl_sddl,
-    owner_dacl_sddl_of_file, read_mandatory_label_ace, try_set_mandatory_label, EnforcementReceipt,
-    NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
+    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, mandatory_label_aces_of_file,
+    open_directory_no_follow_read, owner_dacl_sddl, owner_dacl_sddl_of_file,
+    try_set_mandatory_label, EnforcementReceipt, NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID,
+    PROTECTED_ACE_FULL_CONTROL,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
@@ -310,6 +330,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::SystemServices::{
     SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
 };
 
 /// The subdirectory `%PROGRAMDATA%` hosts the receipt sink under.
@@ -416,6 +437,10 @@ const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const USERS_SID: &str = "S-1-5-32-545";
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const EVERYONE_SID: &str = "S-1-1-0";
+const AUTHENTICATED_USERS_SID: &str = "S-1-5-11";
+const INTERACTIVE_SID: &str = "S-1-5-4";
+const CREATOR_OWNER_SID: &str = "S-1-3-0";
 
 /// `SECURITY_MANDATORY_MEDIUM_RID`: a label below this is "Low" (or
 /// Untrusted) for [`sink_shape`].
@@ -435,15 +460,78 @@ pub(crate) enum SinkShape {
     Legacy,
 }
 
-/// Map the four SDDL aliases the sink rules name to full SIDs. Every other
-/// alias is returned unchanged, so it can never equal one of the full SIDs it
-/// is compared with (fail closed).
+/// Why a sink is [`SinkShape::Legacy`] (plan 126.1-55). Each variant has one
+/// fixed [`Display`](std::fmt::Display) text; no path or SID is interpolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyReason {
+    /// The sink is Hardened.
+    None,
+    /// The owner or DACL is not in the hardened shape (unparseable, not
+    /// protected, a NULL DACL, an unknown ACE type, an untrusted or
+    /// inheritable allow ACE, or a non-trusted owner without the OWNER RIGHTS
+    /// cap).
+    Descriptor,
+    /// The DACL is hardened and capped by OWNER RIGHTS, but the owner is not
+    /// the current user (R5-B-CR-01 fix 2).
+    ForeignOwner,
+    /// A mandatory label below Medium (inherit-only or not), or an effective
+    /// label without `NO_WRITE_UP` (R5-B-IN-01).
+    Label,
+}
+
+impl std::fmt::Display for LegacyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LegacyReason::None => "the sink is in the hardened shape",
+            LegacyReason::Descriptor => "its owner or DACL is not in the hardened shape",
+            LegacyReason::ForeignOwner => {
+                "it is capped by OWNER RIGHTS but owned by a user other than the current user"
+            }
+            LegacyReason::Label => {
+                "it carries a mandatory label below Medium, or an effective label without \
+                 NO_WRITE_UP"
+            }
+        })
+    }
+}
+
+/// The sink verdict: the shape plus, for [`SinkShape::Legacy`], why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SinkVerdict {
+    /// Hardened or Legacy.
+    pub(crate) shape: SinkShape,
+    /// [`LegacyReason::None`] exactly when `shape` is Hardened.
+    pub(crate) reason: LegacyReason,
+}
+
+impl SinkVerdict {
+    const HARDENED: SinkVerdict = SinkVerdict {
+        shape: SinkShape::Hardened,
+        reason: LegacyReason::None,
+    };
+
+    fn legacy(reason: LegacyReason) -> SinkVerdict {
+        SinkVerdict {
+            shape: SinkShape::Legacy,
+            reason,
+        }
+    }
+}
+
+/// Map every SDDL alias the sink and ancestor rules can meet to its full SID:
+/// SY, BA, BU, OW, WD (Everyone), AU (Authenticated Users), IU (Interactive)
+/// and CO (Creator Owner). Every other alias is returned unchanged, so it can
+/// never equal one of the full SIDs it is compared with (fail closed).
 fn alias_to_sid(trustee: &str) -> &str {
     match trustee {
         "SY" => SYSTEM_SID,
         "BA" => ADMINISTRATORS_SID,
         "BU" => USERS_SID,
         "OW" => OWNER_RIGHTS_SID,
+        "WD" => EVERYONE_SID,
+        "AU" => AUTHENTICATED_USERS_SID,
+        "IU" => INTERACTIVE_SID,
+        "CO" => CREATOR_OWNER_SID,
         other => other,
     }
 }
@@ -494,28 +582,53 @@ fn dacl_flags_protected(flags: &str) -> bool {
     protected
 }
 
-/// The pure hardened-shape rule over an owner+DACL SDDL. See [`SinkShape`]
-/// and the module doc's "Hardened sink" section. Deny ACEs never disqualify
-/// (they only subtract). Anything unparseable is [`SinkShape::Legacy`].
-fn classify_sink_sddl(sddl: &str, has_low_label: bool) -> SinkShape {
-    if has_low_label {
-        return SinkShape::Legacy;
-    }
+/// The label rule (R5-B-IN-01): `true` when EVERY label ACE passes. Any ACE
+/// below Medium fails, inherit-only or not (an inheritable Low label reaches
+/// every chain file created in the sink, plan 54 premise 4). Any EFFECTIVE
+/// ACE (not inherit-only) without `NO_WRITE_UP` fails, whatever its level. No
+/// label at all passes: an unlabelled object is implicitly Medium with
+/// `NO_WRITE_UP`.
+fn labels_hardened(labels: &[nono::MandatoryLabelAce]) -> bool {
+    labels.iter().all(|ace| {
+        let inherit_only = u32::from(ace.flags) & INHERIT_ONLY_ACE != 0;
+        let no_write_up = ace.mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0;
+        ace.rid >= MEDIUM_INTEGRITY_RID && (inherit_only || no_write_up)
+    })
+}
+
+/// The pure sink rule over an owner+DACL SDDL, EVERY mandatory-label ACE and
+/// the current user's SID. See [`SinkShape`] and the module doc's "Hardened
+/// sink" section. Deny ACEs never disqualify (they only subtract). Anything
+/// unparseable is Legacy.
+///
+/// Checked in this order, the first failure giving the reason:
+/// 1. the DACL ([`LegacyReason::Descriptor`]), including a non-trusted owner
+///    without the OWNER RIGHTS cap;
+/// 2. the owner of a capped sink must be trusted or the CURRENT user
+///    ([`LegacyReason::ForeignOwner`]): the cap stops only NEW `WRITE_DAC`
+///    opens, so another user's handle from before the cap would survive it
+///    (plan 54 premise 3);
+/// 3. the labels ([`LegacyReason::Label`], [`labels_hardened`]).
+fn classify_sink_sddl(
+    sddl: &str,
+    labels: &[nono::MandatoryLabelAce],
+    current_user_sid: &str,
+) -> SinkVerdict {
     let Some((owner, dacl)) = split_owner_dacl(sddl) else {
-        return SinkShape::Legacy;
+        return SinkVerdict::legacy(LegacyReason::Descriptor);
     };
     let Ok((flags, aces)) = parse_dacl_sddl(dacl) else {
-        return SinkShape::Legacy;
+        return SinkVerdict::legacy(LegacyReason::Descriptor);
     };
     if !dacl_flags_protected(flags) {
-        return SinkShape::Legacy;
+        return SinkVerdict::legacy(LegacyReason::Descriptor);
     }
     let mut owner_capped = false;
     for ace in &aces {
         match ace.ace_type {
             "D" => continue,
             "A" => {}
-            _ => return SinkShape::Legacy,
+            _ => return SinkVerdict::legacy(LegacyReason::Descriptor),
         }
         if is_trusted_sid(ace.trustee) {
             continue;
@@ -523,7 +636,7 @@ fn classify_sink_sddl(sddl: &str, has_low_label: bool) -> SinkShape {
         let sid = alias_to_sid(ace.trustee);
         let mask = sddl_rights_to_mask(ace.rights);
         if !ace.flags.is_empty() {
-            return SinkShape::Legacy;
+            return SinkVerdict::legacy(LegacyReason::Descriptor);
         }
         if sid == USERS_SID && mask == HARDENED_SINK_USERS_RIGHTS {
             continue;
@@ -532,24 +645,33 @@ fn classify_sink_sddl(sddl: &str, has_low_label: bool) -> SinkShape {
             owner_capped = true;
             continue;
         }
-        return SinkShape::Legacy;
+        return SinkVerdict::legacy(LegacyReason::Descriptor);
     }
-    if is_trusted_sid(owner) || owner_capped {
-        SinkShape::Hardened
-    } else {
-        SinkShape::Legacy
+    if !is_trusted_sid(owner) {
+        if !owner_capped {
+            return SinkVerdict::legacy(LegacyReason::Descriptor);
+        }
+        if alias_to_sid(owner) != current_user_sid {
+            return SinkVerdict::legacy(LegacyReason::ForeignOwner);
+        }
     }
+    if !labels_hardened(labels) {
+        return SinkVerdict::legacy(LegacyReason::Label);
+    }
+    SinkVerdict::HARDENED
 }
 
-/// Read `dir`'s owner, DACL and mandatory label and classify them.
+/// Open `dir` no-follow, read its owner, DACL and every mandatory-label ACE
+/// through that handle, and classify them for the current user.
 ///
 /// # Errors
 ///
-/// `Err` (never `Legacy`-by-default, and never "no label") when the owner,
-/// the DACL or the mandatory label cannot be read (plan 46: the label read
-/// fails closed through [`nono::read_mandatory_label_ace`]).
-pub(crate) fn sink_shape(dir: &Path) -> Result<SinkShape> {
-    sink_shape_with(dir, read_mandatory_label_ace)
+/// `Err` (never `Legacy`-by-default, and never "no label") when `dir` is a
+/// reparse point (junction or symbolic link) or not a directory, or when the
+/// owner, the DACL, the labels or the current user's SID cannot be read
+/// (plan 46: the label read fails closed).
+pub(crate) fn sink_shape(dir: &Path) -> Result<SinkVerdict> {
+    sink_shape_with(dir, mandatory_label_aces_of_file)
 }
 
 /// [`sink_shape`] with the label reader injected, so the fail-closed label
@@ -557,14 +679,13 @@ pub(crate) fn sink_shape(dir: &Path) -> Result<SinkShape> {
 /// `READ_CONTROL`, so no on-disk object separates them).
 fn sink_shape_with(
     dir: &Path,
-    read_label: impl FnOnce(&Path) -> Result<Option<(u32, u32, u8)>>,
-) -> Result<SinkShape> {
-    let sddl = owner_dacl_sddl(dir)?;
-    let has_low_label = matches!(
-        read_label(dir)?,
-        Some((rid, _, flags)) if rid < MEDIUM_INTEGRITY_RID && u32::from(flags) & INHERIT_ONLY_ACE == 0
-    );
-    Ok(classify_sink_sddl(&sddl, has_low_label))
+    read_labels: impl FnOnce(&std::fs::File, &Path) -> Result<Vec<nono::MandatoryLabelAce>>,
+) -> Result<SinkVerdict> {
+    let handle = open_directory_no_follow_read(dir)?;
+    let sddl = owner_dacl_sddl_of_file(&handle, dir)?;
+    let labels = read_labels(&handle, dir)?;
+    let current_user = current_user_sid_string()?;
+    Ok(classify_sink_sddl(&sddl, &labels, &current_user))
 }
 
 /// The DACL a sink the writer creates itself gets, atomically: SYSTEM and
@@ -1132,9 +1253,15 @@ pub fn ensure_sink_guarded(
         )));
     }
 
-    if sink_shape(dir).map_err(|e| sink_error_hint(e, dir))? == SinkShape::Hardened {
+    let verdict = sink_shape(dir).map_err(|e| sink_error_hint(e, dir))?;
+    if verdict.shape == SinkShape::Hardened {
         return Ok(());
     }
+    tracing::debug!(
+        "receipt_sink: {} is a legacy sink ({}); applying the phase-118 guard",
+        dir.display(),
+        verdict.reason
+    );
 
     if let Some(sid) = session_sid {
         deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
@@ -2287,8 +2414,8 @@ mod tests {
     fn sink_shape_label_read_failure_is_err() {
         let parent = tempdir().unwrap();
         let sink = auto_created_sink(parent.path());
-        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
-        let failing = |p: &Path| -> Result<Option<(u32, u32, u8)>> {
+        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
+        let failing = |_: &std::fs::File, p: &Path| -> Result<Vec<nono::MandatoryLabelAce>> {
             Err(NonoError::LabelApplyFailed {
                 path: p.to_path_buf(),
                 hresult: 5,
@@ -2299,9 +2426,240 @@ mod tests {
         assert!(err.to_string().contains("injected"), "{err}");
         // Positive control: the same sink with a readable "no label" is Hardened.
         assert_eq!(
-            sink_shape_with(&sink, |_| Ok(None)).unwrap(),
-            SinkShape::Hardened
+            sink_shape_with(&sink, |_, _| Ok(Vec::new())).unwrap(),
+            SinkVerdict::HARDENED
         );
+        // Every label read reaches the rule: a second, inherit-only Low ACE
+        // behind a Medium NO_WRITE_UP one makes the same sink Legacy(Label).
+        let two = |_: &std::fs::File, _: &Path| -> Result<Vec<nono::MandatoryLabelAce>> {
+            Ok(vec![
+                nono::MandatoryLabelAce {
+                    rid: 0x2000,
+                    mask: 0x1,
+                    flags: 0,
+                },
+                nono::MandatoryLabelAce {
+                    rid: 0x1000,
+                    mask: 0x1,
+                    flags: 0x0b,
+                },
+            ])
+        };
+        assert_eq!(
+            sink_shape_with(&sink, two).unwrap(),
+            SinkVerdict::legacy(LegacyReason::Label)
+        );
+    }
+
+    /// A junction at the sink path is refused by the no-follow open, never
+    /// classified through (plan 55: `sink_shape` reads by handle).
+    #[test]
+    fn sink_shape_refuses_a_junction() {
+        let parent = tempdir().unwrap();
+        let sink = auto_created_sink(parent.path());
+        let link = parent.path().join("sink-link");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&sink)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+        assert!(std::fs::metadata(&link).unwrap().is_dir(), "precondition");
+        let err = sink_shape(&link).unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// Plan 55 (blocker 3, alias half): every alias the sink and ancestor
+    /// rules can meet maps to its full SID.
+    #[test]
+    fn alias_normalization_complete() {
+        for (alias, sid) in [
+            ("SY", "S-1-5-18"),
+            ("BA", "S-1-5-32-544"),
+            ("BU", "S-1-5-32-545"),
+            ("OW", "S-1-3-4"),
+            ("WD", "S-1-1-0"),
+            ("AU", "S-1-5-11"),
+            ("IU", "S-1-5-4"),
+            ("CO", "S-1-3-0"),
+        ] {
+            assert_eq!(alias_to_sid(alias), sid, "{alias}");
+        }
+        // An unknown alias passes through unchanged and matches nothing.
+        assert_eq!(alias_to_sid("AC"), "AC");
+        // The same allow ACE written as an alias and as a full SID gets the
+        // same verdict.
+        for (alias, sid) in [
+            ("WD", "S-1-1-0"),
+            ("AU", "S-1-5-11"),
+            ("IU", "S-1-5-4"),
+            ("CO", "S-1-3-0"),
+        ] {
+            let a = classify_sink_sddl(
+                &format!("O:BAD:P{HARDENED_BASE}(A;;FR;;;{alias})"),
+                &[],
+                FAKE_USER,
+            );
+            let s = classify_sink_sddl(
+                &format!("O:BAD:P{HARDENED_BASE}(A;;FR;;;{sid})"),
+                &[],
+                FAKE_USER,
+            );
+            assert_eq!(a, s, "{alias} vs {sid}");
+            assert_eq!(a, SinkVerdict::legacy(LegacyReason::Descriptor), "{alias}");
+        }
+    }
+
+    /// Plan 55 (R5-B-CR-01 fix 2): a capped sink owned by another user is
+    /// Legacy(ForeignOwner); owned by the current user it is Hardened.
+    #[test]
+    fn foreign_capped_owner_is_legacy() {
+        // The plan-46 `hardened_ow` shape: the writer's own auto-create.
+        let hardened_ow = format!("O:{FAKE_USER}D:P{HARDENED_BASE}(A;;0x1200a9;;;OW)");
+        assert_eq!(
+            classify_sink_sddl(&hardened_ow, &[], "S-1-5-21-1-2-3-1002"),
+            SinkVerdict::legacy(LegacyReason::ForeignOwner)
+        );
+        assert_eq!(
+            classify_sink_sddl(&hardened_ow, &[], FAKE_USER),
+            SinkVerdict::HARDENED
+        );
+        // The Display texts are fixed and distinct.
+        let texts: Vec<String> = [
+            LegacyReason::None,
+            LegacyReason::Descriptor,
+            LegacyReason::ForeignOwner,
+            LegacyReason::Label,
+        ]
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+        for (i, t) in texts.iter().enumerate() {
+            assert!(!t.is_empty());
+            assert!(!texts[i + 1..].contains(t), "duplicate text {t}");
+        }
+        assert!(texts[2].contains("current user"), "{}", texts[2]);
+    }
+
+    /// One parsed `sink` row of `sink_rule_rows.txt`.
+    struct SinkRow {
+        line: usize,
+        shape: SinkShape,
+        reason: LegacyReason,
+        user: String,
+        labels: Vec<nono::MandatoryLabelAce>,
+        sddl: String,
+        note: String,
+    }
+
+    fn parse_hex(field: &str, line: usize) -> u32 {
+        u32::from_str_radix(field, 16)
+            .unwrap_or_else(|_| panic!("line {line}: {field:?} is not hex"))
+    }
+
+    /// Every `sink` row of the shared rule table. Panics on a malformed row
+    /// or an unknown kind, so a typo can never silently drop a row.
+    fn sink_rows(table: &str) -> Vec<SinkRow> {
+        let mut rows = Vec::new();
+        for (i, raw) in table.lines().enumerate() {
+            let line = i + 1;
+            let text = raw.trim();
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = text.split('|').map(str::trim).collect();
+            assert_eq!(cols.len(), 7, "line {line}: 7 columns expected: {raw}");
+            match cols[0] {
+                "sink" => {}
+                other => panic!("line {line}: unknown row kind {other:?}"),
+            }
+            let shape = match cols[1] {
+                "Hardened" => SinkShape::Hardened,
+                "Legacy" => SinkShape::Legacy,
+                other => panic!("line {line}: unknown verdict {other:?}"),
+            };
+            let reason = match cols[2] {
+                "None" => LegacyReason::None,
+                "Descriptor" => LegacyReason::Descriptor,
+                "ForeignOwner" => LegacyReason::ForeignOwner,
+                "Label" => LegacyReason::Label,
+                other => panic!("line {line}: unknown reason {other:?}"),
+            };
+            let labels = if cols[4] == "-" {
+                Vec::new()
+            } else {
+                cols[4]
+                    .split(',')
+                    .map(|ace| {
+                        let parts: Vec<&str> = ace.split(':').collect();
+                        assert_eq!(parts.len(), 3, "line {line}: label {ace:?}");
+                        nono::MandatoryLabelAce {
+                            rid: parse_hex(parts[0], line),
+                            mask: parse_hex(parts[1], line),
+                            flags: u8::try_from(parse_hex(parts[2], line))
+                                .unwrap_or_else(|_| panic!("line {line}: flags {ace:?}")),
+                        }
+                    })
+                    .collect()
+            };
+            rows.push(SinkRow {
+                line,
+                shape,
+                reason,
+                user: cols[3].to_string(),
+                labels,
+                sddl: cols[5].to_string(),
+                note: cols[6].to_string(),
+            });
+        }
+        rows
+    }
+
+    /// Plan 55: the sink rule is data. Every `sink` row of
+    /// `sink_rule_rows.txt` gives its expected verdict and reason.
+    #[test]
+    fn sink_rule_rows_cli() {
+        let rows = sink_rows(include_str!("sink_rule_rows.txt"));
+        assert!(
+            rows.len() >= 16,
+            "at least 16 sink rows, got {}",
+            rows.len()
+        );
+        let mut failures = Vec::new();
+        for row in &rows {
+            assert_eq!(
+                row.shape == SinkShape::Hardened,
+                row.reason == LegacyReason::None,
+                "line {}: Hardened exactly when the reason is None",
+                row.line
+            );
+            let got = classify_sink_sddl(&row.sddl, &row.labels, &row.user);
+            let want = SinkVerdict {
+                shape: row.shape,
+                reason: row.reason,
+            };
+            if got != want {
+                failures.push(format!(
+                    "line {} ({}): want {want:?}, got {got:?}",
+                    row.line, row.note
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        for reason in [
+            LegacyReason::None,
+            LegacyReason::Descriptor,
+            LegacyReason::ForeignOwner,
+            LegacyReason::Label,
+        ] {
+            assert!(
+                rows.iter().any(|r| r.reason == reason),
+                "no row covers {reason:?}"
+            );
+        }
     }
 
     /// Value of `const NAME: <ty> = <value>;` in `src`, whitespace removed.
@@ -2536,7 +2894,7 @@ mod tests {
         ];
         for (label, sddl) in &rows {
             assert_eq!(
-                classify_sink_sddl(sddl, false),
+                classify_sink_sddl(sddl, &[], FAKE_USER).shape,
                 SinkShape::Hardened,
                 "{label}: {sddl}"
             );
@@ -2545,7 +2903,7 @@ mod tests {
         // On disk: the auto-created sink reads back Hardened.
         let parent = tempdir().unwrap();
         let sink = auto_created_sink(parent.path());
-        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
     }
 
     #[test]
@@ -2648,15 +3006,23 @@ mod tests {
         ];
         for (label, sddl) in &rows {
             assert_eq!(
-                classify_sink_sddl(sddl, false),
+                classify_sink_sddl(sddl, &[], FAKE_USER).shape,
                 SinkShape::Legacy,
                 "{label}: {sddl}"
             );
         }
         // A Low label on otherwise hardened bits.
         assert_eq!(
-            classify_sink_sddl(&format!("O:BAD:P{HARDENED_BASE}"), true),
-            SinkShape::Legacy
+            classify_sink_sddl(
+                &format!("O:BAD:P{HARDENED_BASE}"),
+                &[nono::MandatoryLabelAce {
+                    rid: 0x1000,
+                    mask: 0x3,
+                    flags: 0,
+                }],
+                FAKE_USER
+            ),
+            SinkVerdict::legacy(LegacyReason::Label)
         );
 
         // On disk, the real-host shape (rebuilt with icacls on a tempdir the
@@ -2684,8 +3050,8 @@ mod tests {
             descriptor_snapshot(&real).0.contains(";;;CO)"),
             "precondition: the CREATOR OWNER ACE is on disk"
         );
-        assert_eq!(sink_shape(&real).unwrap(), SinkShape::Legacy);
-        assert_eq!(sink_shape(parent.path()).unwrap(), SinkShape::Legacy);
+        assert_eq!(sink_shape(&real).unwrap().shape, SinkShape::Legacy);
+        assert_eq!(sink_shape(parent.path()).unwrap().shape, SinkShape::Legacy);
     }
 
     #[test]
@@ -2708,7 +3074,7 @@ mod tests {
         assert!(!sink.exists() && !sink.parent().unwrap().exists());
         ensure_sink_guarded(&sink, None, None).unwrap();
         assert!(sink.is_dir());
-        assert_eq!(sink_shape(&sink).unwrap(), SinkShape::Hardened);
+        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
 
         let (sddl, label) = descriptor_snapshot(&sink);
         assert!(label.is_none(), "the auto-create writes no label");
@@ -2988,9 +3354,10 @@ mod tests {
         assert_eq!(
             classify_sink_sddl(
                 "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)",
-                false
+                &[],
+                FAKE_USER
             ),
-            SinkShape::Hardened
+            SinkVerdict::HARDENED
         );
 
         // Rendering: UNC prefix stripped; quotes, brackets and control

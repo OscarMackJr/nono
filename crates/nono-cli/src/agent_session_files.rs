@@ -151,10 +151,10 @@ pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
         return Err(hardened_sink_refusal(dir, "is not a directory"));
     }
     match crate::receipt_sink::sink_shape(dir) {
-        Ok(crate::receipt_sink::SinkShape::Hardened) => Ok(()),
-        Ok(crate::receipt_sink::SinkShape::Legacy) => Err(hardened_sink_refusal(
+        Ok(verdict) if verdict.shape == crate::receipt_sink::SinkShape::Hardened => Ok(()),
+        Ok(verdict) => Err(hardened_sink_refusal(
             dir,
-            "is in the legacy (pre-hardening) shape",
+            &format!("is in the legacy (pre-hardening) shape: {}", verdict.reason),
         )),
         Err(e) => Err(hardened_sink_refusal(
             dir,
@@ -1322,7 +1322,7 @@ mod tests {
         let sink = root.path().join("receipts");
         crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
         assert_eq!(
-            crate::receipt_sink::sink_shape(&sink).unwrap(),
+            crate::receipt_sink::sink_shape(&sink).unwrap().shape,
             crate::receipt_sink::SinkShape::Hardened
         );
         let sink_before = nono::owner_dacl_sddl(&sink).unwrap();

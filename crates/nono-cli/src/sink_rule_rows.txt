@@ -1,0 +1,60 @@
+# The receipt-sink rule as data (phase 126.1 plan 55).
+#
+# Read by receipt_sink.rs `tests::sink_rule_rows_cli` (and, from plan 59, by
+# the nono-shell-broker mirror test). Plan 56 adds `ancestor` rows and plan 57
+# adds `broad` rows; a reader panics on a kind it does not know.
+#
+# Columns, separated by `|` (surrounding spaces are trimmed; no column may
+# contain `|`):
+#   1. kind     `sink`
+#   2. verdict  `Hardened` or `Legacy`
+#   3. reason   `None` (exactly for Hardened), `Descriptor`, `ForeignOwner`
+#               or `Label`
+#   4. user     the current user's full SID
+#   5. labels   `-` for no mandatory label, else comma-separated
+#               `rid:mask:flags` in hex, in ACL order (every ACE, not only the
+#               first). rid 1000 Low, 2000 Medium, 3000 High; mask 1
+#               NO_WRITE_UP, 2 NO_READ_UP; flags 08 INHERIT_ONLY, 0b
+#               (OI)(CI)(IO), 10 INHERITED
+#   6. sddl     the owner+DACL SDDL (`O:<owner>D:<dacl>`)
+#   7. note     free text
+#
+# User U1 = S-1-5-21-1-2-3-1001, U2 = S-1-5-21-1-2-3-1002.
+
+# Hardened
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | BA owner, administrator form (the setup commands' result), no label
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | SY owner
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;;0x1200af;;;S-1-5-32-545) | TrustedInstaller owner, full-SID trustees
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;0x1200a9;;;OW) | current-user owner capped by OW (the auto-create)
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | 2000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | Medium label with NO_WRITE_UP
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | 3000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | High label with NO_WRITE_UP
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | 2000:0:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inherit-only Medium label without NO_WRITE_UP (not effective, not below Medium)
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(D;OICI;FA;;;WD) | a deny ACE never disqualifies
+
+# Legacy: descriptor
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;OICI;0x1200a9;;;OW) | OW ACE with inheritance flags
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(AU;SA;FA;;;WD) | unknown ACE type in the DACL
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200af;;;BU) | Users 0x1200AF with (OI)(CI)
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:NO_ACCESS_CONTROL | NULL DACL
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:PNO_ACCESS_CONTROL | protected NULL DACL
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | DACL not protected
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;FR;;;WD) | allow ACE for Everyone (alias)
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;FR;;;S-1-1-0) | allow ACE for Everyone (full SID)
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;FR;;;AU) | allow ACE for Authenticated Users
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;FR;;;IU) | allow ACE for Interactive
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;FA;;;CO) | allow ACE for Creator Owner
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | current-user owner without the OWNER RIGHTS cap
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | garbage | not an owner+DACL SDDL
+
+# Legacy: owner
+sink | Legacy | ForeignOwner | S-1-5-21-1-2-3-1002 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;0x1200a9;;;OW) | capped sink owned by another user (R5-B-CR-01 fix 2)
+
+# Legacy: labels
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inherit-only Low label (reaches every chain file)
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective Low label with NO_WRITE_UP
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:6:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | the phase-118 Low NO_READ_UP / NO_EXECUTE_UP label
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 0:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | Untrusted label
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective Medium label without NO_WRITE_UP
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 3000:0:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective High label without NO_WRITE_UP
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,1000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an inherit-only Low label (first-ACE-only would miss it)
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an effective Medium label without NO_WRITE_UP
