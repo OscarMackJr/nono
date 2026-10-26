@@ -1635,6 +1635,16 @@ fn render_sink_hint(sink: &Path, first: String, extra_note: Option<&str>) -> Str
         text.push('\n');
         text.push_str(note);
     }
+    push_setup_block(&mut text, sink);
+    text
+}
+
+/// Append the setup block's notes, then [`render_command_block`] (header,
+/// commands, [`REMEDY_TERMINATOR`]); or [`SINK_HINT_NO_COMMANDS`] when no
+/// command can be rendered for `sink`. Also the remedy of the Low-IL arm
+/// refusal (plan 126.1-76, `launch.rs` `low_il_arm_sink_remedy`), so the
+/// block is never re-typed there.
+pub(crate) fn push_setup_block(text: &mut String, sink: &Path) {
     match sink_setup_block(sink) {
         Ok(block) => {
             for note in &block.notes {
@@ -1646,12 +1656,12 @@ fn render_sink_hint(sink: &Path, first: String, extra_note: Option<&str>) -> Str
         }
         Err(_) => text.push_str(SINK_HINT_NO_COMMANDS),
     }
-    text
 }
 
 /// The sentence every sink hint carries after its cause (plan 126.1-58).
 /// Mirrored by the broker (`MIRROR_SINK_HINT_POINTER`, plan 126.1-60).
-const SINK_HINT_POINTER: &str = " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt \
+pub(crate) const SINK_HINT_POINTER: &str =
+    " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt \
      sink'. An administrator can bring it to the hardened shape, without moving, rewriting or \
      deleting any existing record, by running the commands below in an elevated PowerShell.";
 

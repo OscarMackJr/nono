@@ -3185,6 +3185,160 @@ mod broker {
         }
     }
 
+    /// Plan 126.1-76 (operator decision W6, mirror of the CLI's
+    /// `low_il_arm_requires_hardened_sink`): whether the PTY arm's Low-IL
+    /// child may run beside the broker's receipt sink. `true` ONLY when the
+    /// sink resolves from `base` ([`broker_receipt_sink_dir`]) and its held
+    /// verdict is Hardened. EVERY other exit is `false`: a base that does not
+    /// resolve, a verdict that cannot be read, and a Legacy verdict of any
+    /// reason (fail-closed; each error is logged once).
+    fn broker_pty_sink_hardened(base: Option<&std::path::Path>) -> bool {
+        match broker_receipt_sink_dir(base) {
+            Ok(dir) => broker_sink_dir_hardened(&dir),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "broker: the receipt sink could not be resolved; the PTY arm's Low-IL child \
+                     is not started"
+                );
+                false
+            }
+        }
+    }
+
+    /// The sink-dir layer of [`broker_pty_sink_hardened`]: `true` only for a
+    /// Hardened held verdict of `dir`; a read failure or a Legacy verdict is
+    /// `false`. The holds drop before this returns.
+    fn broker_sink_dir_hardened(dir: &std::path::Path) -> bool {
+        match broker_held_sink_verdict_unhinted(dir) {
+            Ok(held) => held.verdict.0 == BrokerSinkShape::Hardened,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "broker: the receipt sink could not be classified; the PTY arm's Low-IL \
+                     child is not started"
+                );
+                false
+            }
+        }
+    }
+
+    /// What [`broker_record_and_resume`] does with the suspended child.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PtyDecision {
+        /// Write the `Ran` record, then resume.
+        RunRan,
+        /// Write a `Refused` record (never a `Ran` one), terminate, `Err`.
+        RefuseWithRefusedRecord,
+    }
+
+    /// Plan 126.1-76: the AppContainer (NoPty) arm is unchanged; the PTY arm
+    /// (a plain Low-IL token with the user's SIDs) runs only beside a
+    /// Hardened sink.
+    fn broker_pty_decision(is_app_container: bool, sink_hardened: bool) -> PtyDecision {
+        if is_app_container || sink_hardened {
+            PtyDecision::RunRan
+        } else {
+            PtyDecision::RefuseWithRefusedRecord
+        }
+    }
+
+    /// The refusal returned when the PTY arm's sink is not Hardened.
+    const PTY_SINK_NOT_HARDENED: &str = "the PTY arm's Low-IL child requires a Hardened receipt \
+         sink; the broker's sink is not Hardened or could not be classified";
+
+    /// The suspended child, as [`broker_record_and_resume`] drives it (a seam
+    /// so a test can observe terminate versus resume).
+    trait BrokerSuspendedChild {
+        /// Resume the main thread; `Err(GetLastError)` on failure.
+        fn resume(&self) -> std::result::Result<(), u32>;
+        /// Terminate the (still suspended) child.
+        fn terminate(&self);
+    }
+
+    /// The real suspended child: its process and main-thread handles.
+    struct RealSuspendedChild {
+        process: HANDLE,
+        thread: HANDLE,
+    }
+
+    impl BrokerSuspendedChild for RealSuspendedChild {
+        fn resume(&self) -> std::result::Result<(), u32> {
+            let resumed = unsafe {
+                // SAFETY: `self.thread` is the valid main-thread handle of the
+                // suspended child, owned by `run` for this call. ResumeThread
+                // returns the previous suspend count, or u32::MAX on error.
+                ResumeThread(self.thread)
+            };
+            if resumed == u32::MAX {
+                let err = unsafe {
+                    // SAFETY: GetLastError takes no arguments; always safe.
+                    GetLastError()
+                };
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        fn terminate(&self) {
+            unsafe {
+                // SAFETY: `self.process` is the valid process handle of the
+                // child, owned by `run` for this call; fail closed by
+                // terminating rather than leaving it suspended.
+                windows_sys::Win32::System::Threading::TerminateProcess(self.process, 1);
+            }
+        }
+    }
+
+    /// From a passed resume gate to a running child (plan 126.1-76): the
+    /// decision is made BEFORE any record is written, so no `Ran` record can
+    /// exist for a child that never ran.
+    ///
+    /// - `RefuseWithRefusedRecord` (the PTY arm beside a sink that is not
+    ///   Hardened): `record(Refused)` (D-04 degrade if that write fails),
+    ///   terminate, `Err`. No `Ran` record.
+    /// - `RunRan`: `record(Ran)` and its hold keep the D-04 semantics (a
+    ///   write or hold failure degrades visibly, it does not refuse), then
+    ///   resume; a failed resume appends the corrective `Refused` record,
+    ///   terminates and returns `Err`. The hold is returned for the caller to
+    ///   keep until the child's exit code is read.
+    ///
+    /// `sink_hardened` is called only on the PTY arm.
+    fn broker_record_and_resume(
+        is_app_container: bool,
+        sink_hardened: impl FnOnce() -> bool,
+        child: &impl BrokerSuspendedChild,
+        mut record: impl FnMut(nono::SessionOutcome) -> Option<BrokerSegmentHold>,
+    ) -> NonoResult<Option<BrokerSegmentHold>> {
+        let decision = broker_pty_decision(is_app_container, !is_app_container && sink_hardened());
+        match decision {
+            PtyDecision::RefuseWithRefusedRecord => {
+                drop(record(nono::SessionOutcome::Refused));
+                child.terminate();
+                Err(NonoError::SandboxInit(PTY_SINK_NOT_HARDENED.to_string()))
+            }
+            PtyDecision::RunRan => {
+                // Phase 118 Plan 06 (D-03): the `Ran` record exists before
+                // the child could execute a single instruction. Plan 126.1-61
+                // (R5-B-WR-02): the hold on this segment is kept by the
+                // caller; it shares READ and WRITE, so the corrective
+                // `Refused` record below still appends.
+                let hold = record(nono::SessionOutcome::Ran);
+                if let Err(err) = child.resume() {
+                    // The child never executes: append a truthful second,
+                    // correcting `Refused` record to the same chain (the LAST
+                    // record is authoritative), then terminate.
+                    drop(record(nono::SessionOutcome::Refused));
+                    child.terminate();
+                    return Err(NonoError::SandboxInit(format!(
+                        "ResumeThread on the broker child failed (GetLastError={err})"
+                    )));
+                }
+                Ok(hold)
+            }
+        }
+    }
+
     /// 8-step sequence. Mechanism MUST stay byte-equivalent to the validated
     /// PoC at `.planning/quick/260508-m99-.../poc-broker/src/main.rs:36-186`,
     /// with token construction unified through `nono::create_low_integrity_primary_token`
@@ -3884,59 +4038,39 @@ mod broker {
         // Phase 118 Plan 06 (D-03): write the `Ran` receipt BEFORE
         // `ResumeThread` — the same ordering guarantee `nono.exe`/
         // `nono-agentd.exe` use, so a receipt exists before the child could
-        // ever execute a single instruction. `census.clone()`: the
-        // ResumeThread-failure branch immediately below needs the SAME
-        // census again for its own (rare) corrective `Refused` record.
+        // ever execute a single instruction. The census is cloned per
+        // record: the ResumeThread-failure branch needs the SAME census for
+        // its own (rare) corrective `Refused` record.
         //
         // Plan 126.1-61 (R5-B-WR-02): keep the hold on this broker's own live
         // segment until the child's wait has returned and its exit code has
         // been read (dropped explicitly below), so the Low-IL child cannot
-        // delete or rename it. The hold shares READ and WRITE, so the
-        // corrective `Refused` record below still appends. A missing hold is
-        // already a visible warning and never changes the outcome (D-04).
-        let segment_hold = record_broker_receipt(
-            &session_id,
-            pid,
-            nono::SessionOutcome::Ran,
-            census.clone(),
-            expected_sid.as_deref(),
-            args.receipt_sink_base.as_deref(),
-        );
-
-        // CR-03.1: resume on BOTH arms — the legacy/PTY arm is now spawned
-        // suspended too, so it needs the same resume.
-        let resumed = unsafe {
-            // SAFETY: child_thread.raw() is the valid main-thread handle of
-            // the suspended child. ResumeThread returns the previous suspend
-            // count, or u32::MAX (-1) on error.
-            ResumeThread(child_thread.raw())
+        // delete or rename it. A missing hold is already a visible warning
+        // and never changes the outcome (D-04).
+        //
+        // Plan 126.1-76 (operator decision W6): on the PTY arm the sink's
+        // held verdict is read FIRST; beside a sink that is not Hardened no
+        // `Ran` record is written, a `Refused` one is, and the child is
+        // terminated without ever running. CR-03.1: resume on BOTH arms.
+        let suspended = RealSuspendedChild {
+            process: child_process.raw(),
+            thread: child_thread.raw(),
         };
-        if resumed == u32::MAX {
-            let err = unsafe { GetLastError() };
-            // Phase 118 Plan 06: the gate decided `Ran` and that record is
-            // already durable, but `ResumeThread` itself then failed — the
-            // child never actually executes. Append a SECOND, correcting
-            // `Refused` record to the SAME per-session chain (D-15's
-            // append-only, per-writer segment: never a replaced record, a
-            // truthful second one) — a governance consumer reading receipts
-            // for this session_id should take the LAST record as
-            // authoritative.
-            record_broker_receipt(
-                &session_id,
-                pid,
-                nono::SessionOutcome::Refused,
-                census,
-                expected_sid.as_deref(),
-                args.receipt_sink_base.as_deref(),
-            );
-            unsafe {
-                // SAFETY: fail closed — terminate rather than leave suspended.
-                windows_sys::Win32::System::Threading::TerminateProcess(child_process.raw(), 1);
-            }
-            return Err(NonoError::SandboxInit(format!(
-                "ResumeThread on the broker child failed (GetLastError={err})"
-            )));
-        }
+        let segment_hold = broker_record_and_resume(
+            is_app_container,
+            || broker_pty_sink_hardened(args.receipt_sink_base.as_deref()),
+            &suspended,
+            |outcome| {
+                record_broker_receipt(
+                    &session_id,
+                    pid,
+                    outcome,
+                    census.clone(),
+                    expected_sid.as_deref(),
+                    args.receipt_sink_base.as_deref(),
+                )
+            },
+        )?;
         let _child_thread = child_thread;
         tracing::info!(
             child_pid = process_info.dwProcessId,
@@ -6488,6 +6622,213 @@ mod broker {
             );
             // Not held: the substitute deletes.
             std::fs::remove_file(&path).unwrap();
+        }
+
+        /// A fake suspended child that records what the broker did to it.
+        struct FakeChild {
+            log: std::cell::RefCell<Vec<&'static str>>,
+            resume_fails: bool,
+        }
+
+        impl FakeChild {
+            fn new(resume_fails: bool) -> Self {
+                Self {
+                    log: std::cell::RefCell::new(Vec::new()),
+                    resume_fails,
+                }
+            }
+        }
+
+        impl BrokerSuspendedChild for FakeChild {
+            fn resume(&self) -> std::result::Result<(), u32> {
+                self.log.borrow_mut().push("resume");
+                if self.resume_fails {
+                    Err(5)
+                } else {
+                    Ok(())
+                }
+            }
+            fn terminate(&self) {
+                self.log.borrow_mut().push("terminate");
+            }
+        }
+
+        fn receipt_with(id: &str, outcome: nono::SessionOutcome) -> nono::EnforcementReceipt {
+            nono::EnforcementReceipt {
+                schema_version: nono::RECEIPT_SCHEMA_VERSION,
+                session_id: id.to_string(),
+                pid: 7676,
+                entry_path: nono::EntryPath::Broker,
+                token_arm: None,
+                outcome,
+                layers: Vec::new(),
+            }
+        }
+
+        /// Plan 126.1-76 (operator decision W6, W-B): on the PTY arm beside a
+        /// sink that is not Hardened the broker writes a `Refused` record and
+        /// NO `Ran` record, and terminates the child instead of resuming it.
+        /// Beside a Hardened sink it writes `Ran`, then resumes.
+        #[test]
+        fn broker_pty_refuses_before_ran() {
+            // The pure decision.
+            assert_eq!(broker_pty_decision(true, false), PtyDecision::RunRan);
+            assert_eq!(broker_pty_decision(true, true), PtyDecision::RunRan);
+            assert_eq!(broker_pty_decision(false, true), PtyDecision::RunRan);
+            assert_eq!(
+                broker_pty_decision(false, false),
+                PtyDecision::RefuseWithRefusedRecord
+            );
+
+            // Legacy %TEMP% sink, the real write flow.
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path()).join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let id = "pty-refuse-before-ran";
+            let segment = sink.join(format!("{id}.broker.jsonl"));
+            let child = FakeChild::new(false);
+            let checked = std::cell::Cell::new(0u32);
+            let mut result = None;
+            // The Legacy guard runs on the Refused write: under a capture
+            // (plan 74 test hygiene).
+            let logs = capture_logs(|| {
+                result = Some(broker_record_and_resume(
+                    false,
+                    || {
+                        checked.set(checked.get() + 1);
+                        broker_sink_dir_hardened(&sink)
+                    },
+                    &child,
+                    |outcome| broker_emit_receipt_into(&sink, id, &receipt_with(id, outcome), None),
+                ));
+            });
+            assert_eq!(checked.get(), 1, "the decision ran");
+            match result.unwrap() {
+                Err(NonoError::SandboxInit(m)) => assert_eq!(m, PTY_SINK_NOT_HARDENED),
+                other => panic!("the PTY arm beside a Legacy sink must refuse: {other:?}"),
+            }
+            let contents = std::fs::read_to_string(&segment).unwrap();
+            let outcomes: Vec<serde_json::Value> = contents
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| {
+                    serde_json::from_str::<serde_json::Value>(l).unwrap()["receipt"]["outcome"]
+                        .clone()
+                })
+                .collect();
+            let ran = serde_json::to_value(nono::SessionOutcome::Ran).unwrap();
+            let refused = serde_json::to_value(nono::SessionOutcome::Refused).unwrap();
+            assert!(
+                !outcomes.contains(&ran),
+                "no Ran record may exist for a child that never ran: {outcomes:?}"
+            );
+            assert_eq!(
+                outcomes,
+                vec![refused],
+                "exactly one record, Refused: {contents}\n{logs}"
+            );
+            assert_eq!(
+                *child.log.borrow(),
+                vec!["terminate"],
+                "the child is terminated, never resumed"
+            );
+
+            // Hardened %TEMP% sink (trusted-chain seam): Ran, then resume.
+            // The record closure only records the outcome: a chain file in a
+            // Hardened scratch sink cannot be removed non-elevated (plan 75
+            // residue), and the write flow itself is the D-04 path above.
+            let scratch_h = tempfile::tempdir().unwrap();
+            let (sink_h, _seam) = auto_created_sink(&long_form(scratch_h.path()));
+            let child = FakeChild::new(false);
+            let written = std::cell::RefCell::new(Vec::new());
+            let resumed = broker_record_and_resume(
+                false,
+                || broker_sink_dir_hardened(&sink_h),
+                &child,
+                |outcome| {
+                    written.borrow_mut().push(outcome);
+                    None
+                },
+            );
+            assert!(matches!(resumed, Ok(None)), "{resumed:?}");
+            assert_eq!(*written.borrow(), vec![nono::SessionOutcome::Ran]);
+            assert_eq!(*child.log.borrow(), vec!["resume"]);
+
+            // A failed resume: Ran, then the corrective Refused, terminate.
+            let child = FakeChild::new(true);
+            let written = std::cell::RefCell::new(Vec::new());
+            let failed = broker_record_and_resume(
+                false,
+                || true,
+                &child,
+                |outcome| {
+                    written.borrow_mut().push(outcome);
+                    None
+                },
+            );
+            assert!(failed.is_err(), "a failed resume is Err");
+            assert_eq!(
+                *written.borrow(),
+                vec![nono::SessionOutcome::Ran, nono::SessionOutcome::Refused]
+            );
+            assert_eq!(*child.log.borrow(), vec!["resume", "terminate"]);
+
+            // The AppContainer arm is unchanged: the sink is not read.
+            let child = FakeChild::new(false);
+            let checked = std::cell::Cell::new(0u32);
+            let ac = broker_record_and_resume(
+                true,
+                || {
+                    checked.set(checked.get() + 1);
+                    false
+                },
+                &child,
+                |_| None,
+            );
+            assert!(matches!(ac, Ok(None)), "{ac:?}");
+            assert_eq!(
+                checked.get(),
+                0,
+                "the AppContainer arm never reads the sink"
+            );
+            assert_eq!(*child.log.borrow(), vec!["resume"]);
+        }
+
+        /// Plan 126.1-76 (iteration 2 W4): every early return of the PTY
+        /// sink check is `false`; only a Hardened verdict is `true`.
+        #[test]
+        fn broker_pty_sink_hardened_false_on_errors() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let legacy_sink = root.join("legacy").join("receipts");
+            std::fs::create_dir_all(&legacy_sink).unwrap();
+            let not_a_dir = root.join("file-sink");
+            std::fs::write(&not_a_dir, b"not a directory").unwrap();
+            let mut rows = Vec::new();
+            let _logs = capture_logs(|| {
+                rows.push((
+                    "relative base",
+                    broker_pty_sink_hardened(Some(std::path::Path::new(r"relative\base"))),
+                ));
+                rows.push(("no base", broker_pty_sink_hardened(None)));
+                rows.push((
+                    "missing sink",
+                    broker_sink_dir_hardened(&root.join("missing").join("receipts")),
+                ));
+                rows.push(("unreadable (a file)", broker_sink_dir_hardened(&not_a_dir)));
+                rows.push(("legacy sink", broker_sink_dir_hardened(&legacy_sink)));
+            });
+            for (row, hardened) in &rows {
+                assert!(!hardened, "{row} must be false");
+            }
+            assert_eq!(rows.len(), 5);
+
+            let scratch_h = tempfile::tempdir().unwrap();
+            let (sink_h, _seam) = auto_created_sink(&long_form(scratch_h.path()));
+            assert!(
+                broker_sink_dir_hardened(&sink_h),
+                "a Hardened sink is the only true"
+            );
         }
 
         /// `C:\ProgramData` / `C:\ProgramData\nono` as observed on the

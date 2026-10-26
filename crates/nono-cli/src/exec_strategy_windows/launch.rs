@@ -2050,6 +2050,92 @@ fn agent_arm_refusal(arm: WindowsTokenArm) -> NonoError {
     }
 }
 
+/// Plan 126.1-76 (operator decision W6, R6-B-CR-01): a launch whose child
+/// runs a Low-IL token carrying the user's SIDs runs only beside a Hardened
+/// receipt sink.
+///
+/// Such a child is an integrity-level subject only: on a Legacy sink the
+/// guard's label is its sole barrier, and a sink that cannot be classified
+/// gives no barrier the supervisor can state. So the arm is refused unless
+/// the held verdict is [`SinkShape::Hardened`](crate::receipt_sink::SinkShape),
+/// fail-closed and whatever `RequireReceipts` says: a Legacy verdict (any
+/// reason), a sink that cannot be classified and a sink that cannot be
+/// resolved all refuse. The refusal names the arm and the sink's state and,
+/// when the sink path is known, ends with the sink setup block and
+/// [`crate::receipt_sink::REMEDY_TERMINATOR`].
+///
+/// One exhaustive `match` over every [`WindowsTokenArm`] with no wildcard, so
+/// a new arm fails to compile until it is classified. `resolve` and
+/// `classify` are called only for the two Low-IL arms. The caller maps the
+/// error to the Gate stage, before any receipt is written.
+fn low_il_arm_requires_hardened_sink(
+    arm: WindowsTokenArm,
+    resolve: impl FnOnce() -> Result<PathBuf>,
+    classify: impl FnOnce(&Path) -> Result<crate::receipt_sink::SinkVerdict>,
+) -> Result<()> {
+    match arm {
+        // The PTY broker arm (the broker's child runs a plain Low-IL primary
+        // token) and the direct Low-IL fallback: both are a Low-IL token with
+        // the user's SIDs, so the sink must be Hardened.
+        WindowsTokenArm::BrokerLaunch | WindowsTokenArm::LowIlPrimary => {}
+        // The restricting SID's second access pass gates every write, and
+        // the guard denies that SID on a Legacy sink (plan 75 probe: every
+        // write attempt denied on the unguarded shape too).
+        WindowsTokenArm::WriteRestricted => return Ok(()),
+        // The broker's child is an AppContainer: the package SID is absent
+        // from the sink's DACL, so it has no access to begin with (plan 75
+        // probe: every attempt denied).
+        WindowsTokenArm::BrokerLaunchNoPty => return Ok(()),
+        // The caller's own token (the detached path or the final fallback):
+        // no Low-IL child exists and the user owns the sink anyway.
+        WindowsTokenArm::Null => return Ok(()),
+    }
+    let lead = format!(
+        "this launch runs a Low-IL child with the user's SIDs ({arm:?}); it requires a Hardened \
+         receipt sink"
+    );
+    let reason = match resolve() {
+        Err(e) => format!(
+            "{lead}, and the receipt sink could not be resolved ({e}) (fail-secure: not started)."
+        ),
+        Ok(dir) => {
+            let state = match classify(&dir) {
+                Ok(v) if v.shape == crate::receipt_sink::SinkShape::Hardened => return Ok(()),
+                Ok(v) => format!("in the legacy shape ({})", v.reason),
+                Err(e) => format!("not classifiable ({e})"),
+            };
+            format!(
+                "{lead}, and the sink {} is {state} (fail-secure: not started).\n{}",
+                dir.display(),
+                low_il_arm_sink_remedy(&dir)
+            )
+        }
+    };
+    Err(NonoError::LayerAttestationFailed {
+        layer: "EnforcementReceiptEmitter".to_string(),
+        reason,
+    })
+}
+
+/// The remedy the Low-IL refusal carries (plan 126.1-76): the sink pointer,
+/// then the setup block's notes, header, commands for `sink` and
+/// [`crate::receipt_sink::REMEDY_TERMINATOR`], rendered by the same
+/// [`crate::receipt_sink::push_setup_block`] every sink hint uses, so the
+/// refusal ends on prose.
+fn low_il_arm_sink_remedy(sink: &Path) -> String {
+    let mut text = crate::receipt_sink::SINK_HINT_POINTER
+        .trim_start()
+        .to_string();
+    crate::receipt_sink::push_setup_block(&mut text, sink);
+    text
+}
+
+/// The production classifier of [`low_il_arm_requires_hardened_sink`]: the
+/// held verdict of `dir`, whose holds drop before the gate runs its own guard.
+fn held_sink_verdict_of(dir: &Path) -> Result<crate::receipt_sink::SinkVerdict> {
+    crate::receipt_sink::held_sink_verdict_unhinted(dir).map(|held| held.verdict.clone())
+}
+
 /// The single arm decision for `spawn_windows_child`, and the ONLY production
 /// caller of [`select_windows_token_arm`].
 ///
@@ -4630,6 +4716,17 @@ fn finish_spawned_child(
             .unwrap_or(0),
     });
 
+    // Phase 126.1 plan 76 (operator decision W6): a Low-IL arm runs only
+    // beside a Hardened sink. Decided before the gate writes any record, at
+    // the Gate stage, so the refusal handler terminates the suspended child.
+    // The verdict's holds drop before the gate runs its own guard.
+    low_il_arm_requires_hardened_sink(
+        p.arm,
+        crate::receipt_sink::resolve_sink_dir,
+        held_sink_verdict_of,
+    )
+    .map_err(|e| (PostSpawnStage::Gate, e))?;
+
     // Phase 117 D-21 (CINT-02): startup self-attestation gate — attest the
     // real suspended child's token/job state before it ever resumes.
     apply_startup_attestation_gate(
@@ -4711,10 +4808,15 @@ pub(super) fn open_chain_file_hold(path: &Path) -> std::io::Result<std::fs::File
 /// ([`crate::receipt_sink::check_chain_file_shape`]: owner the current user
 /// or SYSTEM/Administrators, the exact protected DACL), and its last record's
 /// `receipt.session_id` must be `session_id`. Identity is "protected shape +
-/// session tail", not a file index (`file_index` is unstable on Rust 1.82):
-/// on a Legacy sink the child cannot CREATE a file (plan 46), so a substitute
-/// comes from another user (foreign owner: refused) or an administrator
-/// (trusted).
+/// session tail", not a file index (`file_index` is unstable on Rust 1.82).
+/// A substitute file cannot come from the child (plan 126.1-76): the Low-IL
+/// arms never run beside a sink that is not Hardened
+/// ([`low_il_arm_requires_hardened_sink`]), and on a Legacy sink the
+/// remaining arms are denied the create by the restricted-SID pass
+/// (WriteRestricted) or by the absent package SID (AppContainer), both
+/// measured in plan 75, with plan 74's Medium NO_WRITE_UP label as depth. So
+/// a substitute comes from another user (foreign owner: refused) or an
+/// administrator (trusted).
 ///
 /// # Errors
 ///
@@ -5336,6 +5438,214 @@ mod pty_token_gate_tests {
             /* prefers_low_il_broker */ true,
         );
         assert_eq!(arm, WindowsTokenArm::BrokerLaunchNoPty);
+    }
+}
+
+/// Phase 126.1 plan 76 (operator decision W6): the Low-IL arms run only
+/// beside a Hardened receipt sink.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod low_il_arm_sink_tests {
+    use super::{low_il_arm_requires_hardened_sink, WindowsTokenArm};
+    use crate::receipt_sink::{
+        LegacyReason, SinkShape, SinkVerdict, REMEDY_HEADER, REMEDY_TERMINATOR,
+    };
+    use nono::NonoError;
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+
+    const SINK: &str = r"C:\ProgramData\nono\receipts";
+
+    fn legacy(reason: LegacyReason) -> SinkVerdict {
+        SinkVerdict {
+            shape: SinkShape::Legacy,
+            reason,
+        }
+    }
+
+    fn hardened() -> SinkVerdict {
+        SinkVerdict {
+            shape: SinkShape::Hardened,
+            reason: LegacyReason::None,
+        }
+    }
+
+    /// Run the decision with counted closures; returns the result and the
+    /// (resolve, classify) call counts.
+    fn decide(
+        arm: WindowsTokenArm,
+        verdict: impl FnOnce() -> nono::Result<SinkVerdict>,
+    ) -> (nono::Result<()>, u32, u32) {
+        let resolved = Cell::new(0u32);
+        let classified = Cell::new(0u32);
+        let result = low_il_arm_requires_hardened_sink(
+            arm,
+            || {
+                resolved.set(resolved.get() + 1);
+                Ok(PathBuf::from(SINK))
+            },
+            |dir: &Path| {
+                classified.set(classified.get() + 1);
+                assert_eq!(dir, Path::new(SINK));
+                verdict()
+            },
+        );
+        (result, resolved.get(), classified.get())
+    }
+
+    fn reason_of(result: nono::Result<()>) -> String {
+        match result {
+            Err(NonoError::LayerAttestationFailed { layer, reason }) => {
+                assert_eq!(layer, "EnforcementReceiptEmitter");
+                reason
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// The decision over every arm and every verdict shape.
+    #[test]
+    fn low_il_arm_seam() {
+        let legacy_rows = [
+            LegacyReason::Descriptor,
+            LegacyReason::ForeignOwner,
+            LegacyReason::UntrustedAncestor(PathBuf::from(r"C:\ProgramData\nono")),
+            LegacyReason::Label,
+        ];
+        for arm in [WindowsTokenArm::BrokerLaunch, WindowsTokenArm::LowIlPrimary] {
+            let (ok, r, c) = decide(arm, || Ok(hardened()));
+            assert!(ok.is_ok(), "{arm:?} on a Hardened sink runs: {ok:?}");
+            assert_eq!((r, c), (1, 1));
+
+            for reason in &legacy_rows {
+                let (res, r, c) = decide(arm, || Ok(legacy(reason.clone())));
+                assert_eq!((r, c), (1, 1));
+                let text = reason_of(res);
+                assert!(text.contains(&format!("({arm:?})")), "{arm:?}: {text}");
+                assert!(
+                    text.contains("it requires a Hardened receipt sink"),
+                    "{arm:?} {reason:?}: {text}"
+                );
+                assert!(
+                    text.contains(&format!("is in the legacy shape ({reason})")),
+                    "{arm:?} {reason:?}: {text}"
+                );
+                assert!(text.contains(SINK), "{text}");
+                assert!(text.contains("(fail-secure: not started)"), "{text}");
+                assert!(text.contains(REMEDY_HEADER), "{text}");
+                assert!(
+                    text.ends_with(REMEDY_TERMINATOR),
+                    "the refusal ends on the terminator: {text}"
+                );
+            }
+
+            // An unclassifiable sink refuses with the read error and the remedy.
+            let (res, r, c) = decide(arm, || {
+                Err(NonoError::Snapshot("verdict-unreadable".to_string()))
+            });
+            assert_eq!((r, c), (1, 1));
+            let text = reason_of(res);
+            assert!(text.contains("is not classifiable ("), "{text}");
+            assert!(text.contains("verdict-unreadable"), "{text}");
+            assert!(text.ends_with(REMEDY_TERMINATOR), "{text}");
+
+            // An unresolvable sink refuses; nothing is classified.
+            let classified = Cell::new(0u32);
+            let res = low_il_arm_requires_hardened_sink(
+                arm,
+                || Err(NonoError::Snapshot("sink-unresolvable".to_string())),
+                |_: &Path| {
+                    classified.set(classified.get() + 1);
+                    Ok(hardened())
+                },
+            );
+            let text = reason_of(res);
+            assert!(text.contains("could not be resolved"), "{text}");
+            assert!(text.contains("sink-unresolvable"), "{text}");
+            assert_eq!(classified.get(), 0);
+        }
+
+        // The arms that do not need it: Ok, and the sink is never read.
+        for arm in [
+            WindowsTokenArm::WriteRestricted,
+            WindowsTokenArm::BrokerLaunchNoPty,
+            WindowsTokenArm::Null,
+        ] {
+            let (ok, r, c) = decide(arm, || Ok(legacy(LegacyReason::Descriptor)));
+            assert!(ok.is_ok(), "{arm:?} is not a Low-IL arm: {ok:?}");
+            assert_eq!((r, c), (0, 0), "{arm:?} must not read the sink");
+        }
+    }
+
+    /// The refusal is fail-closed whatever RequireReceipts says: with the
+    /// override off (receipts not required) a Legacy sink still refuses, and
+    /// the decision never consults the RequireReceipts policy.
+    #[test]
+    fn low_il_arm_refusal_ignores_require_receipts() {
+        assert!(
+            !super::require_receipts(Some(false)),
+            "precondition: the override turns RequireReceipts off"
+        );
+        let (res, _, _) = decide(WindowsTokenArm::BrokerLaunch, || {
+            Ok(legacy(LegacyReason::Descriptor))
+        });
+        assert!(res.is_err(), "a Legacy sink refuses the PTY arm: {res:?}");
+
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let lines: Vec<&str> = scan.lines.iter().map(|(_, l)| l.as_str()).collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains("fn low_il_arm_requires_hardened_sink("))
+            .expect("vacuous scan: the decision is not in the production code");
+        let body: Vec<&str> = lines[start + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with('\x7d'))
+            .copied()
+            .collect();
+        assert!(body.len() > 10, "vacuous scan: {body:?}");
+        for needle in ["require_receipts", "record_receipt_write_outcome"] {
+            assert!(
+                !body.iter().any(|l| l.contains(needle)),
+                "the Low-IL decision must not consult {needle}"
+            );
+        }
+    }
+
+    /// The step runs in `finish_spawned_child` before the gate, at the Gate
+    /// stage.
+    #[test]
+    fn low_il_arm_step_precedes_gate() {
+        let scan = crate::cfg_test_regions::scan_production(include_str!("launch.rs"));
+        scan.assert_split_is_correct("exec_strategy_windows/launch.rs");
+        let lines: Vec<&str> = scan.lines.iter().map(|(_, l)| l.as_str()).collect();
+        let start = lines
+            .iter()
+            .position(|l| l.contains("fn finish_spawned_child("))
+            .expect("vacuous scan: finish_spawned_child not found");
+        let body = lines[start + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with('\x7d'))
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let step = body
+            .find("low_il_arm_requires_hardened_sink(")
+            .expect("finish_spawned_child must call low_il_arm_requires_hardened_sink");
+        let gate = body
+            .find("apply_startup_attestation_gate(")
+            .expect("finish_spawned_child must call the gate");
+        assert!(step < gate, "the Low-IL step must precede the gate");
+        let statement = body[step..].split(';').next().unwrap_or_default();
+        assert!(
+            statement.contains("PostSpawnStage::Gate"),
+            "the Low-IL refusal is mapped to the Gate stage: {statement}"
+        );
+        assert!(
+            statement.contains("crate::receipt_sink::resolve_sink_dir")
+                && statement.contains("held_sink_verdict_of"),
+            "production passes the real resolver and the held verdict: {statement}"
+        );
     }
 }
 
