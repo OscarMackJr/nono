@@ -4181,11 +4181,12 @@ mod capture_relay_tests {
             [0, 1, 0],
             "the IoError arm must be the one that ran ([Written, IoError, Deadline])"
         );
+        // The audit is the property; it is checked before the return value.
+        assert_single_capture_allow(&audit_log);
         assert!(
             result.is_ok(),
             "a client write error returns Ok: {result:?}"
         );
-        assert_single_capture_allow(&audit_log);
     }
 
     /// R5-A-WR-03: a client that stops reading until the exchange deadline
@@ -4249,11 +4250,12 @@ mod capture_relay_tests {
             [0, 0, 1],
             "the Deadline arm must be the one that ran ([Written, IoError, Deadline])"
         );
+        // The audit is the property; it is checked before the return value.
+        assert_single_capture_allow(&audit_log);
         assert!(
             result.is_ok(),
             "a client write deadline returns Ok: {result:?}"
         );
-        assert_single_capture_allow(&audit_log);
         // The client stayed open, never reading, for the whole exchange.
         drop(client_stream);
     }
