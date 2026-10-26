@@ -820,7 +820,7 @@ mod tests {
         assert!(lines[1].contains("RequireReceipts"), "{}", lines[1]);
         assert!(!lines[1].contains("--log-file"), "{}", lines[1]);
         assert!(!lines[1].contains("could not be confirmed"), "{}", lines[1]);
-        // The core mapping is unchanged (WR-14 OPEN: not decided there).
+        // The core mapping is unchanged (WR-14 is still undecided in the core).
         assert!(matches!(
             e.remediation(),
             Some(nono::NonoRemediation::ClearStaleLayerResidue { .. })
