@@ -175,3 +175,17 @@ Residuals left by the round-4 gap closure (plans 126.1-45 to 126.1-52). Each is 
 **Round-4 Info disposition.** Every round-4 Info is fixed in code except one: R4-A-IN-05 (item 1). R4-A-IN-01..04 and
 R4-A-IN-07 were fixed in plans 126.1-50/51, R4-B-IN-01..05 in plans 126.1-47 and 126.1-52, and R4-A-IN-06 in plan
 126.1-53 (`scripts/check-release-graph.sh`).
+
+## From plan 126.1-64 (2026-10-26)
+
+1. **Four reverse.rs structural tests read only the text before the FIRST `#[cfg(test)]` substring, and that substring
+   occurs in a doc comment at about line 2703 (`find_header_end`'s "only `#[cfg(test)]` call sites exist").** The tests
+   are `wr01_structural_all_upstream_parses_are_gated`, `spiffe_handlers_call_their_gate_before_check_host_and_mint`,
+   `spiffe_handlers_scheme_gate_parsed_scheme_before_mint` and `reverse_handlers_rate_limit_after_gate_before_check_host`
+   (each does `text.split("#[cfg(test)]").next()`). Everything they check today (the three handlers, `parse_upstream_url`,
+   the one `Url::parse`) sits above that line, so they pass and are not wrong today. But a new `parse_upstream_url(` or
+   `Url::parse` added below line ~2703 (`relay_response_streaming`, `read_capped_response`, `relay_response_with_capture`,
+   ...) would be invisible to `wr01_structural_all_upstream_parses_are_gated`: the same truncated-region class as
+   R5-A-IN-03. Pre-existing (not caused by plan 64; its new `#[cfg(test)]` items sit below that line and do not move the
+   cut). Follow-up: give these four tests the item-aware `production_text()` of `reverse_close_tests`, plus an
+   anti-vacuity assert that the region contains `pub async fn relay_response_with_capture<`.
