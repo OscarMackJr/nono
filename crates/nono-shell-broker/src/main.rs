@@ -6679,7 +6679,7 @@ mod broker {
         #[test]
         fn broker_alias_map_complete() {
             let cli = include_str!("../../nono-cli/src/receipt_sink.rs");
-            let body = &cli[cli.find("\nfn alias_to_sid(").unwrap()..];
+            let body = &cli[cli.find("\npub(crate) fn alias_to_sid(").unwrap()..];
             let body = &body[..body.find("\n\x7d\n").unwrap()];
             let resolve = |name: &str| -> String {
                 if name == "OWNER_RIGHTS_SID" {

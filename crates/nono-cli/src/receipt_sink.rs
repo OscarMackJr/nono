@@ -574,7 +574,7 @@ impl SinkVerdict {
 /// SY, BA, BU, OW, WD (Everyone), AU (Authenticated Users), IU (Interactive)
 /// and CO (Creator Owner). Every other alias is returned unchanged, so it can
 /// never equal one of the full SIDs it is compared with (fail closed).
-fn alias_to_sid(trustee: &str) -> &str {
+pub(crate) fn alias_to_sid(trustee: &str) -> &str {
     match trustee {
         "SY" => SYSTEM_SID,
         "BA" => ADMINISTRATORS_SID,
@@ -602,7 +602,7 @@ fn is_trusted_sid(trustee: &str) -> bool {
 /// Split an `O:<owner>D:<dacl>` SDDL (the [`nono::owner_dacl_sddl`] shape)
 /// into the owner token and the DACL part (`D:...`). `None` on any other
 /// shape. A `G:` group part between them is tolerated and ignored.
-fn split_owner_dacl(sddl: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_owner_dacl(sddl: &str) -> Option<(&str, &str)> {
     let rest = sddl.strip_prefix("O:")?;
     // Owner tokens are a 2-letter alias or an `S-...` string; neither holds
     // `D:` or `G:`, so the first of either ends the owner.
@@ -1098,7 +1098,7 @@ fn hardened_sink_entries() -> Vec<ProtectedAce> {
 }
 
 /// The exact protected DACL of every chain file `<session_id>.jsonl`.
-fn chain_file_entries(user_sid: &str) -> Vec<ProtectedAce> {
+pub(crate) fn chain_file_entries(user_sid: &str) -> Vec<ProtectedAce> {
     vec![
         ProtectedAce {
             sid: SYSTEM_SID.to_string(),
@@ -1128,10 +1128,17 @@ fn chain_file_entries(user_sid: &str) -> Vec<ProtectedAce> {
 /// SYSTEM/Administrators (the default owner of objects an elevated
 /// administrator creates; those principals hold full control anyway).
 ///
+/// `pub(crate)` since plan 126.1-62: `nono receipt verify` checks every
+/// segment it reads with this same rule, passing the writer SID named by the
+/// file's single non-trusted ACE (`receipt_commands.rs`).
+///
 /// # Errors
 ///
 /// A short reason naming what differs.
-fn check_chain_file_shape(sddl: &str, user_sid: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_chain_file_shape(
+    sddl: &str,
+    user_sid: &str,
+) -> std::result::Result<(), String> {
     let (owner, dacl) =
         split_owner_dacl(sddl).ok_or_else(|| "not an owner+DACL descriptor".to_string())?;
     let owner_sid = alias_to_sid(owner);

@@ -309,6 +309,15 @@ fn read_segment(path: &Path) -> Result<Vec<ReceiptRecord>> {
             path.display()
         ))
     })?;
+    parse_segment_text(&contents, path)
+}
+
+/// The strict line parser behind [`read_segment`], over text already read
+/// (plan 126.1-62: `nono receipt verify` reads the bytes through the handle
+/// whose owner/DACL it checked). The error names the line, the serde error
+/// category and the column, never the line's text: a verify error must not
+/// echo record content (T-126.1-259).
+fn parse_segment_text(contents: &str, path: &Path) -> Result<Vec<ReceiptRecord>> {
     let mut records = Vec::new();
     for (idx, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -316,9 +325,12 @@ fn read_segment(path: &Path) -> Result<Vec<ReceiptRecord>> {
         }
         let record: ReceiptRecord = serde_json::from_str(line).map_err(|e| {
             NonoError::Snapshot(format!(
-                "receipt: segment {} line {} failed to parse (truncated or corrupt): {e}",
+                "receipt: segment {} line {} failed to parse (truncated or corrupt; {:?} error \
+                 at column {})",
                 path.display(),
-                idx + 1
+                idx.saturating_add(1),
+                e.classify(),
+                e.column()
             ))
         })?;
         records.push(record);
@@ -562,6 +574,12 @@ fn cmd_verify(args: ReceiptVerifyArgs) -> Result<()> {
 /// [`cmd_list_in_dir`]'s doc for why this split exists. This is the
 /// fail-closed recompute-and-compare entry point every perturbation-proof
 /// test in this module's `#[cfg(test)]` block below exercises directly.
+///
+/// Non-Windows (D-18): no receipt sink exists, so there is no provenance to
+/// check; this is the chain-only path, unchanged. The Windows
+/// implementation (below) also checks each segment's provenance (plan
+/// 126.1-62).
+#[cfg(not(target_os = "windows"))]
 fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
     let segments = segments_for_session(dir, &args.session_id)?;
 
@@ -645,8 +663,565 @@ fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Segment provenance (Windows, plan 126.1-62, R5-B-WR-03)
+//
+// The hardened sink lets any local user add a file (FILE_ADD_FILE), so a
+// segment's NAME proves nothing: a self-consistent keyless chain planted as
+// `<sid>.broker.jsonl` by another account would verify on its chain alone.
+// Every segment is therefore opened once, its owner and DACL are read through
+// that handle and classified, and only then are its bytes read through the
+// SAME handle and chain-checked:
+//
+// - protected: the exact chain-file shape every writer creates since plan
+//   126.1-45 (`receipt_sink::check_chain_file_shape`), with the writer SID
+//   taken from the file's single ACE for a principal other than SYSTEM,
+//   Administrators and OWNER RIGHTS;
+// - legacy: a segment written before plan 126.1-45, with an unprotected,
+//   wholly inherited DACL and a non-trusted owner; its provenance is limited
+//   to that owner;
+// - anything else is foreign, and its records are not read.
+//
+// Across a session the broker segment's writer must equal the primary's, and
+// a session may not mix protected and legacy segments.
+// ---------------------------------------------------------------------------
+
+/// The fixed verdict for a verified legacy segment (and a legacy session).
+#[cfg(target_os = "windows")]
+const LEGACY_VERDICT: &str =
+    "LEGACY (unprotected segment: chain checked, provenance limited to the owner)";
+
+/// What the provenance check proves, and what it does not. Printed with every
+/// verify result, human and JSON.
+#[cfg(target_os = "windows")]
+const PROVENANCE_NOTE: &str = "provenance is checked against each segment file's protected \
+     owner/DACL and the session's writer, not against an identity outside the sink";
+
+/// A segment's provenance, read from the handle its bytes were read through.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Provenance {
+    /// The protected chain-file shape; `writer` is the SID of its single
+    /// non-trusted ACE.
+    Protected { writer: String },
+    /// A pre-plan-45 segment (unprotected, wholly inherited DACL); `owner` is
+    /// its non-trusted owner SID.
+    Legacy { owner: String },
+}
+
+/// A segment whose descriptor is neither shape. `named_writer` is the SID of
+/// the single non-trusted ACE when there is exactly one, so a protected-style
+/// file naming another account is reported as a foreign writer.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+struct ForeignSegment {
+    reason: String,
+    named_writer: Option<String>,
+}
+
+/// `true` when an SDDL ACE flag string carries `ID` (inherited).
+#[cfg(target_os = "windows")]
+fn ace_flags_inherited(flags: &str) -> bool {
+    flags.as_bytes().chunks(2).any(|pair| pair == b"ID")
+}
+
+/// Classify a segment's owner+DACL SDDL (see this section's comment).
+///
+/// # Errors
+///
+/// [`ForeignSegment`] with a fixed reason; never any file content.
+#[cfg(target_os = "windows")]
+fn classify_segment_sddl(sddl: &str) -> std::result::Result<Provenance, ForeignSegment> {
+    use crate::receipt_sink::{
+        alias_to_sid, check_chain_file_shape, parse_dacl_sddl, split_owner_dacl,
+    };
+    let foreign = |reason: &str| ForeignSegment {
+        reason: reason.to_string(),
+        named_writer: None,
+    };
+    let system = alias_to_sid("SY");
+    let administrators = alias_to_sid("BA");
+    let owner_rights = alias_to_sid("OW");
+
+    let (owner, dacl) =
+        split_owner_dacl(sddl).ok_or_else(|| foreign("not an owner+DACL descriptor"))?;
+    let (flags, aces) =
+        parse_dacl_sddl(dacl).map_err(|_| foreign("the DACL could not be parsed"))?;
+
+    // `P` is the only DACL control token holding that letter (`P`, `AI`,
+    // `AR`); a NULL DACL (`NO_ACCESS_CONTROL`) has none and no ACEs.
+    if !flags.contains('P') {
+        let owner_sid = alias_to_sid(owner);
+        if owner_sid == system || owner_sid == administrators {
+            return Err(foreign(
+                "an unprotected DACL owned by SYSTEM or Administrators is not a legacy segment",
+            ));
+        }
+        if aces.is_empty() || aces.iter().any(|ace| !ace_flags_inherited(ace.flags)) {
+            return Err(foreign(
+                "an unprotected DACL with an explicit (non-inherited) ACE is not a legacy segment",
+            ));
+        }
+        return Ok(Provenance::Legacy {
+            owner: owner_sid.to_string(),
+        });
+    }
+
+    let named: Vec<&str> = aces
+        .iter()
+        .map(|ace| alias_to_sid(ace.trustee))
+        .filter(|sid| *sid != system && *sid != administrators && *sid != owner_rights)
+        .collect();
+    let [writer] = named.as_slice() else {
+        return Err(ForeignSegment {
+            reason: format!(
+                "{} ACEs name a principal other than SYSTEM, Administrators or OWNER RIGHTS, \
+                 expected exactly 1",
+                named.len()
+            ),
+            named_writer: None,
+        });
+    };
+    let writer = (*writer).to_string();
+    check_chain_file_shape(sddl, &writer).map_err(|reason| ForeignSegment {
+        reason,
+        named_writer: Some(writer.clone()),
+    })?;
+    Ok(Provenance::Protected { writer })
+}
+
+/// One segment as read by [`read_segment_with_provenance`].
+#[cfg(target_os = "windows")]
+enum LoadedSegment {
+    /// The descriptor is neither shape; the bytes were not read.
+    Foreign(ForeignSegment),
+    /// The descriptor classified; `records` is the strict parse of the bytes
+    /// read through the same handle.
+    Read {
+        provenance: Provenance,
+        records: Result<Vec<ReceiptRecord>>,
+    },
+}
+
+/// Open `path` ONCE (read-only, without following a reparse point), read its
+/// owner and DACL through that handle, classify them, and only then read the
+/// bytes through the SAME handle (no check-then-reopen window, the
+/// `receipt_sink::read_existing_segment` pattern).
+///
+/// # Errors
+///
+/// `Err` when the file cannot be opened or its descriptor or attributes
+/// cannot be read.
+#[cfg(target_os = "windows")]
+fn read_segment_with_provenance(path: &Path) -> Result<LoadedSegment> {
+    use std::io::Read as _;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| {
+            NonoError::Snapshot(format!(
+                "receipt: failed to open segment {}: {e}",
+                path.display()
+            ))
+        })?;
+    let attributes = file
+        .metadata()
+        .map_err(|e| {
+            NonoError::Snapshot(format!(
+                "receipt: failed to read the attributes of segment {}: {e}",
+                path.display()
+            ))
+        })?
+        .file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(LoadedSegment::Foreign(ForeignSegment {
+            reason: "the segment is a reparse point".to_string(),
+            named_writer: None,
+        }));
+    }
+    let sddl = nono::owner_dacl_sddl_of_file(&file, path)?;
+    let provenance = match classify_segment_sddl(&sddl) {
+        Ok(provenance) => provenance,
+        Err(foreign) => return Ok(LoadedSegment::Foreign(foreign)),
+    };
+    let mut contents = String::new();
+    let records = file
+        .read_to_string(&mut contents)
+        .map_err(|e| {
+            NonoError::Snapshot(format!(
+                "receipt: failed to read segment {}: {e}",
+                path.display()
+            ))
+        })
+        .and_then(|_| parse_segment_text(&contents, path));
+    Ok(LoadedSegment::Read {
+        provenance,
+        records,
+    })
+}
+
+/// One segment after its provenance and chain checks.
+#[cfg(target_os = "windows")]
+enum SegmentState {
+    /// The file could not be opened, or its descriptor read.
+    Unreadable(String),
+    Foreign(ForeignSegment),
+    /// The descriptor classified; `chain` holds the verified records, or the
+    /// parse/chain failure text.
+    Read {
+        provenance: Provenance,
+        chain: std::result::Result<Vec<ReceiptRecord>, String>,
+    },
+}
+
+#[cfg(target_os = "windows")]
+fn load_segment_state(path: &Path) -> SegmentState {
+    match read_segment_with_provenance(path) {
+        Err(e) => SegmentState::Unreadable(e.to_string()),
+        Ok(LoadedSegment::Foreign(foreign)) => SegmentState::Foreign(foreign),
+        Ok(LoadedSegment::Read {
+            provenance,
+            records,
+        }) => SegmentState::Read {
+            provenance,
+            chain: records
+                .and_then(|records| {
+                    verify_records(&records)?;
+                    Ok(records)
+                })
+                .map_err(|e| e.to_string()),
+        },
+    }
+}
+
+/// One segment's line in the verify report.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+enum SegmentVerdict {
+    Verified {
+        count: usize,
+        provenance: Provenance,
+    },
+    /// `verdict` is the fixed `FAILED (...)`/`MISSING (...)` text; `detail`
+    /// is a fixed explanation (never record content).
+    Failed { verdict: String, detail: String },
+}
+
+#[cfg(target_os = "windows")]
+impl SegmentVerdict {
+    fn failed(verdict: impl Into<String>, detail: impl Into<String>) -> Self {
+        SegmentVerdict::Failed {
+            verdict: verdict.into(),
+            detail: detail.into(),
+        }
+    }
+
+    fn is_verified(&self) -> bool {
+        matches!(self, SegmentVerdict::Verified { .. })
+    }
+}
+
+/// A segment's verdict from its own checks alone.
+#[cfg(target_os = "windows")]
+fn verdict_alone(state: &SegmentState) -> SegmentVerdict {
+    match state {
+        SegmentState::Unreadable(e) => SegmentVerdict::failed("FAILED", e.clone()),
+        SegmentState::Foreign(foreign) => SegmentVerdict::failed(
+            format!("FAILED (foreign: {})", foreign.reason),
+            "the segment file's owner/DACL is neither the protected chain-file shape nor the \
+             legacy inherited shape; its records were not read",
+        ),
+        SegmentState::Read {
+            provenance,
+            chain: Ok(records),
+        } => SegmentVerdict::Verified {
+            count: records.len(),
+            provenance: provenance.clone(),
+        },
+        SegmentState::Read { chain: Err(e), .. } => SegmentVerdict::failed("FAILED", e.clone()),
+    }
+}
+
+/// The broker segment checked against the primary's provenance: the same
+/// writer, and no mix of protected and legacy. `None` when consistent, or
+/// when the primary's provenance is unknown.
+#[cfg(target_os = "windows")]
+fn broker_consistency(primary: &SegmentState, broker: &SegmentState) -> Option<SegmentVerdict> {
+    let SegmentState::Read {
+        provenance: primary_provenance,
+        ..
+    } = primary
+    else {
+        return None;
+    };
+    let foreign_writer = |writer: &str, primary_writer: &str| {
+        SegmentVerdict::failed(
+            "FAILED (foreign writer)",
+            format!(
+                "the broker segment names writer {writer}, not the primary segment's writer \
+                 {primary_writer}"
+            ),
+        )
+    };
+    let mixed = || {
+        SegmentVerdict::failed(
+            "FAILED (mixed provenance)",
+            "the session's segments are not all protected by one writer, nor all legacy with \
+             one owner",
+        )
+    };
+    match (primary_provenance, broker) {
+        (
+            Provenance::Protected { writer: primary },
+            SegmentState::Foreign(ForeignSegment {
+                named_writer: Some(writer),
+                ..
+            }),
+        ) if writer != primary => Some(foreign_writer(writer, primary)),
+        (
+            Provenance::Protected { writer: primary },
+            SegmentState::Read {
+                provenance: Provenance::Protected { writer },
+                ..
+            },
+        ) if writer != primary => Some(foreign_writer(writer, primary)),
+        (
+            Provenance::Protected { .. },
+            SegmentState::Read {
+                provenance: Provenance::Legacy { .. },
+                ..
+            },
+        )
+        | (
+            Provenance::Legacy { .. },
+            SegmentState::Read {
+                provenance: Provenance::Protected { .. },
+                ..
+            },
+        ) => Some(mixed()),
+        (
+            Provenance::Legacy { owner: primary },
+            SegmentState::Read {
+                provenance: Provenance::Legacy { owner },
+                ..
+            },
+        ) if owner != primary => Some(mixed()),
+        _ => None,
+    }
+}
+
+/// The whole verify result for one session.
+#[cfg(target_os = "windows")]
+struct VerifyReport {
+    session_id: String,
+    segments: Vec<(SegmentKind, SegmentVerdict)>,
+}
+
+#[cfg(target_os = "windows")]
+impl VerifyReport {
+    fn all_ok(&self) -> bool {
+        !self.segments.is_empty() && self.segments.iter().all(|(_, v)| v.is_verified())
+    }
+
+    /// `protected`, `legacy-unprotected` (every segment verified and legacy)
+    /// or `failed`.
+    fn provenance_label(&self) -> &'static str {
+        if !self.all_ok() {
+            return "failed";
+        }
+        let any_legacy = self.segments.iter().any(|(_, v)| {
+            matches!(
+                v,
+                SegmentVerdict::Verified {
+                    provenance: Provenance::Legacy { .. },
+                    ..
+                }
+            )
+        });
+        if any_legacy {
+            "legacy-unprotected"
+        } else {
+            "protected"
+        }
+    }
+}
+
+/// Check every segment of `session_id` under `dir`.
+///
+/// # Errors
+///
+/// `Err` when `session_id` is not filename-safe or no segment exists.
+#[cfg(target_os = "windows")]
+fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
+    let segments = segments_for_session(dir, session_id)?;
+    if segments.is_empty() {
+        return Err(NonoError::Snapshot(format!(
+            "receipt verify: no receipt segment found for session {session_id} — absence of a \
+             receipt is not proof of integrity; fail-closed (checked both {session_id}.jsonl \
+             and {session_id}.broker.jsonl)"
+        )));
+    }
+    let primary = segments
+        .iter()
+        .find(|s| s.kind == SegmentKind::Primary)
+        .map(|s| load_segment_state(&s.path));
+    let broker = segments
+        .iter()
+        .find(|s| s.kind == SegmentKind::Broker)
+        .map(|s| load_segment_state(&s.path));
+
+    let mut out = Vec::new();
+    if let Some(primary) = &primary {
+        out.push((SegmentKind::Primary, verdict_alone(primary)));
+    }
+    if let Some(broker) = &broker {
+        let consistency = primary
+            .as_ref()
+            .and_then(|primary| broker_consistency(primary, broker));
+        let verdict = consistency.unwrap_or_else(|| verdict_alone(broker));
+        out.push((SegmentKind::Broker, verdict));
+    }
+    Ok(VerifyReport {
+        session_id: session_id.to_string(),
+        segments: out,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
+    let segments: Vec<serde_json::Value> = report
+        .segments
+        .iter()
+        .map(|(kind, verdict)| match verdict {
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Protected { writer },
+            } => serde_json::json!({
+                "segment": kind.label(),
+                "verified": true,
+                "record_count": count,
+                "provenance": "protected",
+                "writer_sid": writer,
+            }),
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Legacy { owner },
+            } => serde_json::json!({
+                "segment": kind.label(),
+                "verified": true,
+                "record_count": count,
+                "provenance": "legacy-unprotected",
+                "owner_sid": owner,
+                "verdict": LEGACY_VERDICT,
+            }),
+            SegmentVerdict::Failed { verdict, detail } => serde_json::json!({
+                "segment": kind.label(),
+                "verified": false,
+                "error": format!("{verdict}: {detail}"),
+            }),
+        })
+        .collect();
+    serde_json::json!({
+        "session_id": report.session_id,
+        "verified": report.all_ok(),
+        "provenance": report.provenance_label(),
+        "claim": "tamper-evident: an edit is detectable (keyless hash chain, D-25) — this \
+                  does not prove who wrote it",
+        "provenance_note": PROVENANCE_NOTE,
+        "segments": segments,
+    })
+}
+
+/// The human verify output, one string per line (uncoloured; the caller
+/// colours the result line).
+#[cfg(target_os = "windows")]
+fn verify_report_lines(report: &VerifyReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (kind, verdict) in &report.segments {
+        lines.push(match verdict {
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Protected { writer },
+            } => format!(
+                "{} segment: verified — {count} record(s), chain intact; protected segment, \
+                 writer {writer}",
+                kind.label()
+            ),
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Legacy { owner },
+            } => format!(
+                "{} segment: {LEGACY_VERDICT} — {count} record(s), chain intact; owner {owner}",
+                kind.label()
+            ),
+            SegmentVerdict::Failed { verdict, detail } => {
+                format!("{} segment: {verdict} — {detail}", kind.label())
+            }
+        });
+    }
+    lines.push(String::new());
+    lines.push(match report.provenance_label() {
+        "protected" => "Result: tamper-evident — an edit is detectable (keyless hash chain, D-25; \
+                        this does not prove who wrote it)."
+            .to_string(),
+        "legacy-unprotected" => format!(
+            "Result: {LEGACY_VERDICT} — an edit is detectable (keyless hash chain, D-25; this \
+             does not prove who wrote it)."
+        ),
+        _ => "Result: FAILED — a segment failed its chain or provenance check.".to_string(),
+    });
+    lines.push(format!("Provenance: {PROVENANCE_NOTE}."));
+    lines
+}
+
+/// Windows: provenance, writer consistency and chain for every segment (plan
+/// 126.1-62); see the section comment above.
+#[cfg(target_os = "windows")]
+fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
+    let report = build_verify_report(&args.session_id, dir)?;
+    let all_ok = report.all_ok();
+    if args.json {
+        let pretty = serde_json::to_string_pretty(&verify_report_json(&report))
+            .map_err(|e| NonoError::Snapshot(format!("JSON serialization failed: {e}")))?;
+        println!("{pretty}");
+    } else {
+        eprintln!(
+            "{} Receipt verification for session: {}",
+            prefix(),
+            args.session_id.white().bold(),
+        );
+        for line in verify_report_lines(&report) {
+            if line.starts_with("Result:") {
+                if all_ok {
+                    eprintln!("  {}", line.green());
+                } else {
+                    eprintln!("  {}", line.red());
+                }
+            } else {
+                eprintln!("  {line}");
+            }
+        }
+    }
+    if !all_ok {
+        return Err(NonoError::Snapshot(format!(
+            "receipt verification failed for session {}",
+            args.session_id
+        )));
+    }
+    Ok(())
+}
+
 /// Strictly read `path`'s records and recompute-and-compare its whole
-/// chain. Returns the verified record count on success.
+/// chain. Returns the verified record count on success. The chain-only
+/// check: the Windows verifier reads through
+/// `read_segment_with_provenance` instead.
+#[cfg(any(not(target_os = "windows"), test))]
 fn verify_segment_file(path: &Path) -> Result<usize> {
     let records = read_segment(path)?;
     verify_records(&records)?;
@@ -734,8 +1309,86 @@ fn verify_records(records: &[ReceiptRecord]) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use nono::{EntryPath, LayerId, LayerReceiptRow, SessionOutcome};
+    use nono::{EntryPath, LayerId, LayerReceiptRow, SessionOutcome, TokenArm};
     use tempfile::tempdir;
+
+    fn receipt_with(
+        session_id: &str,
+        outcome: SessionOutcome,
+        token_arm: Option<TokenArm>,
+        entry_path: EntryPath,
+    ) -> EnforcementReceipt {
+        EnforcementReceipt {
+            token_arm,
+            entry_path,
+            ..sample_receipt(session_id, outcome)
+        }
+    }
+
+    /// A valid keyless chain over `receipts`, in order.
+    fn chain_of(receipts: Vec<EnforcementReceipt>) -> Vec<ReceiptRecord> {
+        let mut out = Vec::new();
+        let mut prev: Option<ContentHash> = None;
+        for (i, receipt) in receipts.into_iter().enumerate() {
+            let leaf = hash_receipt_event(&serde_json::to_vec(&receipt).unwrap());
+            let head = hash_receipt_chain(prev.as_ref(), &leaf);
+            out.push(ReceiptRecord {
+                sequence: i as u64,
+                prev_head: prev,
+                leaf_hash: leaf,
+                chain_head: head,
+                receipt,
+            });
+            prev = Some(head);
+        }
+        out
+    }
+
+    fn records_text(records: &[ReceiptRecord]) -> String {
+        records
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect()
+    }
+
+    /// Write `bytes` into a NEW protected chain file with `entries` as its
+    /// DACL. The creating handle gets write access regardless of the DACL
+    /// (`nono::create_file_with_protected_dacl`), so a fixture can carry a
+    /// shape the current user could not otherwise write.
+    #[cfg(target_os = "windows")]
+    fn write_protected_fixture_entries(path: &Path, bytes: &[u8], entries: &[nono::ProtectedAce]) {
+        use std::io::Write as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_WRITE_DATA, SYNCHRONIZE};
+        let mut file =
+            nono::create_file_with_protected_dacl(path, entries, FILE_WRITE_DATA | SYNCHRONIZE)
+                .unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    /// The writer's exact chain-file shape (`receipt_sink::chain_file_entries`)
+    /// naming `user_sid`.
+    #[cfg(target_os = "windows")]
+    fn write_protected_fixture(path: &Path, bytes: &[u8], user_sid: &str) {
+        write_protected_fixture_entries(
+            path,
+            bytes,
+            &crate::receipt_sink::chain_file_entries(user_sid),
+        );
+    }
+
+    /// A session segment as a real writer would leave it: a protected chain
+    /// file for the current user on Windows, a plain file elsewhere (D-18:
+    /// no provenance is checked off Windows).
+    fn write_session_fixture(path: &Path, records: &[ReceiptRecord]) {
+        #[cfg(target_os = "windows")]
+        write_protected_fixture(
+            path,
+            records_text(records).as_bytes(),
+            &nono::current_user_sid_string().unwrap(),
+        );
+        #[cfg(not(target_os = "windows"))]
+        std::fs::write(path, records_text(records)).unwrap();
+    }
 
     fn sample_receipt(session_id: &str, outcome: SessionOutcome) -> EnforcementReceipt {
         EnforcementReceipt {
@@ -1060,23 +1713,25 @@ mod tests {
     /// the parser in isolation.
     #[test]
     fn cmd_list_show_verify_all_succeed_against_a_mixed_primary_and_broker_directory() {
+        // Plan 126.1-62: the segments are written through
+        // `write_session_fixture` (protected chain files on Windows, so the
+        // provenance check passes), and the primary records a broker-arm
+        // launch, so the broker segment is the one this session expects.
         let dir = tempdir().unwrap();
-        write_valid_two_record_chain(dir.path(), "mixed-cmd-session");
-        let receipt = sample_receipt("mixed-cmd-session", SessionOutcome::Ran);
-        let event_bytes = serde_json::to_vec(&receipt).unwrap();
-        let leaf = hash_receipt_event(&event_bytes);
-        let head = hash_receipt_chain(None, &leaf);
-        let broker_record = ReceiptRecord {
-            sequence: 0,
-            prev_head: None,
-            leaf_hash: leaf,
-            chain_head: head,
-            receipt,
-        };
-        write_record(
-            &dir.path().join("mixed-cmd-session.broker.jsonl"),
-            &broker_record,
-        );
+        let primary = chain_of(vec![receipt_with(
+            "mixed-cmd-session",
+            SessionOutcome::Ran,
+            Some(TokenArm::BrokerLaunch),
+            EntryPath::DirectCli,
+        )]);
+        write_session_fixture(&dir.path().join("mixed-cmd-session.jsonl"), &primary);
+        let broker = chain_of(vec![receipt_with(
+            "mixed-cmd-session",
+            SessionOutcome::Ran,
+            None,
+            EntryPath::Broker,
+        )]);
+        write_session_fixture(&dir.path().join("mixed-cmd-session.broker.jsonl"), &broker);
 
         for json in [false, true] {
             cmd_list_in_dir(&ReceiptListArgs { json, help: None }, dir.path())
@@ -1406,5 +2061,244 @@ mod tests {
         std::fs::write(&path, flipped).unwrap();
         let result = read_segment(&path).and_then(|r| verify_records(&r));
         assert!(result.is_err(), "a flipped byte must fail parse or verify");
+    }
+
+    // -----------------------------------------------------------------
+    // Plan 126.1-62 (R5-B-WR-03): segment provenance, writer consistency.
+    // -----------------------------------------------------------------
+
+    #[cfg(target_os = "windows")]
+    const FOREIGN_USER: &str = "S-1-5-21-1-2-3-1001";
+
+    #[cfg(target_os = "windows")]
+    fn verify_args(session_id: &str, json: bool) -> ReceiptVerifyArgs {
+        ReceiptVerifyArgs {
+            session_id: session_id.to_string(),
+            json,
+            help: None,
+        }
+    }
+
+    /// The verdict text of `kind`'s line in the report (`verified`, the
+    /// legacy verdict, or the `FAILED (...)` text).
+    #[cfg(target_os = "windows")]
+    fn verdict_of(report: &VerifyReport, kind: SegmentKind) -> String {
+        match report.segments.iter().find(|(k, _)| *k == kind) {
+            Some((_, SegmentVerdict::Verified { provenance, .. })) => match provenance {
+                Provenance::Protected { .. } => "verified".to_string(),
+                Provenance::Legacy { .. } => LEGACY_VERDICT.to_string(),
+            },
+            Some((_, SegmentVerdict::Failed { verdict, .. })) => verdict.clone(),
+            None => "absent".to_string(),
+        }
+    }
+
+    /// A genuine primary recording a broker-arm launch, written as a
+    /// protected chain file for the current user.
+    #[cfg(target_os = "windows")]
+    fn genuine_broker_arm_primary(dir: &Path, session_id: &str) {
+        let records = chain_of(vec![receipt_with(
+            session_id,
+            SessionOutcome::Ran,
+            Some(TokenArm::BrokerLaunch),
+            EntryPath::DirectCli,
+        )]);
+        write_session_fixture(&dir.join(format!("{session_id}.jsonl")), &records);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn broker_records(session_id: &str) -> Vec<ReceiptRecord> {
+        chain_of(vec![receipt_with(
+            session_id,
+            SessionOutcome::Ran,
+            None,
+            EntryPath::Broker,
+        )])
+    }
+
+    /// A session written by the real `ReceiptWriter` into a scratch sink
+    /// verifies: protected provenance naming the current user, chain intact.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_protected_segment_ok() {
+        let dir = tempdir().unwrap();
+        let writer =
+            crate::receipt_sink::ReceiptWriter::new("p62-protected".to_string(), dir.path())
+                .unwrap();
+        writer
+            .write_receipt(&sample_receipt("p62-protected", SessionOutcome::Ran))
+            .unwrap();
+        writer
+            .write_receipt(&sample_receipt("p62-protected", SessionOutcome::Refused))
+            .unwrap();
+        drop(writer);
+
+        let report = build_verify_report("p62-protected", dir.path()).unwrap();
+        let user = nono::current_user_sid_string().unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(report.provenance_label(), "protected");
+        match &report.segments[..] {
+            [(SegmentKind::Primary, SegmentVerdict::Verified { count, provenance })] => {
+                assert_eq!(*count, 2);
+                assert_eq!(
+                    *provenance,
+                    Provenance::Protected {
+                        writer: user.clone()
+                    }
+                );
+            }
+            other => panic!("unexpected report: {other:?}"),
+        }
+        let json = verify_report_json(&report);
+        assert_eq!(json["verified"], true);
+        assert_eq!(json["provenance"], "protected");
+        assert_eq!(json["segments"][0]["writer_sid"], user.as_str());
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(lines.contains("does not prove who wrote it"), "{lines}");
+        assert!(lines.contains(PROVENANCE_NOTE), "{lines}");
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p62-protected", json), dir.path()).unwrap();
+        }
+    }
+
+    /// A pre-plan-45 segment (plain write, inherited DACL, owned by the
+    /// current user) gets the distinct LEGACY verdict and still verifies.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_legacy_segment_verdict() {
+        let dir = tempdir().unwrap();
+        let records = chain_of(vec![sample_receipt("p62-legacy", SessionOutcome::Ran)]);
+        std::fs::write(dir.path().join("p62-legacy.jsonl"), records_text(&records)).unwrap();
+
+        let report = build_verify_report("p62-legacy", dir.path()).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), LEGACY_VERDICT);
+        assert_eq!(report.provenance_label(), "legacy-unprotected");
+        let json = verify_report_json(&report);
+        assert_eq!(json["verified"], true);
+        assert_eq!(json["provenance"], "legacy-unprotected");
+        assert_eq!(json["segments"][0]["verdict"], LEGACY_VERDICT);
+        assert_eq!(
+            json["segments"][0]["owner_sid"],
+            nono::current_user_sid_string().unwrap().as_str()
+        );
+        let lines = verify_report_lines(&report);
+        assert!(
+            lines[0].starts_with(&format!("primary segment: {LEGACY_VERDICT}")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("Result: {LEGACY_VERDICT}"))),
+            "{lines:?}"
+        );
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p62-legacy", json), dir.path()).unwrap();
+        }
+    }
+
+    /// A protected primary and an inherited-DACL broker segment in one
+    /// session: mixed provenance fails.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_mixed_provenance_fails() {
+        let dir = tempdir().unwrap();
+        genuine_broker_arm_primary(dir.path(), "p62-mixed");
+        std::fs::write(
+            dir.path().join("p62-mixed.broker.jsonl"),
+            records_text(&broker_records("p62-mixed")),
+        )
+        .unwrap();
+
+        let report = build_verify_report("p62-mixed", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Broker),
+            "FAILED (mixed provenance)"
+        );
+        assert!(!report.all_ok());
+        assert_eq!(report.provenance_label(), "failed");
+        cmd_verify_in_dir(&verify_args("p62-mixed", false), dir.path()).unwrap_err();
+    }
+
+    /// A protected-style chain file with an extra ACE (OWNER RIGHTS full
+    /// control) is not the chain-file shape: foreign, records not read.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_protected_shape_mismatch_foreign() {
+        let dir = tempdir().unwrap();
+        let user = nono::current_user_sid_string().unwrap();
+        let mut entries = crate::receipt_sink::chain_file_entries(&user);
+        entries.push(nono::ProtectedAce {
+            sid: nono::OWNER_RIGHTS_SID.to_string(),
+            mask: nono::PROTECTED_ACE_FULL_CONTROL,
+            inherit: false,
+        });
+        let records = chain_of(vec![sample_receipt("p62-extra-ace", SessionOutcome::Ran)]);
+        write_protected_fixture_entries(
+            &dir.path().join("p62-extra-ace.jsonl"),
+            records_text(&records).as_bytes(),
+            &entries,
+        );
+
+        let report = build_verify_report("p62-extra-ace", dir.path()).unwrap();
+        let verdict = verdict_of(&report, SegmentKind::Primary);
+        assert!(verdict.starts_with("FAILED (foreign: "), "{verdict}");
+        assert!(verdict.contains("5 ACEs, expected exactly 4"), "{verdict}");
+        cmd_verify_in_dir(&verify_args("p62-extra-ace", true), dir.path()).unwrap_err();
+    }
+
+    /// A broker segment created protected but naming another user's SID in
+    /// its user ACE, next to a genuine primary: foreign writer.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_broker_foreign_writer() {
+        let dir = tempdir().unwrap();
+        genuine_broker_arm_primary(dir.path(), "p62-foreign");
+        write_protected_fixture(
+            &dir.path().join("p62-foreign.broker.jsonl"),
+            records_text(&broker_records("p62-foreign")).as_bytes(),
+            FOREIGN_USER,
+        );
+
+        let report = build_verify_report("p62-foreign", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Broker),
+            "FAILED (foreign writer)"
+        );
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(lines.contains(FOREIGN_USER), "{lines}");
+        cmd_verify_in_dir(&verify_args("p62-foreign", false), dir.path()).unwrap_err();
+    }
+
+    /// Structural secondary guard: the provenance reader opens the file once
+    /// and passes that handle to both the descriptor read and the byte read
+    /// (no second open by path).
+    #[test]
+    fn verify_reads_through_checked_handle() {
+        let src = include_str!("receipt_commands.rs");
+        let start = src
+            .find("\nfn read_segment_with_provenance(path: &Path)")
+            .unwrap();
+        let body = &src[start..];
+        let body = &body[..body.find("\n\x7d\n").unwrap()];
+        assert_eq!(body.matches(".open(").count(), 1, "{body}");
+        assert_eq!(body.matches("OpenOptions::new()").count(), 1, "{body}");
+        assert!(body.contains("nono::owner_dacl_sddl_of_file(&file, path)"));
+        assert!(body.contains("file\n        .read_to_string(&mut contents)"));
+        for forbidden in [
+            "std::fs::read(",
+            "std::fs::read_to_string(",
+            "File::open(",
+            "read_segment(",
+        ] {
+            assert!(!body.contains(forbidden), "{forbidden} in {body}");
+        }
+        let sddl_at = body.find("owner_dacl_sddl_of_file").unwrap();
+        let classify_at = body.find("classify_segment_sddl(&sddl)").unwrap();
+        let read_at = body.find(".read_to_string(&mut contents)").unwrap();
+        assert!(sddl_at < classify_at && classify_at < read_at);
     }
 }
