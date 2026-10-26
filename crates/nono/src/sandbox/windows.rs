@@ -2746,6 +2746,66 @@ pub fn final_path_of_handle(file: &std::fs::File) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The long-form spelling of the existing path `path`
+/// (`GetLongPathNameW`): every 8.3 short-name component is replaced with its
+/// long name.
+///
+/// This fixes SPELLING only. It does not resolve a junction or a symbolic
+/// link (a link component keeps its own name), so it is not a trust
+/// decision: a caller that must know which object a path names still opens
+/// it no-follow and checks its final path (for example with
+/// [`walk_ancestors_no_follow`], which fails closed on an 8.3 component and
+/// so needs this long form). A verbatim `\\?\` prefix is kept.
+///
+/// # Errors
+///
+/// `NonoError::Io` (with the OS `io::ErrorKind`) when the path does not exist
+/// or cannot be read, or when the result kept growing across three reads.
+/// Never falls back to the input spelling.
+#[cfg(target_os = "windows")]
+pub fn long_path_name(path: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let failed = |e: std::io::Error| {
+        NonoError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot resolve the long-form spelling of {}: {e}",
+                path.display()
+            ),
+        ))
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf: Vec<u16> = vec![0; 512];
+    for _ in 0..3 {
+        let capacity = u32::try_from(buf.len())
+            .map_err(|_| failed(std::io::Error::other("long path buffer too large")))?;
+        // SAFETY: `wide` is a nul-terminated UTF-16 buffer that outlives the
+        // call, and `buf` is a writable buffer of exactly `capacity` u16s.
+        let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), capacity) };
+        if written == 0 {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        let written = usize::try_from(written)
+            .map_err(|_| failed(std::io::Error::other("long path length overflow")))?;
+        if written < buf.len() {
+            buf.truncate(written);
+            return Ok(PathBuf::from(OsString::from_wide(&buf)));
+        }
+        // `written` is the size needed, including the terminating nul.
+        buf.resize(written, 0);
+    }
+    Err(failed(std::io::Error::other(
+        "the long path kept growing while it was read",
+    )))
+}
+
 /// Strips a Win32 verbatim prefix: `\\?\UNC\server\share` becomes
 /// `\\server\share` and `\\?\C:\x` becomes `C:\x`. Any other path is returned
 /// unchanged.
@@ -8364,6 +8424,32 @@ mod ancestor_walk_tests {
         assert!(err.to_string().contains("resolves elsewhere"), "{err}");
         // Positive control: the same tree under its long-form path walks.
         walk_ancestors_no_follow(&long.join("x")).unwrap();
+    }
+
+    /// `long_path_name` turns an 8.3 spelling into the long form the walk
+    /// accepts, keeps a long path's components, and fails (never falls back)
+    /// on a path that does not exist.
+    #[test]
+    fn long_path_name_restores_the_long_form() {
+        let (_guard, root) = long_form_root();
+        let long = root.join("longdirectoryname-long-probe");
+        std::fs::create_dir_all(long.join("x")).unwrap();
+        let same = super::long_path_name(&long.join("x")).unwrap();
+        assert!(same_path_by_component(&same, &long.join("x")), "{same:?}");
+        assert!(super::long_path_name(&root.join("does-not-exist")).is_err());
+        let Some(short) = short_name_of(&long) else {
+            println!("long_path_name_restores_the_long_form: 8.3 half SKIPPED (no short names)");
+            return;
+        };
+        println!("long_path_name_restores_the_long_form: RAN (short name {short:?})");
+        let through_short = root.join(&short).join("x");
+        assert!(walk_ancestors_no_follow(&through_short).is_err());
+        let restored = super::long_path_name(&through_short).unwrap();
+        assert!(
+            same_path_by_component(&restored, &long.join("x")),
+            "{restored:?}"
+        );
+        walk_ancestors_no_follow(&restored).unwrap();
     }
 }
 

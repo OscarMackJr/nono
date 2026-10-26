@@ -328,7 +328,7 @@ use std::sync::{Mutex, PoisonError};
 use nono::undo::ContentHash;
 use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
-    deny_sid_on_path, final_path_of_handle, hash_receipt_chain, hash_receipt_event,
+    deny_sid_on_path, final_path_of_handle, hash_receipt_chain, hash_receipt_event, long_path_name,
     mandatory_label_aces_of_file, open_directory_holding, owner_dacl_sddl_of_file,
     try_set_mandatory_label, walk_ancestors_no_follow, EnforcementReceipt, NonoError, ProtectedAce,
     Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
@@ -886,14 +886,16 @@ fn same_path_by_component(a: &Path, b: &Path) -> bool {
 ///    [`classify_ancestor_sddl`] makes the sink
 ///    Legacy([`LegacyReason::UntrustedAncestor`]).
 ///
-/// `dir` must be an absolute long-form path: an 8.3 component fails closed.
+/// `dir` must be absolute. It is first brought to its long-form spelling
+/// (`sink_long_form`, [`nono::long_path_name`]): the walk fails closed on an
+/// 8.3 component. The conversion fixes spelling only.
 ///
 /// # Errors
 ///
 /// `Err` (never Legacy-by-default, and never "no label") on a relative path,
-/// a reparse point or a non-directory anywhere in the chain, a final path
-/// elsewhere, or a descriptor, label, final path or current-user SID that
-/// cannot be read.
+/// a path whose long form cannot be read, a reparse point or a
+/// non-directory anywhere in the chain, a final path elsewhere, or a
+/// descriptor, label, final path or current-user SID that cannot be read.
 ///
 /// Test-only since plan 126.1-57: production callers take the holds with the
 /// verdict ([`held_sink_verdict`]), so a verdict is never read and then
@@ -983,7 +985,14 @@ fn sink_verdict_with(
     })
 }
 
-/// The sink path the verdict and the writes use; it must be absolute.
+/// The sink path the verdict and the writes use: `dir` (which must be
+/// absolute) in long form ([`nono::long_path_name`], orchestrator addendum to
+/// plan 126.1-57). The walk fails closed on an 8.3 component, so a short
+/// `%TEMP%` (a CI runner's `C:\Users\RUNNER~1`) or a short `%PROGRAMDATA%`
+/// would otherwise make every verdict `Err`. The conversion fixes spelling
+/// only: a junction keeps its name and the no-follow opens refuse it, and the
+/// walk's final-path check stays the authority. A conversion failure is
+/// `Err`, never the input spelling.
 fn sink_long_form(dir: &Path) -> Result<PathBuf> {
     if !dir.is_absolute() {
         return Err(NonoError::Io(std::io::Error::new(
@@ -991,7 +1000,7 @@ fn sink_long_form(dir: &Path) -> Result<PathBuf> {
             format!("the sink path {} is not absolute", dir.display()),
         )));
     }
-    Ok(dir.to_path_buf())
+    long_path_name(dir)
 }
 
 /// Hold the sink's parent (the walk's last entry) with
@@ -1444,6 +1453,11 @@ pub(crate) mod test_sink_root {
 
         fn set(root: PathBuf, trusted_chain: bool) -> Self {
             let serial = serial();
+            // Orchestrator addendum (plan 126.1-57): the root is kept in long
+            // form, so it compares with the long-form sink path the verdict
+            // uses even on an 8.3 %TEMP%. A root that does not exist yet keeps
+            // its spelling; the seam then simply does not match (stricter).
+            let root = nono::long_path_name(&root).unwrap_or(root);
             *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((root, trusted_chain));
             Self { _serial: serial }
         }
@@ -1790,17 +1804,18 @@ fn same_existing_dir(a: &Path, b: &Path) -> Result<bool> {
 /// # The OS path, never the environment text (plan 126.1-57, R5-B-WR-05)
 ///
 /// The environment value is only VALIDATED (it must name the OS-resolved
-/// root). The path returned is [`nono::known_folder_program_data`], never the
-/// environment text: a junction, a `\\?\` spelling or an 8.3 spelling of
-/// ProgramData that passes the canonicalizing compare is not what the sink
-/// is built from, so the no-follow walk always starts from the OS path.
+/// root). The path returned is [`nono::known_folder_program_data`] in long
+/// form ([`nono::long_path_name`]), never the environment text: a `\\?\`
+/// spelling, a different case or an 8.3 spelling of ProgramData that passes
+/// the canonicalizing compare is not what the sink is built from, so the
+/// no-follow walk always starts from the OS path.
 ///
 /// # Errors
 ///
 /// Same as [`resolve_sink_dir`]: `Err` if `%PROGRAMDATA%` (or its
 /// `C:\ProgramData` fallback) is relative, if its ownership cannot be
 /// determined, or if it is owned by the current user (a redirection signal);
-/// also `Err` if the known folder cannot be resolved.
+/// also `Err` if the known folder cannot be resolved or put in long form.
 pub fn resolve_sink_base() -> Result<PathBuf> {
     resolve_sink_base_from(std::env::var("PROGRAMDATA").ok())
 }
@@ -1819,8 +1834,11 @@ fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
             "receipt_sink: could not resolve the machine-wide ProgramData root from the OS: {e}"
         ))
     })?;
-    debug_assert!(known.is_absolute(), "the known folder is absolute");
-    Ok(known)
+    // Orchestrator addendum (plan 126.1-57): long form, so the walk from this
+    // base never meets an 8.3 component (a conversion error is an error).
+    let long = long_path_name(&known)?;
+    debug_assert!(long.is_absolute(), "the known folder is absolute");
+    Ok(long)
 }
 
 /// Make sure the sink exists, then guard it according to its shape.
@@ -3726,7 +3744,11 @@ mod tests {
     #[test]
     fn live_sink_root_override_scoped() {
         let root = tempdir().unwrap();
-        let want = root.path().join("nono").join(RECEIPT_SINK_DIRNAME);
+        // The override keeps its root in long form (8.3 addendum, plan 57).
+        let want = nono::long_path_name(root.path())
+            .unwrap()
+            .join("nono")
+            .join(RECEIPT_SINK_DIRNAME);
         let production = {
             let _serial = test_sink_root::serial();
             resolve_sink_dir().ok()
@@ -4183,6 +4205,56 @@ mod tests {
         let _serial = test_sink_root::serial();
         let real = resolve_sink_base().unwrap();
         assert_eq!(real.as_os_str(), known.as_os_str());
+    }
+
+    /// Orchestrator addendum to plan 57 (class: path spelling): an 8.3
+    /// spelling of a scratch tree fails the no-follow walk by itself, but the
+    /// verdict, the guard and the writer convert it to long form first, so a
+    /// short %TEMP% (a CI runner's `C:\Users\RUNNER~1`) still classifies. The
+    /// trusted-chain seam keeps its root in long form too.
+    #[test]
+    fn sink_verdict_accepts_8dot3_spelling() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let long_parent = root.join("longdirectoryname-sink-probe");
+        let sink = long_parent.join(RECEIPT_SINK_DIRNAME);
+        let seam_root = root.join("longdirectoryname-seam-root");
+        std::fs::create_dir(&seam_root).unwrap();
+        // Scratch sink under %TEMP% has user-owned ancestors; the chain rule
+        // is covered by sink_verdict_untrusted_ancestor_is_legacy.
+        let seam = trusted_chain(&root);
+        ensure_sink_guarded(&sink, None, None).unwrap();
+        let Some(short_parent) = short_spelling(&long_parent) else {
+            println!("sink_verdict_accepts_8dot3_spelling: SKIPPED (no 8.3 names on this volume)");
+            return;
+        };
+        println!(
+            "sink_verdict_accepts_8dot3_spelling: RAN (short spelling {})",
+            short_parent.display()
+        );
+        let through_short = short_parent.join(RECEIPT_SINK_DIRNAME);
+        assert!(
+            walk_ancestors_no_follow(&through_short).is_err(),
+            "precondition: the walk alone fails closed on the 8.3 spelling"
+        );
+        let restored = nono::long_path_name(&through_short).unwrap();
+        assert!(
+            same_path_by_component(&restored, &sink),
+            "{restored:?} vs {sink:?}"
+        );
+        assert_eq!(sink_verdict(&through_short).unwrap(), SinkVerdict::HARDENED);
+        ensure_sink_guarded(&through_short, None, None).unwrap();
+        drop(ReceiptWriter::new("short-spelling".to_string(), &through_short).unwrap());
+        drop(seam);
+
+        // The seam root given in its 8.3 spelling is kept in long form.
+        let short_seam = short_spelling(&seam_root).expect("same volume, same 8.3 setting");
+        let _seam = trusted_chain(&short_seam);
+        let current = test_sink_root::current().unwrap();
+        assert!(
+            same_path_by_component(&current, &seam_root),
+            "{current:?} vs {seam_root:?}"
+        );
     }
 
     // ── Phase 126.1 plan 57: holds across writes, race, legacy signal,
