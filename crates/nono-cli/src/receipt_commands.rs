@@ -1397,6 +1397,7 @@ mod tests {
         entry_path: EntryPath,
     ) -> EnforcementReceipt {
         EnforcementReceipt {
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
             token_arm,
             entry_path,
             ..sample_receipt(session_id, outcome)
