@@ -7026,6 +7026,299 @@ mod broker {
             assert!(test.guard_ok, "the guard returned Err: {line}");
         }
 
+        /// Run `cmd.exe /d /c <command>` as a per-run AppContainer (lowbox)
+        /// child of `container`'s package SID with an EMPTY capability set,
+        /// the shape the broker's NoPty arm spawns (`CreateProcessW` +
+        /// `SECURITY_CAPABILITIES`); the profile must be registered. Returns
+        /// the exit code.
+        fn run_app_container(container: &str, command: &str) -> u32 {
+            let sid = nono::derive_app_container_sid(container).unwrap();
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let system32 = PathBuf::from(system_root).join("System32");
+            let cmd = system32.join("cmd.exe");
+            let line = format!("\"{}\" /d /c {command}", cmd.display());
+            let mut cmd_buf = wide_z(OsStr::new(&line));
+            let app = wide_z(cmd.as_os_str());
+            let cwd = wide_z(system32.as_os_str());
+            let mut attr_size: usize = 0;
+            // SAFETY: a null list queries the required size (documented idiom).
+            unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size)
+            };
+            let mut attr_buf = vec![0u8; attr_size];
+            let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            // SAFETY: `attr_list` points to `attr_buf`, sized by the call above.
+            let ok = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) };
+            assert_ne!(ok, 0, "InitializeProcThreadAttributeList");
+            let caps = SECURITY_CAPABILITIES {
+                AppContainerSid: sid.as_psid(),
+                Capabilities: std::ptr::null_mut(),
+                CapabilityCount: 0,
+                Reserved: 0,
+            };
+            // SAFETY: the list was initialized with one slot; `caps` and the
+            // SID it points to (owned by `sid`) outlive the spawn below.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                    &caps as *const SECURITY_CAPABILITIES as *mut _,
+                    size_of::<SECURITY_CAPABILITIES>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "UpdateProcThreadAttribute(SECURITY_CAPABILITIES)");
+            // SAFETY: STARTUPINFOEXW / PROCESS_INFORMATION are plain structs.
+            let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+            si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            si.lpAttributeList = attr_list;
+            // SAFETY: as above.
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the buffers are nul-terminated and live for the call;
+            // the startup struct carries EXTENDED_STARTUPINFO_PRESENT and the
+            // initialized attribute list; no handles are inherited.
+            let created = unsafe {
+                CreateProcessW(
+                    app.as_ptr(),
+                    cmd_buf.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    std::ptr::null(),
+                    cwd.as_ptr(),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+            };
+            // SAFETY: GetLastError takes no arguments.
+            let gle = unsafe { GetLastError() };
+            // SAFETY: the list was initialized above and the spawn consumed it.
+            unsafe { DeleteProcThreadAttributeList(attr_list) };
+            assert_ne!(
+                created, 0,
+                "CreateProcessW(cmd.exe, AppContainer) GLE={gle}"
+            );
+            let process = OwnedHandle(pi.hProcess);
+            let _thread = OwnedHandle(pi.hThread);
+            // SAFETY: `process` is a live process handle.
+            let waited = unsafe { WaitForSingleObject(process.raw(), 120_000) };
+            if waited != 0 {
+                // SAFETY: live handle; best-effort stop of a hung probe.
+                unsafe {
+                    windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1)
+                };
+            }
+            let mut code: u32 = 0;
+            // SAFETY: live handle, valid out-pointer.
+            unsafe { GetExitCodeProcess(process.raw(), &mut code) };
+            assert_eq!(waited, 0, "the probe child did not finish");
+            code
+        }
+
+        /// One arm of the plan-75 unguarded-shape probe (plan check W13), on
+        /// the tree at `<root>\<arm>`: a user-created parent, the sink created
+        /// by `broker_create_missing_sink` (capped, current-user-owned,
+        /// `Legacy(UntrustedAncestor)`), guarded by the broker guard with
+        /// `package_sid` (which makes NO write there, the package SID's DENY
+        /// ACE included: asserted), and one chain file written by the real
+        /// `BrokerReceiptWriter`. `run` spawns one confined child per
+        /// attempt; the verdicts come from the disk. `control` must be a path
+        /// the child may create (the child runs and writes where allowed).
+        /// The parent's owner (this process) renames a twin tree's sink (the
+        /// rename attack is observable). Returns (line, every attempt denied,
+        /// both controls succeeded).
+        fn unguarded_probe_row(
+            root: &std::path::Path,
+            arm: &str,
+            package_sid: Option<&str>,
+            control: &std::path::Path,
+            run: &dyn Fn(&str) -> u32,
+        ) -> (String, bool, bool) {
+            let tree = |name: &str, chain: bool| {
+                let parent = root.join(name).join("parent");
+                std::fs::create_dir_all(&parent).unwrap();
+                let sink = parent.join("receipts");
+                broker_create_missing_sink(&sink).unwrap();
+                let verdict = broker_sink_verdict(&sink).unwrap();
+                assert!(
+                    matches!(verdict.1, BrokerLegacyReason::UntrustedAncestor(_)),
+                    "{name}: {verdict:?}"
+                );
+                let before = descriptor_and_labels(&sink);
+                let mut guarded = None;
+                capture_logs(|| {
+                    guarded = Some(ensure_broker_receipt_sink_guarded(&sink, package_sid))
+                });
+                guarded.unwrap().unwrap();
+                assert_eq!(
+                    descriptor_and_labels(&sink),
+                    before,
+                    "{name}: the unguarded shape: the guard wrote nothing"
+                );
+                if chain {
+                    BrokerReceiptWriter::new("probe-chain", &sink)
+                        .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                        .unwrap();
+                }
+                (parent, sink.clone(), sink.join("probe-chain.broker.jsonl"))
+            };
+            let (parent, sink, chain) = tree(arm, true);
+            let chain_bytes = std::fs::read(&chain).unwrap();
+            let sink_sddl = nono::owner_dacl_sddl(&sink).unwrap();
+            let (sink_t, chain_t) = (probe_path_text(&sink), probe_path_text(&chain));
+            let planted = sink.join("planted.jsonl");
+
+            let exits = [
+                run(&format!("echo ok>{}", probe_path_text(control))),
+                run(&format!("echo planted>{}", probe_path_text(&planted))),
+                run(&format!("echo X>>{chain_t}")),
+                run(&format!("del /q {chain_t}")),
+                run(&format!("icacls {sink_t} /grant *S-1-1-0:F")),
+                run(&format!("ren {sink_t} moved")),
+            ];
+            let control_ok = control.exists();
+            let create_denied = !planted.exists();
+            let append_denied =
+                std::fs::read(&chain).ok().as_deref() == Some(chain_bytes.as_slice());
+            let delete_denied = chain.exists();
+            let sink_rename_denied = sink.exists() && !parent.join("moved").exists();
+            let write_dac_denied =
+                nono::owner_dacl_sddl(&sink).ok().as_deref() == Some(sink_sddl.as_str());
+
+            let (twin_parent, twin_sink, _) = tree(&format!("{arm}-twin"), false);
+            let owner_rename = std::fs::rename(&twin_sink, twin_parent.join("moved"));
+            let owner_rename_ok = owner_rename.is_ok() && twin_parent.join("moved").exists();
+
+            let line = format!(
+                "unguarded_probe arm={arm} create_denied={create_denied} \
+                 append_denied={append_denied} delete_denied={delete_denied} \
+                 sink_rename_denied={sink_rename_denied} write_dac_denied={write_dac_denied} \
+                 control_create={control_ok} owner_rename_control={} child_exit={exits:?}",
+                if owner_rename_ok {
+                    "succeeded"
+                } else {
+                    "FAILED"
+                }
+            );
+            let all_denied = create_denied
+                && append_denied
+                && delete_denied
+                && sink_rename_denied
+                && write_dac_denied;
+            (line, all_denied, control_ok && owner_rename_ok)
+        }
+
+        /// Plan 126.1-75 (plan check W13 narrowed by W-A), live: the
+        /// unguarded shape against the PTY arm's Low-IL token
+        /// (`nono::create_low_integrity_primary_token`). RECORDED ONLY: after
+        /// plan 76 (W6) no Low-IL arm runs beside a non-Hardened sink, so this
+        /// row does not enter the decision. The controls are asserted (a
+        /// Low-labelled control directory; the owner's twin rename).
+        #[test]
+        #[ignore = "live: spawns real Low-IL children; run from a non-elevated PowerShell \
+                    (plan 126.1-75)"]
+        fn unguarded_shape_low_il_probe() {
+            assert!(
+                !probe_is_elevated(),
+                "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+            );
+            let serial = broker_test_sink_chain::serial();
+            let scratch = tempfile::Builder::new()
+                .prefix("nono-unguarded-lowil-")
+                .tempdir()
+                .unwrap();
+            let root = long_form(scratch.path());
+            // Control: a protected DACL granting SYSTEM and the user full
+            // control, labelled Low. Measured on this host: this Low-IL child
+            // cannot create in (or list) a Low-labelled directory whose DACL
+            // is inherited from %TEMP%, but can in this shape.
+            let user = nono::current_user_sid_string().unwrap();
+            let ctl = root.join("ctl");
+            std::fs::create_dir(&ctl).unwrap();
+            set_protected_dacl_sddl(&ctl, &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{user})"));
+            nono::try_set_mandatory_label_at(&ctl, nono::MandatoryLevel::Low, 0x1).unwrap();
+            let (line, _all_denied, controls_ok) =
+                unguarded_probe_row(&root, "lowil", None, &ctl.join("control.txt"), &run_low_il);
+            println!("{line}");
+            drop(serial);
+            let path = scratch.path().to_path_buf();
+            if let Err(e) = scratch.close() {
+                println!(
+                    "unguarded_probe scratch root NOT removed ({e}): residue_path='{}'",
+                    path.display()
+                );
+            }
+            assert!(controls_ok, "a control failed: the probe is blind: {line}");
+        }
+
+        /// Plan 126.1-75 (plan check W13), live: the unguarded shape against
+        /// an AppContainer child (a per-test package registered with
+        /// `nono::create_app_container_profile`, empty capabilities, the
+        /// broker NoPty / nono-agentd shape), with NO package-SID DENY ACE on
+        /// the sink (the guard skipped it: asserted). Every attempt must be
+        /// denied for the skip to stay. Control: a directory granting the
+        /// package SID full control, labelled Low (the lowbox token is
+        /// Low-IL). The profile is deleted afterwards (RAII).
+        #[test]
+        #[ignore = "live: spawns real AppContainer children; run from a non-elevated PowerShell \
+                    (plan 126.1-75)"]
+        fn unguarded_shape_appcontainer_probe() {
+            assert!(
+                !probe_is_elevated(),
+                "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+            );
+            let serial = broker_test_sink_chain::serial();
+            let scratch = tempfile::Builder::new()
+                .prefix("nono-unguarded-ac-")
+                .tempdir()
+                .unwrap();
+            let root = long_form(scratch.path());
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let container = format!("nono.probe75.{}.{nanos}", std::process::id());
+            let profile = nono::create_app_container_profile(&container).unwrap();
+            let package_sid =
+                nono::package_sid_to_string(&nono::derive_app_container_sid(&container).unwrap())
+                    .unwrap();
+            let user = nono::current_user_sid_string().unwrap();
+            let ctl = root.join("ctl");
+            std::fs::create_dir(&ctl).unwrap();
+            let full = |sid: &str| nono::ProtectedAce {
+                sid: sid.to_string(),
+                mask: nono::PROTECTED_ACE_FULL_CONTROL,
+                inherit: true,
+            };
+            nono::apply_protected_dacl(&ctl, &[full("S-1-5-18"), full(&user), full(&package_sid)])
+                .unwrap();
+            nono::try_set_mandatory_label_at(&ctl, nono::MandatoryLevel::Low, 0x1).unwrap();
+            let run = |command: &str| run_app_container(&container, command);
+            let (line, all_denied, controls_ok) = unguarded_probe_row(
+                &root,
+                "appcontainer",
+                Some(&package_sid),
+                &ctl.join("control.txt"),
+                &run,
+            );
+            println!("{line}");
+            drop(profile);
+            drop(serial);
+            let path = scratch.path().to_path_buf();
+            if let Err(e) = scratch.close() {
+                println!(
+                    "unguarded_probe scratch root NOT removed ({e}): residue_path='{}'",
+                    path.display()
+                );
+            }
+            assert!(controls_ok, "a control failed: the probe is blind: {line}");
+            assert!(all_denied, "an attempt was not denied: {line}");
+        }
+
         /// Plan 126.1-74: the broker's Legacy guard writes exactly the Medium
         /// NO_WRITE_UP label on a `legacy_real` sink, replacing a Low label
         /// already there, and the read-back (test seam: label write skipped)

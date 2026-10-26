@@ -1139,6 +1139,186 @@ mod probe {
         }
     }
 
+    /// Run `f` under a discarding tracing subscriber: the Legacy guard's
+    /// warnings must not hit their callsite first on a thread without a
+    /// subscriber (plan 126.1-74 test-hygiene carry-forward).
+    fn quiet<T>(f: impl FnOnce() -> T) -> T {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f)
+    }
+
+    /// The unguarded shape of plan 126.1-75 (R6-B-WR-01) at
+    /// `<root>\<name>\parent\receipts`: a user-created parent, the sink created
+    /// by the production `create_missing_sink` (capped, current-user-owned;
+    /// `Legacy(UntrustedAncestor)` because its %TEMP% ancestors are
+    /// user-owned), guarded by the production guard with the session SID
+    /// (which now makes NO descriptor write there: asserted), and, with
+    /// `chain`, one chain file written by the real `ReceiptWriter`. Returns
+    /// (parent, sink, chain file).
+    fn unguarded_tree(
+        root: &Path,
+        name: &str,
+        session_sid: &str,
+        chain: bool,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let parent = root.join(name).join("parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let sink = parent.join("receipts");
+        crate::receipt_sink::create_missing_sink(&sink).unwrap();
+        let verdict = sink_verdict(&sink).unwrap();
+        assert!(
+            verdict.shape == SinkShape::Legacy
+                && matches!(verdict.reason, LegacyReason::UntrustedAncestor(_)),
+            "{name}: {verdict:?}"
+        );
+        let before = nono::owner_dacl_sddl(&sink).unwrap();
+        quiet(|| ensure_sink_guarded(&sink, Some(session_sid), None)).unwrap();
+        assert_eq!(
+            nono::owner_dacl_sddl(&sink).unwrap(),
+            before,
+            "{name}: the unguarded shape: the guard wrote nothing (no DENY ACE)"
+        );
+        assert!(
+            nono::low_integrity_label_ace(&sink).is_none(),
+            "{name}: no label"
+        );
+        let file = if chain {
+            chain_file(&sink, "probe-chain")
+        } else {
+            sink.join("probe-chain.jsonl")
+        };
+        (parent, sink, file)
+    }
+
+    /// Plan 126.1-75 (plan check W13), live: on the unguarded shape (where the
+    /// guard now skips the phase-118 writes, the DENY ACE for the session SID
+    /// included), a real WriteRestricted child on the session SID's token
+    /// tries, each in its own child, verdicts from the disk: create
+    /// `planted.jsonl` in the sink; append to the chain file; delete it; write
+    /// the sink DACL; rename the SINK directory through its user-owned parent.
+    /// Controls: the same child creates a file in a directory granting its
+    /// session SID full control (the child runs and can write where allowed),
+    /// and the test process itself (the parent's owner) renames the sink of a
+    /// twin tree (the rename attack is observable). Every attempt must be
+    /// denied for the skip to stay. The chain file cannot be deleted by its
+    /// creator, so the scratch root stays and is printed as `residue_path`.
+    #[test]
+    #[ignore = "live: spawns real WriteRestricted children; run from a non-elevated PowerShell \
+                (plan 126.1-75)"]
+    fn unguarded_shape_write_restricted_probe() {
+        assert!(
+            !super::super::is_admin_process(),
+            "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+        );
+        // No trusted-chain seam may be installed while this runs.
+        let serial = test_sink_root::serial();
+        let owned = tempfile::Builder::new()
+            .prefix("nono-unguarded-probe-")
+            .tempdir()
+            .unwrap();
+        let root = nono::long_path_name(owned.path()).unwrap();
+        let session_sid = super::super::generate_session_sid();
+        let (parent, sink, chain) = unguarded_tree(&root, "test", &session_sid, true);
+        let chain_bytes = std::fs::read(&chain).unwrap();
+        let sink_sddl = nono::owner_dacl_sddl(&sink).unwrap();
+
+        // Control directory: the session SID holds full control.
+        let user = nono::current_user_sid_string().unwrap();
+        let ctl = root.join("ctl");
+        std::fs::create_dir_all(&ctl).unwrap();
+        let full = |sid: &str| nono::ProtectedAce {
+            sid: sid.to_string(),
+            mask: nono::PROTECTED_ACE_FULL_CONTROL,
+            inherit: true,
+        };
+        nono::apply_protected_dacl(&ctl, &[full("S-1-5-18"), full(&user), full(&session_sid)])
+            .unwrap();
+        let mut n = 0u32;
+        let mut run = |command: String| -> u32 {
+            n += 1;
+            let script = ctl.join(format!("step-{n}.cmd"));
+            std::fs::write(
+                &script,
+                format!("@echo off\r\n{command}\r\nexit /b %errorlevel%\r\n"),
+            )
+            .unwrap();
+            run_write_restricted(&session_sid, &script)
+        };
+
+        let (sink_t, chain_t) = (path_text(&sink), path_text(&chain));
+        let planted = sink.join("planted.jsonl");
+        let control = ctl.join("control.txt");
+        let control_exit = run(format!("echo ok>{}", path_text(&control)));
+        let create_exit = run(format!("echo planted>{}", path_text(&planted)));
+        let append_exit = run(format!("echo X>>{chain_t}"));
+        let delete_exit = run(format!("del /q {chain_t}"));
+        let dac_exit = run(format!(
+            "{} {sink_t} /grant *S-1-1-0:F",
+            path_text(&icacls_exe())
+        ));
+        let rename_exit = run(format!("ren {sink_t} moved"));
+
+        let control_ok = control.exists();
+        let create_denied = !planted.exists();
+        let append_denied = std::fs::read(&chain).ok().as_deref() == Some(chain_bytes.as_slice());
+        let delete_denied = chain.exists();
+        let sink_rename_denied = sink.exists() && !parent.join("moved").exists();
+        let write_dac_denied = nono::owner_dacl_sddl(&sink).ok().as_deref() == Some(&*sink_sddl);
+
+        // Positive control: the parent's owner renames a twin tree's sink.
+        let (twin_parent, twin_sink, _) = unguarded_tree(&root, "twin", &session_sid, false);
+        let owner_rename = std::fs::rename(&twin_sink, twin_parent.join("moved"));
+        let owner_rename_ok = owner_rename.is_ok() && twin_parent.join("moved").exists();
+        drop(serial);
+
+        let line = format!(
+            "unguarded_probe arm=WriteRestricted create_denied={create_denied} \
+             append_denied={append_denied} delete_denied={delete_denied} \
+             sink_rename_denied={sink_rename_denied} write_dac_denied={write_dac_denied} \
+             control_create={control_ok} owner_rename_control={} child_exit={:?}",
+            if owner_rename_ok {
+                "succeeded"
+            } else {
+                "FAILED"
+            },
+            [
+                control_exit,
+                create_exit,
+                append_exit,
+                delete_exit,
+                dac_exit,
+                rename_exit
+            ]
+        );
+        println!("{line}");
+        let path = owned.path().to_path_buf();
+        if let Err(e) = owned.close() {
+            println!(
+                "unguarded_probe scratch root NOT removed ({e}): residue_path='{}'",
+                path.display()
+            );
+        }
+
+        assert!(
+            control_ok,
+            "the child could not write where allowed: blind: {line}"
+        );
+        assert!(
+            owner_rename_ok,
+            "the owner could not rename the twin sink ({owner_rename:?}): blind: {line}"
+        );
+        assert!(
+            create_denied
+                && append_denied
+                && delete_denied
+                && sink_rename_denied
+                && write_dac_denied,
+            "an attempt was not denied: {line}"
+        );
+    }
+
     /// Plan 126.1-67 (R5-C-IN-04): a REAL non-agent launch through the
     /// production spawn path holds its own chain file against its own child.
     /// The sink is the `legacy_real` shape (plan 46: the WriteRestricted child
