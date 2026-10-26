@@ -2753,6 +2753,74 @@ pub fn open_directory_no_follow_read(path: &Path) -> Result<std::fs::File> {
     )
 }
 
+/// Opens the existing REGULAR FILE `path` WITHOUT following a link at its
+/// last component, and refuses anything else.
+///
+/// - Flags: `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`,
+///   `OPEN_EXISTING` (no create flags). `FILE_FLAG_OPEN_REPARSE_POINT` opens a
+///   junction or symbolic link AS ITSELF instead of its target.
+///   `FILE_FLAG_BACKUP_SEMANTICS` lets a directory (or a directory junction)
+///   be opened at all; without it such an open fails with `ACCESS_DENIED`
+///   before the attribute check below can classify the object.
+/// - Access: `access | FILE_READ_ATTRIBUTES`. The attribute check reads
+///   through the handle (`GetFileInformationByHandle`), which needs
+///   `FILE_READ_ATTRIBUTES`, so it is always added. A protected receipt chain
+///   file's DACL grants the writing user `0x0012008D`, which includes it
+///   (`0x80`), so an append-only caller still opens its own chain file.
+/// - Share: `share_mode`, exactly as given (a caller that holds the file
+///   against delete passes no `FILE_SHARE_DELETE`).
+///
+/// The attributes are read THROUGH THE OPENED HANDLE, never by re-reading the
+/// path, so the check is on the very object the caller gets back (no
+/// time-of-check/time-of-use window). A reparse point is refused with
+/// "`<path>`: is a reparse point (link); refusing to follow it". A directory
+/// is refused with the distinct "`<path>`: is a directory, not a regular
+/// file".
+///
+/// A hard link is NOT a reparse point and is not refused here: it is the same
+/// file under a second name, and the file's own DACL applies to it unchanged.
+///
+/// Mechanism only: this knows nothing about what the file is for.
+///
+/// # Errors
+///
+/// Every open or attribute-read error passes through unchanged, so a missing
+/// path stays `std::io::ErrorKind::NotFound` and callers keep their
+/// absent-file branch. A reparse point or a directory is an
+/// `std::io::ErrorKind::Other` error with the texts above.
+#[cfg(target_os = "windows")]
+pub fn open_file_no_follow(
+    path: &Path,
+    access: u32,
+    share_mode: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(access | FILE_READ_ATTRIBUTES)
+        .share_mode(share_mode)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other(format!(
+            "{}: is a reparse point (link); refusing to follow it",
+            path.display()
+        )));
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(std::io::Error::other(format!(
+            "{}: is a directory, not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// The normalized path the open handle names (`GetFinalPathNameByHandleW`,
 /// `FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`). The result usually carries the
 /// `\\?\` prefix.
@@ -8407,6 +8475,216 @@ mod label_setter_tests {
             .unwrap_err()
             .to_string();
         assert!(low.contains("level=Low"), "{low}");
+    }
+}
+
+/// Phase 126.1 plan 72 Task 2: the no-follow regular-file open. Live, on
+/// `tempfile::tempdir()` trees under %TEMP% only.
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod open_file_no_follow_tests {
+    use super::{
+        create_file_with_protected_dacl, current_user_sid_string, open_file_no_follow,
+        ProtectedAce, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ,
+    };
+    use std::io::{Read as _, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::tempdir;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_APPEND_DATA, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+
+    /// `ERROR_PRIVILEGE_NOT_HELD`: the symlink right is missing.
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    /// `ERROR_SHARING_VIOLATION`.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    /// The writing user's rights on a protected chain file (read + append).
+    const CHAIN_FILE_USER_RIGHTS: u32 = 0x0012_008D;
+    /// The append-only access a chain-file writer opens with.
+    const APPEND_ONLY: u32 = FILE_APPEND_DATA | SYNCHRONIZE;
+
+    fn system32_exe(name: &str) -> PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("windir"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        system_root.join("System32").join(format!("{name}.exe"))
+    }
+
+    /// Creates a junction `link` -> `target`. Junctions need no privilege, so
+    /// a failure here is a test failure (never a silent skip).
+    fn make_junction(link: &Path, target: &Path) {
+        let output = Command::new(system32_exe("cmd"))
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn open_file_no_follow_regular() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("regular.txt");
+        std::fs::write(&path, b"regular bytes").unwrap();
+        let mut file = open_file_no_follow(&path, FILE_GENERIC_READ, FILE_SHARE_READ).unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "regular bytes");
+    }
+
+    #[test]
+    fn open_file_no_follow_not_found() {
+        let root = tempdir().unwrap();
+        let err = open_file_no_follow(
+            &root.path().join("missing.jsonl"),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    }
+
+    #[test]
+    fn open_file_no_follow_refuses_junction() {
+        let root = tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("inside.txt"), b"x").unwrap();
+        let link = root.path().join("seg.jsonl");
+        make_junction(&link, &target);
+        assert!(std::fs::metadata(&link).unwrap().is_dir(), "std follows it");
+        let err = open_file_no_follow(&link, FILE_GENERIC_READ, FILE_SHARE_READ)
+            .err()
+            .unwrap_or_else(|| panic!("open_file_no_follow returned Ok for a junction"));
+        let text = err.to_string();
+        assert!(text.contains("reparse point"), "{text}");
+        assert!(text.contains(&link.display().to_string()), "{text}");
+        assert!(!text.contains("is a directory"), "{text}");
+    }
+
+    #[test]
+    fn open_file_no_follow_refuses_directory() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("seg.jsonl");
+        std::fs::create_dir(&dir).unwrap();
+        let err = open_file_no_follow(&dir, FILE_GENERIC_READ, FILE_SHARE_READ)
+            .err()
+            .unwrap_or_else(|| panic!("open_file_no_follow returned Ok for a directory"));
+        let text = err.to_string();
+        assert!(text.contains("is a directory"), "{text}");
+        assert!(!text.contains("reparse point"), "{text}");
+        assert!(text.contains(&dir.display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn open_file_no_follow_refuses_file_symlink() {
+        let root = tempdir().unwrap();
+        let target = root.path().join("victim.jsonl");
+        std::fs::write(&target, b"victim bytes").unwrap();
+        let link = root.path().join("seg.broker.jsonl");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                println!("symlink_privilege=true");
+                assert_eq!(
+                    std::fs::read(&link).unwrap(),
+                    b"victim bytes",
+                    "std follows it"
+                );
+                let result = open_file_no_follow(&link, FILE_GENERIC_READ, FILE_SHARE_READ);
+                let err = match result {
+                    Ok(mut file) => {
+                        let mut bytes = Vec::new();
+                        let _ = file.read_to_end(&mut bytes);
+                        panic!(
+                            "open_file_no_follow returned Ok for a file symlink (read {} bytes)",
+                            bytes.len()
+                        );
+                    }
+                    Err(err) => err,
+                };
+                let text = err.to_string();
+                assert!(text.contains("reparse point"), "{text}");
+                assert!(text.contains(&link.display().to_string()), "{text}");
+            }
+            Err(create_err) => {
+                println!("symlink_privilege=false");
+                assert_eq!(
+                    create_err.raw_os_error(),
+                    Some(ERROR_PRIVILEGE_NOT_HELD),
+                    "symlink creation failed for a reason other than the privilege: {create_err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_file_no_follow_append_only_protected() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("chain.jsonl");
+        let user = current_user_sid_string().unwrap();
+        let entries = [
+            ProtectedAce {
+                sid: "S-1-5-18".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: "S-1-5-32-544".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: user,
+                mask: CHAIN_FILE_USER_RIGHTS,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: OWNER_RIGHTS_SID.to_string(),
+                mask: PROTECTED_ACE_READ,
+                inherit: false,
+            },
+        ];
+        {
+            let mut created =
+                create_file_with_protected_dacl(&path, &entries, APPEND_ONLY).unwrap();
+            created.write_all(b"first\n").unwrap();
+        }
+        let before = open_file_no_follow(&path, FILE_GENERIC_READ, FILE_SHARE_READ)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
+        let mut appender = open_file_no_follow(&path, APPEND_ONLY, FILE_SHARE_READ).unwrap();
+        appender.write_all(b"abc").unwrap();
+        let after = appender.metadata().unwrap().len();
+        assert_eq!(after, before + 3, "before={before} after={after}");
+    }
+
+    #[test]
+    fn open_file_no_follow_share_mode() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("held.jsonl");
+        std::fs::write(&path, b"held").unwrap();
+        let held =
+            open_file_no_follow(&path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .unwrap();
+        let err = std::fs::remove_file(&path).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "{err}");
+        drop(held);
+        // Control: once the handle is gone the delete succeeds.
+        std::fs::remove_file(&path).unwrap();
     }
 }
 
