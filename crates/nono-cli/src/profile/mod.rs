@@ -5572,6 +5572,30 @@ pub(crate) const TEMPLATE_ENV_NAMES: &[&str] = &[
     "NONO_TEST_HOME",
 ];
 
+/// Environment variables nono reads, and may print, while resolving the
+/// receipt sink (R5-C-IN-08). The predicate is "read and may print":
+/// `receipt_sink::resolve_sink_base` reads `PROGRAMDATA` and only validates
+/// it (since plan 126.1-57 the base it returns is the OS known folder), but
+/// `validate_and_join_sink_base` still prints that value in its refusals, so
+/// `agent.user_key` may not name it as its `env://` source. The other names
+/// are the machine-folder siblings of the same class (the child-environment
+/// redirect rewrites them, `exec_strategy_windows/launch.rs`); they are
+/// refused as a precaution even though sink resolution does not read them
+/// today. `ProgramFiles(x86)` and `CommonProgramFiles(x86)` are not listed:
+/// an `env://` body admits only `[A-Za-z_][A-Za-z0-9_]*`, so they can never
+/// be a user-key source. The comparison is ASCII case-insensitive. A
+/// structural test asserts every `env::var("..")` name read in the sink
+/// resolution bodies is listed here.
+pub(crate) const SINK_ENV_NAMES: &[&str] = &[
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "ProgramFiles",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramW6432",
+];
+
 /// Expand environment variables in a path string
 ///
 /// Supported variables:

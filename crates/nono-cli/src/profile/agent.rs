@@ -92,6 +92,10 @@ fn validate_user_key(uri: &str) -> Result<&'static str> {
                 && !crate::profile::TEMPLATE_ENV_NAMES
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(body))
+                // R5-C-IN-08: nor one sink resolution reads and prints.
+                && !crate::profile::SINK_ENV_NAMES
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(body))
         }
         // A scheme added to the list without a body rule is refused.
         _ => false,
@@ -2377,6 +2381,108 @@ mod tests {
         assert!(with_key("env://LIAM_USER_KEY").is_ok());
         assert!(with_key("env://NONO_USER_KEY").is_ok());
         assert!(with_key("env://HOME_X").is_ok());
+    }
+
+    // ---- plan 68 (R5-C-IN-08): nor a name sink resolution reads and prints ----
+
+    use crate::profile::SINK_ENV_NAMES;
+
+    /// Every environment variable the receipt-sink resolution reads is a
+    /// refused user-key source. Scans the named bodies AND every `env::var`
+    /// in the production part of `receipt_sink.rs`; fails on a blind scan
+    /// and on a body that is no longer found (stale test).
+    #[test]
+    fn sink_env_names_cover_resolve_sink_base() {
+        let sink_src = include_str!("../receipt_sink.rs");
+        let resolve = fn_body(sink_src, "pub fn resolve_sink_base(");
+        assert!(
+            resolve.contains("resolve_sink_base_from("),
+            "resolve_sink_base no longer delegates to resolve_sink_base_from"
+        );
+        let bodies = [
+            ("resolve_sink_base", resolve),
+            (
+                "resolve_sink_base_from",
+                fn_body(sink_src, "fn resolve_sink_base_from("),
+            ),
+            (
+                "validate_and_join_sink_base",
+                fn_body(sink_src, "fn validate_and_join_sink_base("),
+            ),
+            (
+                "resolve_sink_dir",
+                fn_body(sink_src, "pub fn resolve_sink_dir("),
+            ),
+        ];
+        let mut found = BTreeSet::new();
+        for (name, body) in bodies {
+            let names = env_var_names(body);
+            println!("{name}: {names:?}");
+            found.extend(names);
+        }
+        assert!(!found.is_empty(), "scan found no names (blind scan)");
+        // The whole production part of the file, so a read moved into a new
+        // helper is still seen.
+        let tests_at = sink_src
+            .find("\nmod tests {")
+            .unwrap_or_else(|| panic!("receipt_sink.rs test module not found (stale test)"));
+        let production = &sink_src[..tests_at];
+        let file_names = env_var_names(production);
+        println!("receipt_sink.rs (production): {file_names:?}");
+        assert!(
+            file_names.is_superset(&found),
+            "file scan missed a body read"
+        );
+        for name in found.iter().chain(file_names.iter()) {
+            assert!(
+                SINK_ENV_NAMES.contains(&name.as_str()),
+                "sink resolution reads {name}, which SINK_ENV_NAMES does not list"
+            );
+        }
+    }
+
+    /// R5-C-IN-08: `env://NAME` naming a sink-resolution variable is refused
+    /// with the fixed refusal (the name is never echoed), in any case.
+    #[test]
+    fn agent_user_key_sink_env_refused() {
+        let with_key = |k: &str| {
+            let mut c = cfg();
+            c.user_key = k.to_string();
+            validate_agent_config(&c)
+        };
+        let fixed = user_key_refusal().to_string();
+        let mut names: Vec<String> = [
+            "PROGRAMDATA",
+            "programdata",
+            "AllUsersProfile",
+            "PUBLIC",
+            "ProgramFiles",
+            "ProgramW6432",
+            "CommonProgramFiles",
+            "CommonProgramW6432",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        for name in SINK_ENV_NAMES {
+            names.push((*name).to_string());
+            names.push(name.to_ascii_lowercase());
+            names.push(name.to_ascii_uppercase());
+        }
+        for name in &names {
+            let e = with_key(&format!("env://{name}"))
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert_eq!(e, fixed, "{name}");
+            assert!(
+                !e.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
+                "{name}: the name is echoed: {e}"
+            );
+        }
+        assert!(with_key("env://NONO_AGENT_USER_KEY").is_ok());
+        assert!(with_key("env://PROGRAMDATA_X").is_ok());
+        assert!(with_key("env://PUBLIC_KEY").is_ok());
     }
 
     /// R4-B-IN-03: an agent profile with a non-default value in every newly
