@@ -2897,19 +2897,23 @@ const STALE_PROJECTION_ATTEMPTS: u32 = 5;
 /// 200 ms of waiting, inside the 250 ms window the contract names).
 const STALE_PROJECTION_RETRY_GAP: Duration = Duration::from_millis(50);
 
-/// Fixed `nono_security` text when a stale projection outlived the bounded
-/// removal at reconcile (no contents, no path).
-const STALE_PROJECTION_WARNING: &str = "a stale receipt projection could not be removed after a \
-     refused launch; the chain's last record is authoritative and the guard retries at finish";
+/// Fixed `nono_security` text when a stale projection (the receipt
+/// projection or the agent record) outlived the bounded removal at reconcile
+/// (no contents, no path, no file name).
+const STALE_PROJECTION_WARNING: &str = "a stale projection (receipt or agent record) could not be \
+     removed after a refused launch; the chain's last record is authoritative and the guard \
+     retries at finish";
 
-/// Remove a receipt projection that no longer states what happened (a `Ran`
-/// projection after a refusal). Plan 126.1-52 (R4-B-WR-04): an AV/EDR scanner
-/// or a same-user reader may hold a freshly written file open without
-/// FILE_SHARE_DELETE, so the removal is retried
+/// Remove a projection that no longer states what happened (a `Ran` receipt
+/// projection or an agent record after a refusal). Plan 126.1-52
+/// (R4-B-WR-04), extended to the agent record by plan 126.1-66 (R5-C-WR-01):
+/// an AV/EDR scanner or a same-user reader may hold a freshly written file
+/// open without FILE_SHARE_DELETE, so the removal is retried
 /// [`STALE_PROJECTION_ATTEMPTS`] times, [`STALE_PROJECTION_RETRY_GAP`] apart.
 /// Returns `true` once the file is absent (an already-absent file counts).
 /// Never logs, so it is safe on the guard's quiet console path; never reads
-/// the file, so it can never leak its contents.
+/// the file, so it can never leak its contents. This is the only way either
+/// projection is removed after a refusal.
 pub(super) fn remove_stale_projection_bounded(path: &Path) -> bool {
     for attempt in 0..STALE_PROJECTION_ATTEMPTS {
         if attempt > 0 {
@@ -2918,35 +2922,93 @@ pub(super) fn remove_stale_projection_bounded(path: &Path) -> bool {
         match std::fs::remove_file(path) {
             Ok(()) => return true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(_) => {}
+            Err(_) => {
+                // Plan 126.1-66 (R5-C-IN-11): the held-file tests release
+                // their holder here, after the first failed attempt, instead
+                // of after a wall-clock delay. Not compiled outside tests.
+                #[cfg(test)]
+                stale_removal_test_hook::after_failed_attempt(attempt);
+            }
         }
     }
     false
 }
 
-/// Undo or correct the projections: delete `<sid>.agent.json` and replace
+/// Plan 126.1-66 (R5-C-IN-11) test seam: a one-shot hook the held-file tests
+/// install on their own thread; [`remove_stale_projection_bounded`] fires it
+/// after its FIRST failed attempt (so the hook firing proves contention).
+#[cfg(test)]
+pub(super) mod stale_removal_test_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static FIRST_FAILURE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Serialises every test that reaches a stale-projection `nono_security`
+    /// callsite (reconcile or guard), in launch.rs and agent_session.rs; each
+    /// reaches it inside `capture_logs` (plan 52 deviation 6).
+    pub(crate) static STALE_WARNING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Clears the hook (fired or not) when dropped.
+    pub(crate) struct Installed(());
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let leftover = FIRST_FAILURE.with(|h| h.borrow_mut().take());
+            drop(leftover);
+        }
+    }
+
+    /// Install `hook` for the current thread; it runs at most once.
+    pub(crate) fn install(hook: Box<dyn FnOnce()>) -> Installed {
+        FIRST_FAILURE.with(|h| *h.borrow_mut() = Some(hook));
+        Installed(())
+    }
+
+    pub(super) fn after_failed_attempt(attempt: u32) {
+        if attempt != 0 {
+            return;
+        }
+        // Take the hook out before running it, so a hook that itself
+        // reaches a removal cannot re-borrow the cell.
+        let hook = FIRST_FAILURE.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Undo or correct the projections: remove `<sid>.agent.json` and replace
 /// `<sid>.receipt.json` with the `Refused` receipt bytes (when available).
 /// Best effort; failures are logged without contents.
 ///
-/// Plan 126.1-52 (R4-B-WR-04): no `Ran` projection outlives a refusal, even
-/// while a third party holds the file. When the rewrite fails (or there are
-/// no Refused bytes) the stale projection is removed through
-/// [`remove_stale_projection_bounded`]. If it is still there afterwards the
-/// session context is marked `projection_stale` (the revoke guard retries at
-/// finish) and one fixed `nono_security` warning is emitted.
+/// Plan 126.1-52 (R4-B-WR-04), plan 126.1-66 (R5-C-WR-01, R5-C-IN-02): no
+/// projection that claims the session ran outlives a refusal, even while a
+/// third party holds the file:
+/// * the agent record is removed through [`remove_stale_projection_bounded`];
+/// * the receipt projection is rewritten as `Refused`; when the rewrite fails
+///   (or there are no Refused bytes) the stale projection is removed through
+///   the same bounded removal, and, with Refused bytes, the Refused projection
+///   is then written into the freed name (CREATE_NEW, final DACL);
+/// * when either stale file survives, the session context is marked
+///   `projection_stale` (the revoke guard retries both at finish) and ONE
+///   fixed `nono_security` warning is emitted. When the receipt projection is
+///   still stale or the Refused projection is still unwritten, the Refused
+///   bytes are stored on the context so the guard can write them at finish.
 pub(super) fn reconcile_agent_projections(
     ctx: &super::agent_session::AgentSessionContext,
     refused_bytes: Option<&[u8]>,
 ) {
-    // The delete and the rename-replace below need the records unheld.
+    // The removals and the rename-replace below need the records unheld.
     ctx.release_record_hold();
-    if let Err(e) = ctx.dir.delete_agent_json() {
-        tracing::warn!("agent record could not be removed after a refused launch: {e}");
-    }
+    let agent_ok = remove_stale_projection_bounded(&ctx.dir.paths().agent);
     let receipt = &ctx.dir.paths().receipt;
-    let projection_ok = match refused_bytes {
+    // `refused_pending`: Refused bytes exist but no Refused projection is in
+    // place yet (the guard must write them at finish).
+    let (projection_ok, refused_pending) = match refused_bytes {
         Some(bytes) => match ctx.dir.rewrite_receipt_json(bytes) {
-            Ok(()) => true,
+            Ok(()) => (true, false),
             Err(e) => {
                 // Whatever the kind, the old (`Ran`) bytes are still in place:
                 // fall through to the removal.
@@ -2955,7 +3017,22 @@ pub(super) fn reconcile_agent_projections(
                      projection instead",
                     e.kind().as_str()
                 );
-                remove_stale_projection_bounded(receipt)
+                if remove_stale_projection_bounded(receipt) {
+                    // R5-C-IN-02: the name is free; the Refused projection
+                    // states what happened.
+                    match ctx.dir.write_receipt_json(bytes) {
+                        Ok(()) => (true, false),
+                        Err(_) => {
+                            tracing::warn!(
+                                "refused receipt projection could not be written after the stale \
+                                 projection was removed; the guard retries at finish"
+                            );
+                            (true, true)
+                        }
+                    }
+                } else {
+                    (false, true)
+                }
             }
         },
         None => {
@@ -2965,10 +3042,16 @@ pub(super) fn reconcile_agent_projections(
             // fallback re-emits a Refused record and projection if the sink
             // recovers). An already-absent file is fine.
             tracing::warn!("no refused receipt bytes available for the projection");
-            remove_stale_projection_bounded(receipt)
+            (remove_stale_projection_bounded(receipt), false)
         }
     };
-    if !projection_ok {
+    if refused_pending {
+        if let Some(bytes) = refused_bytes {
+            ctx.store_refused_projection(bytes.to_vec());
+        }
+        ctx.mark_projection_stale();
+    }
+    if !projection_ok || !agent_ok {
         ctx.mark_projection_stale();
         tracing::warn!(target: "nono_security", "{STALE_PROJECTION_WARNING}");
     }
@@ -8159,7 +8242,15 @@ mod attestation_gate_tests {
             Some(AGENT_SID),
             Some(&ctx),
         );
-        assert!(!ctx.paths.receipt.exists(), "the projection rewrite failed");
+        // Plan 126.1-66 (R5-C-IN-02): the rewrite failed, the (absent) stale
+        // projection counts as removed, and the Refused projection is then
+        // written directly (CREATE_NEW): the session is not left without one.
+        assert_eq!(
+            read_receipt_json(&ctx).outcome,
+            nono::SessionOutcome::Refused,
+            "the Refused projection is written after the failed rewrite"
+        );
+        assert!(!ctx.projection_stale());
         assert!(ctx.refused_chained());
         let records = chain_records(sink.path(), AGENT_SID);
         assert_eq!(records.len(), 1, "{records:?}");
@@ -8281,28 +8372,68 @@ mod attestation_gate_tests {
         serde_json::to_vec(&refused).unwrap()
     }
 
-    /// The holder releases 120 ms into the reconcile: the rewrite fails
-    /// (rename over a held file), the fall-through removal retries and wins.
+    /// Plan 126.1-66 (R5-C-IN-11): `holder` is released by the first-failure
+    /// hook of `remove_stale_projection_bounded`, never on a timer. The
+    /// returned flag says whether the hook fired (a failed attempt happened,
+    /// so the file really was contended). The hook is cleared when the
+    /// returned guard drops; an unfired hook releases the holder then.
+    fn release_on_first_failure(
+        holder: crate::agent_session_files::ScannerHold,
+    ) -> (
+        stale_removal_test_hook::Installed,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&fired);
+        let installed = stale_removal_test_hook::install(Box::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            holder.release();
+        }));
+        (installed, fired)
+    }
+
+    fn hook_fired(fired: &std::sync::atomic::AtomicBool) -> bool {
+        fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Plan 126.1-66 (R5-C-IN-06): the tests that reach a stale-projection
+    /// `nono_security` callsite serialise on the shared lock and reach it
+    /// inside `capture_logs` (plan 52 deviation 6: callsite-interest caching).
+    fn stale_serial() -> std::sync::MutexGuard<'static, ()> {
+        stale_removal_test_hook::STALE_WARNING_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The fixed reconcile warning lines in `logs`.
+    fn stale_warning_lines(logs: &str) -> Vec<&str> {
+        logs.lines()
+            .filter(|l| l.contains(STALE_PROJECTION_WARNING))
+            .collect()
+    }
+
+    /// The JSON value of the projection's leaf hash (the contract's validity
+    /// rule compares it with the chain's last record).
+    fn projection_leaf(path: &Path) -> serde_json::Value {
+        serde_json::to_value(nono::hash_receipt_event(&std::fs::read(path).unwrap())).unwrap()
+    }
+
+    /// The rewrite fails (rename over a held file); the fall-through removal
+    /// retries, the hook releases the holder after the first failed attempt
+    /// and the removal wins. No `Ran` projection is left.
     #[test]
     fn agent_refusal_rewrite_blocked_falls_through() {
         let run = proceed_run();
         assert!(run.result.is_ok(), "{:?}", run.result);
         let refused = chain_refused_record(&run);
-        let holder = crate::agent_session_files::scanner_hold(
-            &run.ctx.paths.receipt,
-            Some(Duration::from_millis(120)),
-        );
-        let started = std::time::Instant::now();
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.receipt);
+        let (_hook, fired) = release_on_first_failure(holder);
         reconcile_agent_projections(&run.ctx, Some(&refused));
-        let took = started.elapsed();
-        holder.release();
+        assert!(hook_fired(&fired), "the removal must have met the holder");
         assert!(
-            !run.ctx.paths.receipt.exists(),
+            !run.ctx.paths.receipt.exists()
+                || read_receipt_json(&run.ctx).outcome != nono::SessionOutcome::Ran,
             "a stale Ran projection outlived the refusal (rewrite blocked, no fall-through)"
-        );
-        assert!(
-            took >= Duration::from_millis(100),
-            "the removal must have waited for the holder: {took:?}"
         );
         assert!(!run.ctx.projection_stale(), "removed within the window");
         assert!(!run.ctx.paths.agent.exists());
@@ -8320,24 +8451,145 @@ mod attestation_gate_tests {
     fn agent_refusal_none_arm_retries_delete() {
         let run = proceed_run();
         assert!(run.result.is_ok(), "{:?}", run.result);
-        let holder = crate::agent_session_files::scanner_hold(
-            &run.ctx.paths.receipt,
-            Some(Duration::from_millis(120)),
-        );
-        let started = std::time::Instant::now();
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.receipt);
+        let (_hook, fired) = release_on_first_failure(holder);
         reconcile_agent_projections(&run.ctx, None);
-        let took = started.elapsed();
-        holder.release();
+        assert!(hook_fired(&fired), "the removal must have met the holder");
         assert!(
             !run.ctx.paths.receipt.exists(),
             "the stale Ran projection survived the None arm"
         );
-        assert!(
-            took >= Duration::from_millis(100),
-            "the removal must have waited for the holder: {took:?}"
-        );
         assert!(!run.ctx.projection_stale());
         assert!(!run.ctx.refused_chained());
+        assert!(run.ctx.stored_refused_projection().is_none());
+    }
+
+    /// Plan 126.1-66 (R5-C-WR-01): a holder on `.agent.json`, released by the
+    /// hook after the first failed attempt. The agent record is removed, the
+    /// session is not stale, and the receipt projection is the Refused one.
+    #[test]
+    fn agent_refusal_agent_json_held_falls_through() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        assert!(
+            run.ctx.paths.agent.exists(),
+            "the gate wrote the agent record"
+        );
+        let refused = chain_refused_record(&run);
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.agent);
+        let (_hook, fired) = release_on_first_failure(holder);
+        reconcile_agent_projections(&run.ctx, Some(&refused));
+        assert!(hook_fired(&fired), "the removal must have met the holder");
+        assert!(
+            !run.ctx.paths.agent.exists(),
+            "a stale agent record outlived the refusal (held, no bounded removal)"
+        );
+        assert!(!run.ctx.projection_stale(), "removed within the window");
+        assert_eq!(
+            read_receipt_json(&run.ctx).outcome,
+            nono::SessionOutcome::Refused
+        );
+    }
+
+    /// Plan 126.1-66 (R5-C-WR-01, R5-C-IN-06): the holder on `.agent.json`
+    /// outlives the window: `projection_stale` is set and exactly ONE fixed
+    /// `nono_security` line is logged, naming neither file's contents.
+    #[test]
+    fn agent_refusal_agent_json_held_past_retries() {
+        let _serial = stale_serial();
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let refused = chain_refused_record(&run);
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.agent);
+        let logs = crate::test_links::capture_logs(|| {
+            reconcile_agent_projections(&run.ctx, Some(&refused));
+        });
+        assert!(run.ctx.projection_stale(), "{logs}");
+        assert!(run.ctx.paths.agent.exists(), "still held, so still present");
+        let warnings = stale_warning_lines(&logs);
+        assert_eq!(warnings.len(), 1, "exactly one warning: {logs}");
+        assert!(warnings[0].contains("nono_security"), "{logs}");
+        assert_eq!(
+            logs.matches("nono_security").count(),
+            1,
+            "exactly one nono_security line: {logs}"
+        );
+        let key_id = run.ctx.key_id.to_string();
+        let port = run.ctx.proxy_port.to_string();
+        for secret in [
+            key_id.as_str(),
+            port.as_str(),
+            "key_id",
+            "proxy_port",
+            "\"outcome\"",
+            "\"pid\"",
+        ] {
+            assert!(
+                !logs.contains(secret),
+                "no contents in the logs ({secret}): {logs}"
+            );
+        }
+        // The receipt projection itself was corrected; no bytes are pending.
+        assert_eq!(
+            read_receipt_json(&run.ctx).outcome,
+            nono::SessionOutcome::Refused
+        );
+        assert!(run.ctx.stored_refused_projection().is_none());
+        holder.release();
+    }
+
+    /// Plan 126.1-66 (R5-C-IN-02): the rewrite of `.receipt.json` fails
+    /// (held), the hook releases it after the first removal attempt and the
+    /// removal wins; the Refused projection is then written into the freed
+    /// name and hashes to the chain's last record.
+    #[test]
+    fn agent_refusal_refused_projection_written_after_removal() {
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let refused = chain_refused_record(&run);
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.receipt);
+        let (_hook, fired) = release_on_first_failure(holder);
+        reconcile_agent_projections(&run.ctx, Some(&refused));
+        assert!(hook_fired(&fired), "the rewrite and removal met the holder");
+        assert!(
+            run.ctx.paths.receipt.exists(),
+            "no Refused projection was written after the removal"
+        );
+        assert_eq!(std::fs::read(&run.ctx.paths.receipt).unwrap(), refused);
+        let records = chain_records(run.sink.path(), AGENT_SID);
+        assert_eq!(
+            records.last().unwrap()["leaf_hash"],
+            projection_leaf(&run.ctx.paths.receipt),
+            "the projection hashes to the chain's last record: {records:?}"
+        );
+        assert!(!run.ctx.projection_stale());
+        assert!(run.ctx.stored_refused_projection().is_none());
+        // CREATE_NEW with the final DACL: the structural check still passes.
+        run.ctx.dir.verify_record_dacls().unwrap();
+    }
+
+    /// Plan 126.1-66 (R5-C-IN-02): the receipt projection is still held past
+    /// the window with Refused bytes available: the bytes are stored on the
+    /// context for the guard, and `projection_stale` is set.
+    #[test]
+    fn agent_refusal_stores_refused_bytes_when_stale() {
+        let _serial = stale_serial();
+        let run = proceed_run();
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let refused = chain_refused_record(&run);
+        let holder = crate::agent_session_files::scanner_hold(&run.ctx.paths.receipt);
+        let logs = crate::test_links::capture_logs(|| {
+            reconcile_agent_projections(&run.ctx, Some(&refused));
+        });
+        assert!(run.ctx.projection_stale(), "{logs}");
+        assert_eq!(
+            run.ctx.stored_refused_projection().as_deref(),
+            Some(refused.as_slice()),
+            "the Refused bytes are stored for the guard"
+        );
+        assert_eq!(stale_warning_lines(&logs).len(), 1, "{logs}");
+        assert!(!run.ctx.paths.agent.exists());
+        holder.release();
     }
 
     /// R2-B-IN-05: the gate's grants and seal are visible through the

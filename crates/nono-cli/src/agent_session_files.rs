@@ -623,20 +623,6 @@ impl SessionDir {
         Err(err("no free name to move the foreign end record aside"))
     }
 
-    /// Remove only `<sid>.agent.json` (resume-failure reconciliation).
-    /// Idempotent: an already-absent file is `Ok`.
-    ///
-    /// # Errors
-    ///
-    /// `Err` on any removal failure other than not-found.
-    pub fn delete_agent_json(&self) -> Result<()> {
-        match std::fs::remove_file(&self.paths.agent) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(err(format!("cannot delete agent record: {e}"))),
-        }
-    }
-
     /// Replace `<sid>.receipt.json` atomically: write a temp file inside the
     /// directory, protect it, then rename over the target. Works after the
     /// seal (it needs add-file and delete-child, not WRITE_DAC on the
@@ -843,8 +829,10 @@ fn open_record_for_hold(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Plan 126.1-52 (R4-B-WR-04) test seam: a third party (an AV/EDR scanner, a
 /// same-user reader) that holds a record open without FILE_SHARE_DELETE on its
-/// own thread. It is opened before [`scanner_hold`] returns; it is released
-/// after `release_after` or on [`ScannerHold::release`], whichever is first.
+/// own thread. It is opened before [`scanner_hold`] returns and released on
+/// [`ScannerHold::release`] or drop (plan 126.1-66, R5-C-IN-11: never on a
+/// wall-clock timer; the held-file tests release it from the first-failure
+/// hook of `remove_stale_projection_bounded`).
 #[cfg(test)]
 pub(crate) struct ScannerHold {
     release: std::sync::mpsc::Sender<()>,
@@ -873,9 +861,9 @@ impl Drop for ScannerHold {
     }
 }
 
-/// Start a [`ScannerHold`] on `path` (`None`: until released).
+/// Start a [`ScannerHold`] on `path`, held until released.
 #[cfg(test)]
-pub(crate) fn scanner_hold(path: &Path, release_after: Option<std::time::Duration>) -> ScannerHold {
+pub(crate) fn scanner_hold(path: &Path) -> ScannerHold {
     let (opened_tx, opened_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let path = path.to_path_buf();
@@ -885,14 +873,7 @@ pub(crate) fn scanner_hold(path: &Path, release_after: Option<std::time::Duratio
         let ok = report.is_ok();
         let _ = opened_tx.send(report);
         if ok {
-            match release_after {
-                Some(d) => {
-                    let _ = release_rx.recv_timeout(d);
-                }
-                None => {
-                    let _ = release_rx.recv();
-                }
-            }
+            let _ = release_rx.recv();
         }
         drop(file);
     });
@@ -1580,7 +1561,9 @@ mod tests {
         // delete-child only, which the seal keeps.
         dir.rewrite_receipt_json(b"{\"v\":2}").unwrap();
         assert_eq!(std::fs::read(&dir.paths().receipt).unwrap(), b"{\"v\":2}");
-        dir.delete_agent_json().unwrap();
+        // (plan 126.1-66: the agent record is removed by a plain removal,
+        // `remove_stale_projection_bounded` in production.)
+        std::fs::remove_file(&dir.paths().agent).unwrap();
         assert!(!dir.paths().agent.exists());
         dir.write_end_json(&end_record("sess6")).unwrap();
         dir.verify_record_dacls().unwrap();
@@ -1742,18 +1725,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_files_acl_delete_agent_json_removes_only_agent() {
-        let s = sink();
-        let dir = SessionDir::create_in(s.path(), "sess10").unwrap();
-        dir.write_receipt_json(b"{}").unwrap();
-        dir.write_agent_json(&agent_record("sess10")).unwrap();
-        dir.delete_agent_json().unwrap();
-        assert!(!dir.paths().agent.exists());
-        assert!(dir.paths().receipt.exists());
-        dir.delete_agent_json().unwrap();
-    }
-
-    #[test]
     fn agent_files_acl_rewrite_receipt_replaces_and_keeps_dacl() {
         let s = sink();
         let dir = SessionDir::create_in(s.path(), "sess11").unwrap();
@@ -1832,7 +1803,7 @@ mod tests {
         );
         drop(hold);
         assert!(dir.paths().receipt.exists() && dir.paths().agent.exists());
-        dir.delete_agent_json().unwrap();
+        std::fs::remove_file(&dir.paths().agent).unwrap();
         dir.rewrite_receipt_json(b"{\"v\":3}").unwrap();
         // A hold on a missing record is an error (the gate refuses).
         assert!(dir.hold_records().is_err());

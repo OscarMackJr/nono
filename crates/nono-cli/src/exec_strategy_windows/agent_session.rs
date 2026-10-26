@@ -564,6 +564,12 @@ struct RevokeCtx {
     /// for example because a scanner held it open. The guard then retries the
     /// removal at finish. Shared with the session context.
     projection_stale: Arc<AtomicBool>,
+    /// Plan 126.1-66 (R5-C-IN-02): the `Refused` projection bytes the
+    /// reconcile could not put in place (the stale receipt projection was
+    /// still held, or the write after its removal failed). Set only by the
+    /// reconcile, together with `projection_stale`; the guard writes them at
+    /// finish once the name is free. Shared with the session context.
+    refused_projection: Arc<Mutex<Option<Vec<u8>>>>,
     /// Serialises concurrent triggers so a late caller observes the outcome.
     run_lock: Mutex<()>,
     /// Set by the first trigger; later triggers never revoke again.
@@ -906,6 +912,7 @@ impl AgentKeySession {
             refused_chained: Arc::new(AtomicBool::new(false)),
             post_spawn_pid: Arc::new(AtomicU32::new(0)),
             projection_stale: Arc::new(AtomicBool::new(false)),
+            refused_projection: Arc::new(Mutex::new(None)),
             run_lock: Mutex::new(()),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -935,6 +942,12 @@ impl AgentKeySession {
     /// sees it).
     pub(crate) fn projection_stale_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.ctx.projection_stale)
+    }
+
+    /// The cell the session context stores unwritten `Refused` projection
+    /// bytes in (plan 126.1-66; shared, so the guard's finish writes them).
+    pub(crate) fn refused_projection_cell(&self) -> Arc<Mutex<Option<Vec<u8>>>> {
+        Arc::clone(&self.ctx.refused_projection)
     }
 
     /// Tell the guard where to write `.end.json`, and how to record a
@@ -1240,6 +1253,10 @@ pub(crate) struct AgentSessionContext {
     /// reconcile's bounded removal. Shared with the revoke guard (see
     /// [`AgentKeySession::projection_stale_flag`]) and by clones.
     projection_stale: Arc<AtomicBool>,
+    /// Plan 126.1-66 (R5-C-IN-02): `Refused` projection bytes the reconcile
+    /// could not put in place. Shared with the revoke guard (see
+    /// [`AgentKeySession::refused_projection_cell`]) and by clones.
+    refused_projection: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl AgentSessionContext {
@@ -1271,6 +1288,7 @@ impl AgentSessionContext {
             refused_chained: minted.guard.refused_flag(),
             post_spawn_pid: minted.guard.post_spawn_pid_cell(),
             projection_stale: minted.guard.projection_stale_flag(),
+            refused_projection: minted.guard.refused_projection_cell(),
         }
     }
 
@@ -1297,6 +1315,13 @@ impl AgentSessionContext {
         self.projection_stale.store(true, Ordering::SeqCst);
     }
 
+    /// Store the `Refused` projection bytes the reconcile could not put in
+    /// place (plan 126.1-66); the guard writes them at finish once the stale
+    /// projection is gone. Set only by the reconcile.
+    pub(crate) fn store_refused_projection(&self, bytes: Vec<u8>) {
+        *lock(&self.refused_projection) = Some(bytes);
+    }
+
     /// Store the gate's record hold (replacing, and so releasing, any earlier one).
     pub(crate) fn set_record_hold(&self, hold: RecordHold) {
         *lock(&self.record_hold) = Some(hold);
@@ -1319,6 +1344,11 @@ impl AgentSessionContext {
     /// Whether the reconcile left a stale projection (plan 126.1-52).
     pub(crate) fn projection_stale(&self) -> bool {
         self.projection_stale.load(Ordering::SeqCst)
+    }
+
+    /// The stored `Refused` projection bytes, if any (plan 126.1-66).
+    pub(crate) fn stored_refused_projection(&self) -> Option<Vec<u8>> {
+        lock(&self.refused_projection).clone()
     }
 
     /// The post-spawn pid, `None` when no process was created.
@@ -1352,6 +1382,7 @@ impl AgentSessionContext {
             refused_chained: Arc::new(AtomicBool::new(false)),
             post_spawn_pid: Arc::new(AtomicU32::new(0)),
             projection_stale: Arc::new(AtomicBool::new(false)),
+            refused_projection: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1475,6 +1506,7 @@ pub(crate) fn prepare_agent_launch(
     let refused_chained = guard.refused_flag();
     let post_spawn_pid = guard.post_spawn_pid_cell();
     let projection_stale = guard.projection_stale_flag();
+    let refused_projection = guard.refused_projection_cell();
     let proxy = steps.start_proxy(key, expires, &user_key_digest, routes)?;
     let (port, routes_registered) = proxy
         .handle
@@ -1509,6 +1541,7 @@ pub(crate) fn prepare_agent_launch(
         refused_chained,
         post_spawn_pid,
         projection_stale,
+        refused_projection,
     };
     Ok(PreparedAgentLaunch {
         context,
@@ -3239,10 +3272,11 @@ mod tests {
             .collect()
     }
 
-    /// Serialises the two tests that reach the stale-projection warning, and
-    /// both reach it inside `capture_logs`, so its callsite interest is never
-    /// cached while no capturing subscriber exists.
-    static STALE_WARNING_SERIAL: Mutex<()> = Mutex::new(());
+    /// Serialises every test that reaches a stale-projection warning; each
+    /// reaches it inside `capture_logs`, so its callsite interest is never
+    /// cached while no capturing subscriber exists. Shared with launch.rs's
+    /// tests (plan 126.1-66).
+    use super::super::launch::stale_removal_test_hook::STALE_WARNING_SERIAL;
 
     fn probe_receipt(sid: &str, outcome: nono::SessionOutcome) -> nono::EnforcementReceipt {
         nono::EnforcementReceipt {
@@ -3291,7 +3325,7 @@ mod tests {
                 .unwrap();
         let refused = ran_then_refused(&steps, &prepared, sid);
         let receipt = prepared.context.paths.receipt.clone();
-        let holder = crate::agent_session_files::scanner_hold(&receipt, None);
+        let holder = crate::agent_session_files::scanner_hold(&receipt);
         let logs = crate::test_links::capture_logs(|| {
             super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
         });
@@ -3299,7 +3333,9 @@ mod tests {
         assert!(receipt.exists(), "still held, so still present");
         let warnings: Vec<&str> = logs
             .lines()
-            .filter(|l| l.contains("a stale receipt projection could not be removed"))
+            .filter(|l| {
+                l.contains("a stale projection (receipt or agent record) could not be removed")
+            })
             .collect();
         assert_eq!(warnings.len(), 1, "exactly one warning: {logs}");
         assert!(warnings[0].contains("nono_security"), "{logs}");
@@ -3342,7 +3378,7 @@ mod tests {
                 .unwrap();
         let refused = ran_then_refused(&steps, &prepared, sid);
         let receipt = prepared.context.paths.receipt.clone();
-        let holder = crate::agent_session_files::scanner_hold(&receipt, None);
+        let holder = crate::agent_session_files::scanner_hold(&receipt);
         let logs = crate::test_links::capture_logs(|| {
             super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
         });
