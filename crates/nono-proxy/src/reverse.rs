@@ -213,6 +213,11 @@ async fn write_upstream_or_deny<W: tokio::io::AsyncWrite + Unpin>(
 
 /// Answer 502 and audit a failed or timed-out upstream request write. The
 /// reason is fixed text; nothing request- or response-derived is recorded.
+///
+/// R5-A-IN-01: the denial is audited first, then the 502 is written under
+/// [`crate::server::DENY_WRITE_BOUND`], the bound the forward denial uses, so
+/// a client that never reads cannot pin the task on the denial. A write
+/// error or timeout is logged by kind only; the function returns `Ok(())`.
 async fn deny_upstream_write(
     stream: &mut TcpStream,
     audit_log: Option<&audit::SharedAuditLog>,
@@ -232,7 +237,18 @@ async fn deny_upstream_write(
         0,
         reason,
     );
-    send_error(stream, 502, "Bad Gateway").await
+    match tokio::time::timeout(
+        crate::server::DENY_WRITE_BOUND,
+        send_error(stream, 502, "Bad Gateway"),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(ProxyError::Io(e))) => debug!("reverse 502 write failed: {:?}", e.kind()),
+        Ok(Err(_)) => debug!("reverse 502 write failed"),
+        Err(_) => debug!("reverse 502 write timed out"),
+    }
+    Ok(())
 }
 
 /// Outcome of [`read_request_body`].
@@ -3051,6 +3067,44 @@ fn read_capture_body_path<'a>(body: &'a Value, path: &str) -> Option<&'a str> {
     current.as_str()
 }
 
+/// Which arm the capture relay's client write ended in (R5-A-WR-03). Every
+/// arm records the same single audit event; the arm is observable only to
+/// tests, through [`CAPTURE_CLIENT_WRITE_ARM`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientWriteArm {
+    Written,
+    IoError,
+    Deadline,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook: per-arm counts of the capture relay's client write on
+    /// this thread, indexed `[Written, IoError, Deadline]`.
+    static CAPTURE_CLIENT_WRITE_ARM: std::cell::Cell<[usize; 3]> =
+        const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Count `arm` on this thread (test builds only). A whole `#[cfg(test)]`
+/// fn with a no-op twin, not a `#[cfg(test)]` statement, so production
+/// bodies carry no test-only statements.
+#[cfg(test)]
+fn note_client_write_arm(arm: ClientWriteArm) {
+    let i = match arm {
+        ClientWriteArm::Written => 0,
+        ClientWriteArm::IoError => 1,
+        ClientWriteArm::Deadline => 2,
+    };
+    CAPTURE_CLIENT_WRITE_ARM.with(|c| {
+        let mut v = c.get();
+        v[i] = v[i].saturating_add(1);
+        c.set(v);
+    });
+}
+
+#[cfg(not(test))]
+fn note_client_write_arm(_arm: ClientWriteArm) {}
+
 /// The fork-native OAuth-capture response buffer-and-rewrite enforcement
 /// point (SEC-02, D-01r/D-02r). Called ONLY for a route with `capture`
 /// configured, in place of the unbuffered streaming loop the rest of this
@@ -3295,41 +3349,57 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     }
     response.push_str(&format!("Content-Length: {}\r\n\r\n", rewritten_body.len()));
 
-    // R3-A-WR-03: the client write is bounded by the exchange deadline. A
-    // client that stops reading is dropped without an allow audit event for
-    // a response it never received.
+    // Step 9: the audit record. Built BEFORE the client write from the
+    // already-rewritten (phantom) values at each rewritten path; it never
+    // touches unrewritten data, so it can never surface a real token.
+    let phantom_ids: Vec<String> = rewritten_paths
+        .iter()
+        .filter_map(|path| read_capture_body_path(&body, path))
+        .map(str::to_string)
+        .collect();
+    let capture_context = nono::undo::CaptureAuditContext {
+        route_id: route_id.to_string(),
+        rewritten_fields: rewritten_paths.clone(),
+        phantom_ids,
+    };
+
+    // Step 10: release to the client, bounded by the exchange deadline
+    // (R3-A-WR-03).
+    //
+    // R5-A-WR-03: by now the credential reached the upstream, the upstream
+    // answered, and the rewrite minted phantoms and stored the real tokens.
+    // The audit is a record that the upstream was contacted, not a delivery
+    // receipt, so every outcome of this write (written, client I/O error,
+    // exchange deadline) records the same single `log_allowed` with the
+    // `capture_context` and returns `Ok(())`. This is the rule
+    // `relay_response_streaming` follows: a client-write failure breaks and
+    // the caller audits what was seen.
     let release = async {
         stream.write_all(response.as_bytes()).await?;
         stream.write_all(&rewritten_body).await?;
         stream.flush().await
     };
     match tokio::time::timeout_at(bounds.deadline, release).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e.into()),
+        Ok(Ok(())) => note_client_write_arm(ClientWriteArm::Written),
+        Ok(Err(e)) => {
+            note_client_write_arm(ClientWriteArm::IoError);
+            debug!(
+                "OAuth capture: client write failed for route '{route_id}': {:?}",
+                e.kind()
+            );
+        }
         Err(_) => {
+            note_client_write_arm(ClientWriteArm::Deadline);
             debug!("OAuth capture: client write hit the overall bound for route '{route_id}'");
-            return Ok(());
         }
     }
 
-    // Step 9: audit — reads back the (already-rewritten, phantom) values
-    // at each rewritten path for the audit context. Never touches
-    // unrewritten data, so it can never surface a real token.
-    let phantom_ids: Vec<String> = rewritten_paths
-        .iter()
-        .filter_map(|path| read_capture_body_path(&body, path))
-        .map(str::to_string)
-        .collect();
     audit::log_allowed(
         audit_log,
         audit::ProxyMode::Reverse,
         &audit::EventContext {
             route_id: Some(route_id),
-            capture_context: Some(nono::undo::CaptureAuditContext {
-                route_id: route_id.to_string(),
-                rewritten_fields: rewritten_paths.clone(),
-                phantom_ids,
-            }),
+            capture_context: Some(capture_context),
             ..Default::default()
         },
         route_id,
@@ -4014,6 +4084,178 @@ mod capture_relay_tests {
         let reason = events[0].reason.clone().unwrap_or_default();
         assert!(reason.contains("is not parseable JSON"), "{reason}");
         assert!(!reason.contains("real-secret-token-value"), "{reason}");
+    }
+
+    fn client_write_arms() -> [usize; 3] {
+        super::CAPTURE_CLIENT_WRITE_ARM.with(std::cell::Cell::get)
+    }
+
+    /// A token response whose body carries `pad_len` bytes of padding in a
+    /// non-token field, so the rewritten body spans many TCP segments.
+    fn padded_token_response(pad_len: usize) -> &'static [u8] {
+        let body = format!(
+            "{{\"access_token\":\"real-secret-token-value\",\"pad\":\"{}\"}}",
+            "p".repeat(pad_len)
+        );
+        leak_response(
+            &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            body.as_bytes(),
+        )
+    }
+
+    /// Exactly one audit event: an allow carrying the route's
+    /// `capture_context` with a phantom for `access_token`, and no real
+    /// token anywhere in the record.
+    fn assert_single_capture_allow(audit_log: &audit::SharedAuditLog) {
+        let events = audit::drain_audit_events(audit_log);
+        assert_eq!(events.len(), 1, "exactly one audit event: {events:?}");
+        let ev = &events[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        let ctx = ev
+            .capture_context
+            .as_ref()
+            .expect("the allow event carries the capture_context");
+        assert_eq!(ctx.route_id, "testroute");
+        assert_eq!(ctx.rewritten_fields, vec!["access_token".to_string()]);
+        assert_eq!(ctx.phantom_ids.len(), 1, "{ctx:?}");
+        assert!(!ctx.phantom_ids[0].is_empty());
+        let record = format!("{ev:?}");
+        assert!(
+            !record.contains("real-secret-token-value"),
+            "the audit record must hold no real token: {record}"
+        );
+    }
+
+    /// R5-A-WR-03: a client that resets the connection after the upstream
+    /// answered still leaves exactly one audit record of the exchange (the
+    /// credential was used and a token captured). The reset is forced: the
+    /// client peer closes with `SO_LINGER(0)` (RST) before the relay writes,
+    /// and the rewritten body (~128 KiB) spans many segments, so the write
+    /// fails with an I/O error. The per-arm counter proves the IoError arm ran.
+    #[tokio::test]
+    async fn capture_relay_client_reset_audited_once() {
+        let upstream_bytes = padded_token_response(128 * 1024);
+        let capture = capture_config_with_field("access_token");
+        let store = crate::capture::CapturePhantomStore::new();
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let (client_stream, mut server_stream) = client_stream_pair().await;
+        client_stream.set_zero_linger().unwrap();
+        drop(client_stream);
+        // Let the RST reach the relay-side socket before the relay writes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (mut upstream_client, mut upstream_server) = tokio::io::duplex(1 << 20);
+        upstream_client.write_all(upstream_bytes).await.unwrap();
+        drop(upstream_client);
+
+        let before = client_write_arms();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_response_with_capture(
+                &mut upstream_server,
+                &mut server_stream,
+                &capture,
+                &store,
+                "testroute",
+                Some(&audit_log),
+                test_bounds(),
+            ),
+        )
+        .await
+        .expect("the relay must end on the client reset");
+        let after = client_write_arms();
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [0, 1, 0],
+            "the IoError arm must be the one that ran ([Written, IoError, Deadline])"
+        );
+        assert!(
+            result.is_ok(),
+            "a client write error returns Ok: {result:?}"
+        );
+        assert_single_capture_allow(&audit_log);
+    }
+
+    /// R5-A-WR-03: a client that stops reading until the exchange deadline
+    /// still leaves exactly one audit record. The write is made to block:
+    /// the relay-side socket's `SO_SNDBUF` and the client's `SO_RCVBUF` are
+    /// shrunk to 4 KiB (the values the OS applied are printed), the path is
+    /// pre-filled until the relay-side socket stops being writable, the
+    /// client never reads, and the rewritten body (~256 KiB) stays under the
+    /// route's `max_response_bytes` (set to the 1 MiB ceiling) so the body
+    /// is not denied before the write. `timeout_at` polls the write first,
+    /// so a write that could complete would take the Written arm; the
+    /// per-arm counter rules that out.
+    #[tokio::test]
+    async fn capture_relay_client_deadline_audited_once() {
+        let upstream_bytes = padded_token_response(256 * 1024);
+        assert!(upstream_bytes.len() <= crate::config::CAPTURE_MAX_RESPONSE_BYTES_CEILING);
+        let capture = capture_config_with_field_and_cap(
+            "access_token",
+            Some(crate::config::CAPTURE_MAX_RESPONSE_BYTES_CEILING),
+        );
+        let store = crate::capture::CapturePhantomStore::new();
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let (client_stream, mut server_stream, info) = super::stalled_client_pair().await;
+        eprintln!(
+            "capture_relay_client_deadline_audited_once: {info} response={} bytes",
+            upstream_bytes.len()
+        );
+
+        let (mut upstream_client, mut upstream_server) = tokio::io::duplex(2 << 20);
+        upstream_client.write_all(upstream_bytes).await.unwrap();
+        drop(upstream_client);
+
+        let bounds = ExchangeBounds {
+            idle: Duration::from_secs(60),
+            deadline: tokio::time::Instant::now() + Duration::from_millis(500),
+        };
+        let before = client_write_arms();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            relay_response_with_capture(
+                &mut upstream_server,
+                &mut server_stream,
+                &capture,
+                &store,
+                "testroute",
+                Some(&audit_log),
+                bounds,
+            ),
+        )
+        .await
+        .expect("the relay must end at the exchange deadline");
+        let after = client_write_arms();
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [0, 0, 1],
+            "the Deadline arm must be the one that ran ([Written, IoError, Deadline])"
+        );
+        assert!(
+            result.is_ok(),
+            "a client write deadline returns Ok: {result:?}"
+        );
+        assert_single_capture_allow(&audit_log);
+        // The client stayed open, never reading, for the whole exchange.
+        drop(client_stream);
     }
 
     #[tokio::test]
@@ -10758,6 +11000,60 @@ fn test_bounds() -> ExchangeBounds {
     }
 }
 
+/// Test helper: a loopback pair `(client, relay_side)` on which a write from
+/// `relay_side` blocks, because the client never reads (R5-A-WR-03,
+/// R5-A-IN-01). The relay side's `SO_SNDBUF` and the client's `SO_RCVBUF` are
+/// shrunk to 4 KiB, then the path is filled until `relay_side` stays
+/// unwritable for 300 ms: Windows accepts a single send larger than
+/// `SO_SNDBUF` whole while the buffered bytes are below it, so small buffers
+/// alone do not make a write block there. The third value describes the
+/// applied buffer sizes and the bytes pre-filled.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+async fn stalled_client_pair() -> (TcpStream, TcpStream, String) {
+    use tokio::net::TcpSocket;
+    const SMALL_BUF: u32 = 4096;
+    let listener_socket = TcpSocket::new_v4().unwrap();
+    listener_socket.set_send_buffer_size(SMALL_BUF).unwrap();
+    listener_socket
+        .bind("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let listener = listener_socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_socket = TcpSocket::new_v4().unwrap();
+    client_socket.set_recv_buffer_size(SMALL_BUF).unwrap();
+    let client_rcvbuf = client_socket.recv_buffer_size().unwrap();
+    let (connect, accept) = tokio::join!(client_socket.connect(addr), listener.accept());
+    let client = connect.unwrap();
+    let accepted = accept.unwrap().0.into_std().unwrap();
+    // Set and read SO_SNDBUF on the accepted socket itself, through a
+    // duplicate handle (the option belongs to the shared socket).
+    let dup = TcpSocket::from_std_stream(accepted.try_clone().unwrap());
+    dup.set_send_buffer_size(SMALL_BUF).unwrap();
+    let relay_sndbuf = dup.send_buffer_size().unwrap();
+    drop(dup);
+    let relay_side = TcpStream::from_std(accepted).unwrap();
+    let chunk = [0u8; 4096];
+    let mut prefilled = 0usize;
+    loop {
+        assert!(prefilled < 64 << 20, "the socket never filled");
+        match tokio::time::timeout(Duration::from_millis(300), relay_side.writable()).await {
+            Err(_) => break,
+            Ok(ready) => ready.unwrap(),
+        }
+        match relay_side.try_write(&chunk) {
+            Ok(n) => prefilled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("prefill write failed: {e}"),
+        }
+    }
+    let info = format!(
+        "applied SO_SNDBUF(relay)={relay_sndbuf} SO_RCVBUF(client)={client_rcvbuf} \
+         prefilled={prefilled}"
+    );
+    (client, relay_side, info)
+}
+
 /// R3-A-WR-03: every reverse upstream request closes the connection, and every
 /// reverse upstream exchange is bounded in time. The upstreams here never
 /// close their socket (keep-alive, trickling, stalled, or never reading), the
@@ -11251,6 +11547,50 @@ mod reverse_close_tests {
             out.response
         );
         assert_single_write_denial(&out, "upstream request write failed");
+    }
+
+    /// R5-A-IN-01: the reverse 502 after a failed upstream write is bounded
+    /// by the shared `DENY_WRITE_BOUND`. Against a client that never reads
+    /// (its socket path pre-filled, so the 502 cannot be written),
+    /// `deny_upstream_write` returns within the bound plus 1 s, `Ok`, with
+    /// exactly one denial recorded before the write.
+    #[tokio::test]
+    async fn reverse_upstream_write_denial_bounded() {
+        let (client, mut relay_side, info) = super::stalled_client_pair().await;
+        eprintln!("reverse_upstream_write_denial_bounded: {info}");
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            crate::server::DENY_WRITE_BOUND + Duration::from_secs(1),
+            deny_upstream_write(
+                &mut relay_side,
+                Some(&audit_log),
+                "svc",
+                UPSTREAM_WRITE_FAILED_REASON,
+            ),
+        )
+        .await
+        .expect("the reverse 502 write must be bounded by DENY_WRITE_BOUND");
+        let elapsed = started.elapsed();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            elapsed >= crate::server::DENY_WRITE_BOUND,
+            "non-vacuity: the 502 write must have blocked until the bound ({elapsed:?})"
+        );
+        let events = audit::drain_audit_events(&audit_log);
+        assert_eq!(events.len(), 1, "exactly one denial: {events:?}");
+        assert_eq!(
+            events[0].denial_category,
+            Some(nono::undo::NetworkAuditDenialCategory::UpstreamConnectFailed),
+            "{:?}",
+            events[0]
+        );
+        assert_eq!(
+            events[0].reason.as_deref(),
+            Some(UPSTREAM_WRITE_FAILED_REASON)
+        );
+        drop(client);
     }
 
     /// Production source of reverse.rs: every top-level `#[cfg(test)]` item

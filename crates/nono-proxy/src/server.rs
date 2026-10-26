@@ -721,10 +721,12 @@ const FORWARD_UPSTREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::
 /// (R2-A-WR-05), so a trickling upstream cannot pin a connection slot.
 const FORWARD_RESPONSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Bound on writing the forward path's 502 to the client after the upstream
-/// request was not written (R4-A-WR-01), so a client that never reads cannot
-/// pin the task on the denial itself.
-const FORWARD_DENY_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bound on writing a 502 to the client after the upstream request was not
+/// written, on both the forward path (R4-A-WR-01) and the reverse path
+/// (`reverse::deny_upstream_write`, R5-A-IN-01), so a client that never reads
+/// cannot pin the task on the denial itself. The denial is audited before
+/// the write.
+pub(crate) const DENY_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Fixed audit reason when the forward relay deadline cannot be represented
 /// as an `Instant` (R4-A-IN-04). Reachable only through the test override.
@@ -1879,7 +1881,7 @@ async fn handle_forward_http(
 /// Refuse a forward exchange whose request was not (fully) written upstream,
 /// or whose deadline is unrepresentable: one `UpstreamConnectFailed` denial
 /// with the fixed `reason`, then a 502 written under
-/// [`FORWARD_DENY_WRITE_BOUND`]. A client write failure here is only logged
+/// [`DENY_WRITE_BOUND`]. A client write failure here is only logged
 /// by kind; the denial is already recorded.
 async fn deny_forward_upstream(
     stream: &mut tokio::net::TcpStream,
@@ -1899,7 +1901,7 @@ async fn deny_forward_upstream(
         reason,
     );
     let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    let write = tokio::time::timeout(FORWARD_DENY_WRITE_BOUND, async {
+    let write = tokio::time::timeout(DENY_WRITE_BOUND, async {
         stream.write_all(response.as_bytes()).await?;
         stream.flush().await
     })
