@@ -1,17 +1,20 @@
-# The receipt-sink rule as data (phase 126.1 plan 55).
+# The receipt-sink rule as data (phase 126.1 plans 55 and 56).
 #
-# Read by receipt_sink.rs `tests::sink_rule_rows_cli` (and, from plan 59, by
-# the nono-shell-broker mirror test). Plan 56 adds `ancestor` rows and plan 57
-# adds `broad` rows; a reader panics on a kind it does not know.
+# Read by receipt_sink.rs `rule_table` (tests `sink_rule_rows_cli` and
+# `sink_rule_rows_ancestor`), by profile/agent_acl.rs
+# `ancestor_rule_single_implementation`, and, from plan 59, by the
+# nono-shell-broker mirror test. Plan 57 adds `broad` rows; a reader panics on
+# a kind it does not know.
 #
 # Columns, separated by `|` (surrounding spaces are trimmed; no column may
 # contain `|`):
-#   1. kind     `sink`
-#   2. verdict  `Hardened` or `Legacy`
-#   3. reason   `None` (exactly for Hardened), `Descriptor`, `ForeignOwner`
-#               or `Label`
-#   4. user     the current user's full SID
-#   5. labels   `-` for no mandatory label, else comma-separated
+#   1. kind     `sink` (the leaf rule, classify_sink_sddl) or `ancestor` (the
+#               ONE Ancestor rule, classify_ancestor_sddl, plan 56)
+#   2. verdict  sink: `Hardened` or `Legacy`; ancestor: `Ok` or `Err`
+#   3. reason   sink: `None` (exactly for Hardened), `Descriptor`,
+#               `ForeignOwner` or `Label`; ancestor: `-`
+#   4. user     sink: the current user's full SID; ancestor: `-`
+#   5. labels   ancestor: `-`. sink: `-` for no mandatory label, else comma-separated
 #               `rid:mask:flags` in hex, in ACL order (every ACE, not only the
 #               first). rid 1000 Low, 2000 Medium, 3000 High; mask 1
 #               NO_WRITE_UP, 2 NO_READ_UP; flags 08 INHERIT_ONLY, 0b
@@ -58,3 +61,26 @@ sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 3000:0:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective High label without NO_WRITE_UP
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,1000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an inherit-only Low label (first-ACE-only would miss it)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an effective Medium label without NO_WRITE_UP
+
+# Ancestor rule (plan 56): owner SYSTEM/Administrators/TrustedInstaller; no
+# NULL DACL; allow/deny ACEs only; no other trustee holds FILE_DELETE_CHILD,
+# DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE or GENERIC_ALL on an effective
+# (not inherit-only) allow ACE. Add-file / add-subdirectory / write-EA /
+# write-attributes are tolerated.
+ancestor | Ok | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU) | admin form with Users (CI)(WD,AD) (the setup block's parent lines)
+ancestor | Ok | - | - | - | O:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU) | stock C:\ProgramData (Users WD,AD,WEA,WA; CREATOR OWNER inherit-only)
+ancestor | Ok | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO) | CO (OI)(CI)(IO) F is inherit-only: grants nothing on this object
+ancestor | Ok | - | - | - | O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;;0x1200a9;;;BU) | TrustedInstaller owner (full SID)
+ancestor | Ok | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(D;;FA;;;WD)(A;;0x1200a9;;;BU) | a deny ACE only subtracts
+ancestor | Ok | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICIIO;SD;;;BU) | Users DELETE on an inherit-only ACE only
+ancestor | Err | - | - | - | O:S-1-5-21-1-2-3-1001D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) | user-owned (an owner holds implicit WRITE_DAC)
+ancestor | Err | - | - | - | O:S-1-5-21-1-2-3-1001D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001) | a user-created %TEMP% scratch directory
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;SD;;;BU) | Users DE (DELETE: rename or delete the link)
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x40;;;BU) | Users DC (FILE_DELETE_CHILD: rename or replace the next link)
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GA;;;BU) | Users GA
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GW;;;WD) | Everyone GW (alias WD)
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;WD;;;S-1-5-11) | Authenticated Users WRITE_DAC
+ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;WO;;;IU) | Interactive WRITE_OWNER
+ancestor | Err | - | - | - | O:BAD:NO_ACCESS_CONTROL | NULL DACL
+ancestor | Err | - | - | - | O:BA | no DACL
+ancestor | Err | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(OA;;FA;;;BA) | an unsupported ACE type

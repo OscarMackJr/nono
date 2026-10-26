@@ -28,7 +28,9 @@
 //!
 //! One rights classifier ([`classify_owner_dacl`]) serves the file, the
 //! directory and the ancestors, over SDDL text, so it is testable with
-//! synthetic descriptors.
+//! synthetic descriptors. Its Ancestor role is the receipt sink's Ancestor
+//! rule ([`crate::receipt_sink::classify_ancestor_sddl`], plan 126.1-56): one
+//! rule, one rights class, for both chains.
 
 use crate::agent_session_files::{parse_dacl_sddl, sddl_rights_to_mask};
 use nono::{NonoError, Result};
@@ -59,17 +61,11 @@ pub(crate) const OBJECT_WRITE_CLASS: u32 = FILE_WRITE_DATA
     | GENERIC_WRITE
     | GENERIC_ALL;
 
-/// Rights an untrusted trustee may NOT hold on an ancestor directory.
-///
-/// FILE_ADD_FILE / FILE_ADD_SUBDIRECTORY / FILE_WRITE_EA /
-/// FILE_WRITE_ATTRIBUTES are deliberately tolerated here: stock `C:\` and
-/// `C:\ProgramData` grant them to Users, and they cannot rename, delete,
-/// re-ACL or re-own anything already in the chain. What would let a user
-/// substitute the chain is deleting/renaming a link (DELETE on the ancestor,
-/// FILE_DELETE_CHILD on its parent, which is itself an ancestor here) or
-/// changing its ACL or owner (WRITE_DAC, WRITE_OWNER, GENERIC_*).
-pub(crate) const ANCESTOR_WRITE_CLASS: u32 =
-    FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+// Rights an untrusted trustee may NOT hold on an ancestor directory: the ONE
+// rights class `receipt_sink::REACL_OR_DELETE_CLASS` (plan 126.1-56, plan
+// checker blocker 3). The Ancestor rule itself lives in
+// `receipt_sink::classify_ancestor_sddl`; `classify_owner_dacl(_, Ancestor)`
+// delegates to it, so the sink and the agent profile state one rule.
 
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
@@ -106,17 +102,18 @@ fn is_trusted_sid(sid: &str) -> bool {
     )
 }
 
-/// True when the SDDL ACE flag string carries INHERIT_ONLY (`IO`). Flags are
-/// two-letter tokens (`OI`, `CI`, `NP`, `IO`, `ID`).
-fn flags_inherit_only(flags: &str) -> bool {
-    flags.as_bytes().chunks(2).any(|t| t == b"IO")
-}
-
 /// The one rights classifier. `sddl` is `O:<owner>D:<flags>(ace)...` as
 /// produced for OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
 /// Returns the violated rule. Fail closed: anything not understood is a
 /// violation.
+///
+/// [`AclRole::Ancestor`] delegates to the ONE Ancestor rule,
+/// [`crate::receipt_sink::classify_ancestor_sddl`] (plan 126.1-56), which the
+/// receipt sink's chain check uses too.
 pub(crate) fn classify_owner_dacl(sddl: &str, role: AclRole) -> std::result::Result<(), String> {
+    if role == AclRole::Ancestor {
+        return crate::receipt_sink::classify_ancestor_sddl(sddl);
+    }
     let owner_start = sddl
         .strip_prefix("O:")
         .ok_or_else(|| "no owner in the security descriptor".to_string())?;
@@ -135,10 +132,6 @@ pub(crate) fn classify_owner_dacl(sddl: &str, role: AclRole) -> std::result::Res
     if flags.contains("NO_ACCESS_CONTROL") {
         return Err("the object has a NULL DACL (everyone has full access)".to_string());
     }
-    let class = match role {
-        AclRole::ProfileObject => OBJECT_WRITE_CLASS,
-        AclRole::Ancestor => ANCESTOR_WRITE_CLASS,
-    };
     for ace in &aces {
         match ace.ace_type {
             // A deny ACE only subtracts rights; ignoring it is the stricter reading.
@@ -147,19 +140,17 @@ pub(crate) fn classify_owner_dacl(sddl: &str, role: AclRole) -> std::result::Res
             other => return Err(format!("unsupported ACE type {other:?}")),
         }
         let trustee = normalize_trustee(ace.trustee);
-        if role == AclRole::ProfileObject
-            && (trustee == CREATOR_OWNER_SID || trustee == OWNER_RIGHTS_SID)
-        {
+        if trustee == CREATOR_OWNER_SID || trustee == OWNER_RIGHTS_SID {
             return Err(format!(
                 "a CREATOR OWNER / OWNER RIGHTS ACE ({}) is present",
                 ace.trustee
             ));
         }
-        if is_trusted_sid(trustee) || flags_inherit_only(ace.flags) {
+        if is_trusted_sid(trustee) || crate::receipt_sink::sddl_flags_inherit_only(ace.flags) {
             continue;
         }
         let mask = sddl_rights_to_mask(ace.rights);
-        let bad = mask & class;
+        let bad = mask & OBJECT_WRITE_CLASS;
         if bad != 0 {
             return Err(format!(
                 "trustee {} holds write-class rights 0x{bad:08X} (ACE rights {})",
@@ -626,6 +617,7 @@ pub(crate) mod test_bypass {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::receipt_sink::REACL_OR_DELETE_CLASS as ANCESTOR_WRITE_CLASS;
 
     /// Render `sddl` through the OS (string -> descriptor -> string) so the
     /// classifier sees exactly the shape `GetSecurityInfo` + conversion emit.
@@ -832,6 +824,32 @@ mod tests {
         assert_eq!(
             OBJECT_WRITE_CLASS & ANCESTOR_WRITE_CLASS,
             ANCESTOR_WRITE_CLASS
+        );
+    }
+
+    /// Plan 56 (plan checker blocker 3): ONE Ancestor rule. For every
+    /// `ancestor` row of the shared table, the agent-profile classifier and
+    /// the receipt sink's give the same answer, and the row's expected one.
+    #[test]
+    fn ancestor_rule_single_implementation() {
+        let rows = crate::receipt_sink::rule_table::ancestor_rows();
+        assert!(rows.len() >= 7, "{} ancestor rows", rows.len());
+        for row in &rows {
+            let ours = classify_owner_dacl(&row.sddl, AclRole::Ancestor);
+            let sinks = crate::receipt_sink::classify_ancestor_sddl(&row.sddl);
+            assert_eq!(ours, sinks, "line {} ({})", row.line, row.note);
+            assert_eq!(
+                ours.is_ok(),
+                row.ok,
+                "line {} ({}): {ours:?}",
+                row.line,
+                row.note
+            );
+        }
+        // One rights class: the constant agent_acl uses IS the sink's.
+        assert_eq!(
+            ANCESTOR_WRITE_CLASS,
+            crate::receipt_sink::REACL_OR_DELETE_CLASS
         );
     }
 
@@ -1496,7 +1514,8 @@ mod tests {
             }
             (e, other) => panic!("expected {e}, walk gave {other:?}"),
         }
-        let shape = crate::receipt_sink::sink_shape(&sink);
-        println!("acl_scratch outcome={expect} sink_ok={sink_ok} sink_shape={shape:?}");
+        // The REAL chain, no trusted-chain seam: this is UAT evidence.
+        let verdict = crate::receipt_sink::sink_verdict(&sink);
+        println!("acl_scratch outcome={expect} sink_ok={sink_ok} sink_verdict={verdict:?}");
     }
 }

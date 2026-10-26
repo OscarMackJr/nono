@@ -5,7 +5,7 @@
 //! # Hardened sink (Phase 126.1 plan 45, R4-B-CR-01): read this first
 //!
 //! The sink has ONE hardened shape, defined by a predicate over its owner,
-//! DACL and label ([`sink_shape`]), not by an owner identity:
+//! DACL and label ([`sink_verdict`]), not by an owner identity:
 //!
 //! - the DACL is protected;
 //! - every allow ACE is for SYSTEM, Administrators or TrustedInstaller (any
@@ -28,10 +28,22 @@
 //!
 //! Deny ACEs never disqualify. Anything else is [`SinkShape::Legacy`], with a
 //! fixed [`LegacyReason`]. SDDL aliases (SY, BA, BU, OW, WD, AU, IU, CO) are
-//! normalized to full SIDs before any comparison. The sink is opened
-//! no-follow and every read goes through that handle, so a junction at the
-//! sink path is an error, never classified through. The rule is pinned as
+//! normalized to full SIDs before any comparison. The rule is pinned as
 //! data in `sink_rule_rows.txt`.
+//!
+//! **The verdict is read from the actual object, over the whole chain (plan
+//! 126.1-56, R5-B-CR-01).** The sink is opened with
+//! [`nono::open_directory_holding`] (no-follow; a reparse point is an error)
+//! and every read goes through that handle. Every ancestor is opened
+//! top-down, no-follow, by [`nono::walk_ancestors_no_follow`], and the sink
+//! handle's final path must equal the walked parent joined with the sink's
+//! name, by component, so a junction at ANY component is an error, never
+//! classified through. Each ancestor must then pass the ONE Ancestor rule,
+//! [`classify_ancestor_sddl`] (owner trusted; no other trustee holds a right
+//! in [`REACL_OR_DELETE_CLASS`]), which the agent-profile trust test shares;
+//! a failing ancestor makes the sink Legacy
+//! ([`LegacyReason::UntrustedAncestor`]), because whoever controls
+//! `<ProgramData>\nono` can rename the sink away and put another in its place.
 //!
 //! **Accepted residual (contract section 8, plan 71):** a sink capped to the
 //! current user is Hardened for that user even if one of that user's OWN
@@ -315,13 +327,15 @@ use std::sync::Mutex;
 use nono::undo::ContentHash;
 use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
-    deny_sid_on_path, hash_receipt_chain, hash_receipt_event, mandatory_label_aces_of_file,
-    open_directory_no_follow_read, owner_dacl_sddl, owner_dacl_sddl_of_file,
-    try_set_mandatory_label, EnforcementReceipt, NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID,
-    PROTECTED_ACE_FULL_CONTROL,
+    deny_sid_on_path, final_path_of_handle, hash_receipt_chain, hash_receipt_event,
+    mandatory_label_aces_of_file, open_directory_holding, owner_dacl_sddl, owner_dacl_sddl_of_file,
+    try_set_mandatory_label, walk_ancestors_no_follow, EnforcementReceipt, NonoError, ProtectedAce,
+    Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
 };
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_ALL, GENERIC_WRITE,
+};
 use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
@@ -394,12 +408,13 @@ pub(crate) const HARDENED_SINK_USERS_RIGHTS: u32 = FILE_LIST_DIRECTORY
 /// What the non-elevated writer needs on the sink DIRECTORY OBJECT itself:
 /// create a chain file (`FILE_ADD_FILE`), create a per-session directory
 /// (`FILE_ADD_SUBDIRECTORY`), reach entries (`FILE_TRAVERSE`,
-/// `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`) and read the sink's own descriptor
-/// for [`sink_shape`] (`READ_CONTROL`). A subset of
-/// [`HARDENED_SINK_USERS_RIGHTS`] (asserted at compile time below);
-/// `FILE_LIST_DIRECTORY` is in the Users mask for the read side
-/// (`nono receipt list`), not for the writer.
-pub(crate) const HARDENED_SINK_WRITER_REQUIRED_RIGHTS: u32 = FILE_ADD_FILE
+/// `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`), read the sink's own descriptor
+/// for [`sink_verdict`] (`READ_CONTROL`), and open it with
+/// [`nono::open_directory_holding`] (`FILE_LIST_DIRECTORY`: the data right
+/// that makes that handle hold the sink, plan 126.1-56). A subset of
+/// [`HARDENED_SINK_USERS_RIGHTS`] (asserted at compile time below).
+pub(crate) const HARDENED_SINK_WRITER_REQUIRED_RIGHTS: u32 = FILE_LIST_DIRECTORY
+    | FILE_ADD_FILE
     | FILE_ADD_SUBDIRECTORY
     | FILE_TRAVERSE
     | FILE_READ_ATTRIBUTES
@@ -409,6 +424,26 @@ pub(crate) const HARDENED_SINK_WRITER_REQUIRED_RIGHTS: u32 = FILE_ADD_FILE
 /// Rights that re-ACL, re-own or delete. None of them may reach a
 /// non-trusted principal on a hardened sink.
 const SINK_FORBIDDEN_RIGHTS: u32 = WRITE_DAC | WRITE_OWNER | DELETE | FILE_DELETE_CHILD;
+
+/// The ONE rights class for "can re-ACL or delete" (plan 126.1-56, plan
+/// checker blocker 3): `FILE_DELETE_CHILD`, `DELETE`, `WRITE_DAC`,
+/// `WRITE_OWNER`, `GENERIC_WRITE` and `GENERIC_ALL`. No principal other than
+/// SYSTEM, Administrators or TrustedInstaller may hold any of them on an
+/// ancestor of the sink ([`classify_ancestor_sddl`]) or of the agent profile
+/// directory (`profile::agent_acl`, which uses this constant and delegates its
+/// Ancestor rule here), so the two cannot state two rules for one condition.
+///
+/// FILE_ADD_FILE / FILE_ADD_SUBDIRECTORY / FILE_WRITE_EA /
+/// FILE_WRITE_ATTRIBUTES are deliberately NOT in it: stock `C:\` and
+/// `C:\ProgramData` grant them to Users, and they cannot rename, delete,
+/// re-ACL or re-own anything already in the chain. What would let a user
+/// substitute the chain is deleting or renaming a link (DELETE on the
+/// ancestor, FILE_DELETE_CHILD on its parent, which is itself an ancestor) or
+/// changing its ACL or owner (WRITE_DAC, WRITE_OWNER, GENERIC_*).
+pub(crate) const REACL_OR_DELETE_CLASS: u32 =
+    FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+const _: () = assert!(REACL_OR_DELETE_CLASS & SINK_FORBIDDEN_RIGHTS == SINK_FORBIDDEN_RIGHTS);
 
 const _: () = assert!(HARDENED_SINK_USERS_RIGHTS == 0x0012_00AF);
 const _: () = assert!(HARDENED_SINK_WRITER_REQUIRED_RIGHTS & !HARDENED_SINK_USERS_RIGHTS == 0);
@@ -443,7 +478,7 @@ const INTERACTIVE_SID: &str = "S-1-5-4";
 const CREATOR_OWNER_SID: &str = "S-1-3-0";
 
 /// `SECURITY_MANDATORY_MEDIUM_RID`: a label below this is "Low" (or
-/// Untrusted) for [`sink_shape`].
+/// Untrusted) for [`sink_verdict`].
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 
 /// The receipt sink's protection shape.
@@ -461,8 +496,10 @@ pub(crate) enum SinkShape {
 }
 
 /// Why a sink is [`SinkShape::Legacy`] (plan 126.1-55). Each variant has one
-/// fixed [`Display`](std::fmt::Display) text; no path or SID is interpolated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// fixed [`Display`](std::fmt::Display) text; no SID is interpolated, and the
+/// only path shown is the failing ancestor of
+/// [`LegacyReason::UntrustedAncestor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LegacyReason {
     /// The sink is Hardened.
     None,
@@ -477,26 +514,40 @@ pub(crate) enum LegacyReason {
     /// A mandatory label below Medium (inherit-only or not), or an effective
     /// label without `NO_WRITE_UP` (R5-B-IN-01).
     Label,
+    /// The sink itself is hardened, but this ancestor (the first, top-down,
+    /// that fails [`classify_ancestor_sddl`]) is owned by, or grants a right
+    /// in [`REACL_OR_DELETE_CLASS`] to, a principal other than SYSTEM,
+    /// Administrators or TrustedInstaller, who could rename the sink away or
+    /// substitute the chain (R5-B-CR-01, plan 126.1-56).
+    UntrustedAncestor(PathBuf),
 }
 
 impl std::fmt::Display for LegacyReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            LegacyReason::None => "the sink is in the hardened shape",
-            LegacyReason::Descriptor => "its owner or DACL is not in the hardened shape",
-            LegacyReason::ForeignOwner => {
-                "it is capped by OWNER RIGHTS but owned by a user other than the current user"
+        match self {
+            LegacyReason::None => f.write_str("the sink is in the hardened shape"),
+            LegacyReason::Descriptor => {
+                f.write_str("its owner or DACL is not in the hardened shape")
             }
-            LegacyReason::Label => {
+            LegacyReason::ForeignOwner => f.write_str(
+                "it is capped by OWNER RIGHTS but owned by a user other than the current user",
+            ),
+            LegacyReason::Label => f.write_str(
                 "it carries a mandatory label below Medium, or an effective label without \
-                 NO_WRITE_UP"
-            }
-        })
+                 NO_WRITE_UP",
+            ),
+            LegacyReason::UntrustedAncestor(ancestor) => write!(
+                f,
+                "its ancestor {} is not owned by SYSTEM, Administrators or TrustedInstaller, or \
+                 lets another principal re-ACL, re-own, rename or delete it",
+                ancestor.display()
+            ),
+        }
     }
 }
 
 /// The sink verdict: the shape plus, for [`SinkShape::Legacy`], why.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkVerdict {
     /// Hardened or Legacy.
     pub(crate) shape: SinkShape,
@@ -661,31 +712,217 @@ fn classify_sink_sddl(
     SinkVerdict::HARDENED
 }
 
-/// Open `dir` no-follow, read its owner, DACL and every mandatory-label ACE
-/// through that handle, and classify them for the current user.
+/// True when an SDDL ACE flag string carries INHERIT_ONLY (`IO`). Flags are
+/// two-letter tokens (`OI`, `CI`, `NP`, `IO`, `ID`).
+pub(crate) fn sddl_flags_inherit_only(flags: &str) -> bool {
+    flags.as_bytes().chunks(2).any(|t| t == b"IO")
+}
+
+/// The ONE Ancestor rule (plan 126.1-56, plan checker blocker 3), over an
+/// `O:<owner>D:<dacl>` SDDL as [`nono::walk_ancestors_no_follow`] reads it.
+/// The sink's ancestors ([`sink_verdict`]) and the agent profile's ancestors
+/// (`profile::agent_acl::classify_owner_dacl(_, AclRole::Ancestor)`, which
+/// delegates here) are judged by this function and nothing else.
+///
+/// - the owner must be SYSTEM, Administrators or TrustedInstaller (an owner
+///   holds implicit `WRITE_DAC`);
+/// - a missing DACL or a NULL DACL fails (everyone has full access);
+/// - an ACE type other than allow (`A`) or deny (`D`) fails (fail closed);
+/// - deny ACEs and inherit-only ACEs are skipped (neither grants on this
+///   object);
+/// - no other trustee may hold a right in [`REACL_OR_DELETE_CLASS`].
 ///
 /// # Errors
 ///
-/// `Err` (never `Legacy`-by-default, and never "no label") when `dir` is a
-/// reparse point (junction or symbolic link) or not a directory, or when the
-/// owner, the DACL, the labels or the current user's SID cannot be read
-/// (plan 46: the label read fails closed).
-pub(crate) fn sink_shape(dir: &Path) -> Result<SinkVerdict> {
-    sink_shape_with(dir, mandatory_label_aces_of_file)
+/// The violated rule, as text.
+pub(crate) fn classify_ancestor_sddl(sddl: &str) -> std::result::Result<(), String> {
+    let owner_start = sddl
+        .strip_prefix("O:")
+        .ok_or_else(|| "no owner in the security descriptor".to_string())?;
+    let d_at = owner_start.find("D:").ok_or_else(|| {
+        "the object has no DACL (a missing DACL grants everyone full access)".to_string()
+    })?;
+    let owner = &owner_start[..d_at];
+    if owner.is_empty() || !is_trusted_sid(owner) {
+        return Err(format!(
+            "the owner ({owner}) is not SYSTEM, Administrators or TrustedInstaller; an owner holds \
+             implicit WRITE_DAC"
+        ));
+    }
+    let (flags, aces) = parse_dacl_sddl(&owner_start[d_at..])?;
+    if flags.contains("NO_ACCESS_CONTROL") {
+        return Err("the object has a NULL DACL (everyone has full access)".to_string());
+    }
+    for ace in &aces {
+        match ace.ace_type {
+            // A deny ACE only subtracts rights; ignoring it is the stricter reading.
+            "D" => continue,
+            "A" => {}
+            other => return Err(format!("unsupported ACE type {other:?}")),
+        }
+        if is_trusted_sid(ace.trustee) || sddl_flags_inherit_only(ace.flags) {
+            continue;
+        }
+        let bad = sddl_rights_to_mask(ace.rights) & REACL_OR_DELETE_CLASS;
+        if bad != 0 {
+            return Err(format!(
+                "trustee {} holds write-class rights 0x{bad:08X} (ACE rights {})",
+                ace.trustee, ace.rights
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// [`sink_shape`] with the label reader injected, so the fail-closed label
+/// Whether two paths name the same object, by component (plan 126.1-56):
+/// a verbatim prefix (`\\?\C:`, `\\?\UNC\`) compares equal to its plain
+/// form, the drive letter and every `Normal` component compare ASCII
+/// case-insensitively, everything else exactly, and the component counts
+/// must agree. Never a string comparison.
+fn same_path_by_component(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    fn plain(p: Prefix<'_>) -> Prefix<'_> {
+        match p {
+            Prefix::VerbatimDisk(d) => Prefix::Disk(d),
+            Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+            other => other,
+        }
+    }
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(Component::Prefix(x)), Some(Component::Prefix(y))) => {
+                let same = match (plain(x.kind()), plain(y.kind())) {
+                    (Prefix::Disk(p), Prefix::Disk(q)) => p.eq_ignore_ascii_case(&q),
+                    (Prefix::UNC(s1, h1), Prefix::UNC(s2, h2)) => {
+                        s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2)
+                    }
+                    (p, q) => p == q,
+                };
+                if !same {
+                    return false;
+                }
+            }
+            (Some(Component::Normal(x)), Some(Component::Normal(y))) => {
+                if !x.eq_ignore_ascii_case(y) {
+                    return false;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The sink verdict, read from the actual object (plan 126.1-56,
+/// R5-B-CR-01):
+///
+/// 1. `dir` is opened with [`nono::open_directory_holding`] (a reparse point
+///    at the sink, or a non-directory, is `Err`), and its owner, DACL and
+///    every mandatory-label ACE are read through THAT handle and classified
+///    for the current user ([`classify_sink_sddl`]);
+/// 2. every ancestor is opened top-down, no-follow, by
+///    [`nono::walk_ancestors_no_follow`] (a reparse point at ANY component,
+///    or an ancestor whose final path differs, is `Err`), and the final path
+///    of the sink handle must equal the walk's last entry joined with the
+///    sink's name, by component: a redirected component is refused, never
+///    followed;
+/// 3. a Legacy leaf keeps its own reason (the leaf reason takes priority);
+///    otherwise the first ancestor, top-down, that fails
+///    [`classify_ancestor_sddl`] makes the sink
+///    Legacy([`LegacyReason::UntrustedAncestor`]).
+///
+/// `dir` must be an absolute long-form path: an 8.3 component fails closed.
+///
+/// # Errors
+///
+/// `Err` (never Legacy-by-default, and never "no label") on a reparse point
+/// or a non-directory anywhere in the chain, a final path elsewhere, or a
+/// descriptor, label, final path or current-user SID that cannot be read.
+pub(crate) fn sink_verdict(dir: &Path) -> Result<SinkVerdict> {
+    sink_verdict_with(dir, mandatory_label_aces_of_file)
+}
+
+/// [`sink_verdict`] with the label reader injected, so the fail-closed label
 /// rule is testable (a readable DACL and an unreadable label need the same
 /// `READ_CONTROL`, so no on-disk object separates them).
-fn sink_shape_with(
+fn sink_verdict_with(
     dir: &Path,
     read_labels: impl FnOnce(&std::fs::File, &Path) -> Result<Vec<nono::MandatoryLabelAce>>,
 ) -> Result<SinkVerdict> {
-    let handle = open_directory_no_follow_read(dir)?;
-    let sddl = owner_dacl_sddl_of_file(&handle, dir)?;
-    let labels = read_labels(&handle, dir)?;
+    // TEST-ONLY trusted-chain seam (plan 126.1-56, plan checker blocker 2):
+    // a scratch sink under %TEMP% has user-owned ancestors, so the Ancestor
+    // RULE is skipped for a sink under a `with_trusted_chain` root. The walk
+    // (reparse refusal, final-path check) still runs. No such seam exists in
+    // a non-test build.
+    #[cfg(test)]
+    let chain_trusted_by_seam = test_sink_root::trusts_chain_of(dir);
+    #[cfg(not(test))]
+    let chain_trusted_by_seam = false;
+
+    let sink = open_directory_holding(dir)?;
+    let sddl = owner_dacl_sddl_of_file(&sink, dir)?;
+    let labels = read_labels(&sink, dir)?;
     let current_user = current_user_sid_string()?;
-    Ok(classify_sink_sddl(&sddl, &labels, &current_user))
+    let leaf = classify_sink_sddl(&sddl, &labels, &current_user);
+
+    let walked = walk_ancestors_no_follow(dir)?;
+    check_sink_final_path(&sink, dir, &walked)?;
+
+    if leaf.shape != SinkShape::Hardened || chain_trusted_by_seam {
+        return Ok(leaf);
+    }
+    for (ancestor, ancestor_sddl) in &walked {
+        if classify_ancestor_sddl(ancestor_sddl).is_err() {
+            return Ok(SinkVerdict::legacy(LegacyReason::UntrustedAncestor(
+                ancestor.clone(),
+            )));
+        }
+    }
+    Ok(leaf)
+}
+
+/// The final path of the held sink handle must be the walk's last entry (the
+/// sink's parent, opened no-follow) joined with the sink's own name,
+/// compared by component.
+fn check_sink_final_path(
+    sink: &std::fs::File,
+    dir: &Path,
+    walked: &[(PathBuf, String)],
+) -> Result<()> {
+    let invalid =
+        |what: String| NonoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
+    let name = dir
+        .file_name()
+        .ok_or_else(|| invalid(format!("the sink path {} has no final name", dir.display())))?;
+    let (parent, _) = walked.last().ok_or_else(|| {
+        invalid(format!(
+            "the sink path {} has no parent directory",
+            dir.display()
+        ))
+    })?;
+    let final_path = final_path_of_handle(sink).map_err(|e| {
+        NonoError::Io(std::io::Error::new(
+            e.kind(),
+            format!("reading the final path of the sink {}: {e}", dir.display()),
+        ))
+    })?;
+    let expected = parent.join(name);
+    if !same_path_by_component(&final_path, &expected) {
+        return Err(invalid(format!(
+            "the sink {} resolves elsewhere: it opens as {}",
+            dir.display(),
+            final_path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The DACL a sink the writer creates itself gets, atomically: SYSTEM and
@@ -1011,17 +1248,41 @@ pub fn resolve_sink_dir() -> Result<PathBuf> {
 /// [`test_sink_root::Override`], which also holds [`test_sink_root::serial`]
 /// for its whole lifetime so a test that asserts the REAL sink can take the
 /// same lock and never observe an override.
+///
+/// **Trusted-chain seam (plan 126.1-56, plan checker blocker 2).** A scratch
+/// sink under %TEMP% has user-owned ancestors (`<root>\nono`, the tempdir,
+/// the user profile), so [`sink_verdict`] makes it
+/// Legacy(UntrustedAncestor). [`test_sink_root::Override::with_trusted_chain`]
+/// installs the override AND marks every ancestor of any sink under `root`,
+/// from the sink's parent up to the volume root, as trusted for the Ancestor
+/// RULE only: [`sink_verdict`] still opens each of them no-follow, refuses a
+/// reparse point and checks the final path. Use it only on a %TEMP% scratch
+/// root, never on a tree whose real chain is the evidence.
 #[cfg(test)]
 pub(crate) mod test_sink_root {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    /// The override root, and whether its chain is trusted for the Ancestor
+    /// rule.
+    static ROOT: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
     static SERIAL: Mutex<()> = Mutex::new(());
 
     /// The override root, if one is installed.
     pub(crate) fn current() -> Option<PathBuf> {
-        ROOT.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        ROOT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(root, _)| root.clone())
+    }
+
+    /// True when a `with_trusted_chain` override is installed and `dir` lies
+    /// under its root, compared by component (`Path::starts_with`).
+    pub(crate) fn trusts_chain_of(dir: &Path) -> bool {
+        ROOT.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(root, trusted)| *trusted && dir.starts_with(root))
     }
 
     /// Held by every [`Override`] and by tests that assert the real sink.
@@ -1036,9 +1297,20 @@ pub(crate) mod test_sink_root {
     }
 
     impl Override {
+        /// The override alone: the sink's real chain is still judged.
         pub(crate) fn install(root: PathBuf) -> Self {
+            Self::set(root, false)
+        }
+
+        /// The override plus the trusted-chain seam (see the module doc).
+        /// For %TEMP% scratch roots only.
+        pub(crate) fn with_trusted_chain(root: PathBuf) -> Self {
+            Self::set(root, true)
+        }
+
+        fn set(root: PathBuf, trusted_chain: bool) -> Self {
             let serial = serial();
-            *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(root);
+            *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((root, trusted_chain));
             Self { _serial: serial }
         }
     }
@@ -1047,6 +1319,73 @@ pub(crate) mod test_sink_root {
         fn drop(&mut self) {
             *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
+    }
+}
+
+/// TEST-ONLY reader of the shared rule table `sink_rule_rows.txt` (plans
+/// 126.1-55 and 56). Shared by this module's tests and by
+/// `profile::agent_acl`'s `ancestor_rule_single_implementation`, so both
+/// read the same rows. Compiled only under `cfg(test)`.
+#[cfg(test)]
+pub(crate) mod rule_table {
+    /// The row kinds a reader knows. Any other kind panics.
+    const KNOWN_KINDS: [&str; 2] = ["sink", "ancestor"];
+
+    /// Every data row of `kind` in `table`, as (line number, its 7 trimmed
+    /// columns). Panics on a malformed row or an unknown kind, so a typo can
+    /// never silently drop a row.
+    pub(crate) fn rows<'a>(table: &'a str, kind: &str) -> Vec<(usize, Vec<&'a str>)> {
+        let mut out = Vec::new();
+        for (i, raw) in table.lines().enumerate() {
+            let line = i + 1;
+            let text = raw.trim();
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = text.split('|').map(str::trim).collect();
+            assert_eq!(cols.len(), 7, "line {line}: 7 columns expected: {raw}");
+            assert!(
+                KNOWN_KINDS.contains(&cols[0]),
+                "line {line}: unknown row kind {:?}",
+                cols[0]
+            );
+            if cols[0] == kind {
+                out.push((line, cols));
+            }
+        }
+        out
+    }
+
+    /// One `ancestor` row: the SDDL and whether the Ancestor rule accepts it.
+    pub(crate) struct AncestorRow {
+        pub(crate) line: usize,
+        pub(crate) ok: bool,
+        pub(crate) sddl: String,
+        pub(crate) note: String,
+    }
+
+    /// Every `ancestor` row of the shared table. Columns 3-5 must be `-`.
+    pub(crate) fn ancestor_rows() -> Vec<AncestorRow> {
+        rows(include_str!("sink_rule_rows.txt"), "ancestor")
+            .into_iter()
+            .map(|(line, cols)| {
+                let ok = match cols[1] {
+                    "Ok" => true,
+                    "Err" => false,
+                    other => panic!("line {line}: ancestor verdict {other:?} is not Ok or Err"),
+                };
+                assert!(
+                    cols[2..5].iter().all(|c| *c == "-"),
+                    "line {line}: an ancestor row has no reason, user or labels"
+                );
+                AncestorRow {
+                    line,
+                    ok,
+                    sddl: cols[5].to_string(),
+                    note: cols[6].to_string(),
+                }
+            })
+            .collect()
     }
 }
 
@@ -1253,7 +1592,7 @@ pub fn ensure_sink_guarded(
         )));
     }
 
-    let verdict = sink_shape(dir).map_err(|e| sink_error_hint(e, dir))?;
+    let verdict = sink_verdict(dir).map_err(|e| sink_error_hint(e, dir))?;
     if verdict.shape == SinkShape::Hardened {
         return Ok(());
     }
@@ -2397,24 +2736,53 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// The trusted-chain seam for a %TEMP% scratch root. Scratch sink under
+    /// %TEMP% has user-owned ancestors; the chain rule is covered by
+    /// sink_verdict_untrusted_ancestor_is_legacy.
+    fn trusted_chain(root: &Path) -> test_sink_root::Override {
+        test_sink_root::Override::with_trusted_chain(root.to_path_buf())
+    }
+
     /// A missing `<tmp>/programdata/receipts` created by `ensure_sink_guarded`
-    /// (the auto-create, hardened-with-OW shape). The sink stays EMPTY in
+    /// (the auto-create, hardened-with-OW shape), with the trusted-chain seam
+    /// on `parent` held for the caller's lifetime (scratch sink under %TEMP%
+    /// has user-owned ancestors; the chain rule is covered by
+    /// sink_verdict_untrusted_ancestor_is_legacy). The sink stays EMPTY in
     /// every test that uses it: the parent tempdir's DELETE_CHILD is what
     /// lets the tempdir clean it up, since the user holds no DELETE on it.
-    fn auto_created_sink(parent: &Path) -> PathBuf {
+    fn auto_created_sink(parent: &Path) -> (PathBuf, test_sink_root::Override) {
+        let seam = trusted_chain(parent);
         let sink = parent.join("programdata").join("receipts");
         ensure_sink_guarded(&sink, None, None).unwrap();
-        sink
+        (sink, seam)
+    }
+
+    /// `p` in long form without the verbatim prefix (what `mklink` accepts
+    /// and what the no-follow walk compares).
+    fn long_form(p: &Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(p).unwrap();
+        PathBuf::from(canonical.to_str().unwrap().trim_start_matches(r"\\?\"))
+    }
+
+    fn mklink_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
     }
 
     /// Plan 46 residual from plan 45: a label read failure is an `Err` from
-    /// `sink_shape`, never "no Low label". Injected, because a readable DACL
+    /// `sink_verdict`, never "no Low label". Injected, because a readable DACL
     /// and an unreadable label need the same READ_CONTROL.
     #[test]
-    fn sink_shape_label_read_failure_is_err() {
+    fn sink_verdict_label_read_failure_is_err() {
         let parent = tempdir().unwrap();
-        let sink = auto_created_sink(parent.path());
-        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
+        let (sink, _seam) = auto_created_sink(parent.path());
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
         let failing = |_: &std::fs::File, p: &Path| -> Result<Vec<nono::MandatoryLabelAce>> {
             Err(NonoError::LabelApplyFailed {
                 path: p.to_path_buf(),
@@ -2422,11 +2790,11 @@ mod tests {
                 hint: "injected label read failure".to_string(),
             })
         };
-        let err = sink_shape_with(&sink, failing).unwrap_err();
+        let err = sink_verdict_with(&sink, failing).unwrap_err();
         assert!(err.to_string().contains("injected"), "{err}");
         // Positive control: the same sink with a readable "no label" is Hardened.
         assert_eq!(
-            sink_shape_with(&sink, |_, _| Ok(Vec::new())).unwrap(),
+            sink_verdict_with(&sink, |_, _| Ok(Vec::new())).unwrap(),
             SinkVerdict::HARDENED
         );
         // Every label read reaches the rule: a second, inherit-only Low ACE
@@ -2446,30 +2814,200 @@ mod tests {
             ])
         };
         assert_eq!(
-            sink_shape_with(&sink, two).unwrap(),
+            sink_verdict_with(&sink, two).unwrap(),
             SinkVerdict::legacy(LegacyReason::Label)
         );
     }
 
-    /// A junction at the sink path is refused by the no-follow open, never
-    /// classified through (plan 55: `sink_shape` reads by handle).
+    /// The owner, DACL and every label ACE of `dir`, read no-follow.
+    fn sink_descriptor_and_labels(dir: &Path) -> (String, Vec<nono::MandatoryLabelAce>) {
+        let handle = nono::open_directory_no_follow_read(dir).unwrap();
+        (
+            nono::owner_dacl_sddl_of_file(&handle, dir).unwrap(),
+            nono::mandatory_label_aces_of_file(&handle, dir).unwrap(),
+        )
+    }
+
+    /// Plan 56 (R5-B-CR-01): a junction at the sink path is refused by the
+    /// holding open, never classified through, and the target's descriptor
+    /// and labels are unchanged.
     #[test]
-    fn sink_shape_refuses_a_junction() {
-        let parent = tempdir().unwrap();
-        let sink = auto_created_sink(parent.path());
-        let link = parent.path().join("sink-link");
-        let status = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&sink)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J must succeed");
+    fn sink_verdict_junction_is_err() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let (sink, _seam) = auto_created_sink(&root);
+        let before = sink_descriptor_and_labels(&sink);
+        let link = root.join("sink-link");
+        mklink_junction(&link, &sink);
         assert!(std::fs::metadata(&link).unwrap().is_dir(), "precondition");
-        let err = sink_shape(&link).unwrap_err();
+        let err = sink_verdict(&link).unwrap_err();
         assert!(err.to_string().contains("reparse point"), "{err}");
+        assert_eq!(
+            sink_descriptor_and_labels(&sink),
+            before,
+            "the target's SDDL and labels are unchanged"
+        );
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// Plan 56 (plan checker warning 7, sink half): a junction at the sink's
+    /// PARENT is refused by the top-down walk, though the last component
+    /// (the sink itself) is a plain directory the holding open accepts.
+    #[test]
+    fn sink_verdict_ancestor_junction_is_err() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let (real_sink, _seam) = auto_created_sink(&root);
+        let real_parent = real_sink.parent().unwrap().to_path_buf();
+        let link = root.join("parent-link");
+        mklink_junction(&link, &real_parent);
+        let through = link.join("receipts");
+        // Precondition: the holding open of the sink path itself succeeds (the
+        // junction is an intermediate component), so only the walk refuses it.
+        assert!(nono::open_directory_holding(&through).is_ok());
+        let err = sink_verdict(&through).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("reparse point"), "{text}");
+        assert!(
+            text.contains("parent-link"),
+            "the junction is named: {text}"
+        );
+        // Control: the real path is Hardened under the same seam.
+        assert_eq!(sink_verdict(&real_sink).unwrap(), SinkVerdict::HARDENED);
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// Plan 56 (R5-B-CR-01, blocker 2): a hardened scratch sink under %TEMP%
+    /// is Legacy(UntrustedAncestor(first failing ancestor, top-down)) without
+    /// the seam, and Hardened with it. A Legacy leaf keeps its own reason.
+    #[test]
+    fn sink_verdict_untrusted_ancestor_is_legacy() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let sink = root.join("nono").join(RECEIPT_SINK_DIRNAME);
+        {
+            let _seam = trusted_chain(&root);
+            ensure_sink_guarded(&sink, None, None).unwrap();
+            assert_eq!(sink_verdict(&sink).unwrap(), SinkVerdict::HARDENED);
+        }
+        let serial = test_sink_root::serial();
+        let first_failing = walk_ancestors_no_follow(&sink)
+            .unwrap()
+            .into_iter()
+            .find(|(_, sddl)| classify_ancestor_sddl(sddl).is_err())
+            .map(|(p, _)| p)
+            .expect("a %TEMP% tree has a user-owned ancestor");
+        assert!(
+            root.starts_with(&first_failing),
+            "the first failing ancestor ({}) is at or above the scratch root",
+            first_failing.display()
+        );
+        let verdict = sink_verdict(&sink).unwrap();
+        assert_eq!(
+            verdict,
+            SinkVerdict::legacy(LegacyReason::UntrustedAncestor(first_failing.clone()))
+        );
+        assert!(
+            verdict
+                .reason
+                .to_string()
+                .contains(&first_failing.display().to_string()),
+            "{}",
+            verdict.reason
+        );
+        // The leaf reason takes priority: a plain (inheriting) directory in
+        // the same untrusted chain is Legacy(Descriptor).
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            sink_verdict(&plain).unwrap(),
+            SinkVerdict::legacy(LegacyReason::Descriptor)
+        );
+        drop(serial);
+        // With the seam: Hardened again.
+        let _seam = trusted_chain(&root);
+        assert_eq!(sink_verdict(&sink).unwrap(), SinkVerdict::HARDENED);
+    }
+
+    /// Plan 56 (blocker 2): the seam skips only the Ancestor RULE. With it on,
+    /// a junction at `<root>\nono` is still refused by the walk.
+    #[test]
+    fn seam_still_refuses_reparse() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let _seam = trusted_chain(&root);
+        let real = root.join("real");
+        let real_sink = real.join(RECEIPT_SINK_DIRNAME);
+        ensure_sink_guarded(&real_sink, None, None).unwrap();
+        assert_eq!(sink_verdict(&real_sink).unwrap(), SinkVerdict::HARDENED);
+        let nono_link = root.join("nono");
+        mklink_junction(&nono_link, &real);
+        let sink = nono_link.join(RECEIPT_SINK_DIRNAME);
+        assert!(
+            test_sink_root::trusts_chain_of(&sink),
+            "precondition: the seam covers the sink"
+        );
+        let err = sink_verdict(&sink).unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        std::fs::remove_dir(&nono_link).unwrap();
+    }
+
+    /// Plan 56 (secondary structural guard): `sink_verdict_with` reads by the
+    /// holding handle and the walk, and never by path.
+    #[test]
+    fn sink_verdict_reads_by_handle() {
+        let src = include_str!("receipt_sink.rs");
+        let start = src.find("\nfn sink_verdict_with(").unwrap();
+        let body = &src[start..];
+        let body = &body[..body.find("\n\x7d\n").unwrap()];
+        for needle in [
+            "open_directory_holding(dir)",
+            "walk_ancestors_no_follow(dir)",
+            "check_sink_final_path(&sink, dir, &walked)",
+            "owner_dacl_sddl_of_file(&sink, dir)",
+            "classify_ancestor_sddl(ancestor_sddl)",
+        ] {
+            assert!(body.contains(needle), "{needle} missing: {body}");
+        }
+        let by_path = format!("{}(", "owner_dacl_sddl");
+        assert!(
+            !body.contains(&format!(" {by_path}")) && !body.contains(&format!("({by_path}")),
+            "a by-path descriptor read: {body}"
+        );
+        let check = &src[src.find("\nfn check_sink_final_path(").unwrap()..];
+        let check = &check[..check.find("\n\x7d\n").unwrap()];
+        assert!(check.contains("final_path_of_handle(sink)"), "{check}");
+        assert!(
+            check.contains("same_path_by_component(&final_path, &expected)"),
+            "{check}"
+        );
+    }
+
+    /// The by-component compare: a verbatim prefix equals its plain form,
+    /// names compare case-insensitively, counts must agree.
+    #[test]
+    fn sink_verdict_same_path_by_component() {
+        let p = |s: &str| PathBuf::from(s);
+        assert!(same_path_by_component(
+            &p(r"\\?\C:\ProgramData\nono\receipts"),
+            &p(r"c:\programdata\NONO\receipts")
+        ));
+        assert!(same_path_by_component(
+            &p(r"\\?\UNC\srv\share\x"),
+            &p(r"\\SRV\share\x")
+        ));
+        assert!(!same_path_by_component(
+            &p(r"C:\ProgramData\nono\receipts"),
+            &p(r"C:\ProgramData\nono\receipts\x")
+        ));
+        assert!(!same_path_by_component(
+            &p(r"C:\ProgramData\nono\receipts"),
+            &p(r"D:\ProgramData\nono\receipts")
+        ));
+        assert!(!same_path_by_component(
+            &p(r"C:\ProgramData\nonoevil"),
+            &p(r"C:\ProgramData\nono")
+        ));
     }
 
     /// Plan 55 (blocker 3, alias half): every alias the sink and ancestor
@@ -2533,6 +3071,7 @@ mod tests {
             LegacyReason::Descriptor,
             LegacyReason::ForeignOwner,
             LegacyReason::Label,
+            LegacyReason::UntrustedAncestor(PathBuf::from(r"C:\ProgramData\nono")),
         ]
         .iter()
         .map(|r| r.to_string())
@@ -2542,6 +3081,7 @@ mod tests {
             assert!(!texts[i + 1..].contains(t), "duplicate text {t}");
         }
         assert!(texts[2].contains("current user"), "{}", texts[2]);
+        assert!(texts[4].contains(r"C:\ProgramData\nono"), "{}", texts[4]);
     }
 
     /// One parsed `sink` row of `sink_rule_rows.txt`.
@@ -2560,22 +3100,12 @@ mod tests {
             .unwrap_or_else(|_| panic!("line {line}: {field:?} is not hex"))
     }
 
-    /// Every `sink` row of the shared rule table. Panics on a malformed row
-    /// or an unknown kind, so a typo can never silently drop a row.
+    /// Every `sink` row of the shared rule table, through
+    /// [`rule_table::rows`] (which panics on a malformed row or an unknown
+    /// kind, so a typo can never silently drop a row).
     fn sink_rows(table: &str) -> Vec<SinkRow> {
         let mut rows = Vec::new();
-        for (i, raw) in table.lines().enumerate() {
-            let line = i + 1;
-            let text = raw.trim();
-            if text.is_empty() || text.starts_with('#') {
-                continue;
-            }
-            let cols: Vec<&str> = text.split('|').map(str::trim).collect();
-            assert_eq!(cols.len(), 7, "line {line}: 7 columns expected: {raw}");
-            match cols[0] {
-                "sink" => {}
-                other => panic!("line {line}: unknown row kind {other:?}"),
-            }
+        for (line, cols) in rule_table::rows(table, "sink") {
             let shape = match cols[1] {
                 "Hardened" => SinkShape::Hardened,
                 "Legacy" => SinkShape::Legacy,
@@ -2586,7 +3116,7 @@ mod tests {
                 "Descriptor" => LegacyReason::Descriptor,
                 "ForeignOwner" => LegacyReason::ForeignOwner,
                 "Label" => LegacyReason::Label,
-                other => panic!("line {line}: unknown reason {other:?}"),
+                other => panic!("line {line}: unknown sink reason {other:?}"),
             };
             let labels = if cols[4] == "-" {
                 Vec::new()
@@ -2639,7 +3169,7 @@ mod tests {
             let got = classify_sink_sddl(&row.sddl, &row.labels, &row.user);
             let want = SinkVerdict {
                 shape: row.shape,
-                reason: row.reason,
+                reason: row.reason.clone(),
             };
             if got != want {
                 failures.push(format!(
@@ -2660,6 +3190,41 @@ mod tests {
                 "no row covers {reason:?}"
             );
         }
+    }
+
+    /// Plan 56: the Ancestor rule is data too. Every `ancestor` row of
+    /// `sink_rule_rows.txt` gives its expected Ok/Err from
+    /// `classify_ancestor_sddl`, and the table covers both outcomes.
+    #[test]
+    fn sink_rule_rows_ancestor() {
+        let rows = rule_table::ancestor_rows();
+        assert!(
+            rows.len() >= 7,
+            "at least 7 ancestor rows, got {}",
+            rows.len()
+        );
+        let failures: Vec<String> = rows
+            .iter()
+            .filter(|row| classify_ancestor_sddl(&row.sddl).is_ok() != row.ok)
+            .map(|row| {
+                format!(
+                    "line {} ({}): want ok={}, got {:?}",
+                    row.line,
+                    row.note,
+                    row.ok,
+                    classify_ancestor_sddl(&row.sddl)
+                )
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(rows.iter().any(|r| r.ok) && rows.iter().any(|r| !r.ok));
+    }
+
+    /// A kind no reader knows panics instead of being skipped.
+    #[test]
+    #[should_panic(expected = "unknown row kind")]
+    fn sink_rule_rows_unknown_kind_panics() {
+        let _ = rule_table::rows("bogus | Ok | - | - | - | O:BAD:P | x\n", "sink");
     }
 
     /// Value of `const NAME: <ty> = <value>;` in `src`, whitespace removed.
@@ -2902,8 +3467,8 @@ mod tests {
 
         // On disk: the auto-created sink reads back Hardened.
         let parent = tempdir().unwrap();
-        let sink = auto_created_sink(parent.path());
-        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
+        let (sink, _seam) = auto_created_sink(parent.path());
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
     }
 
     #[test]
@@ -3050,14 +3615,17 @@ mod tests {
             descriptor_snapshot(&real).0.contains(";;;CO)"),
             "precondition: the CREATOR OWNER ACE is on disk"
         );
-        assert_eq!(sink_shape(&real).unwrap().shape, SinkShape::Legacy);
-        assert_eq!(sink_shape(parent.path()).unwrap().shape, SinkShape::Legacy);
+        assert_eq!(sink_verdict(&real).unwrap().shape, SinkShape::Legacy);
+        assert_eq!(
+            sink_verdict(parent.path()).unwrap().shape,
+            SinkShape::Legacy
+        );
     }
 
     #[test]
     fn ensure_sink_guarded_hardened_writes_nothing() {
         let parent = tempdir().unwrap();
-        let sink = auto_created_sink(parent.path());
+        let (sink, _seam) = auto_created_sink(parent.path());
         let before = descriptor_snapshot(&sink);
         ensure_sink_guarded(&sink, Some(TEST_SESSION_SID), Some(TEST_PACKAGE_SID))
             .expect("a hardened sink must be accepted without any descriptor write");
@@ -3072,9 +3640,12 @@ mod tests {
         let parent = tempdir().unwrap();
         let sink = parent.path().join("programdata").join("receipts");
         assert!(!sink.exists() && !sink.parent().unwrap().exists());
+        // Scratch sink under %TEMP% has user-owned ancestors; the chain rule
+        // is covered by sink_verdict_untrusted_ancestor_is_legacy.
+        let _seam = trusted_chain(parent.path());
         ensure_sink_guarded(&sink, None, None).unwrap();
         assert!(sink.is_dir());
-        assert_eq!(sink_shape(&sink).unwrap().shape, SinkShape::Hardened);
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
 
         let (sddl, label) = descriptor_snapshot(&sink);
         assert!(label.is_none(), "the auto-create writes no label");
@@ -3196,7 +3767,7 @@ mod tests {
     fn sink_sid_guard_no_write_without_ace() {
         // Hardened: no revoke attempt (a write would be denied there and warn).
         let parent = tempdir().unwrap();
-        let sink = auto_created_sink(parent.path());
+        let (sink, _seam) = auto_created_sink(parent.path());
         assert!(
             nono::revoke_sid_on_path(&sink, TEST_SESSION_SID).is_err(),
             "precondition: a revoke write on the hardened sink is denied, so any attempt logs"
