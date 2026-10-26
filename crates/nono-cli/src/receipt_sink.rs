@@ -58,12 +58,11 @@
 //! The hardened predicate admits an allow ACE for none of them, so the
 //! restricted / AppContainer pass already denies those children every right
 //! on the sink: the per-session DENY ACE is redundant for writes. It was the
-//! only reason the writer needed WRITE_DAC. The Low label is not written
-//! either: it is inert for the protection claim (see
-//! [`RECEIPT_SINK_LABEL_MASK`]), icacls cannot set its NO_READ_UP mask, and a
-//! Low label without NO_WRITE_UP would REMOVE the implicit Medium NO_WRITE_UP
-//! an unlabelled directory has, admitting Low-IL creators on a sink where
-//! Users may add entries.
+//! only reason the writer needed WRITE_DAC. No label is written on a hardened
+//! sink either: an unlabelled directory is already implicitly Medium with
+//! NO_WRITE_UP, which denies a Low-IL creator, and a Low label without
+//! NO_WRITE_UP would REMOVE that implicit label, admitting Low-IL creators on
+//! a sink where Users may add entries (R6-B-CR-01).
 //!
 //! **Auto-create.** A sink that does not exist is created atomically in the
 //! hardened shape by the non-elevated writer (SYSTEM and Administrators full
@@ -80,10 +79,17 @@
 //! other owner or shape. No inherited sink ACE reaches a chain record.
 //!
 //! **Legacy shape.** A sink in any other shape (every host provisioned
-//! before plan 45) keeps the phase-118 behaviour below, unchanged: a
-//! per-session DENY ACE plus the Low label, which needs WRITE_DAC and
-//! WRITE_OWNER on the sink. Agent sessions refuse to start on a legacy sink
-//! (plan 126.1-46); non-agent sessions keep working on one.
+//! before plan 45) gets the phase-118 guard: a per-session DENY ACE plus a
+//! mandatory label, which needs WRITE_DAC and WRITE_OWNER on the sink. Since
+//! plan 126.1-74 (round 7, R6-B-CR-01) the label is MEDIUM with NO_WRITE_UP
+//! ([`LEGACY_SINK_LABEL_MASK`]), not the phase-118 Low NO_READ_UP |
+//! NO_EXECUTE_UP label: the Low label removed the implicit Medium
+//! NO_WRITE_UP and so admitted a same-user Low-IL creator, which could plant
+//! a forged chain file. The guard replaces any Low label already on the sink
+//! and reads the labels back through the held sink handle; a label set that
+//! does not pass [`labels_hardened`] is an error (fail closed). Agent sessions
+//! refuse to start on a legacy sink (plan 126.1-46); non-agent sessions keep
+//! working on one.
 //!
 //! # Shared plumbing, not a call site (Phase 118 Plan 05)
 //!
@@ -125,7 +131,7 @@
 //! (non-elevated) user makes that user the NTFS owner of the new object
 //! (standard Windows object-creation semantics — ownership is assigned to
 //! the creating principal's token, not inherited from the parent), which
-//! grants the implicit `WRITE_OWNER` [`nono::try_set_mandatory_label`]
+//! grants the implicit `WRITE_OWNER` [`nono::try_set_mandatory_label_at`]
 //! needs. Verified with `icacls C:\ProgramData\<probe-dir> /setintegritylevel
 //! Low`, which exercises the identical `SetNamedSecurityInfoW
 //! (LABEL_SECURITY_INFORMATION)` privilege requirement and succeeded
@@ -331,8 +337,8 @@ use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
     deny_sid_on_path, final_path_of_handle, hash_receipt_chain, hash_receipt_event, long_path_name,
     mandatory_label_aces_of_file, open_directory_holding, owner_dacl_sddl_of_file,
-    try_set_mandatory_label, walk_ancestors_no_follow, EnforcementReceipt, NonoError, ProtectedAce,
-    Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
+    try_set_mandatory_label_at, walk_ancestors_no_follow, EnforcementReceipt, MandatoryLevel,
+    NonoError, ProtectedAce, Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
@@ -343,10 +349,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_READ_EA, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::SystemServices::{
-    SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
-    SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
-};
+use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
 /// The subdirectory `%PROGRAMDATA%` hosts the receipt sink under.
 pub(crate) const RECEIPT_SINK_DIRNAME: &str = "receipts";
@@ -371,24 +374,25 @@ pub(crate) const RECEIPT_SINK_DIRNAME: &str = "receipts";
 /// module doc's "D-08 SCOPE CORRECTION" section.
 const RECEIPT_SINK_DENY_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_EXECUTE | DELETE;
 
-/// Mandatory-label mask applied to the sink directory unconditionally
-/// (D-08's label half): `NO_READ_UP` plus `NO_EXECUTE_UP` (matching
-/// `label_mask_for_access_mode`'s `AccessMode::Write` shape exactly — the
-/// supervisor itself must still be able to WRITE receipts, so `NO_WRITE_UP`
-/// is deliberately absent).
+/// Mandatory-label mask the Legacy guard applies to the sink directory, at
+/// the MEDIUM level ([`nono::MandatoryLevel::Medium`]): `NO_WRITE_UP` only
+/// (plan 126.1-74, R6-B-CR-01).
 ///
-/// **⚠ `NO_READ_UP` here is inert, not "the guard's actual job" (Phase 118
-/// Plan 10 Task 3).** This doc previously called it exactly that. Two
-/// independent measurements falsified it: (1) [`nono::try_set_mandatory_label`]
-/// pins the object to a LOW integrity RID (hardcoded `LW`), and Windows denies
-/// only subjects strictly BELOW the object's level — a Low-IL confined child
-/// is EQUAL, not below, so the label cannot block it; (2) the label carries no
-/// `(OI)(CI)`, so it never attaches to the receipt files regardless of any
-/// subject's IL. Retained because it costs nothing and is correct for a
-/// sub-Low subject, but it must not be described as providing read protection.
-/// See the module doc's "D-08 SCOPE CORRECTION" section.
-const RECEIPT_SINK_LABEL_MASK: u32 =
-    SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
+/// A Medium label with `NO_WRITE_UP` is the explicit form of the implicit
+/// label every unlabelled object has, and the setup block's
+/// `icacls /setintegritylevel M` writes the same label. Writing it REPLACES
+/// the phase-118 Low `NO_READ_UP | NO_EXECUTE_UP` label: that label removed
+/// the implicit Medium `NO_WRITE_UP`, so a same-user Low-IL process (the PTY
+/// broker arm's child) could create, rename and delete entries in a Legacy
+/// sink, and plant a forged chain file there (R6-B-CR-01; measured in plan
+/// 126.1-61: `own_rename_denied=false`). The Medium label denies that child
+/// every write-class right on the sink by integrity. The supervisor and the
+/// writer run at Medium IL or above, so they keep writing.
+///
+/// `NO_READ_UP` is not claimed: reads of receipts were never protected (the
+/// module doc's "D-08 SCOPE CORRECTION"), and the label carries no
+/// `(OI)(CI)`, so it never reaches the receipt files.
+const LEGACY_SINK_LABEL_MASK: u32 = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
 // ── The hardened sink shape (Phase 126.1 plan 45, R4-B-CR-01 part 1) ──
 
@@ -930,7 +934,7 @@ pub(crate) fn sink_verdict(dir: &Path) -> Result<SinkVerdict> {
 #[derive(Debug)]
 pub(crate) struct HeldSink {
     path: PathBuf,
-    _sink: std::fs::File,
+    sink: std::fs::File,
     _parent: std::fs::File,
 }
 
@@ -938,6 +942,13 @@ impl HeldSink {
     /// The verified long-form sink path the holds name.
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Every mandatory-label ACE of the HELD sink, read through the holding
+    /// handle (plan 126.1-74: the Legacy guard's label read-back), so the
+    /// object read is the object classified and written.
+    fn labels(&self) -> Result<Vec<nono::MandatoryLabelAce>> {
+        mandatory_label_aces_of_file(&self.sink, &self.path)
     }
 }
 
@@ -1008,7 +1019,7 @@ fn sink_verdict_with(
         broad_ancestor,
         held: HeldSink {
             path: long,
-            _sink: sink,
+            sink,
             _parent: parent,
         },
     })
@@ -2277,11 +2288,15 @@ fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
 ///   WriteRestricted child's session SID, an AppContainer package SID or ALL
 ///   APPLICATION PACKAGES, so the restricted pass already denies it every
 ///   right (module doc, "Hardened sink").
-/// - **[`SinkShape::Legacy`]:** phase 118's BOTH-not-either guard,
-///   unchanged: a DENY ACE ([`RECEIPT_SINK_DENY_MASK`]) for each `Some` SID
-///   via [`nono::deny_sid_on_path`], and a `NO_READ_UP | NO_EXECUTE_UP`
-///   mandatory label via [`nono::try_set_mandatory_label`], applied
-///   unconditionally.
+/// - **[`SinkShape::Legacy`]:** phase 118's BOTH-not-either guard: a DENY
+///   ACE ([`RECEIPT_SINK_DENY_MASK`]) for each `Some` SID via
+///   [`nono::deny_sid_on_path`], and, unconditionally, the MEDIUM
+///   `NO_WRITE_UP` mandatory label ([`LEGACY_SINK_LABEL_MASK`]) via
+///   [`nono::try_set_mandatory_label_at`] (plan 126.1-74, R6-B-CR-01; it
+///   replaces the phase-118 Low label, which admitted Low-IL creators). The
+///   labels are then read back through the held sink handle, and the guard
+///   returns `Err` (the LegacyGuardFailed hint) unless a label is present and
+///   every label passes [`labels_hardened`].
 ///
 /// **Writes against the object decided on (plan 126.1-57).** After the
 /// (optional) create, the sink and its parent are opened with
@@ -2306,7 +2321,8 @@ fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
 /// Returns `Err` if the directory cannot be created, exists but is not a
 /// directory (or is a reparse point anywhere in its chain), has an
 /// unreadable descriptor, is Legacy with a broad grant, or (legacy shape) a
-/// DENY ACE or the mandatory label cannot be applied.
+/// DENY ACE or the mandatory label cannot be applied, or the label does not
+/// read back as Medium `NO_WRITE_UP`.
 pub fn ensure_sink_guarded(
     dir: &Path,
     session_sid: Option<&str>,
@@ -2341,11 +2357,74 @@ pub fn ensure_sink_guarded(
             .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
     }
 
-    try_set_mandatory_label(sink, RECEIPT_SINK_LABEL_MASK)
+    // Plan 126.1-74 (R6-B-CR-01): the Medium NO_WRITE_UP label, which
+    // replaces any Low label already on the sink. TEST-ONLY seam: a test can
+    // skip the write to prove the read-back below fails closed; no such seam
+    // exists in a non-test build.
+    #[cfg(test)]
+    let skip_label_write = legacy_label_seam::take_skip();
+    #[cfg(not(test))]
+    let skip_label_write = false;
+    if !skip_label_write {
+        try_set_mandatory_label_at(sink, MandatoryLevel::Medium, LEGACY_SINK_LABEL_MASK)
+            .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
+    }
+    // Read the labels back through the HELD sink handle: the guard returns Ok
+    // only when the sink's labels pass the one label rule and a label is
+    // present.
+    let labels = held
+        .held
+        .labels()
         .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
+    if labels.is_empty() || !labels_hardened(&labels) {
+        return Err(legacy_label_read_back_error(dir, &labels));
+    }
 
     drop(held);
     Ok(())
+}
+
+/// The Legacy guard's read-back failure (plan 126.1-74): the label written
+/// did not read back as Medium `NO_WRITE_UP`. `Snapshot` naming the sink and
+/// the labels read, with the LegacyGuardFailed hint.
+fn legacy_label_read_back_error(dir: &Path, labels: &[nono::MandatoryLabelAce]) -> NonoError {
+    let read: Vec<String> = labels
+        .iter()
+        .map(|ace| {
+            format!(
+                "rid=0x{:x} mask=0x{:x} flags=0x{:x}",
+                ace.rid, ace.mask, ace.flags
+            )
+        })
+        .collect();
+    NonoError::Snapshot(format!(
+        "receipt_sink: {}\nthe label did not read back as Medium NO_WRITE_UP (read [{}]).",
+        sink_hint_text(dir, SinkHintCause::LegacyGuardFailed),
+        read.join(", ")
+    ))
+}
+
+/// TEST-ONLY seam (plan 126.1-74, in the style of [`sink_race_hook`]): makes
+/// the next Legacy guard on this thread skip its label write, so a test can
+/// prove the read-back catches a label that did not land. Compiled only
+/// under `cfg(test)`.
+#[cfg(test)]
+pub(crate) mod legacy_label_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SKIP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Skip the label write of the next Legacy guard on this thread.
+    pub(crate) fn skip_next() {
+        SKIP.with(|s| s.set(true));
+    }
+
+    /// Read (and clear) the skip flag.
+    pub(crate) fn take_skip() -> bool {
+        SKIP.with(|s| s.replace(false))
+    }
 }
 
 /// RAII guard that revokes a per-launch synthetic SID's sink-directory DENY
@@ -3105,7 +3184,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_sink_guarded_applies_both_deny_ace_and_no_read_up_label() {
+    fn ensure_sink_guarded_applies_both_deny_ace_and_medium_label() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path();
 
@@ -3116,13 +3195,151 @@ mod tests {
             "sink dir DACL must contain a DENY ACE for the session SID"
         );
 
-        let (_, mask) = nono::low_integrity_label_and_mask(path)
+        // Plan 126.1-74: the Medium NO_WRITE_UP label, never the phase-118
+        // Low NO_READ_UP | NO_EXECUTE_UP one.
+        let (rid, mask) = nono::low_integrity_label_and_mask(path)
             .expect("sink dir must carry a mandatory label");
         assert_eq!(
-            mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP,
-            SYSTEM_MANDATORY_LABEL_NO_READ_UP,
-            "sink dir mandatory label must carry NO_READ_UP"
+            (rid, mask),
+            (0x2000, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
+            "sink dir mandatory label must be Medium NO_WRITE_UP"
         );
+    }
+
+    /// The Low label the phase-118 guard wrote: `NO_READ_UP | NO_EXECUTE_UP`.
+    const PHASE_118_LOW_LABEL_MASK: u32 = 0x6;
+
+    /// A `legacy_real`-shaped scratch sink (plan 126.1-61's fixture): the
+    /// parent rebuilt with icacls in the operator host's
+    /// `C:\ProgramData\nono` shape (CREATOR OWNER full inherit-only, SYSTEM
+    /// and Administrators full, Users read/execute and add-entries), and a
+    /// user-created, inheriting, user-owned `receipts` under it. Asserted
+    /// Legacy before any guard.
+    fn legacy_real_sink(root: &Path) -> PathBuf {
+        let parent = root.join("legacy_real");
+        std::fs::create_dir(&parent).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)(F)",
+                "*S-1-5-32-544:(OI)(CI)(F)",
+                "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)",
+                "*S-1-3-0:(OI)(CI)(IO)(F)",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+                "/Q",
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls must build the legacy_real parent");
+        let sink = parent.join("receipts");
+        std::fs::create_dir(&sink).unwrap();
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Legacy);
+        sink
+    }
+
+    /// The label ACEs of `dir`, read no-follow by handle.
+    fn label_aces(dir: &Path) -> Vec<nono::MandatoryLabelAce> {
+        sink_descriptor_and_labels(dir).1
+    }
+
+    const MEDIUM_NO_WRITE_UP: nono::MandatoryLabelAce = nono::MandatoryLabelAce {
+        rid: 0x2000,
+        mask: 0x1,
+        flags: 0,
+    };
+
+    /// Plan 126.1-74 (R6-B-CR-01): on a `legacy_real` sink the Legacy guard
+    /// writes exactly the Medium NO_WRITE_UP label (the setup block's
+    /// `/setintegritylevel M` shape) and the DENY ACE.
+    #[test]
+    fn legacy_guard_writes_medium_no_write_up() {
+        let scratch = tempdir().unwrap();
+        let sink = legacy_real_sink(&long_form(scratch.path()));
+        assert!(label_aces(&sink).is_empty(), "precondition: no label");
+
+        ensure_sink_guarded(&sink, Some(TEST_SESSION_SID), None).unwrap();
+
+        assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
+        assert!(
+            dacl_contains_deny_ace_for_sid(&sink, TEST_SESSION_SID),
+            "the DENY ACE for the session SID is present"
+        );
+        // The label now passes the one label rule.
+        assert!(labels_hardened(&label_aces(&sink)));
+    }
+
+    /// Plan 126.1-74: the guard REPLACES the phase-118 Low label: exactly
+    /// one ACE remains, Medium NO_WRITE_UP.
+    #[test]
+    fn legacy_guard_replaces_low_label() {
+        let scratch = tempdir().unwrap();
+        let sink = legacy_real_sink(&long_form(scratch.path()));
+        nono::try_set_mandatory_label_at(&sink, MandatoryLevel::Low, PHASE_118_LOW_LABEL_MASK)
+            .unwrap();
+        assert_eq!(
+            label_aces(&sink),
+            vec![nono::MandatoryLabelAce {
+                rid: 0x1000,
+                mask: PHASE_118_LOW_LABEL_MASK,
+                flags: 0,
+            }],
+            "precondition: the old guard's Low label"
+        );
+        assert!(
+            !labels_hardened(&label_aces(&sink)),
+            "the Low label fails the rule"
+        );
+
+        ensure_sink_guarded(&sink, None, None).unwrap();
+
+        assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
+    }
+
+    /// Plan 126.1-74: with the label write skipped through the test seam,
+    /// the read-back through the held handle catches the label that did not
+    /// land: the guard returns `Err` with the LegacyGuardFailed first
+    /// sentence, both over the old Low label and over no label. Positive
+    /// control: without the seam the same sink is guarded.
+    #[test]
+    fn legacy_guard_read_back_fails_closed() {
+        let scratch = tempdir().unwrap();
+        let sink = legacy_real_sink(&long_form(scratch.path()));
+        let first = SinkHintCause::LegacyGuardFailed.first_sentence(&sink.display().to_string());
+
+        // No label at all.
+        legacy_label_seam::skip_next();
+        let err = ensure_sink_guarded(&sink, None, None).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{err:?}");
+        assert!(
+            text.lines().next().unwrap().contains(&first),
+            "the LegacyGuardFailed first sentence: {text}"
+        );
+        assert!(
+            text.contains("the label did not read back as Medium NO_WRITE_UP (read [])"),
+            "{text}"
+        );
+
+        // The old Low label.
+        nono::try_set_mandatory_label_at(&sink, MandatoryLevel::Low, PHASE_118_LOW_LABEL_MASK)
+            .unwrap();
+        legacy_label_seam::skip_next();
+        let text = ensure_sink_guarded(&sink, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(text.lines().next().unwrap().contains(&first), "{text}");
+        assert!(
+            text.contains("(read [rid=0x1000 mask=0x6 flags=0x0])"),
+            "{text}"
+        );
+
+        // Positive control: the seam is consumed, so the guard now writes.
+        assert!(!legacy_label_seam::take_skip(), "the seam is one-shot");
+        ensure_sink_guarded(&sink, None, None).unwrap();
+        assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
     }
 
     /// Perturbation proof: WITHOUT calling `ensure_sink_guarded`, a fresh
@@ -3141,9 +3358,11 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path();
         ensure_sink_guarded(path, None, None).expect("guard must apply label unconditionally");
-        assert!(
-            nono::low_integrity_label_and_mask(path).is_some(),
-            "the mandatory label must be applied even when no SIDs were minted for this launch"
+        assert_eq!(
+            nono::low_integrity_label_and_mask(path),
+            Some((0x2000, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)),
+            "the Medium NO_WRITE_UP label must be applied even when no SIDs were minted for \
+             this launch"
         );
     }
 
@@ -4116,6 +4335,8 @@ mod tests {
         for (name, want) in [
             ("MIRROR_NO_WRITE_UP", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
             ("MIRROR_REACL_OR_DELETE_CLASS", REACL_OR_DELETE_CLASS),
+            // Plan 126.1-74: the Legacy guard's Medium label mask.
+            ("MIRROR_LEGACY_SINK_LABEL_MASK", LEGACY_SINK_LABEL_MASK),
         ] {
             assert_eq!(
                 mirrored_u32(broker, name),

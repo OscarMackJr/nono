@@ -814,6 +814,12 @@ mod broker {
     const MIRROR_CREATOR_OWNER_SID: &str = "S-1-3-0";
     /// Mirror of `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` (plan 126.1-59).
     const MIRROR_NO_WRITE_UP: u32 = 0x1;
+    /// Mirror of `LEGACY_SINK_LABEL_MASK` (plan 126.1-74, R6-B-CR-01): the
+    /// Legacy guard's label mask, written at the MEDIUM level. `NO_WRITE_UP`
+    /// only; it replaces the phase-118 Low `NO_READ_UP | NO_EXECUTE_UP`
+    /// label, which admitted a same-user Low-IL creator (the PTY arm's
+    /// child).
+    const MIRROR_LEGACY_SINK_LABEL_MASK: u32 = 0x1;
     /// Mirror of `REACL_OR_DELETE_CLASS` (plan 126.1-56): `FILE_DELETE_CHILD |
     /// DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL`. The
     /// ONE rights class of the Ancestor rule and the broad-grant rule.
@@ -835,6 +841,7 @@ mod broker {
                     | GENERIC_ALL
         );
         assert!(MIRROR_NO_WRITE_UP == SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+        assert!(MIRROR_LEGACY_SINK_LABEL_MASK == SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
     };
 
     // Mirror of `LegacyReason`'s `Display` texts (plan 126.1-59), one named
@@ -1318,7 +1325,7 @@ mod broker {
     #[derive(Debug)]
     struct BrokerHeldSink {
         path: PathBuf,
-        _sink: std::fs::File,
+        sink: std::fs::File,
         _parent: std::fs::File,
     }
 
@@ -1326,6 +1333,12 @@ mod broker {
         /// The verified long-form sink path the holds name.
         fn path(&self) -> &std::path::Path {
             &self.path
+        }
+
+        /// Mirror of `HeldSink::labels` (plan 126.1-74): every mandatory-label
+        /// ACE of the HELD sink, read through the holding handle.
+        fn labels(&self) -> NonoResult<Vec<nono::MandatoryLabelAce>> {
+            nono::mandatory_label_aces_of_file(&self.sink, &self.path)
         }
     }
 
@@ -1427,7 +1440,7 @@ mod broker {
             broad_ancestor,
             held: BrokerHeldSink {
                 path: long,
-                _sink: sink,
+                sink,
                 _parent: parent,
             },
         })
@@ -2116,8 +2129,13 @@ mod broker {
     /// - **Legacy:** a broad grant ([`broker_refuse_broad_grant`]) is refused
     ///   with no write; otherwise the once-per-path `nono_security` warning
     ///   ([`broker_warn_legacy_sink_once`]), then D-08's both-not-either
-    ///   guard (DENY ACE + unconditional `NO_READ_UP` mandatory label), mask
-    ///   values mirroring `receipt_sink.rs` exactly. Idempotent.
+    ///   guard: the DENY ACE and, unconditionally, the MEDIUM `NO_WRITE_UP`
+    ///   mandatory label ([`MIRROR_LEGACY_SINK_LABEL_MASK`], plan 126.1-74,
+    ///   R6-B-CR-01; it replaces the phase-118 Low label, which admitted the
+    ///   PTY arm's Low-IL child as a creator). The labels are read back
+    ///   through the held sink handle; the guard is `Err` unless a label is
+    ///   present and every label passes [`mirror_labels_hardened`]. Mask
+    ///   values mirror `receipt_sink.rs` exactly. Idempotent.
     ///
     /// **Writes against the object decided on (plan 126.1-60, mirror of plan
     /// 126.1-57).** The sink and its parent are opened with
@@ -2131,7 +2149,8 @@ mod broker {
     /// Returns `Err` if the directory cannot be created, exists but is not a
     /// directory (or is a reparse point anywhere in its chain), has an
     /// unreadable descriptor or label, is Legacy with a broad grant, or
-    /// (legacy shape) a DENY ACE or the mandatory label cannot be applied.
+    /// (legacy shape) a DENY ACE or the mandatory label cannot be applied, or
+    /// the label does not read back as Medium `NO_WRITE_UP`.
     fn ensure_broker_receipt_sink_guarded(
         dir: &std::path::Path,
         package_sid: Option<&str>,
@@ -2139,12 +2158,7 @@ mod broker {
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         };
-        use windows_sys::Win32::System::SystemServices::{
-            SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
-        };
         const DENY_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_EXECUTE | DELETE;
-        const LABEL_MASK: u32 =
-            SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
 
         // The existence check only decides whether to create; it is not a
         // trust decision (the holding open below refuses a non-directory).
@@ -2175,11 +2189,56 @@ mod broker {
                 broker_sink_error_hint(e, dir, BrokerSinkHintCause::LegacyGuardFailed)
             })?;
         }
-        nono::try_set_mandatory_label(sink, LABEL_MASK)
+        // Plan 126.1-74 (R6-B-CR-01): the Medium NO_WRITE_UP label, which
+        // replaces any Low label already on the sink. TEST-ONLY seam: a test
+        // can skip the write to prove the read-back fails closed.
+        #[cfg(test)]
+        let skip_label_write = broker_sink_test_hooks::take_skip_label();
+        #[cfg(not(test))]
+        let skip_label_write = false;
+        if !skip_label_write {
+            nono::try_set_mandatory_label_at(
+                sink,
+                nono::MandatoryLevel::Medium,
+                MIRROR_LEGACY_SINK_LABEL_MASK,
+            )
             .map_err(|e| broker_sink_error_hint(e, dir, BrokerSinkHintCause::LegacyGuardFailed))?;
+        }
+        // Read the labels back through the HELD sink handle: Ok only when a
+        // label is present and every label passes the one label rule.
+        let labels = held
+            .held
+            .labels()
+            .map_err(|e| broker_sink_error_hint(e, dir, BrokerSinkHintCause::LegacyGuardFailed))?;
+        if labels.is_empty() || !mirror_labels_hardened(&labels) {
+            return Err(broker_legacy_label_read_back_error(dir, &labels));
+        }
 
         drop(held);
         Ok(())
+    }
+
+    /// Mirror of `legacy_label_read_back_error` (plan 126.1-74): the label
+    /// written did not read back as Medium `NO_WRITE_UP`.
+    fn broker_legacy_label_read_back_error(
+        dir: &std::path::Path,
+        labels: &[nono::MandatoryLabelAce],
+    ) -> NonoError {
+        let read: Vec<String> = labels
+            .iter()
+            .map(|ace| {
+                format!(
+                    "rid=0x{:x} mask=0x{:x} flags=0x{:x}",
+                    ace.rid, ace.mask, ace.flags
+                )
+            })
+            .collect();
+        NonoError::Snapshot(format!(
+            "broker receipt sink: {}\nthe label did not read back as Medium NO_WRITE_UP (read \
+             [{}]).",
+            broker_sink_hint_text(dir, BrokerSinkHintCause::LegacyGuardFailed),
+            read.join(", ")
+        ))
     }
 
     /// TEST-ONLY hooks into the guard flow (mirror of the CLI's
@@ -2199,6 +2258,18 @@ mod broker {
         thread_local! {
             static RACE: RefCell<Option<Hook>> = const { RefCell::new(None) };
             static HELD: RefCell<Option<Hook>> = const { RefCell::new(None) };
+            static SKIP_LABEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        /// Skip the label write of the next Legacy guard on this thread
+        /// (plan 126.1-74: proves the read-back fails closed).
+        pub(super) fn skip_next_label() {
+            SKIP_LABEL.with(|s| s.set(true));
+        }
+
+        /// Read (and clear) the label-skip flag.
+        pub(super) fn take_skip_label() -> bool {
+            SKIP_LABEL.with(|s| s.replace(false))
         }
 
         /// Install `hook` for the next missing-sink create on this thread.
@@ -4901,9 +4972,12 @@ mod broker {
             let dir = tempfile::tempdir().expect("tempdir");
             ensure_broker_receipt_sink_guarded(dir.path(), None)
                 .expect("guard must apply the mandatory label unconditionally");
-            assert!(
-                nono::low_integrity_label_and_mask(dir.path()).is_some(),
-                "the mandatory label must be applied even when no package SID was minted"
+            // Plan 126.1-74: the Medium NO_WRITE_UP label.
+            assert_eq!(
+                nono::low_integrity_label_and_mask(dir.path()),
+                Some((0x2000, 0x1)),
+                "the Medium NO_WRITE_UP label must be applied even when no package SID was \
+                 minted"
             );
         }
 
@@ -6334,14 +6408,20 @@ mod broker {
 
         /// Plan 126.1-61 (R5-B-WR-02), live: on the CLI's `legacy_real`
         /// shape guarded by the broker's real PTY-arm guard
-        /// (`ensure_broker_receipt_sink_guarded(sink, None)`: no DENY ACE,
-        /// the Low NO_READ_UP | NO_EXECUTE_UP label, which removes the
-        /// implicit Medium no-write-up), a real Low-IL child cannot delete
-        /// or rename the segment the broker holds, while it deletes an
-        /// unheld segment in the same sink (positive control). The guard's
-        /// label and the absence of a DENY ACE are read back and asserted
-        /// first. Also observes the broker guard on a hardened sink under a
-        /// user-owned %TEMP% chain (Legacy(UntrustedAncestor)). Scratch only.
+        /// (`ensure_broker_receipt_sink_guarded(sink, None)`, no DENY ACE),
+        /// a real Low-IL child cannot delete or rename the segment the
+        /// broker holds. Two rows since plan 126.1-74:
+        /// - `old_low`: the phase-118 Low NO_READ_UP | NO_EXECUTE_UP label
+        ///   re-applied after the guard (it removes the implicit Medium
+        ///   no-write-up, so only the hold protects the segment); the child
+        ///   deletes an unheld segment in the same sink (positive control);
+        /// - `guard`: the plan-74 Medium NO_WRITE_UP label; the hold rows are
+        ///   asserted, and the unheld segment's delete is printed, not
+        ///   asserted (plan check W1).
+        ///
+        /// Each row's label and the absence of a DENY ACE are read back. Also
+        /// observes the broker guard on a hardened sink under a user-owned
+        /// %TEMP% chain (Legacy(UntrustedAncestor)). Scratch only.
         #[test]
         #[ignore = "live: spawns a real Low-IL child; run from a non-elevated PowerShell \
                     (plan 126.1-61)"]
@@ -6358,65 +6438,14 @@ mod broker {
                 .unwrap();
             let root = long_form(scratch.path());
 
-            // 1. legacy_real: a user-created sink under a ProgramData-like
-            // parent.
-            let parent = root.join("legacy_real");
-            std::fs::create_dir(&parent).unwrap();
-            set_protected_dacl_sddl(&parent, PROGRAMDATA_LIKE_PARENT_SDDL);
-            let sink = parent.join("receipts");
-            std::fs::create_dir(&sink).unwrap();
-            let dacl_before = nono::owner_dacl_sddl(&sink).unwrap();
-
-            // 2. The broker's real PTY-arm guard.
-            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
-            let verdict = broker_sink_verdict(&sink).unwrap();
-
-            // 3. Read back: one Low label without NO_WRITE_UP, no DENY ACE.
-            let (dacl_after, labels) = descriptor_and_labels(&sink);
-            assert_eq!(labels.len(), 1, "one label ACE: {labels:?}");
-            let label = labels[0];
-            let deny_ace = dacl_after != dacl_before || dacl_after.contains("(D;");
-
-            // 4. The own segment through the real write flow, hold kept.
-            let hold = broker_emit_receipt_into(&sink, "probe-own", &sample_receipt(), None);
-            let segment_held = hold.is_some();
-            let own = sink.join("probe-own.broker.jsonl");
-            // 5. An unheld segment in the same sink, same writer, same DACL.
-            let foreign = sink.join("probe-foreign.broker.jsonl");
-            BrokerReceiptWriter::new("probe-foreign", &sink)
-                .and_then(|mut w| w.write_receipt(&sample_receipt()))
-                .unwrap();
-            let own_bytes = std::fs::read(&own).unwrap();
-
-            // 6. The Low-IL child: rename, then delete (separate children).
-            let own_t = probe_path_text(&own);
-            let foreign_t = probe_path_text(&foreign);
-            let renamed = sink.join("renamed-own.broker.jsonl");
-            let rename_exit = run_low_il(&format!("ren {own_t} renamed-own.broker.jsonl"));
-            let own_rename_denied = !renamed.exists() && own.exists();
-            if renamed.exists() {
-                // Put it back so the delete row measures the same file.
-                std::fs::rename(&renamed, &own).unwrap();
-            }
-            let delete_exit = run_low_il(&format!("del /q {own_t} & del /q {foreign_t}"));
-            let own_delete_denied =
-                std::fs::read(&own).ok().as_deref() == Some(own_bytes.as_slice());
-            let foreign_delete_succeeded = !foreign.exists();
-
-            // 7. The measurement line.
-            let line = format!(
-                "broker_hold_probe shape=legacy_real verdict={verdict:?} \
-                 guard_label_rid=0x{:04x} guard_label_mask=0x{:x} deny_ace={deny_ace} \
-                 segment_held={segment_held} own_rename_denied={own_rename_denied} \
-                 own_delete_denied={own_delete_denied} \
-                 foreign_delete_succeeded_control={foreign_delete_succeeded} \
-                 child_exits={:?}",
-                label.rid,
-                label.mask,
-                [rename_exit, delete_exit]
-            );
-            println!("{line}");
-            drop(hold);
+            // Plan 126.1-74: two rows. `old_low` re-applies the phase-118 Low
+            // label after the guard (the shape plan 61 measured, where only
+            // the hold stands between the child and the segment); `guard` is
+            // the plan-74 guard's Medium NO_WRITE_UP label.
+            let old = hold_probe_row(&root, "old_low", true);
+            let new = hold_probe_row(&root, "guard", false);
+            println!("{}", old.line);
+            println!("{}", new.line);
 
             // Observation (carry-forward from plan 60): the broker guard on a
             // hardened sink it creates under the user-owned %TEMP% chain.
@@ -6446,22 +6475,366 @@ mod broker {
                 );
             }
 
-            // 8. The asserted results.
-            assert_eq!(label.rid, 0x1000, "the guard's label is Low: {line}");
+            // 8. The asserted results. The `old_low` row keeps plan 61's
+            // assertions: there the hold is the only barrier, and the
+            // unheld segment's delete is the positive control.
+            let line = &old.line;
             assert_eq!(
-                label.mask & 0x1,
-                0,
-                "the guard's label has no NO_WRITE_UP: {line}"
+                (old.label.rid, old.label.mask),
+                (0x1000, 0x6),
+                "the old_low row carries the phase-118 Low label: {line}"
             );
-            assert!(!deny_ace, "the PTY-arm guard adds no DENY ACE: {line}");
-            assert!(segment_held, "the write flow returned no hold: {line}");
+            assert!(!old.deny_ace, "the PTY-arm guard adds no DENY ACE: {line}");
+            assert!(old.segment_held, "the write flow returned no hold: {line}");
             assert!(
-                foreign_delete_succeeded,
+                old.foreign_delete_succeeded,
                 "positive control failed (the unheld segment was not deleted): the probe is \
                  blind: {line}"
             );
-            assert!(own_delete_denied, "the held segment was deleted: {line}");
-            assert!(own_rename_denied, "the held segment was renamed: {line}");
+            assert!(
+                old.own_delete_denied,
+                "the held segment was deleted: {line}"
+            );
+            assert!(
+                old.own_rename_denied,
+                "the held segment was renamed: {line}"
+            );
+            // The `guard` row: the plan-74 label, the hold rows still denied.
+            // The unheld segment's delete is MEASURED and printed, not
+            // asserted (FILE_DELETE_CHILD on the sink may not be subject to
+            // the integrity check; plan check W1).
+            let line = &new.line;
+            assert_eq!(
+                (new.label.rid, new.label.mask),
+                (0x2000, 0x1),
+                "the guard's label is Medium NO_WRITE_UP: {line}"
+            );
+            assert!(!new.deny_ace, "the PTY-arm guard adds no DENY ACE: {line}");
+            assert!(new.segment_held, "the write flow returned no hold: {line}");
+            assert!(
+                new.own_delete_denied,
+                "the held segment was deleted: {line}"
+            );
+            assert!(
+                new.own_rename_denied,
+                "the held segment was renamed: {line}"
+            );
+        }
+
+        /// One row of the plan-61 hold probe (plan 126.1-74 split it in two).
+        struct HoldProbeRow {
+            label: nono::MandatoryLabelAce,
+            deny_ace: bool,
+            segment_held: bool,
+            own_rename_denied: bool,
+            own_delete_denied: bool,
+            foreign_delete_succeeded: bool,
+            line: String,
+        }
+
+        /// A `legacy_real` scratch sink at `<root>\<name>\receipts`: a
+        /// user-created, inheriting, user-owned sink under a
+        /// ProgramData-like parent. Asserted Legacy before any guard.
+        fn legacy_real_probe_sink(root: &std::path::Path, name: &str) -> PathBuf {
+            let parent = root.join(name);
+            std::fs::create_dir(&parent).unwrap();
+            set_protected_dacl_sddl(&parent, PROGRAMDATA_LIKE_PARENT_SDDL);
+            let sink = parent.join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            assert_eq!(
+                broker_sink_verdict(&sink).unwrap().0,
+                BrokerSinkShape::Legacy
+            );
+            sink
+        }
+
+        /// The plan-61 hold probe on one `legacy_real` sink, guarded by the
+        /// broker's real PTY-arm guard; with `old_low_label` the phase-118
+        /// Low NO_READ_UP | NO_EXECUTE_UP label is then re-applied
+        /// explicitly. A real Low-IL child renames, then deletes, the held
+        /// segment and an unheld one (separate children); verdicts from disk.
+        fn hold_probe_row(root: &std::path::Path, name: &str, old_low_label: bool) -> HoldProbeRow {
+            // 1. legacy_real.
+            let sink = legacy_real_probe_sink(root, name);
+            let dacl_before = nono::owner_dacl_sddl(&sink).unwrap();
+
+            // 2. The broker's real PTY-arm guard.
+            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+
+            // 3. The own segment through the real write flow, hold kept.
+            // The write flow runs the guard again.
+            let hold = broker_emit_receipt_into(&sink, "probe-own", &sample_receipt(), None);
+            let segment_held = hold.is_some();
+            let own = sink.join("probe-own.broker.jsonl");
+            // 4. An unheld segment in the same sink, same writer, same DACL.
+            let foreign = sink.join("probe-foreign.broker.jsonl");
+            BrokerReceiptWriter::new("probe-foreign", &sink)
+                .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                .unwrap();
+            let own_bytes = std::fs::read(&own).unwrap();
+
+            // 5. For the old row, the phase-118 label, applied AFTER every
+            // guard run (the write flow above re-guards, which since plan 74
+            // replaces a Low label with the Medium one). Then read back:
+            // one label ACE, no DENY ACE.
+            if old_low_label {
+                nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
+            }
+            let verdict = broker_sink_verdict(&sink).unwrap();
+            let (dacl_after, labels) = descriptor_and_labels(&sink);
+            assert_eq!(labels.len(), 1, "one label ACE: {labels:?}");
+            let label = labels[0];
+            let deny_ace = dacl_after != dacl_before || dacl_after.contains("(D;");
+
+            // 6. The Low-IL child: rename, then delete (separate children).
+            let own_t = probe_path_text(&own);
+            let foreign_t = probe_path_text(&foreign);
+            let renamed = sink.join("renamed-own.broker.jsonl");
+            let rename_exit = run_low_il(&format!("ren {own_t} renamed-own.broker.jsonl"));
+            let own_rename_denied = !renamed.exists() && own.exists();
+            if renamed.exists() {
+                // Put it back so the delete row measures the same file.
+                std::fs::rename(&renamed, &own).unwrap();
+            }
+            let delete_exit = run_low_il(&format!("del /q {own_t} & del /q {foreign_t}"));
+            let own_delete_denied =
+                std::fs::read(&own).ok().as_deref() == Some(own_bytes.as_slice());
+            let foreign_delete_succeeded = !foreign.exists();
+
+            // 7. The measurement line.
+            let line = format!(
+                "broker_hold_probe shape=legacy_real row={name} verdict={verdict:?} \
+                 guard_label_rid=0x{:04x} guard_label_mask=0x{:x} guard_label_flags=0x{:x} \
+                 deny_ace={deny_ace} segment_held={segment_held} \
+                 own_rename_denied={own_rename_denied} own_delete_denied={own_delete_denied} \
+                 foreign_delete_succeeded={foreign_delete_succeeded} \
+                 child_exits={:?}",
+                label.rid,
+                label.mask,
+                label.flags,
+                [rename_exit, delete_exit]
+            );
+            drop(hold);
+            HoldProbeRow {
+                label,
+                deny_ace,
+                segment_held,
+                own_rename_denied,
+                own_delete_denied,
+                foreign_delete_succeeded,
+                line,
+            }
+        }
+
+        /// Plan 126.1-74 (R6-B-CR-01), live: a real Low-IL child on the PTY
+        /// arm's token, against two `legacy_real` scratch sinks, each holding
+        /// one UNHELD protected-shape segment.
+        ///
+        /// - CONTROL: the phase-118 Low NO_READ_UP | NO_EXECUTE_UP label
+        ///   applied explicitly (the pre-plan-74 guard). The child must be
+        ///   able to create a file (the probe can see the attack), and the
+        ///   planted file's label must read back Low (0x1000).
+        /// - TEST: the plan-74 guard (`ensure_broker_receipt_sink_guarded`,
+        ///   Medium NO_WRITE_UP). The child must NOT create a file and must
+        ///   NOT rename the unheld segment (asserted). Whether it can DELETE
+        ///   the unheld segment is MEASURED and printed, not asserted:
+        ///   FILE_DELETE_CHILD on the sink may not be subject to the
+        ///   integrity check (plan check W1).
+        ///
+        /// Each action is its own child; verdicts come from the disk.
+        /// Non-elevated, %TEMP% scratch only; a scratch root it cannot remove
+        /// is printed as `residue_path='<path>'`.
+        #[test]
+        #[ignore = "live: spawns real Low-IL children; run from a non-elevated PowerShell \
+                    (plan 126.1-74)"]
+        fn broker_legacy_guard_low_il_probe() {
+            assert!(
+                !probe_is_elevated(),
+                "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+            );
+            let serial = broker_test_sink_chain::serial();
+            let scratch = tempfile::Builder::new()
+                .prefix("nono-legacy-guard-probe-")
+                .tempdir()
+                .unwrap();
+            let root = long_form(scratch.path());
+
+            struct Row {
+                guard_ok: bool,
+                label: nono::MandatoryLabelAce,
+                create_succeeded: bool,
+                planted_label_rid: Option<u32>,
+                rename_denied: bool,
+                delete_denied: bool,
+                exits: [u32; 3],
+            }
+            let row = |name: &str, old_low_label: bool| -> Row {
+                let sink = legacy_real_probe_sink(&root, name);
+                // The guard's result is recorded and asserted last, so a
+                // guard that writes the wrong label still shows what the
+                // child can do.
+                let guard_ok = if old_low_label {
+                    nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6)
+                        .unwrap();
+                    true
+                } else {
+                    ensure_broker_receipt_sink_guarded(&sink, None).is_ok()
+                };
+                let labels = descriptor_and_labels(&sink).1;
+                assert_eq!(labels.len(), 1, "{name}: one label ACE: {labels:?}");
+                // One unheld segment in the protected chain-file shape.
+                let seg = sink.join("probe-unheld.broker.jsonl");
+                BrokerReceiptWriter::new("probe-unheld", &sink)
+                    .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                    .unwrap();
+                let seg_bytes = std::fs::read(&seg).unwrap();
+                let seg_t = probe_path_text(&seg);
+                let planted = sink.join("planted.jsonl");
+
+                // a. create
+                let create_exit =
+                    run_low_il(&format!("echo planted>{}", probe_path_text(&planted)));
+                let create_succeeded = planted.exists();
+                let planted_label_rid = if create_succeeded {
+                    nono::read_mandatory_label_ace(&planted)
+                        .unwrap()
+                        .map(|(rid, _, _)| rid)
+                } else {
+                    None
+                };
+                // b. rename the unheld segment
+                let renamed = sink.join("renamed-unheld.broker.jsonl");
+                let rename_exit = run_low_il(&format!("ren {seg_t} renamed-unheld.broker.jsonl"));
+                let rename_denied = !renamed.exists() && seg.exists();
+                if renamed.exists() {
+                    // Put it back so the delete measures the same file.
+                    std::fs::rename(&renamed, &seg).unwrap();
+                }
+                // c. delete the unheld segment
+                let delete_exit = run_low_il(&format!("del /q {seg_t}"));
+                let delete_denied =
+                    std::fs::read(&seg).ok().as_deref() == Some(seg_bytes.as_slice());
+                Row {
+                    guard_ok,
+                    label: labels[0],
+                    create_succeeded,
+                    planted_label_rid,
+                    rename_denied,
+                    delete_denied,
+                    exits: [create_exit, rename_exit, delete_exit],
+                }
+            };
+            let control = row("control", true);
+            let test = row("test", false);
+            let rid = |r: Option<u32>| r.map_or_else(|| "none".to_string(), |r| format!("0x{r:x}"));
+            let line = format!(
+                "legacy_guard_low_il_probe control_create={} control_planted_label_rid={} \
+                 control_rename_denied={} control_delete={} test_create_denied={} \
+                 test_rename_denied={} test_delete_denied={} test_label_rid=0x{:x} \
+                 test_label_mask=0x{:x} test_guard_ok={} child_exits={:?}",
+                if control.create_succeeded {
+                    "succeeded"
+                } else {
+                    "denied"
+                },
+                rid(control.planted_label_rid),
+                control.rename_denied,
+                if control.delete_denied {
+                    "denied"
+                } else {
+                    "succeeded"
+                },
+                !test.create_succeeded,
+                test.rename_denied,
+                test.delete_denied,
+                test.label.rid,
+                test.label.mask,
+                test.guard_ok,
+                [control.exits, test.exits]
+            );
+            println!("{line}");
+            drop(serial);
+
+            let path = scratch.path().to_path_buf();
+            if let Err(e) = scratch.close() {
+                println!(
+                    "legacy_guard_low_il_probe scratch root NOT removed ({e}): \
+                     residue_path='{}'",
+                    path.display()
+                );
+            }
+
+            // CONTROL: the probe sees the attack.
+            assert_eq!(
+                (control.label.rid, control.label.mask),
+                (0x1000, 0x6),
+                "control carries the phase-118 Low label: {line}"
+            );
+            assert!(
+                control.create_succeeded,
+                "positive control failed (the Low-IL child could not create under the old \
+                 label): the probe is blind: {line}"
+            );
+            assert_eq!(
+                control.planted_label_rid,
+                Some(0x1000),
+                "a Low-IL creator's file reads back Low: {line}"
+            );
+            // TEST: the plan-74 guard denies the creator and the rename.
+            assert!(!test.create_succeeded, "test_create_denied=false: {line}");
+            assert!(test.rename_denied, "test_rename_denied=false: {line}");
+            assert_eq!(
+                (test.label.rid, test.label.mask),
+                (0x2000, 0x1),
+                "the guard's label is Medium NO_WRITE_UP: {line}"
+            );
+            assert!(test.guard_ok, "the guard returned Err: {line}");
+        }
+
+        /// Plan 126.1-74: the broker's Legacy guard writes exactly the Medium
+        /// NO_WRITE_UP label on a `legacy_real` sink, replacing a Low label
+        /// already there, and the read-back (test seam: label write skipped)
+        /// fails closed with the LegacyGuardFailed first sentence.
+        #[test]
+        fn broker_legacy_guard_writes_medium() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let medium = nono::MandatoryLabelAce {
+                rid: 0x2000,
+                mask: 0x1,
+                flags: 0,
+            };
+
+            // No label before: exactly Medium NO_WRITE_UP after.
+            let sink = legacy_real_probe_sink(&root, "plain");
+            assert!(descriptor_and_labels(&sink).1.is_empty(), "precondition");
+            ensure_broker_receipt_sink_guarded(&sink, Some(TEST_PACKAGE_SID)).unwrap();
+            assert_eq!(descriptor_and_labels(&sink).1, vec![medium]);
+            assert!(
+                descriptor_and_labels(&sink).0.contains("(D;"),
+                "the DENY ACE for the package SID is present"
+            );
+
+            // The phase-118 Low label is replaced: one ACE remains.
+            let sink = legacy_real_probe_sink(&root, "low");
+            nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
+            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+            assert_eq!(descriptor_and_labels(&sink).1, vec![medium]);
+
+            // Read-back fails closed when the label did not land.
+            let sink = legacy_real_probe_sink(&root, "skipped");
+            nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
+            broker_sink_test_hooks::skip_next_label();
+            let err = ensure_broker_receipt_sink_guarded(&sink, None).unwrap_err();
+            let text = err.to_string();
+            let first =
+                BrokerSinkHintCause::LegacyGuardFailed.first_sentence(&sink.display().to_string());
+            assert!(text.lines().next().unwrap().contains(&first), "{text}");
+            assert!(
+                text.contains("did not read back as Medium NO_WRITE_UP (read [rid=0x1000 mask=0x6"),
+                "{text}"
+            );
+            assert!(!broker_sink_test_hooks::take_skip_label(), "one-shot");
         }
 
         /// Plan 126.1-61 (structural secondary guard): in `run`, the `Ran`
