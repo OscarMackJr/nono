@@ -760,12 +760,107 @@ mod broker {
         MIRROR_ADMINISTRATORS_SID,
         MIRROR_TRUSTED_INSTALLER_SID,
     ];
+    /// Mirror of `EVERYONE_SID` (alias `WD`).
+    const MIRROR_EVERYONE_SID: &str = "S-1-1-0";
+    /// Mirror of `AUTHENTICATED_USERS_SID` (alias `AU`).
+    const MIRROR_AUTHENTICATED_USERS_SID: &str = "S-1-5-11";
+    /// Mirror of `INTERACTIVE_SID` (alias `IU`).
+    const MIRROR_INTERACTIVE_SID: &str = "S-1-5-4";
+    /// Mirror of `CREATOR_OWNER_SID` (alias `CO`).
+    const MIRROR_CREATOR_OWNER_SID: &str = "S-1-3-0";
+    /// Mirror of `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` (plan 126.1-59).
+    const MIRROR_NO_WRITE_UP: u32 = 0x1;
+    /// Mirror of `INHERIT_ONLY_ACE` (the label ACE header flag).
+    const MIRROR_INHERIT_ONLY_ACE: u32 = 0x8;
+    /// Mirror of `REACL_OR_DELETE_CLASS` (plan 126.1-56): `FILE_DELETE_CHILD |
+    /// DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL`. The
+    /// ONE rights class of the Ancestor rule and the broad-grant rule.
+    const MIRROR_REACL_OR_DELETE_CLASS: u32 = 0x500D_0040;
+
+    const _: () = {
+        use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
+        use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER,
+        };
+        use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        assert!(
+            MIRROR_REACL_OR_DELETE_CLASS
+                == FILE_DELETE_CHILD
+                    | DELETE
+                    | WRITE_DAC
+                    | WRITE_OWNER
+                    | GENERIC_WRITE
+                    | GENERIC_ALL
+        );
+        assert!(MIRROR_NO_WRITE_UP == SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+        assert!(MIRROR_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE);
+    };
+
+    // Mirror of `LegacyReason`'s `Display` texts (plan 126.1-59), one named
+    // constant per text so the CLI-side drift test can compare them. The
+    // UntrustedAncestor text is `PREFIX <ancestor> SUFFIX`.
+    const MIRROR_REASON_NONE: &str = "the sink is in the hardened shape";
+    const MIRROR_REASON_DESCRIPTOR: &str = "its owner or DACL is not in the hardened shape";
+    const MIRROR_REASON_FOREIGN_OWNER: &str =
+        "it is capped by OWNER RIGHTS but owned by a user other than the current user";
+    const MIRROR_REASON_LABEL: &str =
+        "it carries a mandatory label below Medium, or an effective label without NO_WRITE_UP";
+    #[cfg(test)]
+    const MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX: &str = "its ancestor ";
+    #[cfg(test)]
+    const MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX: &str =
+        " is not owned by SYSTEM, Administrators or TrustedInstaller, or lets another principal \
+         re-ACL, re-own, rename or delete it";
 
     /// Mirror of `SinkShape`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum BrokerSinkShape {
         Hardened,
         Legacy,
+    }
+
+    /// Mirror of `LegacyReason` (plan 126.1-59): why a sink is Legacy.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum BrokerLegacyReason {
+        /// The sink is Hardened.
+        None,
+        /// The owner or DACL is not in the hardened shape.
+        Descriptor,
+        /// Capped by OWNER RIGHTS but owned by another user.
+        ForeignOwner,
+        /// A label below Medium, or an effective label without NO_WRITE_UP.
+        Label,
+        /// The first ancestor, top-down, that fails the Ancestor rule.
+        #[cfg(test)]
+        UntrustedAncestor(PathBuf),
+    }
+
+    impl std::fmt::Display for BrokerLegacyReason {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                BrokerLegacyReason::None => f.write_str(MIRROR_REASON_NONE),
+                BrokerLegacyReason::Descriptor => f.write_str(MIRROR_REASON_DESCRIPTOR),
+                BrokerLegacyReason::ForeignOwner => f.write_str(MIRROR_REASON_FOREIGN_OWNER),
+                BrokerLegacyReason::Label => f.write_str(MIRROR_REASON_LABEL),
+                #[cfg(test)]
+                BrokerLegacyReason::UntrustedAncestor(ancestor) => write!(
+                    f,
+                    "{MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX}{}{MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX}",
+                    ancestor.display()
+                ),
+            }
+        }
+    }
+
+    /// The broker's sink verdict: the shape and, for Legacy, why.
+    type BrokerSinkVerdict = (BrokerSinkShape, BrokerLegacyReason);
+
+    const BROKER_HARDENED: BrokerSinkVerdict =
+        (BrokerSinkShape::Hardened, BrokerLegacyReason::None);
+
+    fn broker_legacy(reason: BrokerLegacyReason) -> BrokerSinkVerdict {
+        (BrokerSinkShape::Legacy, reason)
     }
 
     /// One parsed ACE (mirror of `SddlAce`).
@@ -776,12 +871,19 @@ mod broker {
         trustee: &'a str,
     }
 
+    /// Mirror of `alias_to_sid`: the 8 aliases the sink, ancestor and
+    /// broad-grant rules can meet; every other alias is returned unchanged
+    /// (fail closed).
     fn mirror_alias_to_sid(trustee: &str) -> &str {
         match trustee {
             "SY" => MIRROR_SYSTEM_SID,
             "BA" => MIRROR_ADMINISTRATORS_SID,
             "BU" => MIRROR_USERS_SID,
             "OW" => MIRROR_OWNER_RIGHTS_SID,
+            "WD" => MIRROR_EVERYONE_SID,
+            "AU" => MIRROR_AUTHENTICATED_USERS_SID,
+            "IU" => MIRROR_INTERACTIVE_SID,
+            "CO" => MIRROR_CREATOR_OWNER_SID,
             other => other,
         }
     }
@@ -896,26 +998,42 @@ mod broker {
         mask
     }
 
-    /// Mirror of `classify_sink_sddl`.
-    fn broker_classify_sink_sddl(sddl: &str, has_low_label: bool) -> BrokerSinkShape {
-        if has_low_label {
-            return BrokerSinkShape::Legacy;
-        }
+    /// Mirror of `labels_hardened` (R5-B-IN-01): `true` when EVERY label ACE
+    /// passes. Any ACE below Medium fails, inherit-only or not; any EFFECTIVE
+    /// ACE (not inherit-only) without `NO_WRITE_UP` fails. No label passes.
+    fn mirror_labels_hardened(labels: &[nono::MandatoryLabelAce]) -> bool {
+        labels.iter().all(|ace| {
+            let inherit_only = u32::from(ace.flags) & MIRROR_INHERIT_ONLY_ACE != 0;
+            let no_write_up = ace.mask & MIRROR_NO_WRITE_UP != 0;
+            ace.rid >= MIRROR_MEDIUM_INTEGRITY_RID && (inherit_only || no_write_up)
+        })
+    }
+
+    /// Mirror of `classify_sink_sddl` (plan 126.1-55 rules): the DACL
+    /// (Descriptor, including a non-trusted owner without the OWNER RIGHTS
+    /// cap), then the owner of a capped sink must be trusted or the CURRENT
+    /// user (ForeignOwner), then every label ACE (Label). The first failure is
+    /// the reason.
+    fn broker_classify_sink_sddl(
+        sddl: &str,
+        labels: &[nono::MandatoryLabelAce],
+        current_user_sid: &str,
+    ) -> BrokerSinkVerdict {
         let Some((owner, dacl)) = mirror_split_owner_dacl(sddl) else {
-            return BrokerSinkShape::Legacy;
+            return broker_legacy(BrokerLegacyReason::Descriptor);
         };
         let Ok((flags, aces)) = mirror_parse_dacl_sddl(dacl) else {
-            return BrokerSinkShape::Legacy;
+            return broker_legacy(BrokerLegacyReason::Descriptor);
         };
         if !mirror_dacl_flags_protected(flags) {
-            return BrokerSinkShape::Legacy;
+            return broker_legacy(BrokerLegacyReason::Descriptor);
         }
         let mut owner_capped = false;
         for ace in &aces {
             match ace.ace_type {
                 "D" => continue,
                 "A" => {}
-                _ => return BrokerSinkShape::Legacy,
+                _ => return broker_legacy(BrokerLegacyReason::Descriptor),
             }
             if mirror_is_trusted_sid(ace.trustee) {
                 continue;
@@ -923,7 +1041,7 @@ mod broker {
             let sid = mirror_alias_to_sid(ace.trustee);
             let mask = mirror_sddl_rights_to_mask(ace.rights);
             if !ace.flags.is_empty() {
-                return BrokerSinkShape::Legacy;
+                return broker_legacy(BrokerLegacyReason::Descriptor);
             }
             if sid == MIRROR_USERS_SID && mask == MIRROR_USERS_RIGHTS {
                 continue;
@@ -932,26 +1050,134 @@ mod broker {
                 owner_capped = true;
                 continue;
             }
-            return BrokerSinkShape::Legacy;
+            return broker_legacy(BrokerLegacyReason::Descriptor);
         }
-        if mirror_is_trusted_sid(owner) || owner_capped {
-            BrokerSinkShape::Hardened
-        } else {
-            BrokerSinkShape::Legacy
+        if !mirror_is_trusted_sid(owner) {
+            if !owner_capped {
+                return broker_legacy(BrokerLegacyReason::Descriptor);
+            }
+            if mirror_alias_to_sid(owner) != current_user_sid {
+                return broker_legacy(BrokerLegacyReason::ForeignOwner);
+            }
         }
+        if !mirror_labels_hardened(labels) {
+            return broker_legacy(BrokerLegacyReason::Label);
+        }
+        BROKER_HARDENED
     }
 
-    /// Mirror of `sink_shape`: `Err` when the owner, DACL or label cannot be
-    /// read (never Legacy-by-default, never "no label").
+    /// Mirror of `sddl_flags_inherit_only`: an SDDL ACE flag string carries
+    /// `IO` (two-letter tokens).
+    #[cfg(test)]
+    fn mirror_sddl_flags_inherit_only(flags: &str) -> bool {
+        flags.as_bytes().chunks(2).any(|t| t == b"IO")
+    }
+
+    /// Mirror of `classify_ancestor_sddl`, the ONE Ancestor rule (plan
+    /// 126.1-56), with the same error texts: the owner must be SYSTEM,
+    /// Administrators or TrustedInstaller; a missing or NULL DACL fails; only
+    /// allow and deny ACEs; deny and inherit-only ACEs are skipped; no other
+    /// trustee may hold a right in [`MIRROR_REACL_OR_DELETE_CLASS`].
+    #[cfg(test)]
+    fn broker_classify_ancestor_sddl(sddl: &str) -> std::result::Result<(), String> {
+        let owner_start = sddl
+            .strip_prefix("O:")
+            .ok_or_else(|| "no owner in the security descriptor".to_string())?;
+        let d_at = owner_start.find("D:").ok_or_else(|| {
+            "the object has no DACL (a missing DACL grants everyone full access)".to_string()
+        })?;
+        let owner = &owner_start[..d_at];
+        if owner.is_empty() || !mirror_is_trusted_sid(owner) {
+            return Err(format!(
+                "the owner ({owner}) is not SYSTEM, Administrators or TrustedInstaller; an owner \
+                 holds implicit WRITE_DAC"
+            ));
+        }
+        let (flags, aces) = mirror_parse_dacl_sddl(&owner_start[d_at..])?;
+        if flags.contains("NO_ACCESS_CONTROL") {
+            return Err("the object has a NULL DACL (everyone has full access)".to_string());
+        }
+        for ace in &aces {
+            match ace.ace_type {
+                // A deny ACE only subtracts rights; ignoring it is the stricter reading.
+                "D" => continue,
+                "A" => {}
+                other => return Err(format!("unsupported ACE type {other:?}")),
+            }
+            if mirror_is_trusted_sid(ace.trustee) || mirror_sddl_flags_inherit_only(ace.flags) {
+                continue;
+            }
+            let bad = mirror_sddl_rights_to_mask(ace.rights) & MIRROR_REACL_OR_DELETE_CLASS;
+            if bad != 0 {
+                return Err(format!(
+                    "trustee {} holds write-class rights 0x{bad:08X} (ACE rights {})",
+                    ace.trustee, ace.rights
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirror of `BROAD_PRINCIPAL_SIDS`: Everyone, Authenticated Users, Users
+    /// and Interactive.
+    #[cfg(test)]
+    const MIRROR_BROAD_PRINCIPAL_SIDS: [&str; 4] = [
+        MIRROR_EVERYONE_SID,
+        MIRROR_AUTHENTICATED_USERS_SID,
+        MIRROR_USERS_SID,
+        MIRROR_INTERACTIVE_SID,
+    ];
+
+    /// Mirror of `broad_principal_can_reacl_or_delete` (plan 126.1-57): `true`
+    /// when a broad principal (alias-normalized) holds any right in
+    /// [`MIRROR_REACL_OR_DELETE_CLASS`] through an allow ACE that is not
+    /// inherit-only. Fail closed: an unparseable descriptor, a NULL DACL, or
+    /// a non-allow/deny ACE type for a broad principal is `true`.
+    ///
+    /// Test-only in plan 126.1-59 (the rule is proven equal to the CLI's over
+    /// the shared table); plan 126.1-60 wires the broker's broad-grant refusal
+    /// to it.
+    #[cfg(test)]
+    fn broker_broad_principal_can_reacl_or_delete(sddl: &str) -> bool {
+        let Some((_, dacl)) = mirror_split_owner_dacl(sddl) else {
+            return true;
+        };
+        let Ok((flags, aces)) = mirror_parse_dacl_sddl(dacl) else {
+            return true;
+        };
+        if flags.contains("NO_ACCESS_CONTROL") {
+            return true;
+        }
+        aces.iter().any(|ace| {
+            if ace.ace_type == "D" || mirror_sddl_flags_inherit_only(ace.flags) {
+                return false;
+            }
+            if !MIRROR_BROAD_PRINCIPAL_SIDS.contains(&mirror_alias_to_sid(ace.trustee)) {
+                return false;
+            }
+            ace.ace_type != "A"
+                || mirror_sddl_rights_to_mask(ace.rights) & MIRROR_REACL_OR_DELETE_CLASS != 0
+        })
+    }
+
+    /// Mirror of the leaf half of `sink_verdict`: the sink is opened
+    /// no-follow and its owner, DACL and EVERY label ACE are read through
+    /// that handle and classified for the current user. `Err` when anything
+    /// cannot be read (never Legacy-by-default, never "no label").
     fn broker_sink_shape(dir: &std::path::Path) -> NonoResult<BrokerSinkShape> {
-        use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
-        let sddl = nono::owner_dacl_sddl(dir)?;
-        let has_low_label = matches!(
-            nono::read_mandatory_label_ace(dir)?,
-            Some((rid, _, flags))
-                if rid < MIRROR_MEDIUM_INTEGRITY_RID && u32::from(flags) & INHERIT_ONLY_ACE == 0
-        );
-        Ok(broker_classify_sink_sddl(&sddl, has_low_label))
+        let sink = nono::open_directory_no_follow_read(dir)?;
+        let sddl = nono::owner_dacl_sddl_of_file(&sink, dir)?;
+        let labels = nono::mandatory_label_aces_of_file(&sink, dir)?;
+        let current_user = nono::current_user_sid_string()?;
+        let (shape, reason) = broker_classify_sink_sddl(&sddl, &labels, &current_user);
+        if shape == BrokerSinkShape::Legacy {
+            tracing::debug!(
+                sink = %dir.display(),
+                reason = %reason,
+                "broker receipt sink: legacy (pre-hardening) shape"
+            );
+        }
+        Ok(shape)
     }
 
     /// Mirror of `hardened_sink_entries`.
@@ -4162,12 +4388,286 @@ mod broker {
                     BrokerSinkShape::Legacy,
                 ),
             ] {
-                assert_eq!(broker_classify_sink_sddl(&sddl, false), want, "{sddl}");
+                assert_eq!(
+                    broker_classify_sink_sddl(&sddl, &[], user).0,
+                    want,
+                    "{sddl}"
+                );
             }
+            // Plan 59: the classifier now takes every label ACE (was a
+            // `has_low_label` bool); an effective Low label is Legacy(Label).
+            let low = nono::MandatoryLabelAce {
+                rid: 0x1000,
+                mask: 0x1,
+                flags: 0,
+            };
             assert_eq!(
-                broker_classify_sink_sddl(&format!("O:BAD:P{base}"), true),
-                BrokerSinkShape::Legacy,
+                broker_classify_sink_sddl(&format!("O:BAD:P{base}"), &[low], user),
+                broker_legacy(BrokerLegacyReason::Label),
                 "a Low label is Legacy"
+            );
+        }
+
+        /// The shared rule table, read from the CLI crate (plan 126.1-59):
+        /// the broker's copy of the rule is asserted against the SAME rows as
+        /// the CLI's `sink_rule_rows_cli`, `sink_rule_rows_ancestor` and
+        /// `broad_grant_rows`.
+        const SINK_RULE_ROWS: &str = include_str!("../../nono-cli/src/sink_rule_rows.txt");
+
+        /// The row kinds this reader knows; any other kind panics (mirror of
+        /// `rule_table::KNOWN_KINDS`).
+        const KNOWN_KINDS: [&str; 3] = ["sink", "ancestor", "broad"];
+
+        /// Every data row of `kind`, as (line, 7 trimmed columns). Panics on
+        /// a malformed row or an unknown kind, so no row is silently dropped.
+        fn table_rows<'a>(table: &'a str, kind: &str) -> Vec<(usize, Vec<&'a str>)> {
+            let mut out = Vec::new();
+            for (i, raw) in table.lines().enumerate() {
+                let line = i + 1;
+                let text = raw.trim();
+                if text.is_empty() || text.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = text.split('|').map(str::trim).collect();
+                assert_eq!(cols.len(), 7, "line {line}: 7 columns expected: {raw}");
+                assert!(
+                    KNOWN_KINDS.contains(&cols[0]),
+                    "line {line}: unknown row kind {:?}",
+                    cols[0]
+                );
+                if cols[0] == kind {
+                    out.push((line, cols));
+                }
+            }
+            out
+        }
+
+        fn parse_hex(field: &str, line: usize) -> u32 {
+            u32::from_str_radix(field, 16)
+                .unwrap_or_else(|_| panic!("line {line}: {field:?} is not hex"))
+        }
+
+        fn parse_labels(field: &str, line: usize) -> Vec<nono::MandatoryLabelAce> {
+            if field == "-" {
+                return Vec::new();
+            }
+            field
+                .split(',')
+                .map(|ace| {
+                    let parts: Vec<&str> = ace.split(':').collect();
+                    assert_eq!(parts.len(), 3, "line {line}: label {ace:?}");
+                    nono::MandatoryLabelAce {
+                        rid: parse_hex(parts[0], line),
+                        mask: parse_hex(parts[1], line),
+                        flags: u8::try_from(parse_hex(parts[2], line))
+                            .unwrap_or_else(|_| panic!("line {line}: flags {ace:?}")),
+                    }
+                })
+                .collect()
+        }
+
+        /// Plan 126.1-59 (R5-B-WR-01 rule half): every row of the CLI's rule
+        /// table, of all three kinds, gives the expected result through the
+        /// broker's functions.
+        #[test]
+        fn broker_sink_rule_rows() {
+            let mut failures = Vec::new();
+
+            let sink = table_rows(SINK_RULE_ROWS, "sink");
+            for (line, cols) in &sink {
+                let shape = match cols[1] {
+                    "Hardened" => BrokerSinkShape::Hardened,
+                    "Legacy" => BrokerSinkShape::Legacy,
+                    other => panic!("line {line}: unknown verdict {other:?}"),
+                };
+                let reason = match cols[2] {
+                    "None" => BrokerLegacyReason::None,
+                    "Descriptor" => BrokerLegacyReason::Descriptor,
+                    "ForeignOwner" => BrokerLegacyReason::ForeignOwner,
+                    "Label" => BrokerLegacyReason::Label,
+                    other => panic!("line {line}: unknown sink reason {other:?}"),
+                };
+                assert_eq!(
+                    shape == BrokerSinkShape::Hardened,
+                    reason == BrokerLegacyReason::None,
+                    "line {line}: Hardened exactly when the reason is None"
+                );
+                let labels = parse_labels(cols[4], *line);
+                let got = broker_classify_sink_sddl(cols[5], &labels, cols[3]);
+                let want = (shape, reason);
+                if got != want {
+                    failures.push(format!(
+                        "sink line {line} ({}): want {want:?}, got {got:?}",
+                        cols[6]
+                    ));
+                }
+            }
+
+            let ancestor = table_rows(SINK_RULE_ROWS, "ancestor");
+            for (line, cols) in &ancestor {
+                let ok = match cols[1] {
+                    "Ok" => true,
+                    "Err" => false,
+                    other => panic!("line {line}: ancestor verdict {other:?} is not Ok or Err"),
+                };
+                assert!(
+                    cols[2..5].iter().all(|c| *c == "-"),
+                    "line {line}: an ancestor row has no reason, user or labels"
+                );
+                let got = broker_classify_ancestor_sddl(cols[5]);
+                if got.is_ok() != ok {
+                    failures.push(format!(
+                        "ancestor line {line} ({}): want ok={ok}, got {got:?}",
+                        cols[6]
+                    ));
+                }
+            }
+
+            let broad = table_rows(SINK_RULE_ROWS, "broad");
+            for (line, cols) in &broad {
+                let want = match cols[1] {
+                    "true" => true,
+                    "false" => false,
+                    other => panic!("line {line}: broad verdict {other:?} is not true or false"),
+                };
+                assert!(
+                    cols[2..5].iter().all(|c| *c == "-"),
+                    "line {line}: a broad row has no reason, user or labels"
+                );
+                let got = broker_broad_principal_can_reacl_or_delete(cols[5]);
+                if got != want {
+                    failures.push(format!(
+                        "broad line {line} ({}): want {want}, got {got}",
+                        cols[6]
+                    ));
+                }
+            }
+
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            // Floors, so an emptied or renamed kind cannot pass vacuously.
+            assert!(sink.len() >= 30, "sink rows: {}", sink.len());
+            assert!(ancestor.len() >= 17, "ancestor rows: {}", ancestor.len());
+            assert!(broad.len() >= 16, "broad rows: {}", broad.len());
+            for reason in ["None", "Descriptor", "ForeignOwner", "Label"] {
+                assert!(
+                    sink.iter().any(|(_, c)| c[2] == reason),
+                    "no sink row covers {reason}"
+                );
+            }
+            assert!(ancestor.iter().any(|(_, c)| c[1] == "Ok"));
+            assert!(ancestor.iter().any(|(_, c)| c[1] == "Err"));
+            assert!(broad.iter().any(|(_, c)| c[1] == "true"));
+            assert!(broad.iter().any(|(_, c)| c[1] == "false"));
+            println!(
+                "broker_sink_rule_rows checked sink={} ancestor={} broad={}",
+                sink.len(),
+                ancestor.len(),
+                broad.len()
+            );
+        }
+
+        /// A kind the reader does not know panics instead of being skipped.
+        #[test]
+        #[should_panic(expected = "unknown row kind")]
+        fn broker_sink_rule_rows_unknown_kind_panics() {
+            let _ = table_rows("bogus | Ok | - | - | - | O:BAD:P | x\n", "sink");
+        }
+
+        /// Plan 126.1-59: the broker's alias map equals the CLI's, read from
+        /// the CLI source (`alias_to_sid`'s arms, each constant resolved to
+        /// its value), so WD, AU, IU and CO map like the CLI's.
+        #[test]
+        fn broker_alias_map_complete() {
+            let cli = include_str!("../../nono-cli/src/receipt_sink.rs");
+            let body = &cli[cli.find("\nfn alias_to_sid(").unwrap()..];
+            let body = &body[..body.find("\n\x7d\n").unwrap()];
+            let resolve = |name: &str| -> String {
+                if name == "OWNER_RIGHTS_SID" {
+                    // The CLI imports this one from the core library.
+                    return nono::OWNER_RIGHTS_SID.to_string();
+                }
+                let key = format!("\nconst {name}: &str =");
+                let at = cli
+                    .find(&key)
+                    .unwrap_or_else(|| panic!("CLI constant {name} is missing"));
+                let rest = &cli[at + key.len()..];
+                let value = &rest[..rest.find(';').unwrap()];
+                value.trim().trim_matches('"').to_string()
+            };
+            let mut arms = Vec::new();
+            for line in body.lines() {
+                let line = line.trim();
+                let Some(alias) = line.strip_prefix('"') else {
+                    continue;
+                };
+                let (alias, rest) = alias.split_once('"').unwrap();
+                let name = rest
+                    .trim()
+                    .strip_prefix("=>")
+                    .unwrap()
+                    .trim()
+                    .trim_end_matches(',');
+                arms.push((alias.to_string(), resolve(name)));
+            }
+            assert_eq!(arms.len(), 8, "the CLI maps 8 aliases: {arms:?}");
+            for (alias, sid) in &arms {
+                assert!(sid.starts_with("S-1-"), "{alias} -> {sid}");
+                assert_eq!(mirror_alias_to_sid(alias), sid, "{alias}");
+            }
+            for (alias, sid) in [
+                ("WD", "S-1-1-0"),
+                ("AU", "S-1-5-11"),
+                ("IU", "S-1-5-4"),
+                ("CO", "S-1-3-0"),
+            ] {
+                assert_eq!(mirror_alias_to_sid(alias), sid, "{alias}");
+                // The alias and the full-SID form of one ACE get the same verdict.
+                let base = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)";
+                let user = "S-1-5-21-1-2-3-1001";
+                let a = broker_classify_sink_sddl(
+                    &format!("O:BAD:P{base}(A;;FR;;;{alias})"),
+                    &[],
+                    user,
+                );
+                let s =
+                    broker_classify_sink_sddl(&format!("O:BAD:P{base}(A;;FR;;;{sid})"), &[], user);
+                assert_eq!(a, s, "{alias} vs {sid}");
+                assert_eq!(a, broker_legacy(BrokerLegacyReason::Descriptor), "{alias}");
+            }
+            // An unknown alias passes through unchanged and matches nothing.
+            assert_eq!(mirror_alias_to_sid("AC"), "AC");
+        }
+
+        /// The reason texts equal the CLI's `LegacyReason` Display texts, read
+        /// from the CLI source.
+        #[test]
+        fn broker_reason_texts_match_cli() {
+            let cli: String = include_str!("../../nono-cli/src/receipt_sink.rs")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for reason in [
+                BrokerLegacyReason::None,
+                BrokerLegacyReason::Descriptor,
+                BrokerLegacyReason::ForeignOwner,
+                BrokerLegacyReason::Label,
+            ] {
+                let text = reason.to_string();
+                // The CLI writes the long texts across `\`-continued lines.
+                let found = cli.contains(&format!("\"{text}\""))
+                    || cli.contains(&format!(
+                        "\"{}",
+                        text.replace(" NO_WRITE_UP", " \\ NO_WRITE_UP")
+                    ));
+                assert!(found, "{reason:?}: {text:?} is not a CLI LegacyReason text");
+            }
+            let ancestor =
+                BrokerLegacyReason::UntrustedAncestor(PathBuf::from(r"C:\ProgramData\nono"))
+                    .to_string();
+            assert_eq!(
+                ancestor,
+                "its ancestor C:\\ProgramData\\nono is not owned by SYSTEM, Administrators or \
+                 TrustedInstaller, or lets another principal re-ACL, re-own, rename or delete it"
             );
         }
     }
