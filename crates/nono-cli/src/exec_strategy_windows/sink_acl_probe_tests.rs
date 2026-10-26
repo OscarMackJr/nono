@@ -40,8 +40,8 @@
 #[allow(clippy::unwrap_used)]
 mod probe {
     use crate::receipt_sink::{
-        ensure_sink_guarded, resolve_sink_dir, sink_setup_commands, sink_verdict, ReceiptWriter,
-        SinkShape,
+        ensure_sink_guarded, resolve_sink_dir, sink_setup_commands, sink_verdict, test_sink_root,
+        LegacyReason, ReceiptWriter, SinkShape,
     };
     use nono::{EnforcementReceipt, EntryPath, SessionOutcome};
     use std::os::windows::ffi::OsStrExt;
@@ -322,10 +322,27 @@ mod probe {
     /// not depend on the directory, and a hardened sink with entries cannot be
     /// removed by a non-elevated user (that is the point), so the always-run test
     /// keeps the sink empty.
+    ///
+    /// Plan 126.1-56: built under the trusted-chain seam. Scratch sink under
+    /// %TEMP% has user-owned ancestors; the chain rule is covered by
+    /// sink_verdict_untrusted_ancestor_is_legacy. Without the seam the same
+    /// tree is asserted Legacy(UntrustedAncestor).
     fn hardened_ow(root: &Path, files_in_sink: bool) -> Fixture {
         let sink = root.join("hardened_ow").join("receipts");
-        ensure_sink_guarded(&sink, None, None).unwrap();
-        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        {
+            let _seam = test_sink_root::Override::with_trusted_chain(root.to_path_buf());
+            ensure_sink_guarded(&sink, None, None).unwrap();
+            assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        }
+        {
+            let _serial = test_sink_root::serial();
+            let unseamed = sink_verdict(&sink).unwrap();
+            assert!(
+                unseamed.shape == SinkShape::Legacy
+                    && matches!(unseamed.reason, LegacyReason::UntrustedAncestor(_)),
+                "{unseamed:?}"
+            );
+        }
         let files = if files_in_sink {
             sink.clone()
         } else {
@@ -1031,6 +1048,8 @@ mod probe {
             std::env::var_os("NONO_R5_SINK_ROOT").expect("NONO_R5_SINK_ROOT must be set"),
         );
         let sink = root.join("receipts");
+        // The REAL chain, no trusted-chain seam: the operator's printed
+        // setup block (parent lines included) must make it trusted.
         assert_eq!(
             sink_verdict(&sink).unwrap().shape,
             SinkShape::Hardened,
@@ -1056,6 +1075,7 @@ mod probe {
     #[test]
     #[ignore = "host-specific: reads the real %ProgramData%\\nono\\receipts (read-only)"]
     fn sink_acl_shape_live_readonly() {
+        // The REAL chain, no trusted-chain seam: this is UAT evidence.
         let _serial = crate::receipt_sink::test_sink_root::serial();
         let dir = resolve_sink_dir().unwrap();
         let read = |d: &Path| {
@@ -1066,8 +1086,13 @@ mod probe {
         };
         let before = read(&dir);
         match sink_verdict(&dir) {
-            Ok(shape) => println!("real_sink_shape={shape:?} sink={}", dir.display()),
-            Err(e) => println!("real_sink_shape=<unreadable: {e}> sink={}", dir.display()),
+            Ok(verdict) => println!(
+                "real_sink_verdict={:?}({:?}) sink={}",
+                verdict.shape,
+                verdict.reason,
+                dir.display()
+            ),
+            Err(e) => println!("real_sink_verdict=<unreadable: {e}> sink={}", dir.display()),
         }
         for command in sink_setup_commands(&dir).unwrap() {
             println!("    {command}");

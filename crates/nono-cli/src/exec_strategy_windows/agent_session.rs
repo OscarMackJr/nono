@@ -2946,8 +2946,13 @@ mod tests {
     /// directory is created inside it.
     #[test]
     fn agent_sink_hardened_accepted() {
+        use crate::receipt_sink::{sink_verdict, test_sink_root, LegacyReason, SinkShape};
+
         let root = tempfile::tempdir().unwrap();
         let sink = root.path().join("receipts");
+        // Scratch sink under %TEMP% has user-owned ancestors; the chain rule
+        // is covered by sink_verdict_untrusted_ancestor_is_legacy.
+        let seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
         let dir = provision_then_create(
             &sink,
             "sess-hardened-1",
@@ -2955,10 +2960,18 @@ mod tests {
             SessionDir::create_in,
         )
         .unwrap();
-        assert_eq!(
-            crate::receipt_sink::sink_verdict(&sink).unwrap().shape,
-            crate::receipt_sink::SinkShape::Hardened
-        );
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        drop(seam);
+        // Without the seam, the same tree is Legacy(UntrustedAncestor).
+        {
+            let _serial = test_sink_root::serial();
+            let unseamed = sink_verdict(&sink).unwrap();
+            assert!(
+                unseamed.shape == SinkShape::Legacy
+                    && matches!(unseamed.reason, LegacyReason::UntrustedAncestor(_)),
+                "{unseamed:?}"
+            );
+        }
         assert!(dir.paths().dir.is_dir());
         // The writer holds no DELETE on the session dir and no
         // FILE_DELETE_CHILD on the hardened sink; the unsealed-dir discard

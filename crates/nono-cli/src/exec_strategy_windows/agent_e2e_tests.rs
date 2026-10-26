@@ -1809,7 +1809,17 @@ mod e2e {
     /// `<root>\nono\receipts` instead of the machine sink (the plan-53 UAT
     /// rule: never write under `C:\ProgramData\nono`). Read only here, in
     /// the ignored live tests; never set, so there is nothing to restore.
+    ///
+    /// Plan 126.1-56: the override carries the trusted-chain seam. Scratch
+    /// sink under %TEMP% has user-owned ancestors; the chain rule is covered
+    /// by sink_verdict_untrusted_ancestor_is_legacy. The root must lie under
+    /// %TEMP% (compared by component). The sink is created here first (the
+    /// writer's own auto-create), and the same tree is shown to be
+    /// Legacy(UntrustedAncestor) WITHOUT the seam before the seamed override
+    /// is returned.
     fn live_sink_override() -> Option<crate::receipt_sink::test_sink_root::Override> {
+        use crate::receipt_sink::{test_sink_root, LegacyReason, SinkShape};
+
         let root = std::env::var_os("NONO_LIVE_SINK_ROOT")?;
         let root = std::path::PathBuf::from(root);
         assert!(
@@ -1817,11 +1827,32 @@ mod e2e {
             "NONO_LIVE_SINK_ROOT must be absolute: {}",
             root.display()
         );
-        println!(
-            "live sink override: chaining into {}",
-            root.join("nono").join("receipts").display()
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "NONO_LIVE_SINK_ROOT must be a scratch root under %TEMP% (the trusted-chain seam is \
+             for scratch roots only): {}",
+            root.display()
         );
-        Some(crate::receipt_sink::test_sink_root::Override::install(root))
+        let sink = root.join("nono").join("receipts");
+        {
+            let _seam = test_sink_root::Override::with_trusted_chain(root.clone());
+            crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
+        }
+        {
+            let _serial = test_sink_root::serial();
+            let unseamed = crate::receipt_sink::sink_verdict(&sink).unwrap();
+            assert_eq!(unseamed.shape, SinkShape::Legacy, "{unseamed:?}");
+            assert!(
+                matches!(unseamed.reason, LegacyReason::UntrustedAncestor(_)),
+                "without the seam the scratch tree is Legacy(UntrustedAncestor): {unseamed:?}"
+            );
+            println!("live sink without the seam: {unseamed:?}");
+        }
+        println!(
+            "live sink override (trusted-chain seam): chaining into {}",
+            sink.display()
+        );
+        Some(test_sink_root::Override::with_trusted_chain(root))
     }
 
     #[test]

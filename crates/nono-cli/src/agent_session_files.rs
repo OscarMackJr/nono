@@ -1318,13 +1318,27 @@ mod tests {
     /// directory, and the sink is not widened.
     #[test]
     fn agent_files_refused_dir_removed_on_hardened_sink() {
+        use crate::receipt_sink::{sink_verdict, test_sink_root, LegacyReason, SinkShape};
+
         let root = tempfile::tempdir().unwrap();
         let sink = root.path().join("receipts");
-        crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
-        assert_eq!(
-            crate::receipt_sink::sink_verdict(&sink).unwrap().shape,
-            crate::receipt_sink::SinkShape::Hardened
-        );
+        {
+            // Scratch sink under %TEMP% has user-owned ancestors; the chain
+            // rule is covered by sink_verdict_untrusted_ancestor_is_legacy.
+            let _seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
+            crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
+            assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        }
+        // Without the seam, the same tree is Legacy(UntrustedAncestor).
+        {
+            let _serial = test_sink_root::serial();
+            let unseamed = sink_verdict(&sink).unwrap();
+            assert!(
+                unseamed.shape == SinkShape::Legacy
+                    && matches!(unseamed.reason, LegacyReason::UntrustedAncestor(_)),
+                "{unseamed:?}"
+            );
+        }
         let sink_before = nono::owner_dacl_sddl(&sink).unwrap();
         let planted = SessionDir::create_in_with_hook(&sink, "sess3h", |d| {
             std::fs::write(d.join("sess3h.end.json"), b"x").unwrap();
