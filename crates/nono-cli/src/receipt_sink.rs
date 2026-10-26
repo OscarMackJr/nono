@@ -4123,6 +4123,68 @@ mod tests {
         ));
     }
 
+    /// The 8.3 short spelling of the existing path `p` (GetShortPathNameW),
+    /// or `None` when the volume has no short name for any component.
+    fn short_spelling(p: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is a nul-terminated UTF-16 buffer and `buf` is a
+        // writable buffer of exactly 1024 u16s.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let written = usize::try_from(written).unwrap();
+        if written == 0 || written >= buf.len() {
+            return None;
+        }
+        buf.truncate(written);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        (short.as_os_str() != p.as_os_str()).then_some(short)
+    }
+
+    /// R5-B-WR-05: whatever spelling of the real ProgramData passes
+    /// validation (a different case, the verbatim `\\?\` form, the 8.3 form
+    /// when the volume has one), what is returned is exactly the known
+    /// folder, never the environment text. A %TEMP% junction to ProgramData
+    /// never reaches the return: validation refuses it (the junction itself is
+    /// user-owned). Uses the `resolve_sink_base_from` seam, so the process
+    /// environment is not mutated; nothing is written outside the scratch
+    /// tree.
+    #[test]
+    fn resolve_sink_base_returns_known_folder() {
+        let known = nono::known_folder_program_data().unwrap();
+        let known_text = known.to_str().unwrap().to_string();
+        let mut spellings = vec![known_text.to_lowercase(), format!(r"\\?\{known_text}")];
+        match short_spelling(&known) {
+            Some(short) => spellings.push(short.to_str().unwrap().to_string()),
+            None => println!("resolve_sink_base_returns_known_folder: no 8.3 spelling"),
+        }
+        for spelling in &spellings {
+            assert_ne!(spelling, &known_text, "precondition: a different spelling");
+            let got = resolve_sink_base_from(Some(spelling.clone()))
+                .unwrap_or_else(|e| panic!("{spelling} names the real root: {e}"));
+            assert_eq!(
+                got.as_os_str(),
+                known.as_os_str(),
+                "the known folder is returned for {spelling}, not the environment text"
+            );
+        }
+
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let link = root.join("programdata-link");
+        mklink_junction(&link, &known);
+        let via_junction = resolve_sink_base_from(Some(link.to_str().unwrap().to_string()));
+        // Remove the junction (the link only) before any assertion.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(via_junction.is_err(), "{via_junction:?}");
+
+        // The real environment resolves to the known folder too.
+        let _serial = test_sink_root::serial();
+        let real = resolve_sink_base().unwrap();
+        assert_eq!(real.as_os_str(), known.as_os_str());
+    }
+
     // ── Phase 126.1 plan 57: holds across writes, race, legacy signal,
     //    broad-grant refusal ──
 

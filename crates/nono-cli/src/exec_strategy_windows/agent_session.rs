@@ -2854,7 +2854,7 @@ mod tests {
         let fresh = root.path().join("other").join("receipts");
         let err = SessionDir::create_in(&fresh, "sess-prov-2").unwrap_err();
         assert!(
-            err.to_string().contains("cannot canonicalize sink dir"),
+            err.to_string().contains("cannot hold the sink dir"),
             "{err}"
         );
 

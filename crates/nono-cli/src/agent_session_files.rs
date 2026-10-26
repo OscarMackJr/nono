@@ -116,12 +116,18 @@ pub(crate) fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
 /// Require a HARDENED receipt sink (plan 46, R4-B-CR-01): the agent-session
 /// provisioning step.
 ///
-/// - A missing sink is created hardened (the auto-create of
-///   [`ensure_sink_guarded`](crate::receipt_sink::ensure_sink_guarded)), then
-///   classified.
+/// - A missing sink is created hardened
+///   ([`create_missing_sink`](crate::receipt_sink::create_missing_sink):
+///   the parent, then the sink atomically with the hardened DACL), then
+///   classified (plan 126.1-57, R5-B-IN-04). A concurrent creator that wins
+///   the race (`ERROR_ALREADY_EXISTS`) gets the same full verdict: this path
+///   never calls `ensure_sink_guarded`, so it never writes a DENY ACE or a
+///   label before refusing.
 /// - An existing sink is classified FIRST, so a Legacy sink is refused
 ///   without any descriptor write (no DENY ACE, no label).
-/// - A sink whose descriptor cannot be read is refused.
+/// - A sink whose descriptor cannot be read, that is not a directory, or
+///   that is a reparse point anywhere in its chain is refused (the holding
+///   verdict decides; the existence check only decides whether to create).
 ///
 /// Non-agent sessions keep the legacy behaviour of
 /// [`ensure_sink_guarded`](crate::receipt_sink::ensure_sink_guarded).
@@ -137,7 +143,7 @@ pub(crate) fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
 pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            crate::receipt_sink::ensure_sink_guarded(dir, None, None)?;
+            crate::receipt_sink::create_missing_sink(dir)?;
         }
         Err(e) => {
             return Err(hardened_sink_refusal(
@@ -146,9 +152,6 @@ pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
             ))
         }
         Ok(_) => {}
-    }
-    if !dir.is_dir() {
-        return Err(hardened_sink_refusal(dir, "is not a directory"));
     }
     match crate::receipt_sink::held_sink_verdict(dir) {
         Ok(held) if held.verdict.shape == crate::receipt_sink::SinkShape::Hardened => Ok(()),
@@ -161,7 +164,7 @@ pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
         )),
         Err(e) => Err(hardened_sink_refusal(
             dir,
-            &format!("has a descriptor that cannot be read ({e})"),
+            &format!("cannot be held and classified ({e})"),
         )),
     }
 }
@@ -329,11 +332,13 @@ impl SessionDir {
     /// first instant. The sink directory itself must already exist; the
     /// production launch step provisions it through the receipt sink's guarded
     /// setup first (`agent_session::provision_then_create`, plan 20, B-WR-03).
+    /// The sink is held ([`nono::open_directory_holding`]) from before the
+    /// create until this returns (plan 126.1-57).
     ///
     /// # Errors
     ///
     /// `Err` if the id is unsafe, the directory already exists, the sink is
-    /// missing, the canonical result is not a direct child of the canonical
+    /// missing or cannot be held (a reparse point), the canonical result is not a direct child of the canonical
     /// sink, or the new directory is not empty right after creation (the
     /// directory is removed best-effort in the last two cases).
     pub fn create_in(sink_dir: &Path, session_id: &str) -> Result<Self> {
@@ -349,7 +354,15 @@ impl SessionDir {
         after_create: impl FnOnce(&Path),
     ) -> Result<Self> {
         validate_session_id_for_filename(session_id)?;
-        let canonical_sink = std::fs::canonicalize(sink_dir)
+        // Plan 126.1-57: hold the sink (FILE_LIST_DIRECTORY, no
+        // FILE_SHARE_DELETE) across the create and every check below, so it
+        // cannot be renamed, deleted or swapped while the session directory is
+        // created in it. A reparse point at the sink is refused, and the
+        // canonical sink path is the HELD handle's final path, so the path
+        // the directory is created under names the held object.
+        let sink_hold = nono::open_directory_holding(sink_dir)
+            .map_err(|e| err(format!("cannot hold the sink dir: {e}")))?;
+        let canonical_sink = nono::final_path_of_handle(&sink_hold)
             .map_err(|e| err(format!("cannot canonicalize sink dir: {e}")))?;
         let paths = session_paths_in(&canonical_sink, session_id)?;
         let user_sid = current_user_sid_string()?;
@@ -1329,7 +1342,7 @@ mod tests {
             // Scratch sink under %TEMP% has user-owned ancestors; the chain
             // rule is covered by sink_verdict_untrusted_ancestor_is_legacy.
             let _seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
-            crate::receipt_sink::ensure_sink_guarded(&sink, None, None).unwrap();
+            ensure_hardened_sink(&sink).unwrap();
             assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
         }
         // Without the seam, the same tree is Legacy(UntrustedAncestor).
@@ -1360,6 +1373,122 @@ mod tests {
         dir.seal().unwrap();
         assert!(dir.discard_unsealed().is_err());
         assert!(s.path().join("sess3s").is_dir());
+    }
+
+    /// Owner+DACL SDDL and every label ACE of a directory.
+    type Descriptor = (String, Vec<nono::MandatoryLabelAce>);
+
+    /// Owner+DACL SDDL and every label ACE of `dir`, read no-follow.
+    fn descriptor_and_labels(dir: &Path) -> Descriptor {
+        let handle = nono::open_directory_no_follow_read(dir).unwrap();
+        (
+            nono::owner_dacl_sddl_of_file(&handle, dir).unwrap(),
+            nono::mandatory_label_aces_of_file(&handle, dir).unwrap(),
+        )
+    }
+
+    /// Plan 57 (R5-B-IN-04): a Legacy directory planted between the sink's
+    /// NotFound and its create is refused with its reason, and its DACL and
+    /// labels are unchanged (the agent path writes nothing before refusing).
+    #[test]
+    fn agent_missing_sink_race_no_descriptor_write() {
+        use crate::receipt_sink::{sink_race_hook, LegacyReason};
+
+        let root = tempdir().unwrap();
+        let sink = root.path().join("nono").join("receipts");
+        let planted: std::sync::Arc<Mutex<Option<Descriptor>>> = std::sync::Arc::default();
+        let record = std::sync::Arc::clone(&planted);
+        sink_race_hook::set(move |dir: &Path| {
+            std::fs::create_dir(dir).unwrap();
+            *record.lock().unwrap() = Some(descriptor_and_labels(dir));
+        });
+        let err = ensure_hardened_sink(&sink).unwrap_err().to_string();
+        assert!(
+            err.contains(&LegacyReason::Descriptor.to_string()),
+            "refused with its reason: {err}"
+        );
+        assert!(err.contains("(fail-secure: not started)"), "{err}");
+        let before = planted.lock().unwrap().clone().expect("the race hook ran");
+        assert!(
+            before.1.is_empty(),
+            "precondition: no label on the planted dir"
+        );
+        assert_eq!(
+            descriptor_and_labels(&sink),
+            before,
+            "no DENY ACE and no label were written"
+        );
+    }
+
+    /// Plan 57: a missing sink is created hardened and accepted, with no
+    /// label (under the trusted-chain seam: scratch sink under %TEMP% has
+    /// user-owned ancestors; the chain rule is covered by
+    /// sink_verdict_untrusted_ancestor_is_legacy).
+    #[test]
+    fn agent_missing_sink_created_hardened() {
+        use crate::receipt_sink::{sink_verdict, test_sink_root, SinkShape};
+
+        let root = tempdir().unwrap();
+        let sink = root.path().join("nono").join("receipts");
+        let _seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
+        ensure_hardened_sink(&sink).unwrap();
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        let (sddl, labels) = descriptor_and_labels(&sink);
+        assert!(labels.is_empty(), "the auto-create writes no label");
+        assert!(
+            sddl[sddl.find("D:").unwrap()..].starts_with("D:P"),
+            "{sddl}"
+        );
+    }
+
+    /// Plan 57: a Legacy scratch sink is refused, the text names the reason,
+    /// and the reason line still ends "(fail-secure: not started)".
+    #[test]
+    fn agent_refusal_names_reason() {
+        use crate::receipt_sink::LegacyReason;
+
+        let root = tempdir().unwrap();
+        let sink = root.path().join("receipts");
+        std::fs::create_dir(&sink).unwrap();
+        let before = descriptor_and_labels(&sink);
+        let err = ensure_hardened_sink(&sink).unwrap_err().to_string();
+        let reason = LegacyReason::Descriptor.to_string();
+        let line = err
+            .lines()
+            .find(|l| l.contains(&reason))
+            .unwrap_or_else(|| panic!("the reason is named: {err}"));
+        assert!(
+            line.trim_end().ends_with("(fail-secure: not started)"),
+            "{line}"
+        );
+        assert_eq!(descriptor_and_labels(&sink), before, "nothing written");
+    }
+
+    /// Plan 57: the sink is held while the session directory is created in
+    /// it: a rename of the sink from the create hook fails, and succeeds once
+    /// `create_in` has returned.
+    #[test]
+    fn session_dir_create_holds_sink() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("receipts");
+        std::fs::create_dir(&sink).unwrap();
+        let moved = root.path().join("receipts-moved");
+        let rename_denied = std::cell::Cell::new(None);
+        let dir = SessionDir::create_in_with_hook(&sink, "sesshold", |_| {
+            let renamed = std::fs::rename(&sink, &moved);
+            if renamed.is_ok() {
+                std::fs::rename(&moved, &sink).unwrap();
+            }
+            rename_denied.set(Some(renamed.is_err()));
+        })
+        .unwrap();
+        assert_eq!(
+            rename_denied.get(),
+            Some(true),
+            "the sink could be renamed during the create"
+        );
+        drop(dir);
+        std::fs::rename(&sink, &moved).expect("released after create_in returns");
     }
 
     #[test]
