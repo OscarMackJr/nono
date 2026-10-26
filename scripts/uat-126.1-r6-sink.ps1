@@ -552,6 +552,11 @@ if ($Phase -eq 'prepare') {
     }
 
     # (5) BLOCK R6-B: the two probe sinks (fixed commands)
+    # The owner is set BEFORE the capped DACL. When an object's owner changes,
+    # Windows marks its explicit OWNER RIGHTS ACEs inherit-only, so setting
+    # the owner last leaves an uncapped foreign owner, which is correctly
+    # Legacy(Descriptor), not the Legacy(ForeignOwner) shape (c) probes
+    # (fifth UAT run, 2026-10-26).
     $blockB = @(
         "New-Item -ItemType Directory -Force -Path '$hintSink' | Out-Null",
         "New-Item -ItemType Directory -Force -Path '$foreignRoot' | Out-Null",
@@ -559,8 +564,8 @@ if ($Phase -eq 'prepare') {
         "icacls '$foreignRoot' /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)F`" `"*S-1-5-32-544:(OI)(CI)F`" `"*S-1-5-32-545:(OI)(CI)RX`"",
         "icacls '$foreignRoot' /grant `"*S-1-5-32-545:(CI)(WD,AD)`"",
         "New-Item -ItemType Directory -Force -Path '$foreignSink' | Out-Null",
-        "icacls '$foreignSink' /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)(F)`" `"*S-1-5-32-544:(OI)(CI)(F)`" `"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)`" `"*S-1-3-4:(RX)`"",
-        "icacls '$foreignSink' /setowner *S-1-5-19"
+        "icacls '$foreignSink' /setowner *S-1-5-19",
+        "icacls '$foreignSink' /inheritance:r /grant:r `"*S-1-5-18:(OI)(CI)(F)`" `"*S-1-5-32-544:(OI)(CI)(F)`" `"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)`" `"*S-1-3-4:(RX)`""
     )
     $preexisting = @(@($hintRoot, $foreignRoot) | Where-Object { Test-Path -LiteralPath $_ })
     $allOk = (Write-Check '(5) Probe sink roots are new' ($preexisting.Count -eq 0) $(if ($preexisting.Count -eq 0) { "$hintRoot, $foreignRoot absent" } else { ("already exist: {0}; remove them with BLOCK R6-Z of the last run (elevated) and re-run prepare" -f ($preexisting -join ', ')) })) -and $allOk
