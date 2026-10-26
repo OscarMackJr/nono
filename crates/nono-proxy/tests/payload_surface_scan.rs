@@ -1,10 +1,13 @@
 //! D-15 (BOUND-01's per-path payload claim tether): a discovery-based,
-//! class-based source scan over `crates/nono-proxy/src/reverse.rs` and
-//! `crates/nono-proxy/src/capture.rs` for every call site that parses or
-//! re-serializes an HTTP request/response body as JSON via
-//! `serde_json::from_slice` / `serde_json::from_str` / `serde_json::to_vec`
-//! / `serde_json::to_string` / `serde_json::to_writer`, outside
-//! `#[cfg(test)]` modules.
+//! class-based source scan over five files of `crates/nono-proxy/src/`:
+//! `reverse.rs`, `capture.rs`, `oauth2.rs`, `agent_key.rs` and `auth.rs`
+//! ([`SCANNED_FILES`]). It finds every call site that parses or
+//! re-serializes a body as JSON through `serde_json` (the
+//! [`CALL_PATTERNS`] class: `from_slice` / `from_str` / `from_reader`,
+//! `to_vec` / `to_string` / `to_writer`, the streaming
+//! `Deserializer::from_slice` / `from_str` / `from_reader`, and a
+//! `use serde_json::..` import of one of those functions), outside
+//! `#[cfg(test)]` items.
 //!
 //! **This is a class-based scan, never a by-name allow-list.** The scanner
 //! (`payload_touching_sites`) discovers matches by the literal call-pattern
@@ -20,31 +23,46 @@
 //! **Honest scope limit, stated plainly rather than implied to be
 //! broader:** this scan proves the absence of exactly ONE mechanism — a
 //! `serde_json` parse-mutate-reserialize touching an HTTP request/response
-//! body. It structurally cannot catch a hypothetical future body-touching
-//! mechanism that avoids `serde_json` entirely (a raw byte splice, a
-//! different serialization library). It proves what this crate's
+//! body in the five scanned files. It structurally cannot catch a
+//! hypothetical future body-touching mechanism that avoids `serde_json`
+//! entirely (a raw byte splice, a different serialization library), a call
+//! spelled through a renaming alias (`use serde_json as sj;`), or a site in
+//! a file outside [`SCANNED_FILES`]. It proves what this crate's
 //! payload-touching surface is TODAY, mechanically re-derived from real
 //! source on every test run, never what it could ever become. `proj/
 //! ADR-119-windows-technique-decision-log.md`'s reversal-trigger language
 //! names "a non-JSON body-touching mechanism is added" as the condition
 //! that reopens BOUND-01's wording.
 //!
-//! Four `#[test]` functions:
-//! 1. Positive — the CURRENT `reverse.rs` + `capture.rs` shape discovers
-//!    exactly today's known-good site set ([`KNOWN_SITES`]).
+//! The scanner reads code only: comments are removed and string, raw
+//! string and char literal contents are blanked before matching and before
+//! brace counting (plan 126.1-64, R5-A-IN-03), so a quoted brace or a
+//! pattern named in a doc comment neither shifts a `#[cfg(test)]` region
+//! nor adds a site. A region opens only on an ITEM-level `#[cfg(test)]`; a
+//! statement-level one inside a production function opens none. Secondary
+//! guard (structural): the scan supports the BOUND-01 wording; it is not a
+//! runtime enforcement.
+//!
+//! Tests:
+//! 1. Positive — the five real files discover exactly [`KNOWN_SITES`].
 //! 2. Perturbation proof (BLOCKING, D-15) — an in-memory synthetic source
 //!    string containing a differently-named function calling
 //!    `serde_json::from_slice`, fed through the SAME scanning function
 //!    used by the positive test, is discovered and is provably not a
-//!    name-match coincidence. Never touches a real file — the perturbation
-//!    only ever exists as a Rust string literal, so "revert" is free.
-//! 3. Converse proof — a synthetic source containing only today's known
-//!    call shapes under 5 differently-spelled function names is scanned to
-//!    exactly 5 sites, guarding against a vacuously-strict (or
-//!    vacuously-loose) scanner.
-//! 4. Discovery-failure guard — the scanner panics loudly (never silently
-//!    returns an empty `Vec`) if fed a string containing zero `"fn "`
-//!    occurrences.
+//!    name-match coincidence. Never touches a real file.
+//! 3. Converse proof — a synthetic source containing only known call
+//!    shapes under 5 differently-spelled function names scans to exactly 5.
+//! 4. Discovery-failure guard — the scanner panics loudly on a source with
+//!    zero `"fn "` occurrences.
+//! 5. Region rule — a statement-level `#[cfg(test)]` hides nothing; item
+//!    -level regions (mod, fn, thread_local!, a brace-less `use`/`const`)
+//!    still exclude exactly their own item.
+//! 6. Lexing — braces in string/char literals and comments do not shift
+//!    regions; a pattern inside a comment or a string is not a site.
+//! 7. Class — the `Deserializer::from_*` forms and a `use serde_json::`
+//!    function import are discovered.
+//! 8. Scope — the scanned file set is the five files, each read and
+//!    non-vacuous.
 
 use std::path::PathBuf;
 
@@ -57,93 +75,282 @@ fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Reads `crates/nono-proxy/src/reverse.rs` fresh on every test run — never
+/// The files this scan covers (R5-A-IN-03: oauth2.rs, agent_key.rs and
+/// auth.rs hold or parse credential-bearing JSON too).
+const SCANNED_FILES: &[&str] = &[
+    "reverse.rs",
+    "capture.rs",
+    "oauth2.rs",
+    "agent_key.rs",
+    "auth.rs",
+];
+
+/// Reads `crates/nono-proxy/src/<name>` fresh on every test run — never
 /// `include_str!`, which would compile the scanned text into the test
 /// binary and defeat "discovers, never assumes".
-fn read_reverse_source() -> String {
-    let path = manifest_dir().join("src").join("reverse.rs");
+fn read_source(name: &str) -> String {
+    let path = manifest_dir().join("src").join(name);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
-/// Reads `crates/nono-proxy/src/capture.rs` fresh on every test run — same
-/// discipline as [`read_reverse_source`].
-fn read_capture_source() -> String {
-    let path = manifest_dir().join("src").join("capture.rs");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
-}
-
-/// The five `serde_json` call shapes this scan treats as "touches an HTTP
+/// The `serde_json` call shapes this scan treats as "touches an HTTP
 /// request/response body as JSON" — `(literal substring to match, short
-/// call-kind label recorded on a hit)`. See the module doc-comment's
-/// Honest scope limit for what this deliberately does NOT cover.
+/// call-kind label recorded on a hit)`. Matched against code only (see
+/// [`code_only`]). See the module doc-comment's Honest scope limit for what
+/// this deliberately does NOT cover.
 const CALL_PATTERNS: &[(&str, &str)] = &[
     ("serde_json::from_slice", "from_slice"),
     ("serde_json::from_str", "from_str"),
+    ("serde_json::from_reader", "from_reader"),
     ("serde_json::to_vec", "to_vec"),
     ("serde_json::to_string", "to_string"),
     // R4-A-WR-03 (plan 126.1-49): the exact-size zeroizing serializer
     // writes through `to_writer`, so the class includes it.
     ("serde_json::to_writer", "to_writer"),
+    // Plan 126.1-64 (R5-A-IN-03): the streaming deserializer plan 126.1-63
+    // introduced in `capture.rs::parse_json_zeroizing`. Matched without the
+    // `serde_json::` prefix so an imported `Deserializer` is caught too.
+    ("Deserializer::from_slice", "Deserializer::from_slice"),
+    ("Deserializer::from_str", "Deserializer::from_str"),
+    ("Deserializer::from_reader", "Deserializer::from_reader"),
 ];
 
-/// Extracts the identifier immediately following the first `fn ` token on
-/// `line`, stopping at the first character that is not alphanumeric or
-/// `_`. This correctly handles both `fn name(` and generic-bounded
+/// Function names whose `use serde_json::..` import would let a call site
+/// drop the `serde_json::` prefix and slip past [`CALL_PATTERNS`]. Such an
+/// import is itself reported as a site (kind `use_import`).
+const IMPORTABLE_FNS: &[&str] = &[
+    "from_slice",
+    "from_str",
+    "from_reader",
+    "to_vec",
+    "to_string",
+    "to_writer",
+];
+
+/// Lexer state carried from one line to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lex {
+    Code,
+    /// Inside a `"..."` (or `b"..."`) string literal.
+    Str,
+    /// Inside a raw string literal closed by `"` and this many `#`.
+    RawStr(usize),
+    /// Inside a block comment of this nesting depth.
+    Block(usize),
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The code of `line`: comments removed, the contents of string, raw string
+/// and char literals blanked (the quotes are kept). `state` carries
+/// multi-line strings and block comments across lines.
+fn code_only(line: &str, state: &mut Lex) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match *state {
+            Lex::Str => {
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    out.push('"');
+                    *state = Lex::Code;
+                }
+                i += 1;
+            }
+            Lex::RawStr(hashes) => {
+                if c == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                    out.push('"');
+                    *state = Lex::Code;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+            Lex::Block(d) => {
+                if c == '/' && next == Some('*') {
+                    *state = Lex::Block(d + 1);
+                    i += 2;
+                } else if c == '*' && next == Some('/') {
+                    *state = if d <= 1 { Lex::Code } else { Lex::Block(d - 1) };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Lex::Code => {
+                if c == '/' && next == Some('/') {
+                    break;
+                }
+                if c == '/' && next == Some('*') {
+                    *state = Lex::Block(1);
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    out.push('"');
+                    *state = Lex::Str;
+                    i += 1;
+                    continue;
+                }
+                if c == 'r' {
+                    let prev = i.checked_sub(1).map(|p| chars[p]);
+                    let prev2 = i.checked_sub(2).map(|p| chars[p]);
+                    let starts_token = match prev {
+                        None => true,
+                        Some('b') => !prev2.is_some_and(is_ident_char),
+                        Some(p) => !is_ident_char(p),
+                    };
+                    if starts_token {
+                        let mut j = i + 1;
+                        while chars.get(j) == Some(&'#') {
+                            j += 1;
+                        }
+                        if chars.get(j) == Some(&'"') {
+                            out.push('"');
+                            *state = Lex::RawStr(j - i - 1);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                if c == '\'' {
+                    // A char literal (`'x'`, `'\n'`, `'\u{..}'`) or a
+                    // lifetime (`'a`). Only a literal is blanked.
+                    if next == Some('\\') {
+                        let close = (i + 2..chars.len()).find(|&k| chars[k] == '\'');
+                        if let Some(k) = close {
+                            out.push_str("' '");
+                            i = k + 1;
+                            continue;
+                        }
+                    } else if chars.get(i + 2) == Some(&'\'') {
+                        out.push_str("' '");
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the identifier immediately following the first word-bounded
+/// `fn ` token on `code`, stopping at the first character that is not
+/// alphanumeric or `_`. This handles both `fn name(` and generic-bounded
 /// signatures such as `pub async fn relay_response_with_capture<R:
 /// AsyncRead + Unpin>(` (stops at `<`, not just at the next `(`).
-fn extract_fn_name(line: &str) -> Option<String> {
-    let idx = line.find("fn ")?;
-    let after = &line[idx + 3..];
-    let name: String = after
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
+fn extract_fn_name(code: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(rel) = code[from..].find("fn ") {
+        let idx = from + rel;
+        let bounded = code[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|p| !is_ident_char(p));
+        if bounded {
+            let name: String = code[idx + 3..]
+                .chars()
+                .take_while(|c| is_ident_char(*c))
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        from = idx + 3;
     }
+    None
+}
+
+/// Whether `code` (trimmed) begins an item, after any visibility and
+/// `async`/`unsafe` qualifiers: only then does a preceding `#[cfg(test)]`
+/// open a test region. A statement (`let`, an expression, a block) does not.
+fn is_item_start(code: &str) -> bool {
+    let mut s = code.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("pub(") {
+            match rest.find(')') {
+                Some(close) => s = rest[close + 1..].trim_start(),
+                None => return false,
+            }
+        } else if let Some(rest) = s
+            .strip_prefix("pub ")
+            .or_else(|| s.strip_prefix("async "))
+            .or_else(|| s.strip_prefix("unsafe "))
+        {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    [
+        "mod ",
+        "fn ",
+        "impl ",
+        "impl<",
+        "struct ",
+        "enum ",
+        "static ",
+        "const ",
+        "thread_local!",
+        "use ",
+        "type ",
+        "trait ",
+        "macro_rules!",
+    ]
+    .iter()
+    .any(|k| s.starts_with(k))
+}
+
+/// An open `#[cfg(test)]` item region.
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    /// Brace depth at the attribute.
+    depth: i32,
+    /// Paren/bracket depth at the attribute.
+    nest: i32,
+    /// The item's own block has opened.
+    entered: bool,
 }
 
 /// Discovers every payload-touching call site in `source`, outside
-/// `#[cfg(test)]` modules, returning `(enclosing_fn_name, 1-based line_no,
+/// `#[cfg(test)]` items, returning `(enclosing_fn_name, 1-based line_no,
 /// call_kind)` triples.
 ///
-/// Mechanism: walks `source.lines()` with a 1-based line counter, tracking
-/// (a) the most recently seen enclosing `fn` name via [`extract_fn_name`],
-/// and (b) whether the current line falls inside a `#[cfg(test)]` region,
-/// via brace-depth bookkeeping: the region is recorded as starting at the
-/// brace depth in effect when a `#[cfg(test)]` line is seen, and is
-/// considered closed once depth has first gone strictly above that
-/// recorded depth (i.e. the region's own block has actually opened) and
-/// then returned back down to it. The "gone strictly above first" guard
-/// matters because the `#[cfg(test)]` / `#[allow(...)]` attribute lines
-/// themselves carry no braces — without it, the region would look closed
-/// on the very line it began, before its `mod ... {` ever opens.
+/// Mechanism: walks `source.lines()`, reducing each line to its code
+/// ([`code_only`]: comments dropped, literal contents blanked). It tracks
+/// (a) the most recently seen enclosing `fn` name, and (b) whether the
+/// line falls inside a `#[cfg(test)]` item region.
 ///
-/// Depth bookkeeping deliberately skips whole-line `//`/`///`/`//!`
-/// comments: this crate's doc comments quote JSON snippets (e.g. a literal
-/// `{"access_token": ...` truncated mid-object, describing a secret-hygiene
-/// invariant) whose braces are not balanced within the comment line itself
-/// and would otherwise desync the depth counter for the rest of the file.
-/// A `debug_assert!` at the end confirms depth returns to 0 by EOF, so a
-/// future unbalanced-brace case introduced by a trailing (not whole-line)
-/// comment fails loudly in a debug test run rather than silently
-/// mis-scoping `#[cfg(test)]` exclusion.
+/// Region rule (plan 126.1-64, R5-A-IN-03): a `#[cfg(test)]` attribute
+/// marks a region only when the next code line that is neither blank nor
+/// another attribute begins an item ([`is_item_start`]). The region starts
+/// at the brace depth of the attribute. It closes when the item's block
+/// has opened (depth went above the start) and depth returns to the start,
+/// or, for a brace-less item (`use`, `const X: T = ..;`, `mod m;`), at the
+/// first line ending in `;` with braces and parens/brackets back at their
+/// start. A statement-level `#[cfg(test)]` inside a production function
+/// opens no region, so it can hide nothing.
 ///
 /// # Panics
 ///
-/// Panics if `source` contains zero `"fn "` occurrences anywhere — a
-/// source string with no functions at all cannot be real Rust worth
-/// scanning, and a scanner that silently returned `vec![]` for it would be
-/// indistinguishable from "found nothing to report" (this is the
+/// Panics if `source` contains zero `"fn "` occurrences anywhere (the
 /// discovery-failure floor `panics_loudly_when_fed_a_function_free_source`
-/// exists to prove). Also panics if a payload-touching call pattern is
-/// matched before any enclosing `fn` has been tracked — every real call
-/// site in this crate lives inside a function body, so this floor should
-/// never trip on real source.
+/// proves), if a call pattern is matched before any enclosing `fn` has been
+/// tracked, or if the source does not end in plain code at brace and paren
+/// depth 0 (an unterminated literal or comment, or unbalanced braces, would
+/// mean every region decision is suspect).
 fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
     if !source.contains("fn ") {
         panic!(
@@ -154,114 +361,161 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
 
     let mut sites = Vec::new();
     let mut current_fn: Option<String> = None;
+    let mut lex = Lex::Code;
     let mut depth: i32 = 0;
-    // (start_depth, has_entered_the_block) for the #[cfg(test)] region
-    // currently being tracked, if any.
-    let mut cfg_test_region: Option<(i32, bool)> = None;
+    let mut nest: i32 = 0;
+    // `Some((depth, nest))` after a `#[cfg(test)]` whose item has not been
+    // classified yet.
+    let mut pending: Option<(i32, i32)> = None;
+    let mut region: Option<Region> = None;
 
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx + 1;
-        let trimmed = raw_line.trim();
+        let code = code_only(raw_line, &mut lex);
+        let trimmed = code.trim();
 
-        if cfg_test_region.is_none() && trimmed.starts_with("#[cfg(test)]") {
-            cfg_test_region = Some((depth, false));
+        if region.is_none() {
+            if let Some((d, n)) = pending {
+                if trimmed.is_empty() || trimmed.starts_with("#[") {
+                    // Still between the attribute and its target.
+                } else {
+                    if is_item_start(trimmed) {
+                        region = Some(Region {
+                            depth: d,
+                            nest: n,
+                            entered: false,
+                        });
+                    }
+                    pending = None;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
+                let rest = rest.trim();
+                if rest.is_empty() || rest.starts_with("#[") {
+                    pending = Some((depth, nest));
+                } else if is_item_start(rest) {
+                    region = Some(Region {
+                        depth,
+                        nest,
+                        entered: false,
+                    });
+                }
+            }
         }
-        let inside_cfg_test = cfg_test_region.is_some();
+        let inside_cfg_test = region.is_some();
 
-        if let Some(name) = extract_fn_name(raw_line) {
+        if let Some(name) = extract_fn_name(&code) {
             current_fn = Some(name);
         }
 
         if !inside_cfg_test {
+            let mut hits: Vec<&'static str> = Vec::new();
             for (pattern, kind) in CALL_PATTERNS {
-                if raw_line.contains(pattern) {
-                    let fn_name = current_fn.clone().unwrap_or_else(|| {
+                for _ in code.matches(pattern) {
+                    hits.push(kind);
+                }
+            }
+            if trimmed.contains("use serde_json")
+                && IMPORTABLE_FNS.iter().any(|f| {
+                    trimmed.match_indices(f).any(|(i, _)| {
+                        let before = trimmed[..i].chars().next_back();
+                        let after = trimmed[i + f.len()..].chars().next();
+                        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+                    })
+                })
+            {
+                hits.push("use_import");
+            }
+            for kind in hits {
+                let fn_name = if kind == "use_import" {
+                    current_fn.clone().unwrap_or_else(|| "<module>".to_string())
+                } else {
+                    current_fn.clone().unwrap_or_else(|| {
                         panic!(
-                            "payload_touching_sites: matched {pattern} at line {line_no} \
+                            "payload_touching_sites: matched {kind} at line {line_no} \
                              with no enclosing `fn` tracked yet"
                         )
-                    });
-                    sites.push((fn_name, line_no, *kind));
-                }
+                    })
+                };
+                sites.push((fn_name, line_no, kind));
             }
         }
 
-        let line_for_depth: &str = if trimmed.starts_with("//") {
-            ""
-        } else {
-            raw_line
-        };
-        for ch in line_for_depth.chars() {
+        for ch in code.chars() {
             match ch {
                 '{' => depth += 1,
                 '}' => depth -= 1,
+                '(' | '[' => nest += 1,
+                ')' | ']' => nest -= 1,
                 _ => {}
             }
         }
 
-        if let Some((start, mut entered)) = cfg_test_region {
-            if depth > start {
-                entered = true;
+        if let Some(mut r) = region {
+            if depth > r.depth {
+                r.entered = true;
             }
-            if entered && depth <= start {
-                cfg_test_region = None;
+            let closes_braced = r.entered && depth <= r.depth;
+            let closes_braceless =
+                !r.entered && depth == r.depth && nest == r.nest && trimmed.ends_with(';');
+            region = if closes_braced || closes_braceless {
+                None
             } else {
-                cfg_test_region = Some((start, entered));
-            }
+                Some(r)
+            };
         }
     }
 
-    debug_assert!(
-        depth == 0,
-        "payload_touching_sites: brace depth did not return to 0 by end of source ({depth}) \
-         -- the comment-stripping heuristic may be missing an unbalanced-brace case in this \
-         file; re-verify by hand before trusting #[cfg(test)] exclusion"
+    assert!(
+        lex == Lex::Code && depth == 0 && nest == 0,
+        "payload_touching_sites: source ended inside {lex:?} at brace depth {depth}, \
+         paren depth {nest} -- the lexer is out of step with this source, so its \
+         #[cfg(test)] regions cannot be trusted"
     );
 
     sites
 }
 
 /// The discovered-and-understood `(enclosing_fn_name, call_kind)` site
-/// identities as of this phase, re-verified live against current source
-/// 2026-09-07. This is comparison *data*, never the target the scanner is
-/// told to look for (see the module doc-comment).
+/// identities across [`SCANNED_FILES`], re-verified live against current
+/// source in plan 126.1-64. This is comparison *data*, never the target the
+/// scanner is told to look for (see the module doc-comment).
 const KNOWN_SITES: &[(&str, &str)] = &[
-    // `crates/nono-proxy/src/reverse.rs::relay_response_with_capture` --
-    // reads and rewrites Phase 114 capture-declared response fields. Since
-    // plan 126.1-63 (R5-A-WR-01) it parses through
-    // `capture.rs::parse_json_zeroizing`, whose
-    // `serde_json::Deserializer::from_slice` is NOT one of this scan's
-    // CALL_PATTERNS today (plan 126.1-64 widens the class to it); only the
-    // response re-serialization remains a site here.
+    // `reverse.rs::relay_response_with_capture` -- re-serializes the
+    // rewritten Phase 114 capture response (phantoms only after the
+    // backstop). Its parse goes through `capture.rs::parse_json_zeroizing`.
     ("relay_response_with_capture", "to_vec"),
-    // `crates/nono-proxy/src/reverse.rs::resolve_capture_request_body` --
-    // resolves a minted phantom back to its real captured token in the
-    // outbound request body.
+    // `reverse.rs::resolve_capture_request_body` -- resolves a minted
+    // phantom back to its real captured token in the outbound request body.
     ("resolve_capture_request_body", "from_slice"),
-    // `crates/nono-proxy/src/capture.rs::write_json` -- the one write
-    // behind `json_to_vec_zeroizing`, the resolved request body's
-    // re-serialization (R4-A-WR-03, plan 126.1-49: moved out of
-    // `resolve_capture_request_body` into an exact-size zeroizing buffer).
+    // `capture.rs::parse_json_zeroizing` -- the one parse of a
+    // token-bearing response body (the capture relay and the OAuth2 /
+    // jwt-bearer token response), through the streaming deserializer
+    // (plan 126.1-63, R5-A-WR-01; in the class since plan 126.1-64).
+    ("parse_json_zeroizing", "Deserializer::from_slice"),
+    // `capture.rs::write_json` -- the one write behind
+    // `json_to_vec_zeroizing`, the resolved request body's re-serialization
+    // (R4-A-WR-03, plan 126.1-49).
     ("write_json", "to_writer"),
-    // `crates/nono-proxy/src/capture.rs::jwt_shaped_phantom` -- a benign
-    // JWT-claim-payload construction, NOT a request/response body rewrite.
-    // RESEARCH.md's class-defining property explicitly excludes "a JWT
-    // claim payload" from BOUND-01's per-path payload-touching scope; kept
-    // in this list for scan accuracy (the scanner discovers it honestly by
-    // the literal call pattern) rather than silently dropped.
+    // `capture.rs::jwt_shaped_phantom` -- a benign JWT-claim-payload
+    // construction, NOT a request/response body rewrite. RESEARCH.md's
+    // class-defining property explicitly excludes "a JWT claim payload"
+    // from BOUND-01's per-path payload-touching scope; kept in this list
+    // for scan accuracy rather than silently dropped.
     ("jwt_shaped_phantom", "to_vec"),
+    // `agent_key.rs::parse_mint` -- the agent-key mint response, parsed
+    // straight into a `Wire` whose key field deserializes into
+    // `Zeroizing<String>` (A-WR-03). Not a relayed body: the proxy's own
+    // request to the key service.
+    ("parse_mint", "from_slice"),
 ];
 
-/// Scans the real, current `reverse.rs` + `capture.rs` and returns the
-/// sorted, de-duplicated `(enclosing_fn_name, call_kind)` union -- shared by
-/// the positive test and the perturbation proof so both exercise the exact
-/// same real-source scan.
+/// Scans every file in [`SCANNED_FILES`] and returns the sorted
+/// `(enclosing_fn_name, call_kind)` list -- shared by the positive test and
+/// the perturbation proof so both exercise the exact same real-source scan.
 fn discovered_real_sites() -> Vec<(String, &'static str)> {
-    let reverse_source = read_reverse_source();
-    let capture_source = read_capture_source();
-    let mut discovered: Vec<(String, &'static str)> = payload_touching_sites(&reverse_source)
-        .into_iter()
-        .chain(payload_touching_sites(&capture_source))
+    let mut discovered: Vec<(String, &'static str)> = SCANNED_FILES
+        .iter()
+        .flat_map(|f| payload_touching_sites(&read_source(f)))
         .map(|(fn_name, _line_no, kind)| (fn_name, kind))
         .collect();
     discovered.sort();
@@ -273,7 +527,7 @@ fn real_reverse_and_capture_sources_match_the_known_payload_touching_site_set() 
     let discovered = discovered_real_sites();
     assert!(
         !discovered.is_empty(),
-        "scan found zero payload-touching sites across reverse.rs + capture.rs \
+        "scan found zero payload-touching sites across the scanned files \
          -- discovery failure, not a real pass"
     );
 
@@ -301,7 +555,7 @@ fn perturbation_proof_flags_a_synthetic_new_body_touching_function() {
 fn totally_new_body_handler(body: &[u8]) -> Vec<u8> {
     let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     value.to_string().into_bytes()
-}
+\x7d
 ";
     let synthetic_sites = payload_touching_sites(synthetic);
     assert_eq!(
@@ -325,8 +579,7 @@ fn totally_new_body_handler(body: &[u8]) -> Vec<u8> {
 
     // The same scanning function used by the positive test, applied to the
     // real sources plus this one synthetic addition, must total exactly
-    // KNOWN_SITES.len() + 1 -- the literal "introduce a synthetic new
-    // payload-touching call site, confirm RED" proof D-15 requires.
+    // KNOWN_SITES.len() + 1.
     let real_sites = discovered_real_sites();
     let combined_len = real_sites.len() + synthetic_sites.len();
     assert_eq!(
@@ -343,31 +596,30 @@ fn totally_new_body_handler(body: &[u8]) -> Vec<u8> {
 #[test]
 fn converse_proof_a_known_good_shaped_synthetic_source_scans_to_exactly_five_sites() {
     // Five differently-spelled-but-structurally-identical functions, each
-    // containing exactly one of today's known call shapes (2 from_slice +
-    // 3 to_vec, mirroring KNOWN_SITES's own shape) -- proves the scanner
+    // containing exactly one known call shape -- proves the scanner
     // matches by call-pattern SHAPE, not by memorizing today's real
     // function names or text.
     let synthetic = "\
 fn one_alpha(body: &[u8]) -> serde_json::Value {
     serde_json::from_slice(body).unwrap_or_default()
-}
+\x7d
 
 fn two_beta(v: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_default()
-}
+\x7d
 
 fn three_gamma(body: &[u8]) -> serde_json::Value {
     serde_json::from_slice(body).unwrap_or_default()
-}
+\x7d
 
 fn four_delta(v: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_default()
-}
+\x7d
 
 fn five_epsilon(claim: &str) -> Vec<u8> {
-    let payload = serde_json::json!({ \"claim\": claim });
+    let payload = serde_json::json!({ \"claim\": claim \x7d);
     serde_json::to_vec(&payload).unwrap_or_default()
-}
+\x7d
 ";
     let sites = payload_touching_sites(synthetic);
     assert_eq!(
@@ -391,4 +643,187 @@ fn five_epsilon(claim: &str) -> Vec<u8> {
 fn panics_loudly_when_fed_a_function_free_source() {
     let synthetic = "// just a comment, no functions at all\n// still nothing here\n";
     let _ = payload_touching_sites(synthetic);
+}
+
+/// R5-A-IN-03: a statement-level `#[cfg(test)]` inside a production
+/// function opens no region. Both shapes that desynced the old brace-depth
+/// rule are covered: the bare statement before more code at the same depth
+/// (the `zeroize_json_strings` shape) and the bare statement before a
+/// `\x7d else \x7b` line (the plan 126.1-63 `visit_map` shape). A site
+/// after either is discovered.
+#[test]
+fn statement_level_cfg_test_hides_no_site() {
+    let synthetic = "\
+fn production_walk(v: &mut Value, body: &[u8]) {
+    #[cfg(test)]
+    HOOK.with(|c| c.set(c.get() + 1));
+    let a: Value = serde_json::from_slice(body).unwrap_or_default();
+    if a.is_null() {
+        #[cfg(test)]
+        bump();
+    \x7d else {
+        let b = serde_json::to_vec(&a).unwrap_or_default();
+    \x7d
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("production_walk", "from_slice"),
+            ("production_walk", "to_vec")
+        ],
+        "a statement-level #[cfg(test)] must hide nothing: {sites:?}"
+    );
+}
+
+/// The item-level rule still excludes exactly the test item: a test
+/// `mod`, a test `fn`, a `thread_local!` block, a one-line `use` and a
+/// multi-line brace-less `const`, each followed by a production site that
+/// must be found.
+#[test]
+fn item_level_cfg_test_regions_exclude_only_their_item() {
+    let synthetic = "\
+#[cfg(test)]
+use serde_json::Value as TestValue;
+fn after_use(b: &[u8]) -> Value {
+    serde_json::from_slice(b).unwrap_or_default()
+\x7d
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    fn t(b: &[u8]) {
+        let _ = serde_json::from_slice::<Value>(b).unwrap();
+    \x7d
+\x7d
+fn after_mod(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_default()
+\x7d
+
+#[cfg(test)]
+/// a doc comment between the attribute and the item
+pub(crate) fn test_helper(b: &[u8]) -> Value {
+    serde_json::from_str(std::str::from_utf8(b).unwrap()).unwrap()
+\x7d
+#[cfg(test)]
+thread_local! {
+    static HOOK: Cell<usize> = const { Cell::new(0) \x7d;
+\x7d
+#[cfg(test)]
+const FIXTURES: [&str; 2] = [
+    \"a\",
+    \"b\",
+];
+fn after_const(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("after_use", "from_slice"),
+            ("after_mod", "to_vec"),
+            ("after_const", "to_string")
+        ],
+        "{sites:?}"
+    );
+}
+
+/// Braces inside string, raw string and char literals and inside comments
+/// do not move the brace depth, and a call pattern quoted in a comment or a
+/// string is not a site. Without literal blanking, the unbalanced `\x7b`
+/// in the first function would keep the following test module's region
+/// open past its end and hide the last production site.
+#[test]
+fn literals_and_comments_neither_shift_regions_nor_add_sites() {
+    let synthetic = "\
+fn quoting(b: &[u8]) -> usize {
+    let open = \"{{{\";
+    let raw = r#\"{ \"k\": \"{\" \"#;
+    let ch = '{';
+    // a comment naming serde_json::from_slice and an open brace {
+    /* a block comment: serde_json::to_vec { */
+    let s = \"serde_json::from_str is only text here\";
+    open.len() + raw.len() + s.len() + ch.len_utf8() + b.len()
+\x7d
+#[cfg(test)]
+mod tests {
+    fn t(b: &[u8]) {
+        let _ = serde_json::from_slice::<Value>(b);
+    \x7d
+\x7d
+fn last_production(b: &[u8]) -> Value {
+    serde_json::from_slice(b).unwrap_or_default()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(kinds, vec![("last_production", "from_slice")], "{sites:?}");
+}
+
+/// The streaming `Deserializer::from_*` forms are in the class (the plan
+/// 126.1-63 site's shape), with or without the `serde_json::` prefix, and a
+/// `use serde_json::` import of a class function is itself reported.
+#[test]
+fn deserializer_forms_and_function_imports_are_in_the_class() {
+    let synthetic = "\
+use serde_json::{from_slice, Value};
+use serde_json::Deserializer;
+fn streaming_a(b: &[u8]) {
+    let mut de = serde_json::Deserializer::from_slice(b);
+\x7d
+fn streaming_b(s: &str) {
+    let mut de = Deserializer::from_str(s);
+\x7d
+fn streaming_c(r: impl std::io::Read) {
+    let mut de = serde_json::Deserializer::from_reader(r);
+\x7d
+fn plain_reader(r: impl std::io::Read) -> Value {
+    serde_json::from_reader(r).unwrap_or_default()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("<module>", "use_import"),
+            ("streaming_a", "Deserializer::from_slice"),
+            ("streaming_b", "Deserializer::from_str"),
+            ("streaming_c", "Deserializer::from_reader"),
+            ("plain_reader", "from_reader"),
+        ],
+        "{sites:?}"
+    );
+}
+
+/// The scan covers the five files, and each is read and holds production
+/// code (a missing or emptied file would otherwise scan as "no sites").
+#[test]
+fn scanned_file_set_is_the_five_credential_json_files() {
+    let mut names: Vec<&str> = SCANNED_FILES.to_vec();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "agent_key.rs",
+            "auth.rs",
+            "capture.rs",
+            "oauth2.rs",
+            "reverse.rs"
+        ]
+    );
+    for f in SCANNED_FILES {
+        let src = read_source(f);
+        assert!(
+            src.lines().count() > 50 && src.contains("fn "),
+            "{f}: nothing to scan"
+        );
+        // Each file lexes cleanly to depth 0 (the scanner asserts it).
+        let _ = payload_touching_sites(&src);
+    }
 }

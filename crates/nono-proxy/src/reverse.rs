@@ -10457,7 +10457,67 @@ mod session_key_zeroize_tests {
         ("capture.rs", include_str!("capture.rs")),
         ("oauth2.rs", include_str!("oauth2.rs")),
         ("spiffe.rs", include_str!("spiffe.rs")),
+        // R5-A-IN-05: auth.rs holds the JWT-SVID
+        // (`UpstreamAuthMaterial::BearerToken`) and hands it on.
+        ("auth.rs", include_str!("auth.rs")),
     ];
+
+    /// R5-A-IN-05: auth.rs (the JWT-SVID holder) is in the scanned set, its
+    /// production region is real code, and a copy of the token added there
+    /// is found by the same interprocedural scan the main test runs.
+    /// Secondary guard (structural).
+    #[test]
+    fn session_key_zeroize_scans_auth_rs() {
+        let auth = SCANNED
+            .iter()
+            .find(|(f, _)| *f == "auth.rs")
+            .map(|(_, s)| *s)
+            .expect("auth.rs is in SCANNED");
+        let prod = production_region(auth);
+        assert!(
+            prod.lines().count() > 50,
+            "auth.rs production region is empty"
+        );
+        assert!(
+            !prod.contains("#[test]"),
+            "auth.rs: test code in prod region"
+        );
+        let anchor = "delegation: crate::spiffe::delegation_from_jwt(token.as_str()),";
+        assert!(prod.contains(anchor), "probe anchor missing from auth.rs");
+        let clean: Vec<(&str, String)> = SCANNED
+            .iter()
+            .map(|(f, s)| (*f, production_region(s)))
+            .collect();
+        let files = |set: &[(&str, String)]| -> Vec<Finding> {
+            let refs: Vec<(&str, &str)> = set.iter().map(|(f, p)| (*f, p.as_str())).collect();
+            copy_findings(&refs).0
+        };
+        let in_auth = |found: &[Finding]| found.iter().filter(|f| f.file == "auth.rs").count();
+        let baseline = in_auth(&files(&clean));
+        let perturbed: Vec<(&str, String)> = clean
+            .iter()
+            .map(|(f, p)| {
+                let p = if *f == "auth.rs" {
+                    p.replace(
+                        anchor,
+                        "delegation: crate::spiffe::delegation_from_jwt(&token.to_string()),",
+                    )
+                } else {
+                    p.clone()
+                };
+                (*f, p)
+            })
+            .collect();
+        let found = files(&perturbed);
+        assert!(
+            in_auth(&found) > baseline,
+            "a token copy added to auth.rs was not found: {:#?}",
+            found
+                .iter()
+                .filter(|f| f.file == "auth.rs")
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn session_key_zeroize_no_format_with_secret() {
@@ -11629,9 +11689,128 @@ mod reverse_close_tests {
         out
     }
 
+    /// `body` with `//` comments removed (whole-line and trailing ` //`) and
+    /// whitespace collapsed, so a comment quoting a call is not a call.
+    fn flat_code(body: &str) -> String {
+        body.lines()
+            .map(|l| {
+                let t = l.trim_start();
+                if t.starts_with("//") {
+                    ""
+                } else {
+                    l.split(" // ").next().unwrap_or(l)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Names in `body` bound, directly or through other `let` bindings, from
+    /// a `connect_upstream(` call: the upstream connection and everything
+    /// derived from it (`upstream_result`, `tls_stream`, ...). Discovered
+    /// from the let-bindings to a fixed point, not from a fixed list, so a
+    /// renamed binding is still found. Over-approximates (a value computed
+    /// from the stream, such as a status code, is included), which can only
+    /// add names to check.
+    fn upstream_bindings(body: &str) -> Vec<String> {
+        let flat = flat_code(body);
+        // (pattern names, right-hand side) of every `let`.
+        let mut lets: Vec<(Vec<String>, String)> = Vec::new();
+        for piece in flat.split("let ").skip(1) {
+            let Some((pat, rhs)) = piece.split_once(" = ") else {
+                continue;
+            };
+            let names: Vec<String> = pat
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| {
+                    !w.is_empty()
+                        && !["mut", "ref", "Some", "Ok", "Err", "None"].contains(w)
+                        && w.starts_with(|c: char| c.is_lowercase() || c == '_')
+                })
+                .map(str::to_string)
+                .collect();
+            let rhs_end = rhs.find(';').unwrap_or(rhs.len()).min(400);
+            let rhs = rhs.get(..rhs_end).unwrap_or(rhs).to_string();
+            lets.push((names, rhs));
+        }
+        let mut found: Vec<String> = Vec::new();
+        loop {
+            let before = found.len();
+            for (names, rhs) in &lets {
+                let derived = rhs.starts_with("connect_upstream(")
+                    || found.iter().any(|n| {
+                        rhs.match_indices(n.as_str()).any(|(i, _)| {
+                            let b = rhs[..i].chars().next_back();
+                            let a = rhs[i + n.len()..].chars().next();
+                            let ident = |c: char| c.is_alphanumeric() || c == '_';
+                            !b.is_some_and(ident) && !a.is_some_and(ident)
+                        })
+                    });
+                if derived {
+                    for n in names {
+                        if !found.contains(n) {
+                            found.push(n.clone());
+                        }
+                    }
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
+    /// Direct writes to an upstream binding in `body`: a method call
+    /// (`tls_stream.write_all(`, `.write(`, `.flush(`, `.write_buf(`,
+    /// `.write_all_buf(`, `.write_vectored(`) or a path call taking it
+    /// (`write_all(&mut tls_stream`).
+    fn direct_upstream_writes(body: &str) -> Vec<String> {
+        let flat = flat_code(body);
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut hits = Vec::new();
+        for name in upstream_bindings(body) {
+            for method in [
+                "write_all(",
+                "write(",
+                "flush(",
+                "write_buf(",
+                "write_all_buf(",
+                "write_vectored(",
+            ] {
+                // `name.method(`: `name` must start a word.
+                let call = format!("{name}.{method}");
+                if flat
+                    .match_indices(call.as_str())
+                    .any(|(i, _)| !flat[..i].chars().next_back().is_some_and(ident))
+                {
+                    hits.push(call);
+                }
+                // `method(&mut name`: `name` must end a word.
+                for arg in [
+                    format!("{method}&mut {name}"),
+                    format!("{method}&mut *{name}"),
+                ] {
+                    if flat
+                        .match_indices(arg.as_str())
+                        .any(|(i, _)| !flat[i + arg.len()..].chars().next().is_some_and(ident))
+                    {
+                        hits.push(arg);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
     /// R4-A-WR-01 structural pin: the only `send_upstream_request(` call in
     /// production code is the one inside `write_upstream_or_deny`, and each
-    /// of the three reverse handlers sends through that helper.
+    /// of the three reverse handlers sends through that helper and writes to
+    /// its upstream binding nowhere else (R5-A-IN-03). Secondary guard
+    /// (structural): the SPIFFE handlers cannot be driven end to end, so
+    /// their write-failure audit rests on this test plus reading the code.
     #[test]
     fn reverse_every_upstream_send_goes_through_helper() {
         let prod = production_text();
@@ -11670,6 +11849,36 @@ mod reverse_close_tests {
                 body.contains("write_upstream_or_deny("),
                 "{h} must send through write_upstream_or_deny"
             );
+            // Non-vacuity: the upstream bindings are discovered.
+            let names = upstream_bindings(&body);
+            for expected in ["upstream_result", "tls_stream"] {
+                assert!(
+                    names.iter().any(|n| n == expected),
+                    "{h}: binding {expected} not discovered: {names:?}"
+                );
+            }
+            let direct = direct_upstream_writes(&body);
+            assert!(
+                direct.is_empty(),
+                "{h} writes to its upstream outside write_upstream_or_deny: {direct:?}"
+            );
+            // The check can fail: a direct write added to this handler,
+            // before or after the helper, is found.
+            for probe in [
+                "tls_stream.write_all(&body).await?;",
+                "tokio::io::AsyncWriteExt::flush(&mut tls_stream).await?;",
+            ] {
+                let perturbed = body.replacen(
+                    "let Some(mut tls_stream) = write_upstream_or_deny(",
+                    &format!("{probe}\n    let Some(mut tls_stream) = write_upstream_or_deny("),
+                    1,
+                );
+                assert_ne!(perturbed, body, "{h}: probe anchor not found");
+                assert!(
+                    !direct_upstream_writes(&perturbed).is_empty(),
+                    "{h}: the probe {probe} was not caught"
+                );
+            }
             found += 1;
         }
         assert_eq!(found, 3, "no handler found");

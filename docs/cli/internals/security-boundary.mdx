@@ -53,10 +53,12 @@ document, as a content-control or DLP claim. nono was never designed to be one.
 
 This per-path split is not just prose. `crates/nono-proxy/tests/payload_surface_scan.rs` is a
 discovery-based scan — built by *class* (any `serde_json` parse/mutate/reserialize call site
-touching a request or response body), never by naming known functions — over
-`crates/nono-proxy/src/reverse.rs` and `crates/nono-proxy/src/capture.rs`. It pins today's
-5-site payload-touching set and is perturbation-proved: a synthetic new payload-touching call
-site makes the scan fail. If a future change adds a body-touching call site outside this
+touching a request or response body, including serde_json's streaming `Deserializer`), never
+by naming known functions — over five files of `crates/nono-proxy/src/`: `reverse.rs`,
+`capture.rs`, `oauth2.rs`, `agent_key.rs` and `auth.rs`. It reads code only (comments and
+string contents are ignored), and only an item-level `#[cfg(test)]` excludes code from it. It
+pins today's 6-site payload-touching set and is perturbation-proved: a synthetic new
+payload-touching call site makes the scan fail. If a future change adds a body-touching call site outside this
 documented set, the test goes red before this page's claim becomes stale — not after.
 
 The scan's own honest scope limit, carried forward rather than rounded away: it proves the

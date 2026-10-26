@@ -1112,13 +1112,35 @@ async fn run_accept_loop<A, F, S, H>(
 }
 
 /// Enforce the connection limit and spawn the task serving one accepted
-/// connection. The task holds a [`ConnectionSlot`] for its whole life.
+/// connection with [`handle_connection`]. The task holds a
+/// [`ConnectionSlot`] for its whole life.
 fn spawn_connection(
     stream: tokio::net::TcpStream,
     addr: std::net::SocketAddr,
     state: &Arc<ProxyState>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
+    spawn_connection_with(stream, addr, state, shutdown_rx, |s, st| async move {
+        handle_connection(s, &st).await
+    });
+}
+
+/// [`spawn_connection`] over an injected `handler` (the test seam for
+/// R5-A-IN-03: a test drives this exact function with a handler that
+/// panics). The limit check and the slot acquire run here on the accept
+/// task; the slot is moved into the spawned future, so it is released when
+/// that future is dropped: on return, on shutdown cancellation, or on a
+/// panic.
+fn spawn_connection_with<H, Fut>(
+    stream: tokio::net::TcpStream,
+    addr: std::net::SocketAddr,
+    state: &Arc<ProxyState>,
+    shutdown_rx: &watch::Receiver<bool>,
+    handler: H,
+) where
+    H: FnOnce(tokio::net::TcpStream, Arc<ProxyState>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
     // Connection limit enforcement
     let max = state.config.max_connections;
     if max > 0 {
@@ -1141,9 +1163,11 @@ fn spawn_connection(
         // Shutdown cancels this connection on whatever path it is on
         // (tunnel, relay, session route): the losing future is dropped,
         // which closes its sockets; dropping `slot` then releases the slot
-        // and this task's `Arc<ProxyState>`, also on a panic.
+        // and this task's `Arc<ProxyState>`, also on a panic (the handler is
+        // called inside the task, so a panic while it builds its future is
+        // covered too).
         tokio::select! {
-            result = handle_connection(stream, slot.state()) => {
+            result = handler(stream, Arc::clone(slot.state())) => {
                 if let Err(e) = result {
                     debug!("Connection handler error: {}", e);
                 }
@@ -7048,6 +7072,51 @@ mod tests {
             state.active_connections.load(Ordering::Relaxed),
             start,
             "a panicking connection task leaked its slot"
+        );
+        drop(state);
+        handle.shutdown();
+    }
+
+    /// R5-A-IN-03: `spawn_connection_with` itself (the function production's
+    /// `spawn_connection` is a one-line call of) releases the slot when its
+    /// handler panics. Secondary guard (structural seam): the production
+    /// handler is `handle_connection`, injected the same way.
+    #[tokio::test]
+    async fn spawn_connection_slot_released_on_panic() {
+        let (handle, _creds) = forward_close_proxy().await;
+        let state = handle.state_weak().upgrade().expect("state alive");
+        let start = state.active_connections.load(Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        let (stream, peer) = accepted.unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<usize>();
+        spawn_connection_with(stream, peer, &state, &rx, move |_s, st| async move {
+            let _ = seen_tx.send(st.active_connections.load(Ordering::Relaxed));
+            panic!("simulated handler panic");
+        });
+        let during = tokio::time::timeout(std::time::Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the handler ran")
+            .expect("the handler reported");
+        assert_eq!(
+            during,
+            start + 1,
+            "non-vacuity: the slot is held by the handler"
+        );
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.active_connections.load(Ordering::Relaxed) != start {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "a panicking handler leaked its slot: {} != {start}",
+            state.active_connections.load(Ordering::Relaxed)
         );
         drop(state);
         handle.shutdown();
