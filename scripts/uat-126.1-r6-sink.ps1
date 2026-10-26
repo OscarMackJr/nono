@@ -16,6 +16,11 @@
 #   ===== BEGIN ELEVATED BLOCK R6-<X>: <purpose> =====
 #   <commands>
 #   ===== END ELEVATED BLOCK R6-<X> =====
+# The four blocks, in paste order:
+#   ===== BEGIN ELEVATED BLOCK R6-A: harden the scratch sink and its parent =====   (after prepare)
+#   ===== BEGIN ELEVATED BLOCK R6-B: create the two probe sinks =====              (after prepare)
+#   ===== BEGIN ELEVATED BLOCK R6-C: apply the hint's own commands to the hint sink =====  (after verify)
+#   ===== BEGIN ELEVATED BLOCK R6-Z: cleanup =====                                  (after verify-hint)
 # Each block is also written to %TEMP%\uat-126.1-r6-block-R6-<X>.ps1 for reference. No other
 # console line starts with '=====', and the PASTE|/HINT| lines the tests print go to the log
 # only, so no step's output can be mistaken for a block.
