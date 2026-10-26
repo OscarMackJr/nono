@@ -8953,7 +8953,7 @@ mod session_key_zeroize_tests {
         ("oauth2.rs", "token_response_body", "format!(", 1, "error text formats the integer HTTP status only, never the body"),
         ("oauth2.rs", "connect_and_send", "format!(", 9, "host text: `host` is the token_url host (the scanner over-approximates every parameter of a Zeroizing-returning fn as a term); the credential rides only in `request`, which is never formatted"),
         ("oauth2.rs", "connect_and_send", ".to_string()", 1, "host text for the TLS ServerName (token_url host, not a credential)"),
-        ("spiffe.rs", "fetch_token", "format!(", 1, "error text formats integer seconds (the SVID's remaining lifetime) only"),
+        ("spiffe.rs", "expired_error", "format!(", 1, "error text formats integer seconds (the SVID's remaining lifetime, unsigned_abs) only; factored out of fetch_token in 126.1-65"),
         ("spiffe.rs", "fetch_token", ".to_string()", 2, "one is the SPIFFE ID (identity text, not a credential); one copies the JWT-SVID out of spiffe_workload's SVID value straight into Zeroizing<String> at exact size (str::to_string allocates len); the SVID value itself is the crate-external residual"),
         ("spiffe.rs", "check_nbf", "format!(", 1, "error text formats the integer nbf and now timestamps only"),
         ("spiffe.rs", "delegation_from_jwt", ".to_string()", 1, "the act.sub claim (a SPIFFE ID for audit), not the token; the decoded claims segment is not a bearer credential (no signature)"),
