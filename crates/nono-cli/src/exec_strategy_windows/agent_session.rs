@@ -3296,6 +3296,188 @@ mod tests {
         assert_eq!(stub.revoke_calls(), 1);
     }
 
+    // -- Plan 126.1-69 (R5-C-WR-03): the PRODUCTION step order -------------
+    //
+    // The CLI test `agent_cli_dry_run_exits_zero_and_never_loads_the_user_key`
+    // proves a dry run stops before the sink step. These two tests, which run
+    // on every host, prove what lies behind that step with the PRODUCTION
+    // steps (`ProductionSteps`) on a scratch sink:
+    // 1. on a hardened sink the same inputs reach the user-key load (so a
+    //    dry run that skipped it skipped a reachable load);
+    // 2. on a legacy sink they stop at the sink step (so the sink step comes
+    //    BEFORE the user-key load, and a Legacy-host refusal really is earlier).
+
+    /// The user-key variable both tests leave absent. It is used by no other
+    /// test.
+    const PREPARE_ORDER_USER_KEY_VAR: &str = "NONO_TEST_AGENT_PREPARE_ORDER_ABSENT_69";
+
+    const USER_KEY_LOAD_REFUSAL: &str = "agent.user_key could not be loaded from its env:// source";
+    const HARDENED_SINK_REFUSAL: &str =
+        "an agent session requires the hardened sink shape (fail-secure: not started)";
+
+    /// The production `create_session_dir` and `mint`, unchanged, with two
+    /// test-only differences that leave the ORDER untouched: the steps taken
+    /// are logged, and the pre-spawn `Refused` receipt is not written (the
+    /// scratch sink is hardened, so a written record could only be removed
+    /// elevated). The created session directory is kept so the test can
+    /// discard it.
+    struct LoggedProductionSteps<'a> {
+        inner: ProductionSteps<'a>,
+        log: Vec<&'static str>,
+        dir: Option<SessionDir>,
+    }
+
+    impl AgentLaunchSteps for LoggedProductionSteps<'_> {
+        fn create_session_dir(&mut self, session_id: &str) -> Result<SessionDir> {
+            self.log.push("dir");
+            let dir = self.inner.create_session_dir(session_id)?;
+            self.dir = Some(dir.clone());
+            Ok(dir)
+        }
+
+        fn mint(&mut self, req: &AgentLaunchRequest) -> Result<MintedSession> {
+            self.log.push("mint");
+            self.inner.mint(req)
+        }
+
+        fn start_proxy(
+            &mut self,
+            key: KeyMaterial,
+            expires_at_unix: u64,
+            user_key_digest: &UserKeyDigest,
+            routes: Vec<SessionRouteSpec>,
+        ) -> Result<ActiveProxyRuntime> {
+            self.log.push("proxy");
+            self.inner
+                .start_proxy(key, expires_at_unix, user_key_digest, routes)
+        }
+
+        fn emit_refusal(&mut self, _session_id: &str, _dir: Option<&SessionDir>) {
+            self.log.push("refusal");
+        }
+
+        fn refusal_emitter(&self) -> RefusalEmitter {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    /// Run `prepare_agent_launch` with the production steps against whatever
+    /// sink `test_sink_root` resolves to, with the user-key variable removed
+    /// (saved and restored under the env lock). Returns the error text and
+    /// the steps log; an unsealed session directory is discarded.
+    fn production_prepare_error(session_id: &str) -> (String, Vec<&'static str>) {
+        let mut req = launch_req(3600, &["hometown"]);
+        req.agent.user_key = format!("env://{PREPARE_ORDER_USER_KEY_VAR}");
+        let network = NetworkIntent::ProxyFiltered(Box::new(ProxyLaunchOptions {
+            active: true,
+            allow_domain: vec![AllowDomainEntry::Plain("hometown.example.com".to_string())],
+            ..ProxyLaunchOptions::default()
+        }));
+        let allowed = crate::proxy_runtime::resolve_allowed_hosts(&network).unwrap();
+        let mut caps = crate::validated_caps::validated_for_test(nono::CapabilitySet::new());
+        let mut steps = LoggedProductionSteps {
+            inner: ProductionSteps {
+                caps: &mut caps,
+                network: &network,
+            },
+            log: Vec::new(),
+            dir: None,
+        };
+        let result = {
+            let _lock = crate::test_env::lock_env();
+            let env = crate::test_env::EnvVarGuard::set_all(&[(PREPARE_ORDER_USER_KEY_VAR, "x")]);
+            env.remove(PREPARE_ORDER_USER_KEY_VAR);
+            assert!(std::env::var_os(PREPARE_ORDER_USER_KEY_VAR).is_none());
+            prepare_agent_launch(&mut steps, &req, session_id, &allowed)
+        };
+        if let Some(dir) = steps.dir.take() {
+            dir.discard_unsealed().unwrap();
+        }
+        match result {
+            Ok(prepared) => {
+                let _ = prepared.guard.finish(0);
+                panic!("the launch must be refused with the user-key variable absent")
+            }
+            Err(e) => (format!("{e}\n{e:?}"), steps.log),
+        }
+    }
+
+    /// Plan 126.1-69 (R5-C-WR-03), reachability: on a HARDENED sink the
+    /// production steps pass the sink step and the session directory and
+    /// stop at the user-key load, with the scheme-only text.
+    ///
+    /// No popeye is contacted: `load_user_key` is the first statement of
+    /// `mint_agent_session`, ahead of `AgentKeyClient::new`, so the failing
+    /// load means no client was ever built (and the request's FQDNs are
+    /// `*.example.com`, which nothing here serves).
+    #[test]
+    fn agent_prepare_reaches_user_key_load_on_hardened_sink() {
+        use crate::receipt_sink::{resolve_sink_dir, sink_verdict, test_sink_root, SinkShape};
+
+        let root = tempfile::tempdir().unwrap();
+        // Scratch sink under %TEMP% has user-owned ancestors; the chain rule
+        // is covered by sink_verdict_untrusted_ancestor_is_legacy.
+        let seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
+        let sink = resolve_sink_dir().unwrap();
+        assert_eq!(sink, root.path().join("nono").join("receipts"));
+        assert!(
+            !sink.exists(),
+            "the production sink step creates it hardened"
+        );
+
+        let (text, log) = production_prepare_error("sess-order-hardened");
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Hardened);
+        drop(seam);
+
+        assert!(
+            text.contains(USER_KEY_LOAD_REFUSAL),
+            "the hardened-sink run must reach the user-key load: {text}"
+        );
+        assert!(
+            !text.contains(HARDENED_SINK_REFUSAL),
+            "the sink step must have passed: {text}"
+        );
+        assert!(
+            !text.contains(PREPARE_ORDER_USER_KEY_VAR),
+            "the user-key source must not be shown: {text}"
+        );
+        // The directory step (sink provisioning + session directory) passed,
+        // the mint was entered and refused, and no proxy was started.
+        assert_eq!(log, vec!["dir", "mint", "refusal"]);
+    }
+
+    /// Plan 126.1-69 (R5-C-WR-03), order: the same inputs on a LEGACY sink
+    /// stop at the sink step, never at the user-key load. Together with
+    /// `agent_prepare_reaches_user_key_load_on_hardened_sink` this fixes the
+    /// order sink step -> user-key load on every host.
+    #[test]
+    fn agent_prepare_sink_step_precedes_user_key() {
+        use crate::receipt_sink::{resolve_sink_dir, sink_verdict, test_sink_root, SinkShape};
+
+        let root = tempfile::tempdir().unwrap();
+        let seam = test_sink_root::Override::with_trusted_chain(root.path().to_path_buf());
+        let sink = resolve_sink_dir().unwrap();
+        // A plain directory has an inherited, unprotected DACL: Legacy on its
+        // own descriptor, whatever the seam says about the chain.
+        std::fs::create_dir_all(&sink).unwrap();
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Legacy);
+
+        let sid = "sess-order-legacy";
+        let (text, log) = production_prepare_error(sid);
+        drop(seam);
+
+        assert!(
+            text.contains(HARDENED_SINK_REFUSAL),
+            "the legacy-sink run must stop at the sink step: {text}"
+        );
+        assert!(
+            !text.contains("agent.user_key could not be loaded"),
+            "the sink step must come before the user-key load: {text}"
+        );
+        assert_eq!(log, vec!["dir"], "the mint was never entered");
+        assert!(!sink.join(sid).exists(), "no session directory was created");
+    }
+
     /// Plan 30 (R2-B-IN-06), guard half: the context built by
     /// `prepare_agent_launch` shares its "a Refused record is chained" flag
     /// with the revoke guard. With the flag set and no receipt projection

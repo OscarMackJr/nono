@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 const USER_KEY_VAR: &str = "NONO_E2E_CLI_USER_KEY_UNSET";
 const HOMETOWN: &str = "hometown.nono-e2e.invalid";
+/// The agent-session refusal on a sink that is not hardened (plan 46).
+const HARDENED_SINK_REFUSAL: &str =
+    "an agent session requires the hardened sink shape (fail-secure: not started)";
 
 fn write_profiles(dir: &Path) -> (PathBuf, PathBuf) {
     let agent = dir.join("agentp.json");
@@ -190,7 +193,24 @@ fn agent_cli_explicit_file_agent_profile_outside_locked_home_is_refused() {
 /// key variable REMOVED. A mint would have to read that variable first, so
 /// exit 0 proves the dry run never loaded the user key and never contacted
 /// popeye. The control run below shows the same inputs without `--dry-run`
-/// fail at exactly that step.
+/// fail at a step the dry run never reached.
+///
+/// The claim rests on three tests, each able to fail on every host (plan
+/// 126.1-69, R5-C-WR-03):
+/// 1. this test: `--dry-run` exits 0 with no sink refusal. On a host whose
+///    real sink is Legacy the control run is refused at the sink step, so the
+///    dry run stopped before the sink step; on a hardened host the control
+///    run reaches the user-key load directly;
+/// 2. `agent_prepare_sink_step_precedes_user_key` (unit test, scratch Legacy
+///    sink): the production steps stop at the sink step, never at the
+///    user-key load, so the sink step comes BEFORE the user-key load;
+/// 3. `agent_prepare_reaches_user_key_load_on_hardened_sink` (unit test,
+///    scratch hardened sink under the cfg(test) trusted-chain seam): the same
+///    inputs pass the sink step and reach the user-key load.
+///
+/// No production override relocates the sink for this test: a sink-root
+/// override in a built binary would be the bypass `resolve_sink_dir` exists
+/// to prevent.
 ///
 /// Side effect of the control run (Phase 126.1 plan 20, B-WR-03): it creates
 /// the session directory and writes a `Refused` record to the REAL machine
@@ -218,6 +238,14 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
     let t = text(&out);
     assert!(t.contains("dry-run"), "{t}");
     assert!(!t.contains("popeye"), "no popeye contact is reported: {t}");
+    assert!(
+        !t.contains(HARDENED_SINK_REFUSAL),
+        "the dry run must stop before the sink step: {t}"
+    );
+    assert!(
+        !t.contains("agent.user_key could not be loaded"),
+        "the dry run must not load the user key: {t}"
+    );
 
     // Control (perturbation): without --dry-run the identical inputs reach
     // the mint, which cannot load the (absent) user key and refuses. The
@@ -252,16 +280,17 @@ fn agent_cli_dry_run_exits_zero_and_never_loads_the_user_key() {
     // machine sink is still in the legacy shape, an agent session is refused
     // at the sink step, BEFORE the mint (fail-secure: not started), so the
     // user-key step cannot be reached here. The refusal must then be exactly
-    // that one, and the user-key step is proven on a hardened host (plan
-    // 126.1-53 UAT).
-    if lt.contains("an agent session requires the hardened sink shape (fail-secure: not started)") {
+    // that one. Plan 126.1-69 (R5-C-WR-03): what lies behind the sink step is
+    // proven on every host by the two named unit tests (see the doc comment).
+    if lt.contains(HARDENED_SINK_REFUSAL) {
         assert!(
             !lt.contains("agent.user_key could not be loaded"),
             "a sink refusal comes before the user-key load: {lt}"
         );
         eprintln!(
-            "agent_cli_dry_run: the real machine sink is legacy on this host; the control run was \
-             refused at the sink step (the user-key step is covered by the hardened-host UAT)"
+            "agent_cli_dry_run: legacy real sink; user-key reachability is proven by \
+             agent_prepare_reaches_user_key_load_on_hardened_sink and \
+             agent_prepare_sink_step_precedes_user_key"
         );
         return;
     }
