@@ -2760,13 +2760,19 @@ pub fn open_directory_no_follow_read(path: &Path) -> Result<std::fs::File> {
 ///   `OPEN_EXISTING` (no create flags). `FILE_FLAG_OPEN_REPARSE_POINT` opens a
 ///   junction or symbolic link AS ITSELF instead of its target.
 ///   `FILE_FLAG_BACKUP_SEMANTICS` lets a directory (or a directory junction)
-///   be opened at all; without it such an open fails with `ACCESS_DENIED`
+///   be opened at all; std's `OpenOptions` does not set it, and without it
+///   such an open fails with `ACCESS_DENIED` (measured, phase 126.1 plan 72)
 ///   before the attribute check below can classify the object.
 /// - Access: `access | FILE_READ_ATTRIBUTES`. The attribute check reads
-///   through the handle (`GetFileInformationByHandle`), which needs
-///   `FILE_READ_ATTRIBUTES`, so it is always added. A protected receipt chain
-///   file's DACL grants the writing user `0x0012008D`, which includes it
-///   (`0x80`), so an append-only caller still opens its own chain file.
+///   through the handle (`GetFileInformationByHandle`, and
+///   `GetFileInformationByHandleEx(FileAttributeTagInfo)` for a reparse
+///   point). `FILE_READ_ATTRIBUTES` is the documented right for reading
+///   attributes, so it is always added rather than relied on implicitly. (On
+///   the measuring host both queries also succeeded through a handle opened
+///   with `SYNCHRONIZE` alone; the bit is added so the check does not depend
+///   on that.) A protected receipt chain file's DACL grants the writing user
+///   `0x0012008D`, which includes it (`0x80`), so an append-only caller still
+///   opens its own chain file.
 /// - Share: `share_mode`, exactly as given (a caller that holds the file
 ///   against delete passes no `FILE_SHARE_DELETE`).
 ///
