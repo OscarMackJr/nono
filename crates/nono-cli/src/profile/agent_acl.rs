@@ -172,10 +172,6 @@ pub(crate) fn agent_profile_home() -> Result<PathBuf> {
         .join("profiles"))
 }
 
-/// The header line of every printed remedy block. Each line after it is one
-/// command, meant to be pasted into an elevated PowerShell (R4-B-WR-02).
-pub(crate) const REMEDY_HEADER: &str = "Run from an ELEVATED PowerShell, one line at a time:";
-
 /// What nono prints to fix an ACL refusal: prose notes (never a command) and
 /// the commands themselves, one per element.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,15 +180,11 @@ struct Remedy {
     commands: Vec<String>,
 }
 
-/// [`REMEDY_HEADER`] followed by one command per line. Nothing follows the
-/// last command, and no command line carries prose.
+/// [`REMEDY_HEADER`], one command per line, then the prose terminator
+/// ([`crate::receipt_sink::render_command_block`], plan 126.1-58): no command
+/// line carries prose, and nothing appended to the error lands on a command.
 pub(crate) fn render_remedy_block(commands: &[String]) -> String {
-    let mut block = String::from(REMEDY_HEADER);
-    for command in commands {
-        block.push('\n');
-        block.push_str(command);
-    }
-    block
+    crate::receipt_sink::render_command_block(commands)
 }
 
 /// The full refusal text: `reason_line` (which must end with
@@ -240,12 +232,6 @@ fn setup_hint(dir: &Path) -> Remedy {
     }
 }
 
-/// icacls rights Users keep on an ancestor so a non-elevated receipt writer can
-/// still create the sink under it: `WD` = FILE_ADD_FILE, `AD` =
-/// FILE_ADD_SUBDIRECTORY. Both are in the tolerated set of the Ancestor rule
-/// (asserted by `agent_acl_ancestor_hint_passes_ancestor_rule`).
-const ANCESTOR_USERS_CREATE_ICACLS: &str = "(CI)(WD,AD)";
-
 /// `p` brought to the form `check_ancestors` produces (R4-B-WR-01): canonical
 /// (verbatim `\\?\C:\...` on Windows) when it exists; otherwise its nearest
 /// existing ancestor canonicalized with the remaining components re-joined.
@@ -283,10 +269,18 @@ fn sink_is_under(sink: &Path, ancestor: &Path) -> bool {
 /// The remedy for an ANCESTOR of the profile directory that failed the
 /// Ancestor rule. It names that ancestor and is derived from the Ancestor
 /// predicate: the result is owned by Administrators with no non-trusted
-/// write-class right beyond [`ANCESTOR_USERS_CREATE_ICACLS`], which the
-/// predicate tolerates. When `sink` lies under `ancestor`, the receipt sink's
-/// hardening block ([`crate::receipt_sink::sink_setup_commands`]) follows:
-/// the sink keeps only `receipt_sink::HARDENED_SINK_USERS_RIGHTS` for Users,
+/// write-class right beyond `receipt_sink::ANCESTOR_USERS_CREATE_ICACLS`,
+/// which the predicate tolerates. When `sink` lies under `ancestor`, the
+/// receipt sink's hardening block ([`crate::receipt_sink::sink_setup_block`])
+/// is merged in, never duplicated (plan 126.1-58, R5-C-IN-01):
+/// - `ancestor` IS the sink's parent: the sink block alone (its parent lines
+///   are this ancestor's commands);
+/// - otherwise: the sink's link checks, create and freeze first, then the
+///   ancestor commands, then the sink's parent and sink lines. The freeze
+///   runs before any re-ACL above the records, so no record's effective
+///   access changes.
+///
+/// The sink keeps only `receipt_sink::HARDENED_SINK_USERS_RIGHTS` for Users,
 /// with no inheritance flag and no right that re-ACLs, re-owns or deletes.
 fn ancestor_setup_hint(ancestor: &Path, sink: Option<&Path>) -> Remedy {
     let anc_text = crate::receipt_sink::command_path_text(ancestor);
@@ -296,7 +290,7 @@ fn ancestor_setup_hint(ancestor: &Path, sink: Option<&Path>) -> Remedy {
     // A volume root or a direct child of it (C:\, C:\ProgramData, C:\Windows)
     // is a system object: re-owning it is not a remedy this tool prints. The
     // only command is a read of its current ACL to compare with the stock one.
-    if ancestor.components().count() <= 3 {
+    if crate::receipt_sink::is_system_directory(ancestor) {
         let note = format!(
             "The system directory {shown} fails the ancestor rule. Restore its stock owner and \
              ACL (do not re-own system directories with takeown), then re-run. Its current ACL:"
@@ -329,24 +323,39 @@ fn ancestor_setup_hint(ancestor: &Path, sink: Option<&Path>) -> Remedy {
             };
         }
     };
-    let mut commands = vec![
-        format!("takeown /F '{a}' /A"),
-        format!(
-            "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
-             \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
-        ),
-        format!("icacls '{a}' /grant \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""),
-    ];
+    let mut commands = crate::receipt_sink::ancestor_commands(&a);
     if let Some(sink) = sink.filter(|s| sink_is_under(s, ancestor)) {
-        match crate::receipt_sink::sink_setup_commands(sink) {
-            Ok(sink_commands) => {
-                notes.push(format!(
-                    "The receipt sink {} lies under it and must be hardened too: the last {} \
-                     commands below do that, without moving, rewriting or deleting any record.",
-                    sink.display(),
-                    sink_commands.len()
-                ));
-                commands.extend(sink_commands);
+        match crate::receipt_sink::sink_setup_block(sink) {
+            Ok(block) => {
+                let is_parent = sink
+                    .parent()
+                    .is_some_and(|p| same_form(p) == same_form(ancestor));
+                if is_parent {
+                    notes.push(format!(
+                        "The receipt sink {} lies directly under it and must be hardened too: \
+                         the commands below harden the sink and this directory (its parent) \
+                         together, freezing existing records before any ACL change.",
+                        sink.display()
+                    ));
+                    commands = block.commands();
+                } else {
+                    notes.push(format!(
+                        "The receipt sink {} lies under it and must be hardened too: the \
+                         commands below check for links, create the sink and freeze its \
+                         existing records BEFORE this directory's ACL changes, then harden the \
+                         sink's parent and the sink.",
+                        sink.display()
+                    ));
+                    commands = block
+                        .preflight
+                        .iter()
+                        .chain(&commands)
+                        .chain(&block.parent)
+                        .chain(&block.sink)
+                        .cloned()
+                        .collect();
+                }
+                notes.extend(block.notes);
             }
             Err(e) => notes.push(format!(
                 "The receipt sink {} lies under it and must be hardened too, but no commands can \
@@ -618,6 +627,7 @@ pub(crate) mod test_bypass {
 mod tests {
     use super::*;
     use crate::receipt_sink::REACL_OR_DELETE_CLASS as ANCESTOR_WRITE_CLASS;
+    use crate::receipt_sink::{ANCESTOR_USERS_CREATE_ICACLS, REMEDY_HEADER, REMEDY_TERMINATOR};
 
     /// Render `sddl` through the OS (string -> descriptor -> string) so the
     /// classifier sees exactly the shape `GetSecurityInfo` + conversion emit.
@@ -1057,6 +1067,8 @@ mod tests {
     struct Tree {
         _tmp: tempfile::TempDir,
         ancestor: PathBuf,
+        /// `<tmp>` canonical: an ancestor ABOVE the sink's parent.
+        higher: PathBuf,
         sink: PathBuf,
         outside_sink: PathBuf,
     }
@@ -1073,9 +1085,11 @@ mod tests {
         let sink = plain.join("receipts");
         assert!(!sink.to_str().unwrap().starts_with(r"\\?\"), "{sink:?}");
         let outside_sink = tmp.path().join("nono-x").join("receipts");
+        let higher = std::fs::canonicalize(tmp.path()).unwrap();
         Tree {
             _tmp: tmp,
             ancestor,
+            higher,
             sink,
             outside_sink,
         }
@@ -1118,7 +1132,107 @@ mod tests {
         assert_eq!(none.commands, outside.commands);
     }
 
-    const ALLOWED_HEADS: [&str; 4] = ["takeown", "icacls", "New-Item", "Get-ChildItem"];
+    /// Plan 126.1-58 widened this list by `Get-Item` only (the link checks);
+    /// `Where-Object` joins the in-pipeline commands and `throw` is a
+    /// statement, not a command.
+    /// Plan 126.1-58 (R5-C-IN-01): the ancestor remedy never prints a
+    /// command twice. When the ancestor IS the sink's parent it prints the
+    /// sink block alone (one parent takeown); for a higher ancestor the
+    /// sink's link checks, create and freeze come before the ancestor's
+    /// commands, then the sink's parent and sink lines.
+    #[test]
+    fn ancestor_hint_no_duplicate_commands() {
+        let t = tree();
+        let no_dupes = |label: &str, r: &Remedy| {
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &r.commands {
+                assert!(
+                    seen.insert(c.as_str()),
+                    "{label}: duplicate line {c:?}: {r:#?}"
+                );
+            }
+        };
+
+        // Ancestor == the sink's parent.
+        let parent_case = ancestor_setup_hint(&t.ancestor, Some(&t.sink));
+        no_dupes("parent", &parent_case);
+        assert_eq!(
+            parent_case.commands,
+            crate::receipt_sink::sink_setup_commands(&t.sink).unwrap(),
+            "the sink block alone"
+        );
+        let takeowns: Vec<&String> = parent_case
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("takeown"))
+            .collect();
+        assert_eq!(takeowns.len(), 2, "parent + sink: {parent_case:#?}");
+        let parent_shown =
+            crate::receipt_sink::command_path_text(t.sink.parent().unwrap()).unwrap();
+        assert_eq!(
+            takeowns
+                .iter()
+                .filter(|c| **c == &format!("takeown /F '{parent_shown}' /A"))
+                .count(),
+            1,
+            "exactly one parent takeown: {parent_case:#?}"
+        );
+
+        // A higher ancestor.
+        let higher = ancestor_setup_hint(&t.higher, Some(&t.sink));
+        no_dupes("higher", &higher);
+        let higher_shown = crate::receipt_sink::command_path_text(&t.higher).unwrap();
+        let pos = |pred: &dyn Fn(&str) -> bool| {
+            let at: Vec<usize> = higher
+                .commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| pred(c))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(at.len(), 1, "{higher:#?}");
+            at[0]
+        };
+        let create = pos(&|c| c.starts_with("New-Item"));
+        let freeze = pos(&|c| c.contains("/inheritance:d"));
+        let anc_takeown = pos(&|c| c == format!("takeown /F '{higher_shown}' /A"));
+        let anc_reacl = pos(&|c| c.starts_with(&format!("icacls '{higher_shown}' /inheritance:r")));
+        assert!(create < anc_takeown && freeze < anc_takeown, "{higher:#?}");
+        assert!(freeze < anc_reacl, "{higher:#?}");
+        assert_eq!(
+            higher
+                .commands
+                .iter()
+                .filter(|c| c.starts_with("takeown"))
+                .count(),
+            3,
+            "ancestor + parent + sink: {higher:#?}"
+        );
+        // Every sink-block line is present, once.
+        for c in crate::receipt_sink::sink_setup_commands(&t.sink).unwrap() {
+            assert_eq!(
+                higher.commands.iter().filter(|h| **h == c).count(),
+                1,
+                "{c}: {higher:#?}"
+            );
+        }
+        // Both carry the two prose notes, never on a command line.
+        for r in [&parent_case, &higher] {
+            assert!(
+                r.notes.iter().any(|n| n.contains("cannot revoke a handle")),
+                "{r:#?}"
+            );
+            assert!(
+                r.notes
+                    .iter()
+                    .any(|n| n.contains("replaced by a fresh one")
+                        && n.contains("operator's choice")),
+                "{r:#?}"
+            );
+        }
+    }
+
+    const ALLOWED_HEADS: [&str; 5] = ["takeown", "icacls", "New-Item", "Get-ChildItem", "Get-Item"];
 
     /// Every printed remedy kind, as (label, full text).
     fn remedy_texts(t: &Tree) -> Vec<(&'static str, String)> {
@@ -1138,6 +1252,11 @@ mod tests {
             (
                 "ancestor with sink",
                 refuse_with_sink("p", reason, &t.ancestor, AclRole::Ancestor, Some(&t.sink))
+                    .to_string(),
+            ),
+            (
+                "higher ancestor with sink",
+                refuse_with_sink("p", reason, &t.higher, AclRole::Ancestor, Some(&t.sink))
                     .to_string(),
             ),
             (
@@ -1194,7 +1313,14 @@ mod tests {
                 "{label}: only the reason line may say fail-secure: {line:?}"
             );
         }
-        let commands = lines[header + 1..].to_vec();
+        // Plan 126.1-58: the block ends on the prose terminator, so nothing
+        // appended to the error can land on a command line.
+        assert_eq!(
+            lines.last().copied(),
+            Some(REMEDY_TERMINATOR),
+            "{label}: the block must end on the terminator: {text}"
+        );
+        let commands = lines[header + 1..lines.len() - 1].to_vec();
         assert!(!commands.is_empty(), "{label}: no command after the header");
         for command in &commands {
             assert!(
@@ -1204,8 +1330,10 @@ mod tests {
                 "{label}: not a command line: {command:?}"
             );
         }
-        let last = commands.last().unwrap();
-        assert!(text.ends_with(last), "{label}: text after the last command");
+        assert!(
+            text.ends_with(REMEDY_TERMINATOR),
+            "{label}: text after the terminator"
+        );
         commands
     }
 
@@ -1280,7 +1408,8 @@ mod tests {
             }
             for cmd in lines.iter().filter_map(|l| l.strip_prefix("cmd=")) {
                 assert!(
-                    ALLOWED_HEADS.contains(&cmd) || cmd == "Out-Null" || cmd == "ForEach-Object",
+                    ALLOWED_HEADS.contains(&cmd)
+                        || ["Out-Null", "ForEach-Object", "Where-Object"].contains(&cmd),
                     "{label}: command {cmd}"
                 );
             }

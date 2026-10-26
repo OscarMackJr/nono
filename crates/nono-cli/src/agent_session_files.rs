@@ -82,7 +82,7 @@ fn err(msg: impl AsRef<str>) -> NonoError {
 /// prose note, then the shared remedy block
 /// ([`render_refusal`](crate::profile::agent_acl::render_refusal), plan 47
 /// R4-B-WR-02): the header line and the
-/// [`sink_setup_commands`](crate::receipt_sink::sink_setup_commands), one per
+/// [`sink_setup_block`](crate::receipt_sink::sink_setup_block) commands, one per
 /// line, with no prose on a command line.
 pub(crate) fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
     let reason_line = format!(
@@ -90,15 +90,17 @@ pub(crate) fn hardened_sink_refusal(dir: &Path, reason: &str) -> NonoError {
          (fail-secure: not started)",
         dir.display()
     );
-    let (notes, commands) = match crate::receipt_sink::sink_setup_commands(dir) {
-        Ok(commands) => (
-            vec![
-                "The commands below bring the sink to the hardened shape; no existing \
-                  record is moved, rewritten or deleted."
+    let (notes, commands) = match crate::receipt_sink::sink_setup_block(dir) {
+        Ok(block) => {
+            let commands = block.commands();
+            let mut notes = vec![
+                "The commands below bring the sink to the hardened shape; no existing record is \
+                 moved, rewritten or deleted."
                     .to_string(),
-            ],
-            commands,
-        ),
+            ];
+            notes.extend(block.notes);
+            (notes, commands)
+        }
         Err(e) => (
             vec![format!(
                 "No setup commands can be printed for this path: {e}"

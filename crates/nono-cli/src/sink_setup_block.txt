@@ -1,0 +1,12 @@
+Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
+Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
+New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
+takeown /F 'C:\ProgramData\nono\receipts' /A
+icacls 'C:\ProgramData\nono\receipts' /reset
+icacls 'C:\ProgramData\nono\receipts' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)"
+icacls 'C:\ProgramData\nono\receipts' /setintegritylevel M

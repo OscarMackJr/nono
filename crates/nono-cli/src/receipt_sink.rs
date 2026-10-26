@@ -70,7 +70,7 @@
 //! OWNER RIGHTS read/traverse not inheritable), so the writer never holds
 //! WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD on a sink it created.
 //! An existing sink is brought to the hardened shape by an administrator
-//! ([`sink_setup_commands`], printed in every guarding-failure hint).
+//! ([`sink_setup_block`], printed in every guarding-failure hint).
 //!
 //! **Chain files.** Every `<session_id>.jsonl` is created atomically with its
 //! own protected DACL (SYSTEM full, Administrators full, the writing user
@@ -1237,39 +1237,208 @@ pub(crate) fn command_path_text(path: &Path) -> Result<String> {
     Ok(shown)
 }
 
-/// The elevated PowerShell commands, one per element, that bring `sink` to the
-/// hardened shape from any starting state: create it, FREEZE each existing
-/// direct child (inherited ACEs copied to explicit, so no existing record's
-/// effective access changes and no record is moved, rewritten or deleted),
-/// take ownership for Administrators, reset, set the three-ACE protected
-/// DACL, and replace any Low label with Medium.
+/// The header line of every printed remedy block (the sink setup block and
+/// the agent-profile ACL remedies). Each line after it, up to
+/// [`REMEDY_TERMINATOR`], is one command meant to be pasted into an elevated
+/// PowerShell (R4-B-WR-02).
+pub(crate) const REMEDY_HEADER: &str = "Run from an ELEVATED PowerShell, one line at a time:";
+
+/// The prose line that ends every printed remedy block (plan 126.1-58,
+/// R5-B-IN-03 / R5-C-IN-12). Whatever a caller appends to the rendered error
+/// (`NonoError`'s ` (HRESULT: 0x..)` suffix, a wrapping reason) lands on THIS
+/// line, never on a command line.
+pub(crate) const REMEDY_TERMINATOR: &str =
+    "End of the elevated commands; nothing on or after this line is a command. Re-run nono \
+     once every line above has completed.";
+
+/// icacls rights Users keep on an ancestor (and on the sink's parent) so a
+/// non-elevated receipt writer can still create the sink under it: `WD` =
+/// FILE_ADD_FILE, `AD` = FILE_ADD_SUBDIRECTORY. Both are in the tolerated set
+/// of the Ancestor rule (asserted by
+/// `agent_acl_ancestor_hint_passes_ancestor_rule`).
+pub(crate) const ANCESTOR_USERS_CREATE_ICACLS: &str = "(CI)(WD,AD)";
+
+/// [`REMEDY_HEADER`], one command per line, then [`REMEDY_TERMINATOR`]. No
+/// command line carries prose, and the block always ends on prose.
+pub(crate) fn render_command_block(commands: &[String]) -> String {
+    let mut block = String::from(REMEDY_HEADER);
+    for command in commands {
+        block.push('\n');
+        block.push_str(command);
+    }
+    block.push('\n');
+    block.push_str(REMEDY_TERMINATOR);
+    block
+}
+
+/// The elevated commands that bring a NON-system directory `a` (already
+/// rendered by [`command_path_text`]) to the shape the Ancestor rule accepts:
+/// owned by Administrators, inheritance removed, SYSTEM/Administrators full,
+/// Users read plus [`ANCESTOR_USERS_CREATE_ICACLS`]. The one text for the
+/// agent-profile ancestor remedy and the sink's parent lines.
+pub(crate) fn ancestor_commands(a: &str) -> Vec<String> {
+    vec![
+        format!("takeown /F '{a}' /A"),
+        format!(
+            "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
+             \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
+        ),
+        format!("icacls '{a}' /grant \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""),
+    ]
+}
+
+/// A volume root or a direct child of one (`C:\`, `C:\ProgramData`): a
+/// system object no printed remedy re-owns or re-ACLs.
+pub(crate) fn is_system_directory(dir: &Path) -> bool {
+    dir.components().count() <= 3
+}
+
+/// The elevated command that stops the paste when `p` is a link (any
+/// reparse point): a pipeline, so it is one parseable line.
+fn link_check_command(p: &str) -> String {
+    [
+        "Get-Item -LiteralPath '",
+        p,
+        "' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match \
+         'ReparsePoint' \x7d | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or \
+         reparse point; run none of the remaining lines') \x7d",
+    ]
+    .concat()
+}
+
+/// The sink setup block in its parts (plan 126.1-58). [`Self::commands`]
+/// orders them: `preflight`, `parent`, `sink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SinkSetupBlock {
+    /// Prose, printed before the header; never a command.
+    pub(crate) notes: Vec<String>,
+    /// Refuse a link at the parent and at the sink, create the sink, FREEZE
+    /// its existing direct children (link children skipped), list the
+    /// skipped link children.
+    pub(crate) preflight: Vec<String>,
+    /// Harden the sink's parent ([`ancestor_commands`]); empty when the
+    /// parent is a system directory ([`is_system_directory`]).
+    pub(crate) parent: Vec<String>,
+    /// The four sink commands: take ownership, reset, the protected
+    /// three-ACE DACL, replace any Low label with Medium.
+    pub(crate) sink: Vec<String>,
+}
+
+impl SinkSetupBlock {
+    /// Every command, in the order they must run.
+    pub(crate) fn commands(&self) -> Vec<String> {
+        self.preflight
+            .iter()
+            .chain(&self.parent)
+            .chain(&self.sink)
+            .cloned()
+            .collect()
+    }
+}
+
+/// The elevated PowerShell commands, in parts, that bring `sink` to the
+/// hardened shape from any starting state (plan 126.1-58, R5-B-IN-05,
+/// R5-C-IN-01):
 ///
-/// The path is rendered without a `\\?\` prefix (display only, never compared)
+/// 1. stop when the parent or the sink is a link (`throw`);
+/// 2. create the sink;
+/// 3. FREEZE each existing direct child that is not a link (inherited ACEs
+///    copied to explicit), then list the skipped link children. Running the
+///    freeze FIRST means no later command changes an existing record's
+///    effective access, and no record is moved, rewritten or deleted;
+/// 4. harden the parent ([`ancestor_commands`]) unless it is a system
+///    directory;
+/// 5. take ownership of the sink for Administrators, reset, set the
+///    three-ACE protected DACL, and replace any Low label with Medium.
+///
+/// Paths are rendered without a `\\?\` prefix (display only, never compared)
 /// and single-quoted.
 ///
 /// # Errors
 ///
-/// `Err` when the path is not valid Unicode or holds a character
+/// `Err` when a path is not valid Unicode or holds a character
 /// [`is_unsafe_command_char`] refuses.
-pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
+pub(crate) fn sink_setup_block(sink: &Path) -> Result<SinkSetupBlock> {
     let shown = command_path_text(sink)?;
     let p = shown.as_str();
-    Ok(vec![
-        format!("New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"),
+    let parent = sink.parent().filter(|d| !is_system_directory(d));
+    let parent_text = parent.map(command_path_text).transpose()?;
+
+    let mut notes = vec![
+        "If a line stops with an error, run none of the remaining lines; inspect the path it \
+         names first."
+            .to_string(),
+        "Existing records are frozen first (their inherited access is copied to explicit \
+         access), so no record is moved, rewritten or deleted and none changes effective \
+         access; link children are skipped and listed, never frozen."
+            .to_string(),
+        "These commands cannot revoke a handle another user opened on the sink or a record \
+         before they ran; end those sessions before relying on the hardened shape."
+            .to_string(),
+        "A sink an administrator did not create may instead be replaced by a fresh one: rename \
+         it (the old one keeps its records under the new name) and let nono create the new sink \
+         hardened. That is the operator's choice; the commands below harden it in place."
+            .to_string(),
+    ];
+    let mut preflight = Vec::new();
+    match (&parent_text, sink.parent()) {
+        (Some(pt), _) => preflight.push(link_check_command(pt)),
+        (None, Some(sys)) => notes.push(format!(
+            "The sink's parent {} is a system directory (a volume root or a direct child of \
+             one); nono prints no ownership or ACL change for it.",
+            sys.display()
+        )),
+        (None, None) => {}
+    }
+    preflight.push(link_check_command(p));
+    preflight.push(format!(
+        "New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"
+    ));
+    preflight.push(
         [
             "Get-ChildItem -LiteralPath '",
             p,
-            "' -Force | ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
+            "' -Force | Where-Object { -not $_.LinkType \x7d | ForEach-Object { icacls \
+             $_.FullName /inheritance:d /Q \x7d",
         ]
         .concat(),
-        format!("takeown /F '{p}' /A"),
-        format!("icacls '{p}' /reset"),
-        format!(
-            "icacls '{p}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)(F)\" \
-             \"*S-1-5-32-544:(OI)(CI)(F)\" \"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)\""
-        ),
-        format!("icacls '{p}' /setintegritylevel M"),
-    ])
+    );
+    preflight.push(
+        [
+            "Get-ChildItem -LiteralPath '",
+            p,
+            "' -Force | Where-Object { $_.LinkType \x7d | ForEach-Object { 'skipped link (not \
+             frozen): ' + $_.FullName \x7d",
+        ]
+        .concat(),
+    );
+    Ok(SinkSetupBlock {
+        notes,
+        preflight,
+        parent: parent_text
+            .as_deref()
+            .map_or_else(Vec::new, ancestor_commands),
+        sink: vec![
+            format!("takeown /F '{p}' /A"),
+            format!("icacls '{p}' /reset"),
+            format!(
+                "icacls '{p}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)(F)\" \
+                 \"*S-1-5-32-544:(OI)(CI)(F)\" \"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)\""
+            ),
+            format!("icacls '{p}' /setintegritylevel M"),
+        ],
+    })
+}
+
+/// Every command of [`sink_setup_block`], in order (tests; production
+/// renders the block with its notes).
+///
+/// # Errors
+///
+/// As [`sink_setup_block`].
+#[cfg(test)]
+pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
+    Ok(sink_setup_block(sink)?.commands())
 }
 
 /// The sink-specific remedy text (R4-B-WR-03). Never suggests a per-user
@@ -1279,15 +1448,17 @@ fn sink_hint_text(sink: &Path) -> String {
         "the receipt sink {} is not in the hardened shape, and this account cannot guard it \
          (see proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'). An administrator \
          can bring it to the hardened shape, without moving, rewriting or deleting any existing \
-         record, by running these commands in an elevated PowerShell:",
+         record, by running the commands below in an elevated PowerShell.",
         sink.display()
     );
-    match sink_setup_commands(sink) {
-        Ok(commands) => {
-            for command in commands {
-                text.push_str("\n    ");
-                text.push_str(&command);
+    match sink_setup_block(sink) {
+        Ok(block) => {
+            for note in &block.notes {
+                text.push('\n');
+                text.push_str(note);
             }
+            text.push('\n');
+            text.push_str(&render_command_block(&block.commands()));
         }
         Err(_) => text.push_str(
             " (no commands printed: the sink path holds a character that cannot be quoted \
@@ -1875,7 +2046,7 @@ fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
 /// silently leaves the directory created-but-unguarded for a caller to
 /// mistake as safe (T-118-15). A `LabelApplyFailed`/`DaclApplyFailed` is
 /// re-raised as the same variant with the sink-specific hint
-/// ([`sink_setup_commands`], R4-B-WR-03). The caller is responsible for D-04's
+/// ([`sink_setup_block`], R4-B-WR-03). The caller is responsible for D-04's
 /// "degrade visibly" behaviour around this `Err`.
 ///
 /// # Errors
@@ -4451,7 +4622,7 @@ mod tests {
                          directory under your user profile (USERPROFILE)"
             .to_string();
         let forbidden = [
-            "(OI)(CI)F",
+            "S-1-5-21-",
             "FullControl",
             "user profile",
             "USERPROFILE",
@@ -4510,10 +4681,186 @@ mod tests {
             for bad in forbidden {
                 assert!(!hint.contains(bad), "{bad:?} in {hint}");
             }
+            // Plan 126.1-58: the parent lines grant SYSTEM and Administrators
+            // `(OI)(CI)F`; no other principal (never a per-user SID) gets it.
+            for (at, _) in hint.match_indices(":(OI)(CI)F") {
+                let before = &hint[..at];
+                assert!(
+                    before.ends_with("*S-1-5-18") || before.ends_with("*S-1-5-32-544"),
+                    "a full-control grant to another principal: {hint}"
+                );
+            }
         }
         // Any other error passes through unchanged.
         let other = sink_error_hint(NonoError::Snapshot("x".to_string()), &sink);
         assert!(matches!(other, NonoError::Snapshot(ref m) if m == "x"));
+    }
+
+    /// The expected block for the default sink, shared with the broker mirror
+    /// test (plan 126.1-60). One command per line.
+    const SINK_SETUP_BLOCK_FILE: &str = include_str!("sink_setup_block.txt");
+
+    /// Plan 126.1-58: the CLI's block for `C:\ProgramData\nono\receipts`
+    /// (plain and verbatim spellings) is exactly the committed file.
+    #[test]
+    fn sink_setup_block_matches_file() {
+        let want: Vec<&str> = SINK_SETUP_BLOCK_FILE.lines().collect();
+        assert_eq!(want.len(), 12, "blind: the file holds the 12-line block");
+        for sink in [
+            r"C:\ProgramData\nono\receipts",
+            r"\\?\C:\ProgramData\nono\receipts",
+        ] {
+            let got = sink_setup_commands(Path::new(sink)).unwrap();
+            assert_eq!(
+                got,
+                want,
+                "{sink}: the rendered block differs from sink_setup_block.txt:\n{}",
+                got.join("\n")
+            );
+        }
+    }
+
+    /// Plan 126.1-58 (R5-B-IN-05, R5-C-IN-01, R5-B-CR-01 fix 4): link checks
+    /// first, then create, FREEZE (link children skipped) and the listing of
+    /// skipped links, THEN the parent, THEN the four sink commands. Each
+    /// line appears exactly once.
+    #[test]
+    fn sink_setup_block_order() {
+        let sink = Path::new(r"C:\ProgramData\nono\receipts");
+        let commands = sink_setup_commands(sink).unwrap();
+        let parent = r"'C:\ProgramData\nono'";
+        let p = r"'C:\ProgramData\nono\receipts'";
+        let link_filter = "Where-Object { -not $_.LinkType \x7d";
+        type Matcher<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+        let steps: Vec<(&str, Matcher<'_>)> = vec![
+            (
+                "link-check parent",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("Get-Item -LiteralPath {parent} "))
+                        && c.contains("ReparsePoint")
+                        && c.contains("throw ")
+                }),
+            ),
+            (
+                "link-check sink",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("Get-Item -LiteralPath {p} "))
+                        && c.contains("ReparsePoint")
+                        && c.contains("throw ")
+                }),
+            ),
+            (
+                "New-Item",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("New-Item -ItemType Directory -Force -Path {p}"))
+                }),
+            ),
+            (
+                "freeze",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("Get-ChildItem -LiteralPath {p} "))
+                        && c.contains("/inheritance:d")
+                        && c.contains(link_filter)
+                }),
+            ),
+            (
+                "skipped-link listing",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("Get-ChildItem -LiteralPath {p} "))
+                        && c.contains("Where-Object { $_.LinkType \x7d")
+                        && c.contains("skipped link")
+                        && !c.contains("icacls")
+                }),
+            ),
+            (
+                "parent takeown",
+                Box::new(|c: &str| c == format!("takeown /F {parent} /A")),
+            ),
+            (
+                "parent icacls",
+                Box::new(|c: &str| {
+                    c.starts_with(&format!("icacls {parent} /inheritance:r /grant:r "))
+                }),
+            ),
+            (
+                "parent create grant",
+                Box::new(|c: &str| {
+                    c == format!(
+                        "icacls {parent} /grant \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\""
+                    )
+                }),
+            ),
+            (
+                "sink takeown",
+                Box::new(|c: &str| c == format!("takeown /F {p} /A")),
+            ),
+            (
+                "sink reset",
+                Box::new(|c: &str| c == format!("icacls {p} /reset")),
+            ),
+            (
+                "sink grant",
+                Box::new(|c: &str| c.starts_with(&format!("icacls {p} /inheritance:r /grant:r "))),
+            ),
+            (
+                "setintegritylevel",
+                Box::new(|c: &str| c == format!("icacls {p} /setintegritylevel M")),
+            ),
+        ];
+        assert_eq!(commands.len(), steps.len(), "{commands:#?}");
+        let mut last = None;
+        for (name, matches) in &steps {
+            let at: Vec<usize> = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches(c))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(at.len(), 1, "{name}: want exactly one line: {commands:#?}");
+            if let Some(prev) = last {
+                assert!(at[0] > prev, "{name} is out of order: {commands:#?}");
+            }
+            last = Some(at[0]);
+        }
+        // The only icacls that follows children is the freeze, and it skips
+        // links.
+        for c in commands.iter().filter(|c| c.contains("$_.FullName /")) {
+            assert!(c.contains(link_filter), "unfiltered child command: {c}");
+        }
+    }
+
+    /// Plan 126.1-58: a sink whose parent is a system directory (a volume
+    /// root) gets no parent lines, and a prose note says why.
+    #[test]
+    fn sink_setup_system_parent_omitted() {
+        for sink in [r"C:\receipts", r"\\?\C:\receipts"] {
+            let block = sink_setup_block(Path::new(sink)).unwrap();
+            assert!(block.parent.is_empty(), "{sink}: {block:#?}");
+            let commands = block.commands();
+            assert_eq!(commands.len(), 8, "{sink}: {commands:#?}");
+            assert!(
+                !commands
+                    .iter()
+                    .any(|c| c.contains(r"'C:\'") || c.contains(r"'C:'")),
+                "{sink}: a command names the volume root: {commands:#?}"
+            );
+            assert_eq!(
+                commands.iter().filter(|c| c.starts_with("takeown")).count(),
+                1,
+                "{sink}: only the sink is re-owned"
+            );
+            assert!(
+                block
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("system directory") && n.contains("no ownership")),
+                "{sink}: {block:#?}"
+            );
+        }
+        // A non-system parent has no such note.
+        let normal = sink_setup_block(Path::new(r"C:\ProgramData\nono\receipts")).unwrap();
+        assert!(!normal.notes.iter().any(|n| n.contains("system directory")));
+        assert_eq!(normal.parent.len(), 3);
     }
 
     #[test]
@@ -4521,14 +4868,8 @@ mod tests {
         let sink = PathBuf::from(r"\\?\C:\ProgramData\nono\receipts");
         let commands = sink_setup_commands(&sink).unwrap();
         let p = r"C:\ProgramData\nono\receipts";
-        let expected = vec![
-            format!("New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"),
-            [
-                "Get-ChildItem -LiteralPath '",
-                p,
-                "' -Force | ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
-            ]
-            .concat(),
+        // The last four lines are the sink commands, unchanged since plan 45.
+        let expected_tail = [
             format!("takeown /F '{p}' /A"),
             format!("icacls '{p}' /reset"),
             format!(
@@ -4537,23 +4878,21 @@ mod tests {
             ),
             format!("icacls '{p}' /setintegritylevel M"),
         ];
-        assert_eq!(commands, expected, "exactly these commands, nothing else");
-        assert!(
-            commands[1].contains("/inheritance:d"),
-            "the freeze comes first after the create, before any DACL change"
-        );
+        assert_eq!(commands[commands.len() - 4..], expected_tail[..]);
 
-        // No Users grant is inheritable or carries a modify/full/re-ACL/delete
-        // right.
+        // No Users grant on the sink is inheritable, and no Users grant
+        // anywhere (sink or parent) carries a modify/full/re-ACL/delete right.
         let users_sid = "*S-1-5-32-545:";
+        let quoted_sink = format!("'{p}'");
         for command in &commands {
+            let on_sink = command.contains(&quoted_sink);
             let mut rest = command.as_str();
             while let Some(at) = rest.find(users_sid) {
                 let spec = &rest[at + users_sid.len()..];
                 let spec = &spec[..spec.find('"').unwrap_or(spec.len())];
                 assert!(
-                    !spec.contains("(OI)") && !spec.contains("(CI)"),
-                    "inheritable Users grant: {command}"
+                    !on_sink || (!spec.contains("(OI)") && !spec.contains("(CI)")),
+                    "inheritable Users grant on the sink: {command}"
                 );
                 for token in spec.split(['(', ')', ',']).filter(|t| !t.is_empty()) {
                     assert!(
@@ -4579,7 +4918,10 @@ mod tests {
         // Rendering: UNC prefix stripped; quotes, brackets and control
         // characters refused, never escaped.
         let unc = sink_setup_commands(Path::new(r"\\?\UNC\server\share\receipts")).unwrap();
-        assert!(unc[3].contains(r"'\\server\share\receipts'"), "{}", unc[3]);
+        assert!(
+            unc.contains(&r"takeown /F '\\server\share\receipts' /A".to_string()),
+            "{unc:#?}"
+        );
         for bad in [
             r"C:\Program'Data\receipts",
             "C:\\Program\u{2019}Data\\receipts",

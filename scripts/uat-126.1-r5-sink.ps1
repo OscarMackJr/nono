@@ -309,7 +309,7 @@ if ($Phase -eq 'prepare') {
 
         # (e) the paste block, from the code's own sink_setup_commands
         $paste = @($d.Output | Where-Object { $_ -match '^PASTE\| ' } | ForEach-Object { $_.Substring(7) })
-        $allOk = (Write-Check '(e) Setup block printed by sink_setup_commands' ($paste.Count -eq 6) ("{0} command lines" -f $paste.Count)) -and $allOk
+        $allOk = (Write-Check '(e) Setup block printed by sink_setup_commands' ($paste.Count -eq 12) ("{0} command lines (plan 126.1-58 block: 2 link checks, create, freeze, link listing, 3 parent, 4 sink)" -f $paste.Count)) -and $allOk
         if ($seedOk) {
             $state = [ordered]@{
                 root = $root; record = $record; projection = $projection
