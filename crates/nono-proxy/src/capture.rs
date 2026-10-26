@@ -174,9 +174,16 @@ fn value_at_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Valu
 
 /// The upstream-provider field names treated as sensitive OAuth token
 /// content by [`reject_unrewritten_token_fields`]. Matches upstream's own
-/// `oauth_capture/rewrite.rs` field-name set (D-07, adapted).
-fn is_sensitive_token_field(field: &str) -> bool {
-    matches!(field, "access_token" | "refresh_token" | "id_token")
+/// `oauth_capture/rewrite.rs` field-name set (D-07, adapted). Returns the
+/// fixed (`'static`) name, so an error can name the field without copying a
+/// response-derived key.
+fn sensitive_token_field_name(field: &str) -> Option<&'static str> {
+    match field {
+        "access_token" => Some("access_token"),
+        "refresh_token" => Some("refresh_token"),
+        "id_token" => Some("id_token"),
+        _ => None,
+    }
 }
 
 /// Rewrite each of `fields`' configured dot-paths in `body` in place,
@@ -239,67 +246,77 @@ pub fn rewrite_response_fields(
 ///
 /// SECRET-HYGIENE INVARIANT (CR-01, 114-REVIEW.md): the returned error
 /// names the matched field (always one of the fixed
-/// [`is_sensitive_token_field`] names) and its nesting depth, and
+/// [`sensitive_token_field_name`] names) and its nesting depth, and
 /// DELIBERATELY REDACTS the enclosing JSON path. The enclosing path is
 /// built from the response's own object KEYS, which a hostile or broken
 /// upstream controls — `{"<REAL TOKEN>":{"access_token":"x"}}` would
 /// otherwise put a real OAuth token into this error string, and from there
 /// into the operator's log and the on-disk audit ledger via
 /// `reverse.rs::relay_response_with_capture`'s deny path.
+///
+/// NO-COPY (R5-A-WR-02): the walk builds no path string. Response keys are
+/// token-bearing in this crate's threat model (see [`zeroize_json_strings`]),
+/// so each configured dot-path is compared, component by component, with a
+/// stack of BORROWED keys. An array element pushes `None`, which no
+/// configured component equals: a configured path never names an array
+/// element (`value_at_path_mut` walks objects only). A configured path with
+/// an empty component never matches, as `value_at_path_mut` never resolves
+/// one. Comparing components also closes the string-path collisions the old
+/// walk had: a key `a.b` (its string path equalled the configured
+/// `a.b.access_token`), an array element (`list[0]...` equalled an object
+/// key `list[0]`), and an empty key (its string path dropped the key, so
+/// `{"":{"access_token":..}}` read as the top-level `access_token`).
 pub fn reject_unrewritten_token_fields(body: &Value, configured_paths: &[String]) -> Result<()> {
-    reject_unrewritten_token_fields_inner(body, "", 0, configured_paths)
+    let mut stack: Vec<Option<&str>> = Vec::new();
+    reject_inner(body, &mut stack, 0, configured_paths)
 }
 
-fn reject_unrewritten_token_fields_inner(
-    value: &Value,
-    current_path: &str,
+fn reject_inner<'a>(
+    value: &'a Value,
+    stack: &mut Vec<Option<&'a str>>,
     depth: usize,
-    configured_paths: &[String],
+    configured: &[String],
 ) -> Result<()> {
     match value {
         Value::Object(map) => {
             for (key, val) in map {
-                let field_path = if current_path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{current_path}.{key}")
-                };
-                if is_sensitive_token_field(key) {
-                    if let Value::String(s) = val {
-                        if !s.is_empty() && !configured_paths.iter().any(|p| p == &field_path) {
-                            return Err(ProxyError::HttpParse(format!(
-                                "unrewritten token-shaped field '{key}' found at JSON nesting \
-                                 depth {depth} in the response body (enclosing path redacted — \
-                                 response-derived bytes must never reach a log or the audit \
-                                 ledger); declare its path in this route's \
-                                 capture.response_fields or remove it from the response"
-                            )));
-                        }
+                stack.push(Some(key.as_str()));
+                if let Some(field) = sensitive_token_field_name(key) {
+                    let non_empty = matches!(val, Value::String(s) if !s.is_empty());
+                    let is_configured = configured.iter().any(|p| {
+                        !p.split('.').any(str::is_empty)
+                            && p.split('.').map(Some).eq(stack.iter().copied())
+                    });
+                    if non_empty && !is_configured {
+                        return Err(unrewritten_token_error(field, depth));
                     }
                 }
-                reject_unrewritten_token_fields_inner(
-                    val,
-                    &field_path,
-                    depth.saturating_add(1),
-                    configured_paths,
-                )?;
+                reject_inner(val, stack, depth.saturating_add(1), configured)?;
+                stack.pop();
             }
             Ok(())
         }
         Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                let field_path = format!("{current_path}[{index}]");
-                reject_unrewritten_token_fields_inner(
-                    item,
-                    &field_path,
-                    depth.saturating_add(1),
-                    configured_paths,
-                )?;
+            for item in items {
+                stack.push(None);
+                reject_inner(item, stack, depth.saturating_add(1), configured)?;
+                stack.pop();
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// The backstop's error: the fixed field name and the depth only (CR-01).
+fn unrewritten_token_error(field: &'static str, depth: usize) -> ProxyError {
+    ProxyError::HttpParse(format!(
+        "unrewritten token-shaped field '{field}' found at JSON nesting \
+         depth {depth} in the response body (enclosing path redacted — \
+         response-derived bytes must never reach a log or the audit \
+         ledger); declare its path in this route's \
+         capture.response_fields or remove it from the response"
+    ))
 }
 
 /// Build a JWT-shaped phantom string: `header.payload.signature`, `alg:
@@ -1138,5 +1155,200 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert!(parse_json_zeroizing(deep.as_bytes()).is_err());
         assert!(serde_json::from_slice::<Value>(deep.as_bytes()).is_err());
+    }
+
+    fn backstop(body: &str, configured: &[&str]) -> Result<()> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let configured: Vec<String> = configured.iter().map(|p| (*p).to_string()).collect();
+        reject_unrewritten_token_fields(&body, &configured)
+    }
+
+    /// R5-A-WR-02: the backstop's accept/deny result, and the field name and
+    /// depth its error reports, are pinned row by row. This table passed on
+    /// the string-path implementation before the borrowed-key rewrite and
+    /// passes on the rewrite (plan 126.1-63).
+    #[test]
+    fn backstop_behaviour_table() {
+        // (body, configured paths, None = Ok / Some((field, depth)) = Err)
+        type Row = (
+            &'static str,
+            &'static [&'static str],
+            Option<(&'static str, usize)>,
+        );
+        let rows: &[Row] = &[
+            (r#"{"access_token":"t"}"#, &[], Some(("access_token", 0))),
+            (r#"{"access_token":"t"}"#, &["access_token"], None),
+            (
+                r#"{"refresh_token":"t"}"#,
+                &["access_token"],
+                Some(("refresh_token", 0)),
+            ),
+            (r#"{"id_token":"t"}"#, &["id_token"], None),
+            (
+                r#"{"access_token":"t","refresh_token":"r"}"#,
+                &["access_token"],
+                Some(("refresh_token", 0)),
+            ),
+            (
+                r#"{"access_token":"t","refresh_token":"r"}"#,
+                &["access_token", "refresh_token"],
+                None,
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &["a.b.access_token"],
+                None,
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &[],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &["a.access_token"],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &["b.access_token"],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &["access_token"],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"a":{"b":{"access_token":"t"}}}"#,
+                &["a.b.access_token.x"],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"list":[{"access_token":"t"}]}"#,
+                &[],
+                Some(("access_token", 2)),
+            ),
+            (
+                r#"{"list":[{"access_token":"t"}]}"#,
+                &["access_token"],
+                Some(("access_token", 2)),
+            ),
+            (r#"[{"id_token":"t"}]"#, &[], Some(("id_token", 1))),
+            (r#"{"access_token":""}"#, &[], None),
+            (r#"{"access_token":42}"#, &[], None),
+            (r#"{"access_token":null,"id_token":{"x":1}}"#, &[], None),
+            (r#"{"unrelated":"v","nested":{"k":[1,2,"s"]}}"#, &[], None),
+            (
+                r#"{"x":{"access_token":"t"},"access_token":"u"}"#,
+                &["x.access_token", "access_token"],
+                None,
+            ),
+            (
+                r#"{"a":{"access_token":"t"},"b":{"access_token":"u"}}"#,
+                &["a.access_token"],
+                Some(("access_token", 1)),
+            ),
+            // Keys containing dots.
+            (
+                r#"{"a.b":{"access_token":"t"}}"#,
+                &[],
+                Some(("access_token", 1)),
+            ),
+            (r#"{"a.b":"x","access_token":"t"}"#, &["access_token"], None),
+            // An empty path component never matches (as value_at_path_mut).
+            (
+                r#"{"":{"access_token":"t"}}"#,
+                &[".access_token"],
+                Some(("access_token", 1)),
+            ),
+        ];
+        assert!(rows.len() >= 16);
+        for (body, configured, expect) in rows {
+            let got = backstop(body, configured);
+            match expect {
+                None => assert!(got.is_ok(), "{body} {configured:?}: {got:?}"),
+                Some((field, depth)) => {
+                    let msg = got.unwrap_err().to_string();
+                    assert!(
+                        msg.contains(&format!("field '{field}'")),
+                        "{body} {configured:?}: {msg}"
+                    );
+                    assert!(
+                        msg.contains(&format!("depth {depth} ")),
+                        "{body} {configured:?}: {msg}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The latent bypass found while verifying R5-A-WR-02: the string-built
+    /// path of key `a.b` is also `a.b.access_token`, so the old backstop
+    /// accepted the `"a.b"` token as if it were the configured (and
+    /// rewritten) `a -> b -> access_token` one, and forwarded it unrewritten.
+    #[test]
+    fn backstop_dotted_key_collision_denied() {
+        let body = r#"{"a":{"b":{"access_token":"P"}},"a.b":{"access_token":"REAL"}}"#;
+        assert!(backstop(body, &["a.b.access_token"]).is_err());
+    }
+
+    /// Same class: the old string path of an array element is `list[0]...`,
+    /// which collides with an object key `list[0]` that the rewrite can
+    /// address. A configured path never names an array element.
+    #[test]
+    fn backstop_array_index_collision_denied() {
+        let body = r#"{"list[0]":{"access_token":"P"},"list":[{"access_token":"REAL"}]}"#;
+        assert!(backstop(body, &["list[0].access_token"]).is_err());
+    }
+
+    /// Same class: the old string path below an empty key `""` dropped the
+    /// key, so `{"":{"access_token":..}}` was the top-level `access_token`,
+    /// the most common configured path.
+    #[test]
+    fn backstop_empty_key_collision_denied() {
+        let body = r#"{"access_token":"P","":{"access_token":"REAL"}}"#;
+        assert!(backstop(body, &["access_token"]).is_err());
+    }
+
+    /// The error names the fixed field and the depth, never a response key.
+    #[test]
+    fn backstop_error_redacts_path() {
+        let msg = backstop(r#"{"<REAL TOKEN>":{"access_token":"t"}}"#, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("'access_token'"), "{msg}");
+        assert!(msg.contains("depth 1 "), "{msg}");
+        assert!(!msg.contains("REAL TOKEN"), "{msg}");
+    }
+
+    /// Structural secondary guard (R5-A-WR-02): the walk copies no response
+    /// key. Its whitespace-collapsed body builds no string.
+    #[test]
+    fn backstop_builds_no_strings() {
+        let source = include_str!("capture.rs");
+        let start = source
+            .find("\nfn reject_inner<'a>(")
+            .expect("reject_inner not found");
+        let len = source[start..]
+            .find("\n\x7d\n")
+            .expect("end of reject_inner not found");
+        let body = source[start..start + len]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(body.contains("stack.push(Some(key.as_str()))"), "{body}");
+        assert!(body.contains(".split('.')"), "{body}");
+        for banned in [
+            ".clone()",
+            "format!(",
+            ".to_string()",
+            ".to_owned()",
+            "String::from(",
+            "push_str(",
+            ".collect::<String",
+        ] {
+            assert!(!body.contains(banned), "reject_inner builds {banned}");
+        }
     }
 }
