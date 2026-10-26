@@ -1,20 +1,23 @@
 # The receipt-sink rule as data (phase 126.1 plans 55 and 56).
 #
-# Read by receipt_sink.rs `rule_table` (tests `sink_rule_rows_cli` and
-# `sink_rule_rows_ancestor`), by profile/agent_acl.rs
-# `ancestor_rule_single_implementation`, and, from plan 59, by the
-# nono-shell-broker mirror test. Plan 57 adds `broad` rows; a reader panics on
-# a kind it does not know.
+# Read by receipt_sink.rs `rule_table` (tests `sink_rule_rows_cli`,
+# `sink_rule_rows_ancestor` and `sink_rule_rows_broad`), by
+# profile/agent_acl.rs `ancestor_rule_single_implementation`, and, from plan
+# 59, by the nono-shell-broker mirror test. A reader panics on a kind it does
+# not know.
 #
 # Columns, separated by `|` (surrounding spaces are trimmed; no column may
 # contain `|`):
-#   1. kind     `sink` (the leaf rule, classify_sink_sddl) or `ancestor` (the
-#               ONE Ancestor rule, classify_ancestor_sddl, plan 56)
-#   2. verdict  sink: `Hardened` or `Legacy`; ancestor: `Ok` or `Err`
+#   1. kind     `sink` (the leaf rule, classify_sink_sddl), `ancestor` (the
+#               ONE Ancestor rule, classify_ancestor_sddl, plan 56) or `broad`
+#               (the broad-grant rule, broad_principal_can_reacl_or_delete,
+#               plan 57)
+#   2. verdict  sink: `Hardened` or `Legacy`; ancestor: `Ok` or `Err`; broad:
+#               `true` (a broad grant) or `false`
 #   3. reason   sink: `None` (exactly for Hardened), `Descriptor`,
-#               `ForeignOwner` or `Label`; ancestor: `-`
-#   4. user     sink: the current user's full SID; ancestor: `-`
-#   5. labels   ancestor: `-`. sink: `-` for no mandatory label, else comma-separated
+#               `ForeignOwner` or `Label`; ancestor and broad: `-`
+#   4. user     sink: the current user's full SID; ancestor and broad: `-`
+#   5. labels   ancestor and broad: `-`. sink: `-` for no mandatory label, else comma-separated
 #               `rid:mask:flags` in hex, in ACL order (every ACE, not only the
 #               first). rid 1000 Low, 2000 Medium, 3000 High; mask 1
 #               NO_WRITE_UP, 2 NO_READ_UP; flags 08 INHERIT_ONLY, 0b
@@ -84,3 +87,25 @@ ancestor | Err | - | - | - | O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;WO;;;I
 ancestor | Err | - | - | - | O:BAD:NO_ACCESS_CONTROL | NULL DACL
 ancestor | Err | - | - | - | O:BA | no DACL
 ancestor | Err | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(OA;;FA;;;BA) | an unsupported ACE type
+
+# Broad-grant rule (plan 57): `true` when Everyone (WD), Authenticated Users
+# (AU), Users (BU) or Interactive (IU), alias or full SID, holds any right in
+# REACL_OR_DELETE_CLASS (FILE_DELETE_CHILD, DELETE, WRITE_DAC, WRITE_OWNER,
+# GENERIC_WRITE, GENERIC_ALL) on an allow ACE that applies to the object (not
+# inherit-only). A Legacy sink with a broad grant is not written to.
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;WD;;;WD) | Everyone WRITE_DAC (alias WD)
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;WD;;;AU) | Authenticated Users WRITE_DAC (alias AU)
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;WD;;;BU) | Users WRITE_DAC (alias BU)
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;WD;;;IU) | Interactive WRITE_DAC (alias IU)
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;GA;;;WD) | Everyone GENERIC_ALL
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;GA;;;AU) | Authenticated Users GENERIC_ALL
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;GA;;;BU) | Users GENERIC_ALL
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;GA;;;IU) | Interactive GENERIC_ALL
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;OICI;0x13c01bf;;;S-1-5-32-545) | the CR-01 grant Users (OI)(CI)(M,WDAC,WO), full SID
+broad | true | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;;SD;;;S-1-1-0) | Everyone DELETE, full SID
+broad | true | - | - | - | O:BAD:NO_ACCESS_CONTROL | NULL DACL (everyone has full access)
+broad | false | - | - | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | Users 0x1200AF (the hardened Users mask)
+broad | false | - | - | - | O:BAD:AI(A;;FA;;;SY)(A;OICIIO;FA;;;BU) | an inherit-only broad ACE grants nothing on this object
+broad | false | - | - | - | O:BAD:AI(A;;FA;;;SY)(D;;FA;;;WD) | a deny ACE only subtracts
+broad | false | - | - | - | O:S-1-5-21-1-2-3-1001D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;S-1-5-21-1-2-3-1001) | a non-broad principal (the user) with full control
+broad | false | - | - | - | O:S-1-5-21-1-2-3-1001D:AI(A;CIID;0x116;;;BU)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA) | the stock-ProgramData-inherited Legacy sink (Users WD,AD,WEA,WA; CO inherit-only)

@@ -318,17 +318,18 @@
 //! populated by the supervisor from its own observed control flow, never
 //! from confined-process input (D-19).
 
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use nono::undo::ContentHash;
 use nono::{
     create_dir_with_protected_dacl, create_file_with_protected_dacl, current_user_sid_string,
     deny_sid_on_path, final_path_of_handle, hash_receipt_chain, hash_receipt_event,
-    mandatory_label_aces_of_file, open_directory_holding, owner_dacl_sddl, owner_dacl_sddl_of_file,
+    mandatory_label_aces_of_file, open_directory_holding, owner_dacl_sddl_of_file,
     try_set_mandatory_label, walk_ancestors_no_follow, EnforcementReceipt, NonoError, ProtectedAce,
     Result, OWNER_RIGHTS_SID, PROTECTED_ACE_FULL_CONTROL,
 };
@@ -774,6 +775,52 @@ pub(crate) fn classify_ancestor_sddl(sddl: &str) -> std::result::Result<(), Stri
     Ok(())
 }
 
+/// The broad principals of the broad-grant rule: Everyone, Authenticated
+/// Users, Users and Interactive (full SIDs; trustees are normalized with
+/// [`alias_to_sid`] before the compare).
+const BROAD_PRINCIPAL_SIDS: [&str; 4] = [
+    EVERYONE_SID,
+    AUTHENTICATED_USERS_SID,
+    USERS_SID,
+    INTERACTIVE_SID,
+];
+
+/// The broad-grant rule (plan 126.1-57, plan checker blocker 3): `true` when
+/// Everyone, Authenticated Users, Users or Interactive holds any right in
+/// [`REACL_OR_DELETE_CLASS`] on the object through an allow ACE that applies
+/// to it (not inherit-only). Any user on the machine could then re-ACL,
+/// re-own, rename or delete the sink, so [`ensure_sink_guarded`] writes no
+/// receipt into it.
+///
+/// Deny ACEs never count (they only subtract). Fail closed: an unparseable
+/// descriptor, a NULL DACL, or an ACE of any type other than allow/deny for
+/// a broad principal counts as a broad grant.
+pub(crate) fn broad_principal_can_reacl_or_delete(sddl: &str) -> bool {
+    let Some((_, dacl)) = split_owner_dacl(sddl) else {
+        return true;
+    };
+    let Ok((flags, aces)) = parse_dacl_sddl(dacl) else {
+        return true;
+    };
+    if flags.contains("NO_ACCESS_CONTROL") {
+        return true;
+    }
+    aces.iter().any(|ace| {
+        if ace.ace_type == "D" || sddl_flags_inherit_only(ace.flags) {
+            return false;
+        }
+        if !BROAD_PRINCIPAL_SIDS.contains(&alias_to_sid(ace.trustee)) {
+            return false;
+        }
+        ace.ace_type != "A" || sddl_rights_to_mask(ace.rights) & REACL_OR_DELETE_CLASS != 0
+    })
+}
+
+/// The fixed refusal text of the broad-grant rule (no SID, no contents).
+const BROAD_GRANT_REFUSAL: &str = "grants Everyone, Authenticated Users, Users or Interactive a \
+     right to re-ACL, re-own, rename or delete it (a broad grant); refusing to write receipts \
+     into it";
+
 /// Whether two paths name the same object, by component (plan 126.1-56):
 /// a verbatim prefix (`\\?\C:`, `\\?\UNC\`) compares equal to its plain
 /// form, the drive letter and every `Normal` component compare ASCII
@@ -843,20 +890,59 @@ fn same_path_by_component(a: &Path, b: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// `Err` (never Legacy-by-default, and never "no label") on a reparse point
-/// or a non-directory anywhere in the chain, a final path elsewhere, or a
-/// descriptor, label, final path or current-user SID that cannot be read.
+/// `Err` (never Legacy-by-default, and never "no label") on a relative path,
+/// a reparse point or a non-directory anywhere in the chain, a final path
+/// elsewhere, or a descriptor, label, final path or current-user SID that
+/// cannot be read.
+///
+/// Test-only since plan 126.1-57: production callers take the holds with the
+/// verdict ([`held_sink_verdict`]), so a verdict is never read and then
+/// dropped before a write.
+#[cfg(test)]
 pub(crate) fn sink_verdict(dir: &Path) -> Result<SinkVerdict> {
-    sink_verdict_with(dir, mandatory_label_aces_of_file)
+    sink_verdict_with(dir, mandatory_label_aces_of_file).map(|held| held.verdict)
 }
 
-/// [`sink_verdict`] with the label reader injected, so the fail-closed label
-/// rule is testable (a readable DACL and an unreadable label need the same
+/// The sink and its parent, both opened with [`nono::open_directory_holding`]
+/// (`FILE_LIST_DIRECTORY`, no `FILE_SHARE_DELETE`; plan 54 premise 2), so
+/// neither can be renamed, deleted or swapped while this lives (plan
+/// 126.1-57, R5-B-CR-01 hold half). Ancestors above the parent are only
+/// walked (the non-holding open); plan 54 measured that holding the child
+/// also pins its parent's name. `path` is the verified long-form spelling
+/// that every write into the sink uses while this is held.
+#[derive(Debug)]
+pub(crate) struct HeldSink {
+    path: PathBuf,
+    _sink: std::fs::File,
+    _parent: std::fs::File,
+}
+
+impl HeldSink {
+    /// The verified long-form sink path the holds name.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A [`SinkVerdict`] read from the held sink, with the owner+DACL SDDL it
+/// was read from and the holds themselves.
+#[derive(Debug)]
+pub(crate) struct HeldVerdict {
+    pub(crate) verdict: SinkVerdict,
+    sddl: String,
+    pub(crate) held: HeldSink,
+}
+
+/// [`sink_verdict`], returning the holding handles (sink and parent) and the
+/// sink's SDDL, with the label reader injected so the fail-closed label rule
+/// is testable (a readable DACL and an unreadable label need the same
 /// `READ_CONTROL`, so no on-disk object separates them).
 fn sink_verdict_with(
     dir: &Path,
     read_labels: impl FnOnce(&std::fs::File, &Path) -> Result<Vec<nono::MandatoryLabelAce>>,
-) -> Result<SinkVerdict> {
+) -> Result<HeldVerdict> {
+    let long = sink_long_form(dir)?;
+    let dir = long.as_path();
     // TEST-ONLY trusted-chain seam (plan 126.1-56, plan checker blocker 2):
     // a scratch sink under %TEMP% has user-owned ancestors, so the Ancestor
     // RULE is skipped for a sink under a `with_trusted_chain` root. The walk
@@ -875,18 +961,66 @@ fn sink_verdict_with(
 
     let walked = walk_ancestors_no_follow(dir)?;
     check_sink_final_path(&sink, dir, &walked)?;
+    let parent = hold_walked_parent(&walked)?;
 
-    if leaf.shape != SinkShape::Hardened || chain_trusted_by_seam {
-        return Ok(leaf);
-    }
-    for (ancestor, ancestor_sddl) in &walked {
-        if classify_ancestor_sddl(ancestor_sddl).is_err() {
-            return Ok(SinkVerdict::legacy(LegacyReason::UntrustedAncestor(
-                ancestor.clone(),
-            )));
+    let mut verdict = leaf;
+    if verdict.shape == SinkShape::Hardened && !chain_trusted_by_seam {
+        if let Some((ancestor, _)) = walked
+            .iter()
+            .find(|(_, ancestor_sddl)| classify_ancestor_sddl(ancestor_sddl).is_err())
+        {
+            verdict = SinkVerdict::legacy(LegacyReason::UntrustedAncestor(ancestor.clone()));
         }
     }
-    Ok(leaf)
+    Ok(HeldVerdict {
+        verdict,
+        sddl,
+        held: HeldSink {
+            path: long,
+            _sink: sink,
+            _parent: parent,
+        },
+    })
+}
+
+/// The sink path the verdict and the writes use; it must be absolute.
+fn sink_long_form(dir: &Path) -> Result<PathBuf> {
+    if !dir.is_absolute() {
+        return Err(NonoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("the sink path {} is not absolute", dir.display()),
+        )));
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Hold the sink's parent (the walk's last entry) with
+/// [`nono::open_directory_holding`], and require its final path to be the
+/// walked parent, by component.
+fn hold_walked_parent(walked: &[(PathBuf, String)]) -> Result<std::fs::File> {
+    let invalid =
+        |what: String| NonoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
+    let (parent, _) = walked
+        .last()
+        .ok_or_else(|| invalid("the sink path has no parent directory".to_string()))?;
+    let held = open_directory_holding(parent)?;
+    let final_path = final_path_of_handle(&held).map_err(|e| {
+        NonoError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "reading the final path of the sink parent {}: {e}",
+                parent.display()
+            ),
+        ))
+    })?;
+    if !same_path_by_component(&final_path, parent) {
+        return Err(invalid(format!(
+            "the sink parent {} resolves elsewhere: it opens as {}",
+            parent.display(),
+            final_path.display()
+        )));
+    }
+    Ok(held)
 }
 
 /// The final path of the held sink handle must be the walk's last entry (the
@@ -1036,10 +1170,10 @@ fn check_chain_file_shape(sddl: &str, user_sid: &str) -> std::result::Result<(),
     Ok(())
 }
 
-/// `true` when `dir`'s DACL holds any ACE (allow or deny) for `sid`.
-fn sink_dacl_has_ace_for(dir: &Path, sid: &str) -> Result<bool> {
-    let sddl = owner_dacl_sddl(dir)?;
-    let (_, dacl) = split_owner_dacl(&sddl).ok_or_else(|| {
+/// `true` when the sink's owner+DACL SDDL (read by the holding handle, see
+/// [`HeldVerdict`]) holds any ACE (allow or deny) for `sid`.
+fn sink_dacl_has_ace_for(sddl: &str, dir: &Path, sid: &str) -> Result<bool> {
+    let (_, dacl) = split_owner_dacl(sddl).ok_or_else(|| {
         NonoError::Snapshot(format!(
             "receipt_sink: unexpected descriptor shape on {}",
             dir.display()
@@ -1329,7 +1463,7 @@ pub(crate) mod test_sink_root {
 #[cfg(test)]
 pub(crate) mod rule_table {
     /// The row kinds a reader knows. Any other kind panics.
-    const KNOWN_KINDS: [&str; 2] = ["sink", "ancestor"];
+    const KNOWN_KINDS: [&str; 3] = ["sink", "ancestor", "broad"];
 
     /// Every data row of `kind` in `table`, as (line number, its 7 trimmed
     /// columns). Panics on a malformed row or an unknown kind, so a typo can
@@ -1387,6 +1521,153 @@ pub(crate) mod rule_table {
             })
             .collect()
     }
+
+    /// Every `broad` row (plan 57) as (line, expected, sddl, note). The
+    /// verdict column is `true` or `false`; columns 3-5 must be `-`.
+    pub(crate) fn broad_rows() -> Vec<(usize, bool, String, String)> {
+        rows(include_str!("sink_rule_rows.txt"), "broad")
+            .into_iter()
+            .map(|(line, cols)| {
+                let want = match cols[1] {
+                    "true" => true,
+                    "false" => false,
+                    other => panic!("line {line}: broad verdict {other:?} is not true or false"),
+                };
+                assert!(
+                    cols[2..5].iter().all(|c| *c == "-"),
+                    "line {line}: a broad row has no reason, user or labels"
+                );
+                (line, want, cols[5].to_string(), cols[6].to_string())
+            })
+            .collect()
+    }
+}
+
+/// TEST-ONLY race hook (plan 126.1-57): runs between a sink's `NotFound` and
+/// its atomic create in [`create_missing_sink`], on the calling thread only,
+/// so a test can plant a concurrent creator's directory there. Compiled only
+/// under `cfg(test)`.
+#[cfg(test)]
+pub(crate) mod sink_race_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Install `hook` for the next missing-sink create on this thread.
+    pub(crate) fn set(hook: impl FnOnce(&Path) + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Run (and clear) the installed hook, if any.
+    pub(crate) fn run(dir: &Path) {
+        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+            hook(dir);
+        }
+    }
+}
+
+/// The process-global set of sink paths a Legacy warning was already emitted
+/// for (plan 126.1-57, R5-B-WR-04): ONE `nono_security` warning per sink path
+/// per process. In the long-lived `nono-agentd` that is once per sink path
+/// per daemon lifetime.
+static LEGACY_SINK_WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Serializes the tests that reset [`LEGACY_SINK_WARNED`] (plan checker
+/// warning 5), so a "warns once" test never depends on test order.
+#[cfg(test)]
+static LEGACY_WARNING_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Clear [`LEGACY_SINK_WARNED`]. The caller holds [`LEGACY_WARNING_SERIAL`].
+#[cfg(test)]
+fn reset_legacy_sink_warnings() {
+    LEGACY_SINK_WARNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// Emit the Legacy-sink warning for `dir` unless it was already emitted for
+/// that path in this process. It names the sink and the fixed reason, never
+/// any contents.
+fn warn_legacy_sink_once(dir: &Path, reason: &LegacyReason) {
+    let first = LEGACY_SINK_WARNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dir.to_path_buf());
+    if first {
+        tracing::warn!(
+            target: "nono_security",
+            sink = %dir.display(),
+            reason = %reason,
+            "receipt_sink: the receipt sink is in the legacy (pre-hardening) shape; applying the \
+             phase-118 guard. An administrator can bring it to the hardened shape with the setup \
+             commands"
+        );
+    }
+}
+
+/// Create a MISSING sink: `create_dir_all` the parent, then create the sink
+/// ATOMICALLY in the hardened shape ([`nono::create_dir_with_protected_dacl`]
+/// with [`hardened_sink_entries`]). A concurrent creator that wins the race
+/// (`ERROR_ALREADY_EXISTS`) is not adopted: the caller classifies whatever
+/// is there with the full verdict. Shared by [`ensure_sink_guarded`] and the
+/// agent path (`agent_session_files::ensure_hardened_sink`).
+///
+/// # Errors
+///
+/// `Err` when the parent or the sink cannot be created (other than
+/// `ERROR_ALREADY_EXISTS`).
+pub(crate) fn create_missing_sink(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "receipt_sink: failed to create the sink's parent directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    #[cfg(test)]
+    sink_race_hook::run(dir);
+    match create_dir_with_protected_dacl(dir, &hardened_sink_entries()) {
+        Ok(()) => Ok(()),
+        // A concurrent creator won the race: the caller classifies it.
+        Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
+            Ok(())
+        }
+        Err(e) => Err(sink_error_hint(e, dir)),
+    }
+}
+
+/// The holding verdict as the guard and the writer use it: an `Io` error
+/// (a reparse point, a non-directory, a path that resolves elsewhere) is
+/// re-raised as `Snapshot` with the sink named; descriptor and label errors
+/// get the sink hint ([`sink_error_hint`]). The production entry point of
+/// the verdict: the caller keeps the returned holds across its writes.
+pub(crate) fn held_sink_verdict(dir: &Path) -> Result<HeldVerdict> {
+    sink_verdict_with(dir, mandatory_label_aces_of_file).map_err(|e| match e {
+        NonoError::Io(io) => NonoError::Snapshot(format!(
+            "receipt_sink: cannot hold and classify the sink {}: {io}",
+            dir.display()
+        )),
+        other => sink_error_hint(other, dir),
+    })
+}
+
+/// Refuse a Legacy sink that carries a broad grant
+/// ([`broad_principal_can_reacl_or_delete`]).
+fn refuse_broad_grant(held: &HeldVerdict) -> Result<()> {
+    if held.verdict.shape == SinkShape::Legacy && broad_principal_can_reacl_or_delete(&held.sddl) {
+        return Err(NonoError::Snapshot(format!(
+            "receipt_sink: the receipt sink {} {BROAD_GRANT_REFUSAL}",
+            held.held.path().display()
+        )));
+    }
+    Ok(())
 }
 
 /// The validation half of [`resolve_sink_dir`], split out so it is
@@ -1506,21 +1787,40 @@ fn same_existing_dir(a: &Path, b: &Path) -> Result<bool> {
 /// structural rather than coincidental. The broker re-runs the same
 /// absolute/ownership validation on receipt as defense in depth.
 ///
+/// # The OS path, never the environment text (plan 126.1-57, R5-B-WR-05)
+///
+/// The environment value is only VALIDATED (it must name the OS-resolved
+/// root). The path returned is [`nono::known_folder_program_data`], never the
+/// environment text: a junction, a `\\?\` spelling or an 8.3 spelling of
+/// ProgramData that passes the canonicalizing compare is not what the sink
+/// is built from, so the no-follow walk always starts from the OS path.
+///
 /// # Errors
 ///
 /// Same as [`resolve_sink_dir`]: `Err` if `%PROGRAMDATA%` (or its
 /// `C:\ProgramData` fallback) is relative, if its ownership cannot be
-/// determined, or if it is owned by the current user (a redirection signal).
+/// determined, or if it is owned by the current user (a redirection signal);
+/// also `Err` if the known folder cannot be resolved.
 pub fn resolve_sink_base() -> Result<PathBuf> {
-    let base = PathBuf::from(
-        std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string()),
-    );
-    // Validate, then hand back the BASE. The `nono\receipts` join belongs to
+    resolve_sink_base_from(std::env::var("PROGRAMDATA").ok())
+}
+
+/// [`resolve_sink_base`] over an explicit environment value, so the
+/// known-folder return is testable without mutating the process
+/// environment.
+fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
+    let base = PathBuf::from(env_value.unwrap_or_else(|| r"C:\ProgramData".to_string()));
+    // Validate the environment value. The `nono\receipts` join belongs to
     // each writer: this crate's own [`resolve_sink_dir`] performs it, and the
     // broker performs its own (D-15: same directory, never shared code).
-    let validated = validate_and_join_sink_base(base.clone())?;
-    debug_assert!(validated.starts_with(&base));
-    Ok(base)
+    validate_and_join_sink_base(base)?;
+    let known = nono::known_folder_program_data().map_err(|e| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: could not resolve the machine-wide ProgramData root from the OS: {e}"
+        ))
+    })?;
+    debug_assert!(known.is_absolute(), "the known folder is absolute");
+    Ok(known)
 }
 
 /// Make sure the sink exists, then guard it according to its shape.
@@ -1542,6 +1842,17 @@ pub fn resolve_sink_base() -> Result<PathBuf> {
 ///   mandatory label via [`nono::try_set_mandatory_label`], applied
 ///   unconditionally.
 ///
+/// **Writes against the object decided on (plan 126.1-57).** After the
+/// (optional) create, the sink and its parent are opened with
+/// [`nono::open_directory_holding`] and the verdict is read through those
+/// handles ([`HeldVerdict`]); the holds live to the end of this function, so
+/// every DENY ACE and label write below lands on the classified object (it
+/// cannot be renamed, deleted or swapped in between). The existence check
+/// only decides whether to create; it is not a trust decision. A Legacy sink
+/// with a broad grant ([`broad_principal_can_reacl_or_delete`]) is refused
+/// with no write; any other Legacy sink first emits the once-per-path
+/// `nono_security` warning ([`warn_legacy_sink_once`]).
+///
 /// Fails closed: any I/O or ACL/label failure returns `Err` and never
 /// silently leaves the directory created-but-unguarded for a caller to
 /// mistake as safe (T-118-15). A `LabelApplyFailed`/`DaclApplyFailed` is
@@ -1552,8 +1863,9 @@ pub fn resolve_sink_base() -> Result<PathBuf> {
 /// # Errors
 ///
 /// Returns `Err` if the directory cannot be created, exists but is not a
-/// directory, has an unreadable descriptor, or (legacy shape) a DENY ACE or
-/// the mandatory label cannot be applied.
+/// directory (or is a reparse point anywhere in its chain), has an
+/// unreadable descriptor, is Legacy with a broad grant, or (legacy shape) a
+/// DENY ACE or the mandatory label cannot be applied.
 pub fn ensure_sink_guarded(
     dir: &Path,
     session_sid: Option<&str>,
@@ -1561,23 +1873,7 @@ pub fn ensure_sink_guarded(
 ) -> Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    NonoError::Snapshot(format!(
-                        "receipt_sink: failed to create the sink's parent directory {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            match create_dir_with_protected_dacl(dir, &hardened_sink_entries()) {
-                Ok(()) => {}
-                // A concurrent creator won the race: classify what it made.
-                Err(NonoError::DaclApplyFailed { hresult, .. })
-                    if hresult == ERROR_ALREADY_EXISTS => {}
-                Err(e) => return Err(sink_error_hint(e, dir)),
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_missing_sink(dir)?,
         Err(e) => {
             return Err(NonoError::Snapshot(format!(
                 "receipt_sink: cannot inspect sink directory {}: {e}",
@@ -1585,32 +1881,26 @@ pub fn ensure_sink_guarded(
             )))
         }
     }
-    if !dir.is_dir() {
-        return Err(NonoError::Snapshot(format!(
-            "receipt_sink: sink path {} exists but is not a directory",
-            dir.display()
-        )));
-    }
 
-    let verdict = sink_verdict(dir).map_err(|e| sink_error_hint(e, dir))?;
-    if verdict.shape == SinkShape::Hardened {
+    // The holds (sink and parent) live until this function returns.
+    let held = held_sink_verdict(dir)?;
+    if held.verdict.shape == SinkShape::Hardened {
         return Ok(());
     }
-    tracing::debug!(
-        "receipt_sink: {} is a legacy sink ({}); applying the phase-118 guard",
-        dir.display(),
-        verdict.reason
-    );
+    refuse_broad_grant(&held)?;
+    let sink = held.held.path();
+    warn_legacy_sink_once(sink, &held.verdict.reason);
 
     if let Some(sid) = session_sid {
-        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
+        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
     }
     if let Some(sid) = package_sid {
-        deny_sid_on_path(dir, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
+        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
     }
 
-    try_set_mandatory_label(dir, RECEIPT_SINK_LABEL_MASK).map_err(|e| sink_error_hint(e, dir))?;
+    try_set_mandatory_label(sink, RECEIPT_SINK_LABEL_MASK).map_err(|e| sink_error_hint(e, dir))?;
 
+    drop(held);
     Ok(())
 }
 
@@ -1701,11 +1991,20 @@ impl Drop for SinkSidGuard {
     /// actually holds an ACE for this SID; on a hardened sink (where
     /// [`ensure_sink_guarded`] applies nothing) this performs no DACL write
     /// and logs nothing.
+    ///
+    /// Plan 126.1-57: the sink and its parent are held
+    /// ([`nono::open_directory_holding`]) and the DACL is read through the
+    /// sink handle, so the revoke lands on the object that was read.
     fn drop(&mut self) {
-        match sink_dacl_has_ace_for(&self.dir, &self.sid) {
-            Ok(false) => {}
-            Ok(true) => {
-                if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
+        let read = held_sink_verdict(&self.dir).and_then(|held| {
+            let has_ace = sink_dacl_has_ace_for(&held.sddl, held.held.path(), &self.sid)?;
+            Ok((held, has_ace))
+        });
+        match read {
+            Ok((_, false)) => {}
+            Ok((held, true)) => {
+                // `held` keeps the sink and its parent held across the revoke.
+                if let Err(e) = nono::revoke_sid_on_path(held.held.path(), &self.sid) {
                     tracing::warn!(
                         dir = %self.dir.display(),
                         sid = %self.sid,
@@ -1781,6 +2080,11 @@ struct ReceiptRecord {
 pub struct ReceiptWriter {
     inner: Mutex<ReceiptChainState>,
     file_path: PathBuf,
+    /// The sink and its parent, held for the writer's whole life (plan
+    /// 126.1-57): opened in [`ReceiptWriter::new`] before any read or create,
+    /// so the chain-file create or resume and every append land in the sink
+    /// that was classified.
+    _held: HeldSink,
 }
 
 /// Validates that `session_id` is safe to embed directly in a filename:
@@ -1892,7 +2196,16 @@ impl ReceiptWriter {
     /// fast if the sink is unwritable; the handle itself is not retained, and
     /// [`Self::write_receipt`] reopens the resolved `file_path` (append only)
     /// under the chain-state mutex on every call (this struct holds no live
-    /// `File` handle, only the resolved path).
+    /// chain-file handle, only the resolved path).
+    ///
+    /// # Phase 126.1 plan 57: the sink is held for the writer's life
+    ///
+    /// Before any read or create, the sink and its parent are opened with
+    /// [`nono::open_directory_holding`] and the verdict is re-read through
+    /// the held sink ([`HeldVerdict`]); a reparse point anywhere in the chain
+    /// is `Err`, and a Legacy sink with a broad grant is refused, as in
+    /// [`ensure_sink_guarded`]. The holds stay in the writer, so the
+    /// chain-file create or resume and every append land in that sink.
     ///
     /// # Phase 126.1 plan 45 (R4-B-CR-01): protected chain files
     ///
@@ -1937,7 +2250,15 @@ impl ReceiptWriter {
     /// shape, if its last record cannot be parsed, or if the sink file cannot
     /// be created.
     pub fn new(session_id: String, sink_dir: &Path) -> Result<Self> {
-        let file_path = session_file_path(&session_id, sink_dir)?;
+        validate_session_id_for_filename(&session_id)?;
+        // Plan 126.1-57: hold the sink and its parent BEFORE any read or
+        // create, re-read the verdict through the held sink, and refuse the
+        // broad-grant shape the guard refuses (the sink cannot be swapped
+        // between the guard and this writer without the verdict seeing it).
+        let held = held_sink_verdict(sink_dir)?;
+        refuse_broad_grant(&held)?;
+        let held = held.held;
+        let file_path = session_file_path(&session_id, held.path())?;
         let user_sid = current_user_sid_string()?;
 
         let (head, sequence) = match read_existing_segment(&file_path, &user_sid)? {
@@ -1971,6 +2292,7 @@ impl ReceiptWriter {
         Ok(Self {
             inner: Mutex::new(ReceiptChainState { head, sequence }),
             file_path,
+            _held: held,
         })
     }
 
@@ -2794,7 +3116,9 @@ mod tests {
         assert!(err.to_string().contains("injected"), "{err}");
         // Positive control: the same sink with a readable "no label" is Hardened.
         assert_eq!(
-            sink_verdict_with(&sink, |_, _| Ok(Vec::new())).unwrap(),
+            sink_verdict_with(&sink, |_, _| Ok(Vec::new()))
+                .unwrap()
+                .verdict,
             SinkVerdict::HARDENED
         );
         // Every label read reaches the rule: a second, inherit-only Low ACE
@@ -2814,7 +3138,7 @@ mod tests {
             ])
         };
         assert_eq!(
-            sink_verdict_with(&sink, two).unwrap(),
+            sink_verdict_with(&sink, two).unwrap().verdict,
             SinkVerdict::legacy(LegacyReason::Label)
         );
     }
@@ -3797,6 +4121,193 @@ mod tests {
             legacy.path(),
             TEST_SESSION_SID
         ));
+    }
+
+    // ── Phase 126.1 plan 57: holds across writes, race, legacy signal,
+    //    broad-grant refusal ──
+
+    /// While a `ReceiptWriter` lives, the sink and its parent cannot be
+    /// renamed; after it drops, both can.
+    #[test]
+    fn writer_holds_sink_and_parent() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let parent = root.join("parent");
+        let sink = parent.join(RECEIPT_SINK_DIRNAME);
+        std::fs::create_dir_all(&sink).unwrap();
+        let sink_moved = parent.join("receipts-moved");
+        let parent_moved = root.join("parent-moved");
+
+        let writer = ReceiptWriter::new("writer-holds".to_string(), &sink).unwrap();
+        assert!(
+            std::fs::rename(&sink, &sink_moved).is_err(),
+            "the sink cannot be renamed while the writer holds it"
+        );
+        assert!(
+            std::fs::rename(&parent, &parent_moved).is_err(),
+            "the sink's parent cannot be renamed while the writer holds it"
+        );
+        writer
+            .write_receipt(&sample_receipt("writer-holds", SessionOutcome::Ran))
+            .unwrap();
+        drop(writer);
+
+        std::fs::rename(&sink, &sink_moved).expect("the sink is released on drop");
+        std::fs::rename(&sink_moved, &sink).unwrap();
+        std::fs::rename(&parent, &parent_moved).expect("the parent is released on drop");
+    }
+
+    /// A junction at the sink path is refused by the guard before any write:
+    /// the junction target's SDDL and labels are unchanged.
+    #[test]
+    fn guard_refuses_junction_without_writing() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        // A plain (Legacy) directory: a guard that followed the junction would
+        // write a DENY ACE and a label on it.
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let before = sink_descriptor_and_labels(&target);
+        let link = root.join("sink-link");
+        mklink_junction(&link, &target);
+
+        let err = ensure_sink_guarded(&link, Some(TEST_SESSION_SID), None).unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        let err = ReceiptWriter::new("through-junction".to_string(), &link).unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        assert_eq!(
+            sink_descriptor_and_labels(&target),
+            before,
+            "the target's SDDL and labels are unchanged"
+        );
+        assert!(!dacl_contains_deny_ace_for_sid(&target, TEST_SESSION_SID));
+        assert!(
+            std::fs::read_dir(&target).unwrap().next().is_none(),
+            "nothing was created through the junction"
+        );
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// R5-B-WR-04 / plan checker warning 5: a Legacy sink warns ONCE per sink
+    /// path per process, names the sink and the reason, and never any
+    /// contents. Reset under the serial lock, so test order does not matter.
+    #[test]
+    fn legacy_sink_warns_once_per_path() {
+        let _serial = LEGACY_WARNING_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset_legacy_sink_warnings();
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let (a_path, b_path) = (long_form(a.path()), long_form(b.path()));
+        std::fs::write(a_path.join("planted.jsonl"), b"PLANTED-CONTENT-7f3a").unwrap();
+
+        let logs = capture_logs(|| {
+            ensure_sink_guarded(&a_path, None, None).unwrap();
+            ensure_sink_guarded(&a_path, None, None).unwrap();
+            ensure_sink_guarded(&b_path, None, None).unwrap();
+        });
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("legacy (pre-hardening) shape"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line per sink path: {logs}");
+        assert!(lines[0].contains(&a_path.display().to_string()), "{logs}");
+        assert!(lines[1].contains(&b_path.display().to_string()), "{logs}");
+        let reason = LegacyReason::Descriptor.to_string();
+        assert!(lines.iter().all(|l| l.contains(&reason)), "{logs}");
+        assert!(lines.iter().all(|l| l.contains("nono_security")), "{logs}");
+        assert!(!logs.contains("PLANTED-CONTENT"), "no contents: {logs}");
+    }
+
+    /// Plan checker blocker 3: the broad-grant rule is data. Every `broad`
+    /// row gives its expected answer; each broad principal has a `true` row.
+    #[test]
+    fn broad_grant_rows() {
+        let rows = rule_table::broad_rows();
+        assert!(
+            rows.len() >= 10,
+            "at least 10 broad rows, got {}",
+            rows.len()
+        );
+        let failures: Vec<String> = rows
+            .iter()
+            .filter(|(_, want, sddl, _)| broad_principal_can_reacl_or_delete(sddl) != *want)
+            .map(|(line, want, _, note)| format!("line {line} ({note}): want {want}"))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        for alias in ["WD", "AU", "BU", "IU"] {
+            for rights in ["WD", "GA"] {
+                let ace = format!("(A;;{rights};;;{alias})");
+                assert!(
+                    rows.iter()
+                        .any(|(_, want, sddl, _)| *want && sddl.contains(&ace)),
+                    "no true row for {ace}"
+                );
+            }
+        }
+        assert!(rows.iter().any(|(_, want, _, _)| !*want));
+    }
+
+    /// A user-owned scratch sink given `Users:(OI)(CI)(M,WDAC,WO)` (icacls,
+    /// non-elevated) is refused by the guard and the writer, naming the broad
+    /// grant, with SDDL and labels unchanged and no chain file created.
+    #[test]
+    fn broad_grant_sink_refused() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let sink = root.join(RECEIPT_SINK_DIRNAME);
+        std::fs::create_dir(&sink).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&sink)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)", "/Q"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls must add the broad grant");
+        let before = sink_descriptor_and_labels(&sink);
+        assert!(
+            broad_principal_can_reacl_or_delete(&before.0),
+            "precondition: the broad grant is on disk: {}",
+            before.0
+        );
+
+        let err = ensure_sink_guarded(&sink, Some(TEST_SESSION_SID), None).unwrap_err();
+        assert!(err.to_string().contains("broad grant"), "{err}");
+        let err = ReceiptWriter::new("broad-grant".to_string(), &sink).unwrap_err();
+        assert!(err.to_string().contains("broad grant"), "{err}");
+        assert_eq!(
+            sink_descriptor_and_labels(&sink),
+            before,
+            "SDDL before = after"
+        );
+        assert!(
+            std::fs::read_dir(&sink).unwrap().next().is_none(),
+            "no chain file was created"
+        );
+    }
+
+    /// R5-B-IN-04: a Legacy directory planted between the sink's NotFound
+    /// and its create is classified with the full verdict (and its reason),
+    /// not adopted as the hardened create.
+    #[test]
+    fn race_classified_not_adopted() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let sink = root.join("nono").join(RECEIPT_SINK_DIRNAME);
+        sink_race_hook::set(|dir: &Path| std::fs::create_dir(dir).unwrap());
+        let logs = capture_logs(|| ensure_sink_guarded(&sink, None, None).unwrap());
+        assert!(
+            logs.contains(&sink.display().to_string())
+                && logs.contains(&LegacyReason::Descriptor.to_string()),
+            "classified Legacy with its reason: {logs}"
+        );
+        let (sddl, label) = descriptor_snapshot(&sink);
+        assert!(
+            !sddl[sddl.find("D:").unwrap()..].starts_with("D:P"),
+            "not the hardened create: {sddl}"
+        );
+        assert!(label.is_some(), "the Legacy guard ran on the planted dir");
     }
 
     #[test]

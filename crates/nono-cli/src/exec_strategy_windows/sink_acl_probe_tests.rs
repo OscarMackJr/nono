@@ -367,7 +367,15 @@ mod probe {
         set_protected_dacl_sddl(&parent, PROGRAMDATA_LIKE_PARENT_SDDL);
         let sink = parent.join("receipts");
         std::fs::create_dir(&sink).unwrap();
+        ensure_sink_guarded(&sink, session_sid, None).unwrap();
+        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Legacy);
+        let own = chain_file(&sink, "probe-own");
+        let foreign = chain_file(&sink, "probe-foreign");
         if cr01 {
+            // Plan 126.1-57: the guard and the writer refuse a sink with the
+            // CR-01 broad grant, so the grant is added AFTER the records (the
+            // shape of a sink re-ACL'd once records exist), and the refusal
+            // is asserted.
             let status = std::process::Command::new(icacls_exe())
                 .arg(&sink)
                 .arg("/grant")
@@ -376,13 +384,14 @@ mod probe {
                 .status()
                 .unwrap();
             assert!(status.success(), "the CR-01 grant must apply");
+            let refused = ensure_sink_guarded(&sink, session_sid, None).unwrap_err();
+            assert!(refused.to_string().contains("broad grant"), "{refused}");
+            assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Legacy);
         }
-        ensure_sink_guarded(&sink, session_sid, None).unwrap();
-        assert_eq!(sink_verdict(&sink).unwrap().shape, SinkShape::Legacy);
         Fixture {
             name,
-            own: chain_file(&sink, "probe-own"),
-            foreign: chain_file(&sink, "probe-foreign"),
+            own,
+            foreign,
             sink,
         }
     }

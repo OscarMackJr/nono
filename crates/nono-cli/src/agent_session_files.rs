@@ -150,11 +150,14 @@ pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
     if !dir.is_dir() {
         return Err(hardened_sink_refusal(dir, "is not a directory"));
     }
-    match crate::receipt_sink::sink_verdict(dir) {
-        Ok(verdict) if verdict.shape == crate::receipt_sink::SinkShape::Hardened => Ok(()),
-        Ok(verdict) => Err(hardened_sink_refusal(
+    match crate::receipt_sink::held_sink_verdict(dir) {
+        Ok(held) if held.verdict.shape == crate::receipt_sink::SinkShape::Hardened => Ok(()),
+        Ok(held) => Err(hardened_sink_refusal(
             dir,
-            &format!("is in the legacy (pre-hardening) shape: {}", verdict.reason),
+            &format!(
+                "is in the legacy (pre-hardening) shape: {}",
+                held.verdict.reason
+            ),
         )),
         Err(e) => Err(hardened_sink_refusal(
             dir,
