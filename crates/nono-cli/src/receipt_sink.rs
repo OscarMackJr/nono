@@ -88,8 +88,14 @@
 //! a forged chain file. The guard replaces any Low label already on the sink
 //! and reads the labels back through the held sink handle; a label set that
 //! does not pass [`labels_hardened`] is an error (fail closed). Agent sessions
-//! refuse to start on a legacy sink (plan 126.1-46); non-agent sessions keep
-//! working on one.
+//! refuse to start on a legacy sink (plan 126.1-46). Non-agent sessions keep
+//! writing on a Legacy sink the guard can write, and, since plan 126.1-75
+//! (R6-B-WR-01), on a `ForeignOwner` or `UntrustedAncestor` sink whose labels
+//! pass, where the guard makes NO write ([`legacy_guard_action`]): the leaf
+//! already denies every confined child there, and on the capped DACL of a
+//! writer-created sink the writer could not make the writes anyway. Those
+//! receipts are written but not protected from whoever owns the sink or
+//! controls the failing ancestor.
 //!
 //! # Shared plumbing, not a call site (Phase 118 Plan 05)
 //!
@@ -959,6 +965,10 @@ impl HeldSink {
 pub(crate) struct HeldVerdict {
     pub(crate) verdict: SinkVerdict,
     sddl: String,
+    /// Every mandatory-label ACE the verdict was read from (plan 126.1-75):
+    /// [`legacy_guard_action`] needs them for `ForeignOwner`, which
+    /// [`classify_sink_sddl`] decides BEFORE its label step.
+    labels: Vec<nono::MandatoryLabelAce>,
     /// The first walked ancestor, top-down, on which
     /// [`broad_principal_can_reacl_or_delete`] holds (plan 126.1-73,
     /// R6-B-IN-02). The broad-grant rule is separate from the Ancestor rule,
@@ -1007,6 +1017,16 @@ fn sink_verdict_with(
             verdict = SinkVerdict::legacy(LegacyReason::UntrustedAncestor(ancestor.clone()));
         }
     }
+    // TEST-ONLY verdict seam (plan 126.1-75): a foreign owner cannot be set
+    // without elevation, so a test can force `Legacy(ForeignOwner)` on a sink
+    // it created. No such seam exists in a non-test build.
+    #[cfg(test)]
+    let forced_foreign_owner = foreign_owner_seam::forces(dir);
+    #[cfg(not(test))]
+    let forced_foreign_owner = false;
+    if forced_foreign_owner {
+        verdict = SinkVerdict::legacy(LegacyReason::ForeignOwner);
+    }
     // The broad-grant rule over every walked ancestor (plan 126.1-73): not
     // skipped by the trusted-chain seam, which covers the Ancestor rule only.
     let broad_ancestor = walked
@@ -1016,6 +1036,7 @@ fn sink_verdict_with(
     Ok(HeldVerdict {
         verdict,
         sddl,
+        labels,
         broad_ancestor,
         held: HeldSink {
             path: long,
@@ -1888,7 +1909,7 @@ pub(crate) mod test_sink_root {
 #[cfg(test)]
 pub(crate) mod rule_table {
     /// The row kinds a reader knows. Any other kind panics.
-    const KNOWN_KINDS: [&str; 3] = ["sink", "ancestor", "broad"];
+    const KNOWN_KINDS: [&str; 4] = ["sink", "ancestor", "broad", "guard"];
 
     /// Every data row of `kind` in `table`, as (line number, its 7 trimmed
     /// columns). Panics on a malformed row or an unknown kind, so a typo can
@@ -1963,6 +1984,75 @@ pub(crate) mod rule_table {
                     "line {line}: a broad row has no reason, user or labels"
                 );
                 (line, want, cols[5].to_string(), cols[6].to_string())
+            })
+            .collect()
+    }
+
+    /// One `guard` row (plan 126.1-75): the expected action for a Legacy
+    /// reason and a label set.
+    pub(crate) struct GuardRow {
+        pub(crate) line: usize,
+        pub(crate) unguarded: bool,
+        pub(crate) reason: super::LegacyReason,
+        pub(crate) labels: Vec<nono::MandatoryLabelAce>,
+        pub(crate) note: String,
+    }
+
+    fn hex(field: &str, line: usize) -> u32 {
+        u32::from_str_radix(field, 16)
+            .unwrap_or_else(|_| panic!("line {line}: {field:?} is not hex"))
+    }
+
+    /// Every `guard` row of the shared table. Columns 4 and 6 must be `-`;
+    /// an UntrustedAncestor row gets the ancestor `C:\ProgramData\nono`.
+    pub(crate) fn guard_rows() -> Vec<GuardRow> {
+        rows(include_str!("sink_rule_rows.txt"), "guard")
+            .into_iter()
+            .map(|(line, cols)| {
+                let unguarded = match cols[1] {
+                    "Unguarded" => true,
+                    "Guard" => false,
+                    other => {
+                        panic!("line {line}: guard action {other:?} is not Guard or Unguarded")
+                    }
+                };
+                let reason = match cols[2] {
+                    "Descriptor" => super::LegacyReason::Descriptor,
+                    "ForeignOwner" => super::LegacyReason::ForeignOwner,
+                    "Label" => super::LegacyReason::Label,
+                    "UntrustedAncestor" => super::LegacyReason::UntrustedAncestor(
+                        std::path::PathBuf::from(r"C:\ProgramData\nono"),
+                    ),
+                    other => panic!("line {line}: unknown guard reason {other:?}"),
+                };
+                assert!(
+                    cols[3] == "-" && cols[5] == "-",
+                    "line {line}: a guard row has no user or SDDL"
+                );
+                let labels = if cols[4] == "-" {
+                    Vec::new()
+                } else {
+                    cols[4]
+                        .split(',')
+                        .map(|ace| {
+                            let parts: Vec<&str> = ace.split(':').collect();
+                            assert_eq!(parts.len(), 3, "line {line}: label {ace:?}");
+                            nono::MandatoryLabelAce {
+                                rid: hex(parts[0], line),
+                                mask: hex(parts[1], line),
+                                flags: u8::try_from(hex(parts[2], line))
+                                    .unwrap_or_else(|_| panic!("line {line}: flags {ace:?}")),
+                            }
+                        })
+                        .collect()
+                };
+                GuardRow {
+                    line,
+                    unguarded,
+                    reason,
+                    labels,
+                    note: cols[6].to_string(),
+                }
             })
             .collect()
     }
@@ -2346,6 +2436,11 @@ fn resolve_sink_base_from(env_value: Option<String>) -> Result<PathBuf> {
 ///   labels are then read back through the held sink handle, and the guard
 ///   returns `Err` (the LegacyGuardFailed hint) unless a label is present and
 ///   every label passes [`labels_hardened`].
+/// - **Legacy, but no write adds anything (plan 126.1-75, R6-B-WR-01):** when
+///   [`legacy_guard_action`] says `Unguarded` (a `ForeignOwner` or
+///   `UntrustedAncestor` sink whose labels pass), NO descriptor write is
+///   made, not even the DENY ACE for a `Some` SID, and the guard returns
+///   `Ok`; the writer then writes the receipt.
 ///
 /// **Writes against the object decided on (plan 126.1-57).** After the
 /// (optional) create, the sink and its parent are opened with
@@ -2397,6 +2492,18 @@ pub fn ensure_sink_guarded(
     let sink = held.held.path();
     warn_legacy_sink_once(sink, &held.verdict.reason);
 
+    // Plan 126.1-75 (R6-B-WR-01): on a ForeignOwner or UntrustedAncestor sink
+    // whose labels pass, the phase-118 writes add nothing (the leaf already
+    // denies every confined child) and on a capped sink this account cannot
+    // make them. No descriptor write; the visible degrade with the remedy.
+    match legacy_guard_action(&held.verdict.reason, &held.labels) {
+        LegacyGuardAction::Unguarded => {
+            drop(held);
+            return Ok(());
+        }
+        LegacyGuardAction::Guard => {}
+    }
+
     if let Some(sid) = session_sid {
         deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK)
             .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
@@ -2431,6 +2538,55 @@ pub fn ensure_sink_guarded(
 
     drop(held);
     Ok(())
+}
+
+/// What the Legacy guard does on a Legacy sink (plan 126.1-75, R6-B-WR-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyGuardAction {
+    /// The phase-118 guard: the DENY ACEs and the Medium `NO_WRITE_UP` label,
+    /// read back (plan 126.1-74); a failure is D-04's visible degrade.
+    Guard,
+    /// No descriptor write: the leaf already denies every confined child, so
+    /// the receipt is written with the LegacyUnguarded warning and remedy.
+    Unguarded,
+}
+
+/// The ONE decision whether the Legacy guard writes (plan 126.1-75,
+/// R6-B-WR-01), pinned by the `guard` rows of `sink_rule_rows.txt` and
+/// mirrored by the broker (`broker_legacy_guard_action`).
+///
+/// `Unguarded` exactly when the reason is [`LegacyReason::ForeignOwner`] or
+/// [`LegacyReason::UntrustedAncestor`] AND every label passes
+/// [`labels_hardened`]. For both reasons the owner+DACL is the hardened
+/// predicate's (no allow ACE for a session SID, a package SID or ALL
+/// APPLICATION PACKAGES, so the WriteRestricted and AppContainer children are
+/// denied by the DACL), and passing labels admit no Low-IL creator, so the
+/// DENY ACEs and the label add nothing; on the capped DACL the writer holds
+/// neither WRITE_DAC nor WRITE_OWNER, so it could not write them anyway.
+/// `ForeignOwner` is decided before the label step of
+/// [`classify_sink_sddl`], so its labels are checked here.
+///
+/// What this does NOT give, and the warning says: whoever owns the sink, or
+/// controls the failing ancestor, can rename or delete the records.
+///
+/// No wildcard: a new [`LegacyReason`] fails to compile until it is
+/// classified here.
+pub(crate) fn legacy_guard_action(
+    reason: &LegacyReason,
+    labels: &[nono::MandatoryLabelAce],
+) -> LegacyGuardAction {
+    match reason {
+        LegacyReason::ForeignOwner | LegacyReason::UntrustedAncestor(_) => {
+            if labels_hardened(labels) {
+                LegacyGuardAction::Unguarded
+            } else {
+                LegacyGuardAction::Guard
+            }
+        }
+        LegacyReason::None | LegacyReason::Descriptor | LegacyReason::Label => {
+            LegacyGuardAction::Guard
+        }
+    }
 }
 
 /// The Legacy guard's read-back failure (plan 126.1-74): the label written
@@ -2473,6 +2629,44 @@ pub(crate) mod legacy_label_seam {
     /// Read (and clear) the skip flag.
     pub(crate) fn take_skip() -> bool {
         SKIP.with(|s| s.replace(false))
+    }
+}
+
+/// TEST-ONLY verdict seam (plan 126.1-75): while a [`foreign_owner_seam::Force`]
+/// for a sink lives, every verdict read of that sink ON THIS THREAD is
+/// `Legacy(ForeignOwner)`, so a test can drive the ForeignOwner shape on a
+/// sink it created (a foreign owner cannot be set without elevation). The
+/// labels are still the ones read from disk. Compiled only under `cfg(test)`;
+/// the non-test build has the constant `false` in its place.
+#[cfg(test)]
+pub(crate) mod foreign_owner_seam {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static FORCED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// True when `dir` (the long-form sink path) is forced, by component.
+    pub(crate) fn forces(dir: &Path) -> bool {
+        FORCED.with(|f| f.borrow().as_deref().is_some_and(|forced| forced == dir))
+    }
+
+    /// RAII: the sink is forced while this lives.
+    pub(crate) struct Force;
+
+    impl Force {
+        /// Force `sink` (give its long form, as the verdict reads it).
+        pub(crate) fn sink(sink: &Path) -> Self {
+            FORCED.with(|f| *f.borrow_mut() = Some(sink.to_path_buf()));
+            Self
+        }
+    }
+
+    impl Drop for Force {
+        fn drop(&mut self) {
+            FORCED.with(|f| *f.borrow_mut() = None);
+        }
     }
 }
 
@@ -4271,6 +4465,111 @@ mod tests {
     #[should_panic(expected = "unknown row kind")]
     fn sink_rule_rows_unknown_kind_panics() {
         let _ = rule_table::rows("bogus | Ok | - | - | - | O:BAD:P | x\n", "sink");
+    }
+
+    /// Plan 126.1-75 (R6-B-WR-01): the Legacy guard's decision is data. Every
+    /// `guard` row gives its action from `legacy_guard_action`, and the rows
+    /// cover both actions and every Legacy reason.
+    #[test]
+    fn guard_rows_cli() {
+        let rows = rule_table::guard_rows();
+        assert!(rows.len() >= 6, "at least 6 guard rows, got {}", rows.len());
+        let failures: Vec<String> = rows
+            .iter()
+            .filter_map(|row| {
+                let want = if row.unguarded {
+                    LegacyGuardAction::Unguarded
+                } else {
+                    LegacyGuardAction::Guard
+                };
+                let got = legacy_guard_action(&row.reason, &row.labels);
+                (got != want).then(|| {
+                    format!(
+                        "line {} ({}): want {want:?}, got {got:?}",
+                        row.line, row.note
+                    )
+                })
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(rows.iter().any(|r| r.unguarded) && rows.iter().any(|r| !r.unguarded));
+        for reason in ["Descriptor", "ForeignOwner", "Label", "UntrustedAncestor"] {
+            assert!(
+                rows.iter()
+                    .any(|r| format!("{:?}", r.reason).starts_with(reason)),
+                "no guard row covers {reason}"
+            );
+        }
+        println!("guard_rows_cli checked={}", rows.len());
+    }
+
+    /// A writer-created (capped, current-user-owned) sink under a %TEMP%
+    /// scratch root, long form, empty (so the scratch tempdir removes it).
+    fn capped_scratch_sink() -> (TempDir, PathBuf) {
+        let scratch = tempdir().unwrap();
+        let sink = long_form(scratch.path())
+            .join("nono")
+            .join(RECEIPT_SINK_DIRNAME);
+        create_missing_sink(&sink).unwrap();
+        (scratch, sink)
+    }
+
+    /// Plan 126.1-75 (R6-B-WR-01): on a `Legacy(ForeignOwner)` sink (forced
+    /// through the test-only verdict seam on a writer-created capped sink: a
+    /// foreign owner cannot be set without elevation) whose labels pass, the
+    /// guard returns Ok and writes NOTHING: owner+DACL SDDL and label ACEs
+    /// byte-equal before and after, no DENY ACE for the session SID.
+    #[test]
+    fn unguarded_sink_no_descriptor_write() {
+        let (_scratch, sink) = capped_scratch_sink();
+        let force = foreign_owner_seam::Force::sink(&sink);
+        let held = held_sink_verdict(&sink).unwrap();
+        assert_eq!(
+            held.verdict,
+            SinkVerdict::legacy(LegacyReason::ForeignOwner),
+            "the seam forces ForeignOwner"
+        );
+        assert!(held.labels.is_empty(), "no label: {:?}", held.labels);
+        drop(held);
+        let before = sink_descriptor_and_labels(&sink);
+
+        guard_captured(&sink, Some(TEST_SESSION_SID)).unwrap();
+
+        assert_eq!(
+            sink_descriptor_and_labels(&sink),
+            before,
+            "owner+DACL SDDL and labels unchanged"
+        );
+        assert!(!dacl_contains_deny_ace_for_sid(&sink, TEST_SESSION_SID));
+        // The same sink without the seam is Legacy(UntrustedAncestor) (its
+        // %TEMP% ancestors are user-owned): also unguarded, also no write.
+        drop(force);
+        let _serial = test_sink_root::serial();
+        assert!(matches!(
+            sink_verdict(&sink).unwrap().reason,
+            LegacyReason::UntrustedAncestor(_)
+        ));
+        guard_captured(&sink, Some(TEST_SESSION_SID)).unwrap();
+        assert_eq!(sink_descriptor_and_labels(&sink), before);
+    }
+
+    /// Plan 126.1-75: dropping a `SinkSidGuard` on an unguarded sink makes no
+    /// write (no ACE was added, so there is nothing to revoke) and logs
+    /// nothing.
+    #[test]
+    fn unguarded_revoke_writes_nothing() {
+        let (_scratch, sink) = capped_scratch_sink();
+        let _force = foreign_owner_seam::Force::sink(&sink);
+        guard_captured(&sink, Some(TEST_SESSION_SID)).unwrap();
+        let before = sink_descriptor_and_labels(&sink);
+        let logs = capture_logs(|| {
+            drop(SinkSidGuard::new(
+                sink.clone(),
+                TEST_SESSION_SID.to_string(),
+            ));
+        });
+        assert!(logs.is_empty(), "nothing logged: {logs}");
+        assert_eq!(sink_descriptor_and_labels(&sink), before, "no revoke write");
     }
 
     /// Value of `const NAME: <ty> = <value>;` in `src`, whitespace removed.

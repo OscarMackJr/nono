@@ -27,6 +27,19 @@
 #   6. sddl     the owner+DACL SDDL (`O:<owner>D:<dacl>`)
 #   7. note     free text
 #
+# Kind `guard` (plan 126.1-75, R6-B-WR-01): the Legacy guard's decision,
+# legacy_guard_action (CLI) and broker_legacy_guard_action (broker), over a
+# Legacy reason and the sink's labels. Columns:
+#   1. `guard`
+#   2. action   `Guard` (the phase-118 writes) or `Unguarded` (no descriptor
+#               write; the receipt is written with the LegacyUnguarded warning)
+#   3. reason   `Descriptor`, `ForeignOwner`, `Label` or `UntrustedAncestor`
+#               (the readers supply the ancestor C:\ProgramData\nono)
+#   4. `-`
+#   5. labels   as for `sink` rows
+#   6. `-`
+#   7. note     free text
+#
 # User U1 = S-1-5-21-1-2-3-1001, U2 = S-1-5-21-1-2-3-1002.
 
 # Hardened
@@ -70,6 +83,18 @@ sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 3000:0:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective High label without NO_WRITE_UP
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,1000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an inherit-only Low label (first-ACE-only would miss it)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:1:0,2000:2:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | second ACE an effective Medium label without NO_WRITE_UP
+
+# The Legacy guard's decision (plan 126.1-75): Unguarded exactly for
+# ForeignOwner or UntrustedAncestor with labels that pass the label rule.
+guard | Unguarded | ForeignOwner | - | - | - | capped sink owned by another user, no label: the leaf denies every confined child
+guard | Guard | ForeignOwner | - | 1000:6:0 | - | the phase-118 Low label admits a Low-IL creator (ForeignOwner is decided before the label step)
+guard | Unguarded | ForeignOwner | - | 2000:1:0 | - | Medium NO_WRITE_UP label (passes the label rule)
+guard | Guard | ForeignOwner | - | 2000:0:b | - | inheritable Medium label without NO_WRITE_UP
+guard | Unguarded | UntrustedAncestor | - | - | - | writer-created capped sink under a user-owned parent (the fresh host)
+guard | Guard | UntrustedAncestor | - | 1000:1:0 | - | a Low label fails the label rule
+guard | Guard | Descriptor | - | - | - | inheriting or otherwise non-hardened DACL: the phase-118 guard
+guard | Guard | Descriptor | - | 2000:1:0 | - | a passing label does not make a Descriptor sink unguarded
+guard | Guard | Label | - | 1000:6:0 | - | the phase-118 Low label: the guard replaces it with Medium NO_WRITE_UP
 
 # Ancestor rule (plan 56): owner SYSTEM/Administrators/TrustedInstaller; no
 # NULL DACL; allow/deny ACEs only; no other trustee holds FILE_DELETE_CHILD,

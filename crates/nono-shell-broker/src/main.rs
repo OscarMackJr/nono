@@ -1354,6 +1354,9 @@ mod broker {
         /// [`broker_broad_principal_can_reacl_or_delete`] holds, computed for
         /// every verdict and also under the test-only trusted-chain seam.
         broad_ancestor: Option<PathBuf>,
+        /// Mirror of `HeldVerdict::labels` (plan 126.1-75): every label ACE
+        /// the verdict was read from, for [`broker_legacy_guard_action`].
+        labels: Vec<nono::MandatoryLabelAce>,
         held: BrokerHeldSink,
     }
 
@@ -1427,6 +1430,17 @@ mod broker {
                 verdict = broker_legacy(BrokerLegacyReason::UntrustedAncestor(ancestor.clone()));
             }
         }
+        // TEST-ONLY verdict seam (mirror of the CLI's plan-75 seam): a
+        // foreign owner cannot be set without elevation, so a test can force
+        // `Legacy(ForeignOwner)` on a sink it created. No such seam exists in
+        // a non-test build.
+        #[cfg(test)]
+        let forced_foreign_owner = broker_sink_test_hooks::forces_foreign_owner(dir);
+        #[cfg(not(test))]
+        let forced_foreign_owner = false;
+        if forced_foreign_owner {
+            verdict = broker_legacy(BrokerLegacyReason::ForeignOwner);
+        }
         // The broad-grant rule over every walked ancestor (plan 126.1-73):
         // not skipped by the trusted-chain seam, which covers the Ancestor
         // rule only.
@@ -1438,6 +1452,7 @@ mod broker {
             verdict,
             sddl,
             broad_ancestor,
+            labels,
             held: BrokerHeldSink {
                 path: long,
                 sink,
@@ -2136,6 +2151,11 @@ mod broker {
     ///   through the held sink handle; the guard is `Err` unless a label is
     ///   present and every label passes [`mirror_labels_hardened`]. Mask
     ///   values mirror `receipt_sink.rs` exactly. Idempotent.
+    /// - **Legacy, but no write adds anything (plan 126.1-75, R6-B-WR-01):**
+    ///   when [`broker_legacy_guard_action`] says `Unguarded` (ForeignOwner or
+    ///   UntrustedAncestor with passing labels), no descriptor write at all,
+    ///   not even the package SID's DENY ACE; `Ok`, and the receipt is
+    ///   written.
     ///
     /// **Writes against the object decided on (plan 126.1-60, mirror of plan
     /// 126.1-57).** The sink and its parent are opened with
@@ -2181,6 +2201,16 @@ mod broker {
         broker_refuse_broad_grant(&held)?;
         let sink = held.held.path();
         broker_warn_legacy_sink_once(sink, &held.verdict.1);
+
+        // Plan 126.1-75 (R6-B-WR-01, mirror): on a ForeignOwner or
+        // UntrustedAncestor sink whose labels pass, no descriptor write.
+        match broker_legacy_guard_action(&held.verdict.1, &held.labels) {
+            BrokerLegacyGuardAction::Unguarded => {
+                drop(held);
+                return Ok(());
+            }
+            BrokerLegacyGuardAction::Guard => {}
+        }
         #[cfg(test)]
         broker_sink_test_hooks::run_held(sink);
 
@@ -2216,6 +2246,40 @@ mod broker {
 
         drop(held);
         Ok(())
+    }
+
+    /// Mirror of `LegacyGuardAction` (plan 126.1-75).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BrokerLegacyGuardAction {
+        /// The phase-118 guard (DENY ACE, Medium `NO_WRITE_UP` label, read
+        /// back).
+        Guard,
+        /// No descriptor write; the receipt is written with the
+        /// LegacyUnguarded warning.
+        Unguarded,
+    }
+
+    /// Mirror of `legacy_guard_action` (plan 126.1-75, R6-B-WR-01):
+    /// `Unguarded` exactly when the reason is ForeignOwner or
+    /// UntrustedAncestor AND every label passes [`mirror_labels_hardened`].
+    /// Pinned by the `guard` rows of the CLI's `sink_rule_rows.txt`. No
+    /// wildcard: a new reason fails to compile until it is classified.
+    fn broker_legacy_guard_action(
+        reason: &BrokerLegacyReason,
+        labels: &[nono::MandatoryLabelAce],
+    ) -> BrokerLegacyGuardAction {
+        match reason {
+            BrokerLegacyReason::ForeignOwner | BrokerLegacyReason::UntrustedAncestor(_) => {
+                if mirror_labels_hardened(labels) {
+                    BrokerLegacyGuardAction::Unguarded
+                } else {
+                    BrokerLegacyGuardAction::Guard
+                }
+            }
+            BrokerLegacyReason::None
+            | BrokerLegacyReason::Descriptor
+            | BrokerLegacyReason::Label => BrokerLegacyGuardAction::Guard,
+        }
     }
 
     /// Mirror of `legacy_label_read_back_error` (plan 126.1-74): the label
@@ -2259,6 +2323,31 @@ mod broker {
             static RACE: RefCell<Option<Hook>> = const { RefCell::new(None) };
             static HELD: RefCell<Option<Hook>> = const { RefCell::new(None) };
             static SKIP_LABEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static FOREIGN_OWNER: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+        }
+
+        /// True when `dir` (the long-form sink path) is forced to
+        /// `Legacy(ForeignOwner)` on this thread (plan 126.1-75), by
+        /// component.
+        pub(super) fn forces_foreign_owner(dir: &Path) -> bool {
+            FOREIGN_OWNER.with(|f| f.borrow().as_deref().is_some_and(|forced| forced == dir))
+        }
+
+        /// RAII: every verdict read of `sink` on this thread is
+        /// `Legacy(ForeignOwner)` while this lives (plan 126.1-75).
+        pub(super) struct ForceForeignOwner;
+
+        impl ForceForeignOwner {
+            pub(super) fn sink(sink: &Path) -> Self {
+                FOREIGN_OWNER.with(|f| *f.borrow_mut() = Some(sink.to_path_buf()));
+                Self
+            }
+        }
+
+        impl Drop for ForceForeignOwner {
+            fn drop(&mut self) {
+                FOREIGN_OWNER.with(|f| *f.borrow_mut() = None);
+            }
         }
 
         /// Skip the label write of the next Legacy guard on this thread
@@ -7114,6 +7203,59 @@ mod broker {
             nono::revoke_sid_on_path(legacy.path(), TEST_PACKAGE_SID).unwrap();
         }
 
+        /// Plan 126.1-75 (R6-B-WR-01, mirror of
+        /// `unguarded_sink_no_descriptor_write` and
+        /// `unguarded_revoke_writes_nothing`): on a writer-created capped
+        /// sink forced to `Legacy(ForeignOwner)` (test seam), and on the same
+        /// sink unforced (`Legacy(UntrustedAncestor)`: its %TEMP% ancestors
+        /// are user-owned), the broker guard returns Ok and writes nothing;
+        /// dropping a `BrokerSinkSidGuard` writes and logs nothing.
+        #[test]
+        fn broker_unguarded_sink_no_descriptor_write() {
+            let guard = |sink: &std::path::Path| {
+                let mut out = None;
+                capture_logs(|| {
+                    out = Some(ensure_broker_receipt_sink_guarded(
+                        sink,
+                        Some(TEST_PACKAGE_SID),
+                    ))
+                });
+                out.unwrap()
+            };
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path()).join("nono").join("receipts");
+            broker_create_missing_sink(&sink).unwrap();
+            let before = descriptor_and_labels(&sink);
+            assert!(before.1.is_empty(), "no label: {:?}", before.1);
+
+            let force = broker_sink_test_hooks::ForceForeignOwner::sink(&sink);
+            assert_eq!(
+                broker_sink_verdict(&sink).unwrap(),
+                broker_legacy(BrokerLegacyReason::ForeignOwner)
+            );
+            guard(&sink).unwrap();
+            assert_eq!(descriptor_and_labels(&sink), before, "nothing written");
+            assert!(!broker_sink_dacl_has_ace_for(&sink, TEST_PACKAGE_SID).unwrap());
+            let logs = capture_logs(|| {
+                drop(BrokerSinkSidGuard::new(
+                    sink.clone(),
+                    TEST_PACKAGE_SID.to_string(),
+                ));
+            });
+            assert!(logs.is_empty(), "nothing logged: {logs}");
+            assert_eq!(descriptor_and_labels(&sink), before, "no revoke write");
+            drop(force);
+
+            let serial = broker_test_sink_chain::serial();
+            assert!(matches!(
+                broker_sink_verdict(&sink).unwrap().1,
+                BrokerLegacyReason::UntrustedAncestor(_)
+            ));
+            guard(&sink).unwrap();
+            drop(serial);
+            assert_eq!(descriptor_and_labels(&sink), before, "nothing written");
+        }
+
         #[test]
         fn broker_sink_sid_guard_no_write_without_ace() {
             // Hardened: no revoke attempt (it would be denied and warn).
@@ -7203,7 +7345,7 @@ mod broker {
 
         /// The row kinds this reader knows; any other kind panics (mirror of
         /// `rule_table::KNOWN_KINDS`).
-        const KNOWN_KINDS: [&str; 3] = ["sink", "ancestor", "broad"];
+        const KNOWN_KINDS: [&str; 4] = ["sink", "ancestor", "broad", "guard"];
 
         /// Every data row of `kind`, as (line, 7 trimmed columns). Panics on
         /// a malformed row or an unknown kind, so no row is silently dropped.
@@ -7351,6 +7493,46 @@ mod broker {
                 ancestor.len(),
                 broad.len()
             );
+        }
+
+        /// Plan 126.1-75 (R6-B-WR-01): the broker's decision over the SAME
+        /// `guard` rows as the CLI's `guard_rows_cli`.
+        #[test]
+        fn broker_guard_rows() {
+            let rows = table_rows(SINK_RULE_ROWS, "guard");
+            assert!(rows.len() >= 6, "at least 6 guard rows, got {}", rows.len());
+            let mut failures = Vec::new();
+            for (line, cols) in &rows {
+                let want = match cols[1] {
+                    "Unguarded" => BrokerLegacyGuardAction::Unguarded,
+                    "Guard" => BrokerLegacyGuardAction::Guard,
+                    other => panic!("line {line}: guard action {other:?}"),
+                };
+                let reason = match cols[2] {
+                    "Descriptor" => BrokerLegacyReason::Descriptor,
+                    "ForeignOwner" => BrokerLegacyReason::ForeignOwner,
+                    "Label" => BrokerLegacyReason::Label,
+                    "UntrustedAncestor" => {
+                        BrokerLegacyReason::UntrustedAncestor(PathBuf::from(r"C:\ProgramData\nono"))
+                    }
+                    other => panic!("line {line}: unknown guard reason {other:?}"),
+                };
+                assert!(
+                    cols[3] == "-" && cols[5] == "-",
+                    "line {line}: a guard row has no user or SDDL"
+                );
+                let got = broker_legacy_guard_action(&reason, &parse_labels(cols[4], *line));
+                if got != want {
+                    failures.push(format!(
+                        "guard line {line} ({}): want {want:?}, got {got:?}",
+                        cols[6]
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            assert!(rows.iter().any(|(_, c)| c[1] == "Unguarded"));
+            assert!(rows.iter().any(|(_, c)| c[1] == "Guard"));
+            println!("broker_guard_rows checked={}", rows.len());
         }
 
         /// A kind the reader does not know panics instead of being skipped.
