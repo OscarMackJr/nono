@@ -6640,15 +6640,12 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
         );
     }
 
-    /// Production text of a source file: before the first `#[cfg(test)]`,
-    /// comment-only lines removed.
+    /// Production text of a source file: every top-level `#[cfg(test)]` item
+    /// removed (item-aware, the whole file; 126.1-65), comment-only lines
+    /// removed.
     fn wr01_production_text(file: &str) -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join(file);
-        let text = std::fs::read_to_string(&path).unwrap();
-        let prod = text.split("#[cfg(test)]").next().unwrap_or("");
-        prod.lines()
+        super::reverse_close_tests::production_text_of(file)
+            .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -6657,6 +6654,7 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
     #[test]
     fn wr01_structural_all_upstream_parses_are_gated() {
         let prod = wr01_production_text("reverse.rs");
+        super::reverse_close_tests::assert_full_reverse_production(&prod);
         let direct = prod
             .lines()
             .filter(|l| l.contains("parse_upstream_url(") && !l.contains("fn parse_upstream_url"))
@@ -6725,12 +6723,18 @@ Content-Type: application/json\r\nX-MiXeD: v\r\n";
     fn wr01_structural_url_parse_allowlist() {
         // agent_key.rs parses only the supervisor's own popeye base URL (never a
         // request-derived or route-upstream URL), so it is not a forward-gate site.
+        // config.rs (added 126.1-65, once the scan read the whole file and not
+        // the prefix before its first `#[cfg(test)]`): its one production
+        // parse is in `forward_path_matches_policy`, the forward-path gate's
+        // own comparison, called from reverse.rs's `resolve_upstream_target`; it
+        // parses the configured route upstream and fails closed on error.
         let allow = [
             "oauth2.rs",
             "route.rs",
             "server.rs",
             "reverse.rs",
             "agent_key.rs",
+            "config.rs",
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for entry in std::fs::read_dir(&dir).unwrap() {
@@ -7878,11 +7882,10 @@ mod spiffe_gate_tests {
     /// call itself, since the handlers cannot be driven without a SPIRE source.
     #[test]
     fn spiffe_handlers_call_their_gate_before_check_host_and_mint() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("reverse.rs");
-        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let prod = text.split("#[cfg(test)]").next().unwrap();
+        // Item-aware production text of the whole file (126.1-65), not the
+        // prefix before the first `#[cfg(test)]` substring.
+        let prod = super::reverse_close_tests::production_text_of("reverse.rs");
+        super::reverse_close_tests::assert_full_reverse_production(&prod);
         for (handler, helper, mint) in [
             (
                 "async fn handle_spiffe_route(",
@@ -7921,11 +7924,10 @@ mod spiffe_gate_tests {
     /// as `\x7b`/`\x7d` to keep the payload surface scan's brace counter sound.
     #[test]
     fn spiffe_handlers_scheme_gate_parsed_scheme_before_mint() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("reverse.rs");
-        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let prod = text.split("#[cfg(test)]").next().unwrap();
+        // Item-aware production text of the whole file (126.1-65), not the
+        // prefix before the first `#[cfg(test)]` substring.
+        let prod = super::reverse_close_tests::production_text_of("reverse.rs");
+        super::reverse_close_tests::assert_full_reverse_production(&prod);
         let gate_call = "if let Err(e) = http_scheme_gate( upstream_scheme, &upstream_host, \
                          upstream_port, &check.resolved_addrs, ) \x7b";
         let refusal_return = "return Ok(()); \x7d";
@@ -7989,11 +7991,10 @@ mod spiffe_gate_tests {
     /// without a live SPIRE agent.
     #[test]
     fn reverse_handlers_rate_limit_after_gate_before_check_host() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("reverse.rs");
-        let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let prod = text.split("#[cfg(test)]").next().unwrap();
+        // Item-aware production text of the whole file (126.1-65), not the
+        // prefix before the first `#[cfg(test)]` substring.
+        let prod = super::reverse_close_tests::production_text_of("reverse.rs");
+        super::reverse_close_tests::assert_full_reverse_production(&prod);
         for (handler, gate_helper) in [
             (
                 "pub(crate) async fn handle_reverse_proxy(",
@@ -11655,38 +11656,133 @@ mod reverse_close_tests {
         drop(client);
     }
 
-    /// Production source of reverse.rs: every top-level `#[cfg(test)]` item
-    /// is removed. `\x7d` is a closing brace, spelled so the payload surface
-    /// scan's brace counter stays balanced.
+    /// Production source of reverse.rs (see [`production_text_of`]).
     fn production_text() -> String {
+        production_text_of("reverse.rs")
+    }
+
+    /// Production source of `src/<file>`: every top-level (column-0)
+    /// `#[cfg(test)]` ITEM is removed, wherever it sits in the file. The cut
+    /// is item-aware, not "everything before the first `#[cfg(test)]`
+    /// substring" (a doc comment can hold that substring; 126.1-64 deferred
+    /// item 1). After the attribute lines, the item is:
+    /// - one line when it ends with `;` or holds a balanced `{ .. }`;
+    /// - otherwise everything up to the next column-0 line that starts with
+    ///   a closing brace, or with `]` / `)` and ends with `;` (a multi-line
+    ///   `const` or macro call).
+    ///
+    /// An item whose end is never found panics, so a source the stripper is
+    /// out of step with fails loudly instead of losing its tail. A statement-
+    /// level (indented) `#[cfg(test)]` is kept as production text, which only
+    /// makes the structural tests stricter. Closing braces are spelled `\x7d`
+    /// so the payload surface scan's brace counter stays balanced.
+    pub(super) fn production_text_of(file: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
-            .join("reverse.rs");
+            .join(file);
         let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let lines: Vec<&str> = text.lines().collect();
+        let close = '\x7d';
         let mut out = String::new();
         let mut i = 0;
         while i < lines.len() {
-            if lines[i] == "#[cfg(test)]" {
-                i += 1;
-                while i < lines.len() && lines[i].starts_with("#[") {
-                    i += 1;
-                }
-                if i < lines.len() && lines[i].ends_with(';') {
-                    i += 1;
-                    continue;
-                }
-                while i < lines.len() && lines[i] != "\x7d" {
-                    i += 1;
-                }
+            if lines[i] != "#[cfg(test)]" {
+                out.push_str(lines[i]);
+                out.push('\n');
                 i += 1;
                 continue;
             }
-            out.push_str(lines[i]);
-            out.push('\n');
+            let attr = i;
             i += 1;
+            while i < lines.len() && lines[i].starts_with("#[") {
+                i += 1;
+            }
+            assert!(i < lines.len(), "{file}:{}: #[cfg(test)] at EOF", attr + 1);
+            let item = lines[i];
+            let opens = item.matches('\x7b').count();
+            let closes = item.matches(close).count();
+            if item.ends_with(';') || (opens > 0 && opens == closes) {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            loop {
+                let l = lines.get(i).unwrap_or_else(|| {
+                    panic!("{file}:{}: #[cfg(test)] item never closes", attr + 1)
+                });
+                i += 1;
+                if l.starts_with(close)
+                    || ((l.starts_with(']') || l.starts_with(')')) && l.ends_with(';'))
+                {
+                    break;
+                }
+            }
         }
         out
+    }
+
+    /// Anti-vacuity for a reverse.rs production text: it holds production
+    /// items from the start, the middle and the END of the file (below the
+    /// doc comment near `find_header_end` that quotes `#[cfg(test)]`, where
+    /// the old `split("#[cfg(test)]")` cut stopped), and no test module.
+    pub(super) fn assert_full_reverse_production(prod: &str) {
+        for symbol in [
+            "pub(crate) async fn handle_reverse_proxy(",
+            "pub fn find_header_end(",
+            "pub async fn relay_response_with_capture<",
+            "fn transform_query_param(",
+        ] {
+            assert!(
+                prod.contains(symbol),
+                "non-vacuity: production text lacks {symbol}"
+            );
+        }
+        for test_mod in [
+            "mod tests ",
+            "mod spiffe_gate_tests",
+            "mod reverse_close_tests",
+            "mod capture_relay_tests",
+        ] {
+            assert!(
+                !prod.contains(test_mod),
+                "production text holds test code: {test_mod}"
+            );
+        }
+    }
+
+    /// The item-aware stripper keeps everything the old
+    /// `split("#[cfg(test)]")` prefix kept, plus production code below it,
+    /// and removes every kind of top-level test item.
+    #[test]
+    fn production_text_of_is_item_aware() {
+        let prod = production_text();
+        assert_full_reverse_production(&prod);
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("reverse.rs"),
+        )
+        .unwrap()
+        .replace("\r\n", "\n");
+        let old_prefix = raw.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            prod.starts_with(old_prefix),
+            "the old prefix is production text"
+        );
+        assert!(
+            prod.len() > old_prefix.len() + 10_000,
+            "production code below the old cut is scanned"
+        );
+        // The test-only items between production code are removed.
+        for test_item in [
+            "fn note_client_write_arm(arm: ClientWriteArm) \x7b",
+            "async fn stalled_client_pair()",
+            "fn far_deadline()",
+        ] {
+            assert!(!prod.contains(test_item), "{test_item} kept");
+        }
+        // The cfg(not(test)) twin is production.
+        assert!(prod.contains("fn note_client_write_arm(_arm: ClientWriteArm)"));
     }
 
     /// `body` with `//` comments removed (whole-line and trailing ` //`) and
