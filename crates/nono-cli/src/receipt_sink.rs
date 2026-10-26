@@ -1488,11 +1488,7 @@ impl SinkHintCause {
 /// the working directory.
 fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
     let mut text = cause.first_sentence(&sink.display().to_string());
-    text.push_str(
-        " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator \
-         can bring it to the hardened shape, without moving, rewriting or deleting any existing \
-         record, by running the commands below in an elevated PowerShell.",
-    );
+    text.push_str(SINK_HINT_POINTER);
     match sink_setup_block(sink) {
         Ok(block) => {
             for note in &block.notes {
@@ -1502,13 +1498,21 @@ fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
             text.push('\n');
             text.push_str(&render_command_block(&block.commands()));
         }
-        Err(_) => text.push_str(
-            " No commands are printed: the sink path holds a character that cannot be quoted \
-             safely; provision the shape from section 6.4 by hand.",
-        ),
+        Err(_) => text.push_str(SINK_HINT_NO_COMMANDS),
     }
     text
 }
+
+/// The sentence every sink hint carries after its cause (plan 126.1-58).
+/// Mirrored by the broker (`MIRROR_SINK_HINT_POINTER`, plan 126.1-60).
+const SINK_HINT_POINTER: &str = " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt \
+     sink'. An administrator can bring it to the hardened shape, without moving, rewriting or \
+     deleting any existing record, by running the commands below in an elevated PowerShell.";
+
+/// The sink hint's tail when no command can be rendered for the path.
+/// Mirrored by the broker (`MIRROR_SINK_HINT_NO_COMMANDS`).
+const SINK_HINT_NO_COMMANDS: &str = " No commands are printed: the sink path holds a character \
+     that cannot be quoted safely; provision the shape from section 6.4 by hand.";
 
 /// Re-raise a `LabelApplyFailed`/`DaclApplyFailed` raised while creating or
 /// guarding the sink as the SAME variant (path and code kept) with the
@@ -1922,12 +1926,16 @@ fn warn_legacy_sink_once(dir: &Path, reason: &LegacyReason) {
             target: "nono_security",
             sink = %dir.display(),
             reason = %reason,
-            "receipt_sink: the receipt sink is in the legacy (pre-hardening) shape; applying the \
-             phase-118 guard. An administrator can bring it to the hardened shape with the setup \
-             commands"
+            "receipt_sink: {LEGACY_SINK_WARNING}"
         );
     }
 }
+
+/// The Legacy-sink warning text (no path, no contents). Mirrored by the
+/// broker (`MIRROR_LEGACY_SINK_WARNING`, plan 126.1-60).
+const LEGACY_SINK_WARNING: &str = "the receipt sink is in the legacy (pre-hardening) shape; \
+     applying the phase-118 guard. An administrator can bring it to the hardened shape with the \
+     setup commands";
 
 /// Create a MISSING sink: `create_dir_all` the parent, then create the sink
 /// ATOMICALLY in the hardened shape ([`nono::create_dir_with_protected_dacl`]
@@ -3914,10 +3922,48 @@ mod tests {
             .to_string()
     }
 
+    /// Value of the string literal `const NAME: &str = "...";` in `src`,
+    /// exactly as Rust reads it: a `\` line continuation drops the newline
+    /// and the next line's leading whitespace; `\"` and `\\` are unescaped;
+    /// any other escape panics (no mirrored text uses one).
+    fn mirrored_text(src: &str, name: &str) -> String {
+        let key = format!("const {name}: &str =");
+        let at = src
+            .find(&key)
+            .unwrap_or_else(|| panic!("broker mirror constant {name} is missing"));
+        let literal = src[at + key.len()..]
+            .trim_start()
+            .strip_prefix('"')
+            .unwrap_or_else(|| panic!("{name} is not a string literal"));
+        let mut chars = literal.chars().peekable();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return out,
+                '\\' => match chars.next() {
+                    Some('\n') => {
+                        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                            chars.next();
+                        }
+                    }
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    other => panic!("{name}: unsupported escape {other:?}"),
+                },
+                c => out.push(c),
+            }
+        }
+        panic!("{name}: unterminated string literal")
+    }
+
     /// Plan 46 (R4-B-CR-01): the broker (the third chain-file producer)
     /// hand-mirrors this file's rule; any difference in the Users rights, the
     /// OWNER RIGHTS cap, the chain-file masks, the append access, the SIDs or
-    /// the trusted-SID list fails here.
+    /// the trusted-SID list fails here. Plan 126.1-60 adds the rule
+    /// constants, the alias SIDs, the broad-principal list and the texts (the
+    /// Legacy reasons, the warning, the broad-grant refusal, the hint pointer,
+    /// the header and the terminator); the broker's rendered output is
+    /// compared with the CLI's by `broker_hint_matches_cli_texts`.
     #[test]
     fn broker_sink_rule_matches_cli() {
         let broker = include_str!("../../nono-shell-broker/src/main.rs");
@@ -3963,6 +4009,98 @@ mod tests {
             got, want,
             "MIRROR_TRUSTED_SIDS differs from TRUSTED_SINK_SIDS"
         );
+
+        // Plan 126.1-60 (R5-B-WR-01): the plan-59 rule constants, the four
+        // alias SIDs and the broad-principal list.
+        for (name, want) in [
+            ("MIRROR_NO_WRITE_UP", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
+            ("MIRROR_INHERIT_ONLY_ACE", INHERIT_ONLY_ACE),
+            ("MIRROR_REACL_OR_DELETE_CLASS", REACL_OR_DELETE_CLASS),
+        ] {
+            assert_eq!(
+                mirrored_u32(broker, name),
+                want,
+                "{name} differs from receipt_sink.rs"
+            );
+        }
+        for (name, want) in [
+            ("MIRROR_EVERYONE_SID", EVERYONE_SID),
+            ("MIRROR_AUTHENTICATED_USERS_SID", AUTHENTICATED_USERS_SID),
+            ("MIRROR_INTERACTIVE_SID", INTERACTIVE_SID),
+            ("MIRROR_CREATOR_OWNER_SID", CREATOR_OWNER_SID),
+        ] {
+            assert_eq!(
+                mirrored_str(broker, name),
+                want,
+                "{name} differs from receipt_sink.rs"
+            );
+        }
+        let list = mirrored_const(broker, "MIRROR_BROAD_PRINCIPAL_SIDS");
+        let inner = list.strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+        let got: Vec<String> = inner
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(|n| mirrored_str(broker, n))
+            .collect();
+        let want: Vec<String> = BROAD_PRINCIPAL_SIDS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            got, want,
+            "MIRROR_BROAD_PRINCIPAL_SIDS differs from BROAD_PRINCIPAL_SIDS"
+        );
+
+        // Text drift: the reason, warning, refusal, hint and terminator texts,
+        // each compared exactly (string continuations resolved).
+        for (name, reason) in [
+            ("MIRROR_REASON_NONE", LegacyReason::None),
+            ("MIRROR_REASON_DESCRIPTOR", LegacyReason::Descriptor),
+            ("MIRROR_REASON_FOREIGN_OWNER", LegacyReason::ForeignOwner),
+            ("MIRROR_REASON_LABEL", LegacyReason::Label),
+        ] {
+            assert_eq!(
+                mirrored_text(broker, name),
+                reason.to_string(),
+                "{name} differs from LegacyReason::{reason:?}"
+            );
+        }
+        let ancestor = PathBuf::from(r"C:\ProgramData\nono");
+        assert_eq!(
+            format!(
+                "{}{}{}",
+                mirrored_text(broker, "MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX"),
+                ancestor.display(),
+                mirrored_text(broker, "MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX")
+            ),
+            LegacyReason::UntrustedAncestor(ancestor).to_string(),
+            "the broker's UntrustedAncestor text differs from the CLI's"
+        );
+        for (name, want) in [
+            ("MIRROR_LEGACY_SINK_WARNING", LEGACY_SINK_WARNING),
+            ("MIRROR_BROAD_GRANT_REFUSAL", BROAD_GRANT_REFUSAL),
+            ("MIRROR_REMEDY_HEADER", REMEDY_HEADER),
+            ("MIRROR_REMEDY_TERMINATOR", REMEDY_TERMINATOR),
+            ("MIRROR_SINK_HINT_POINTER", SINK_HINT_POINTER),
+            ("MIRROR_SINK_HINT_NO_COMMANDS", SINK_HINT_NO_COMMANDS),
+            (
+                "MIRROR_ANCESTOR_USERS_CREATE_ICACLS",
+                ANCESTOR_USERS_CREATE_ICACLS,
+            ),
+        ] {
+            assert_eq!(
+                mirrored_text(broker, name),
+                want,
+                "{name} differs from receipt_sink.rs"
+            );
+        }
+        // The broker test that renders the hint compares it with the CLI's
+        // committed output; it must exist and read both files.
+        for needle in [
+            "fn broker_hint_matches_cli_texts",
+            "include_str!(\"../../nono-cli/src/sink_hint_texts.txt\")",
+            "fn broker_setup_block_matches_cli",
+            "include_str!(\"../../nono-cli/src/sink_setup_block.txt\")",
+        ] {
+            assert!(broker.contains(needle), "broker test missing: {needle}");
+        }
 
         // The entry lists: the broker builds them from these constants, with
         // the CLI's inherit flags (sink: SY/BA inheritable, Users/OW not;
@@ -5012,6 +5150,60 @@ mod tests {
     /// The expected block for the default sink, shared with the broker mirror
     /// test (plan 126.1-60). One command per line.
     const SINK_SETUP_BLOCK_FILE: &str = include_str!("sink_setup_block.txt");
+
+    /// The CLI's full sink hint for each cause, shared with the broker mirror
+    /// test `broker_hint_matches_cli_texts` (plan 126.1-60). Sections start
+    /// with `@@ <cause> <sink>`; the body is every line up to the next one.
+    const SINK_HINT_TEXTS_FILE: &str = include_str!("sink_hint_texts.txt");
+
+    fn hint_text_sections(file: &str) -> Vec<(String, PathBuf, String)> {
+        let mut out: Vec<(String, PathBuf, Vec<&str>)> = Vec::new();
+        for line in file.lines() {
+            if let Some(header) = line.strip_prefix("@@ ") {
+                let (cause, sink) = header.split_once(' ').unwrap();
+                out.push((cause.to_string(), PathBuf::from(sink), Vec::new()));
+            } else {
+                out.last_mut()
+                    .unwrap_or_else(|| panic!("a body line before any @@ header: {line}"))
+                    .2
+                    .push(line);
+            }
+        }
+        out.into_iter()
+            .map(|(cause, sink, body)| (cause, sink, body.join("\n")))
+            .collect()
+    }
+
+    fn cause_named(name: &str) -> SinkHintCause {
+        match name {
+            "CreateFailed" => SinkHintCause::CreateFailed,
+            "DescriptorUnreadable" => SinkHintCause::DescriptorUnreadable,
+            "LegacyGuardFailed" => SinkHintCause::LegacyGuardFailed,
+            "BroadGrant" => SinkHintCause::BroadGrant,
+            other => panic!("unknown cause {other:?}"),
+        }
+    }
+
+    /// Plan 126.1-60 (R5-B-WR-01 hint half): the committed hint texts are
+    /// exactly the CLI's `sink_hint_text`, for all four causes on the default
+    /// sink and for a sink whose parent is a system directory.
+    #[test]
+    fn sink_hint_texts_match_file() {
+        let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
+        assert!(sections.len() >= 5, "blind: {} sections", sections.len());
+        let mut causes = std::collections::BTreeSet::new();
+        for (cause, sink, body) in &sections {
+            causes.insert(cause.clone());
+            let got = sink_hint_text(sink, cause_named(cause));
+            assert_eq!(
+                &got,
+                body,
+                "{cause} {}: sink_hint_texts.txt differs from sink_hint_text",
+                sink.display()
+            );
+        }
+        assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+    }
 
     /// Plan 126.1-58: the CLI's block for `C:\ProgramData\nono\receipts`
     /// (plain and verbatim spellings) is exactly the committed file.

@@ -1673,6 +1673,363 @@ mod broker {
         }
     }
 
+    // ── Sink remedy mirror (Phase 126.1 plan 60, R5-B-WR-01 hint half) ──
+    //
+    // SOURCE OF TRUTH: `crates/nono-cli/src/receipt_sink.rs`
+    // (`command_path_text`, `REMEDY_HEADER`, `REMEDY_TERMINATOR`,
+    // `ancestor_commands`, `is_system_directory`, `sink_setup_block`,
+    // `SinkHintCause`, `sink_hint_text`, `sink_error_hint`,
+    // `descriptor_unreadable_error`, `broad_grant_error`). The broker prints
+    // the CLI's remedy for the same cause. Checked from both sides: the CLI's
+    // `broker_sink_rule_matches_cli` compares the named texts below with the
+    // CLI's constants, and `broker_hint_matches_cli_texts` /
+    // `broker_setup_block_matches_cli` compare this rendering with the CLI's
+    // committed output (`sink_hint_texts.txt`, `sink_setup_block.txt`).
+
+    /// Mirror of `REMEDY_HEADER`.
+    const MIRROR_REMEDY_HEADER: &str = "Run from an ELEVATED PowerShell, one line at a time:";
+
+    /// Mirror of `REMEDY_TERMINATOR`: the prose line that ends every printed
+    /// block, so whatever is appended to the rendered error lands on prose.
+    const MIRROR_REMEDY_TERMINATOR: &str =
+        "End of the elevated commands; nothing on or after this line is a command. Re-run nono \
+         once every line above has completed.";
+
+    /// Mirror of `ANCESTOR_USERS_CREATE_ICACLS`.
+    const MIRROR_ANCESTOR_USERS_CREATE_ICACLS: &str = "(CI)(WD,AD)";
+
+    /// Mirror of `SINK_HINT_POINTER`.
+    const MIRROR_SINK_HINT_POINTER: &str = " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 \
+         'Receipt sink'. An administrator can bring it to the hardened shape, without moving, \
+         rewriting or deleting any existing record, by running the commands below in an elevated \
+         PowerShell.";
+
+    /// Mirror of `SINK_HINT_NO_COMMANDS`.
+    const MIRROR_SINK_HINT_NO_COMMANDS: &str = " No commands are printed: the sink path holds a \
+         character that cannot be quoted safely; provision the shape from section 6.4 by hand.";
+
+    /// Mirror of `is_unsafe_command_char`.
+    fn mirror_is_unsafe_command_char(c: char) -> bool {
+        matches!(
+            c,
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '[' | ']'
+        ) || c.is_control()
+    }
+
+    /// Mirror of `command_path_text`: `path` as text to place inside
+    /// PowerShell single quotes (the `\\?\` prefix dropped for display only).
+    fn mirror_command_path_text(path: &std::path::Path) -> NonoResult<String> {
+        let raw = path.to_str().ok_or_else(|| {
+            NonoError::Snapshot("broker receipt sink: the path is not valid Unicode".to_string())
+        })?;
+        let shown = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+            local.to_string()
+        } else {
+            raw.to_string()
+        };
+        if shown.is_empty() || shown.chars().any(mirror_is_unsafe_command_char) {
+            return Err(NonoError::Snapshot(format!(
+                "broker receipt sink: the path {shown:?} holds a quote, bracket or control \
+                 character; refusing to render commands for it"
+            )));
+        }
+        Ok(shown)
+    }
+
+    /// Mirror of `render_command_block`: the header, one command per line,
+    /// then the terminator.
+    fn mirror_render_command_block(commands: &[String]) -> String {
+        let mut block = String::from(MIRROR_REMEDY_HEADER);
+        for command in commands {
+            block.push('\n');
+            block.push_str(command);
+        }
+        block.push('\n');
+        block.push_str(MIRROR_REMEDY_TERMINATOR);
+        block
+    }
+
+    /// Mirror of `ancestor_commands`.
+    fn mirror_ancestor_commands(a: &str) -> Vec<String> {
+        vec![
+            format!("takeown /F '{a}' /A"),
+            format!(
+                "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
+                 \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
+            ),
+            format!("icacls '{a}' /grant \"*S-1-5-32-545:{MIRROR_ANCESTOR_USERS_CREATE_ICACLS}\""),
+        ]
+    }
+
+    /// Mirror of `is_system_directory`: a volume root or a direct child of
+    /// one.
+    fn mirror_is_system_directory(dir: &std::path::Path) -> bool {
+        dir.components().count() <= 3
+    }
+
+    /// Mirror of `link_check_command`.
+    fn mirror_link_check_command(p: &str) -> String {
+        [
+            "Get-Item -LiteralPath '",
+            p,
+            "' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match \
+             'ReparsePoint' \x7d | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link \
+             or reparse point; run none of the remaining lines') \x7d",
+        ]
+        .concat()
+    }
+
+    /// Mirror of `SinkSetupBlock`: notes (prose), then the commands in the
+    /// order they must run (`preflight`, `parent`, `sink`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BrokerSinkSetupBlock {
+        notes: Vec<String>,
+        preflight: Vec<String>,
+        parent: Vec<String>,
+        sink: Vec<String>,
+    }
+
+    impl BrokerSinkSetupBlock {
+        /// Every command, in the order they must run.
+        fn commands(&self) -> Vec<String> {
+            self.preflight
+                .iter()
+                .chain(&self.parent)
+                .chain(&self.sink)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Mirror of `sink_setup_block` (plan 126.1-58): link checks, create,
+    /// freeze, listing, the parent lines (unless a system directory), the
+    /// four sink lines.
+    fn broker_sink_setup_block(sink: &std::path::Path) -> NonoResult<BrokerSinkSetupBlock> {
+        let shown = mirror_command_path_text(sink)?;
+        let p = shown.as_str();
+        let parent = sink.parent().filter(|d| !mirror_is_system_directory(d));
+        let parent_text = parent.map(mirror_command_path_text).transpose()?;
+
+        let mut notes = vec![
+            "If a line stops with an error, run none of the remaining lines; inspect the path it \
+             names first."
+                .to_string(),
+            "Existing records are frozen first (their inherited access is copied to explicit \
+             access), so no record is moved, rewritten or deleted and none changes effective \
+             access; link children are skipped and listed, never frozen."
+                .to_string(),
+            "These commands cannot revoke a handle another user opened on the sink or a record \
+             before they ran; end those sessions before relying on the hardened shape."
+                .to_string(),
+            "A sink an administrator did not create may instead be replaced by a fresh one: \
+             rename it (the old one keeps its records under the new name) and let nono create \
+             the new sink hardened. That is the operator's choice; the commands below harden it \
+             in place."
+                .to_string(),
+        ];
+        let mut preflight = Vec::new();
+        match (&parent_text, sink.parent()) {
+            (Some(pt), _) => preflight.push(mirror_link_check_command(pt)),
+            (None, Some(sys)) => notes.push(format!(
+                "The sink's parent {} is a system directory (a volume root or a direct child of \
+                 one); nono prints no ownership or ACL change for it.",
+                sys.display()
+            )),
+            (None, None) => {}
+        }
+        preflight.push(mirror_link_check_command(p));
+        preflight.push(format!(
+            "New-Item -ItemType Directory -Force -Path '{p}' | Out-Null"
+        ));
+        preflight.push(
+            [
+                "Get-ChildItem -LiteralPath '",
+                p,
+                "' -Force | Where-Object { -not $_.LinkType \x7d | ForEach-Object { icacls \
+                 $_.FullName /inheritance:d /Q \x7d",
+            ]
+            .concat(),
+        );
+        preflight.push(
+            [
+                "Get-ChildItem -LiteralPath '",
+                p,
+                "' -Force | Where-Object { $_.LinkType \x7d | ForEach-Object { 'skipped link \
+                 (not frozen): ' + $_.FullName \x7d",
+            ]
+            .concat(),
+        );
+        Ok(BrokerSinkSetupBlock {
+            notes,
+            preflight,
+            parent: parent_text
+                .as_deref()
+                .map_or_else(Vec::new, mirror_ancestor_commands),
+            sink: vec![
+                format!("takeown /F '{p}' /A"),
+                format!("icacls '{p}' /reset"),
+                format!(
+                    "icacls '{p}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)(F)\" \
+                     \"*S-1-5-32-544:(OI)(CI)(F)\" \"*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)\""
+                ),
+                format!("icacls '{p}' /setintegritylevel M"),
+            ],
+        })
+    }
+
+    /// Mirror of `SinkHintCause`: why a sink hint is printed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BrokerSinkHintCause {
+        /// A missing sink (or its parent) could not be created.
+        CreateFailed,
+        /// The sink could not be held, or its descriptor or label could not
+        /// be READ.
+        DescriptorUnreadable,
+        /// A Legacy sink whose DENY ACE or label this account could not
+        /// write.
+        LegacyGuardFailed,
+        /// A Legacy sink with a broad grant.
+        BroadGrant,
+    }
+
+    impl BrokerSinkHintCause {
+        /// Mirror of `SinkHintCause::first_sentence`.
+        fn first_sentence(self, shown: &str) -> String {
+            match self {
+                Self::CreateFailed => {
+                    format!("the receipt sink {shown} could not be created in the hardened shape.")
+                }
+                Self::DescriptorUnreadable => format!(
+                    "the receipt sink {shown} could not be read: it could not be held, or its \
+                     security descriptor or label could not be read, so it cannot be classified."
+                ),
+                Self::LegacyGuardFailed => format!(
+                    "the receipt sink {shown} is not in the hardened shape, and this account \
+                     cannot guard it."
+                ),
+                Self::BroadGrant => format!(
+                    "any local user can re-ACL or delete records on this sink; nono does not \
+                     write there. The receipt sink {shown} {MIRROR_BROAD_GRANT_REFUSAL}."
+                ),
+            }
+        }
+    }
+
+    /// Mirror of `sink_hint_text`: the cause's first sentence, the pointer,
+    /// the prose notes, the header, one command per line, then the
+    /// terminator. Never a per-user grant, never the user profile.
+    fn broker_sink_hint_text(sink: &std::path::Path, cause: BrokerSinkHintCause) -> String {
+        let mut text = cause.first_sentence(&sink.display().to_string());
+        text.push_str(MIRROR_SINK_HINT_POINTER);
+        match broker_sink_setup_block(sink) {
+            Ok(block) => {
+                for note in &block.notes {
+                    text.push('\n');
+                    text.push_str(note);
+                }
+                text.push('\n');
+                text.push_str(&mirror_render_command_block(&block.commands()));
+            }
+            Err(_) => text.push_str(MIRROR_SINK_HINT_NO_COMMANDS),
+        }
+        text
+    }
+
+    /// Mirror of `sink_error_hint`: a `LabelApplyFailed`/`DaclApplyFailed`
+    /// re-raised as the SAME variant (path and code kept) with the
+    /// sink-specific hint for `cause`, replacing the core's hint. Every other
+    /// error passes through unchanged.
+    fn broker_sink_error_hint(
+        err: NonoError,
+        sink: &std::path::Path,
+        cause: BrokerSinkHintCause,
+    ) -> NonoError {
+        match err {
+            NonoError::LabelApplyFailed { path, hresult, .. } => NonoError::LabelApplyFailed {
+                path,
+                hresult,
+                hint: broker_sink_hint_text(sink, cause),
+            },
+            NonoError::DaclApplyFailed { path, hresult, .. } => NonoError::DaclApplyFailed {
+                path,
+                hresult,
+                hint: broker_sink_hint_text(sink, cause),
+            },
+            other => other,
+        }
+    }
+
+    /// Mirror of `broad_grant_error`: the broad-grant refusal with its
+    /// remedy.
+    fn broker_broad_grant_error(sink: &std::path::Path) -> NonoError {
+        NonoError::Snapshot(format!(
+            "broker receipt sink: {}",
+            broker_sink_hint_text(sink, BrokerSinkHintCause::BroadGrant)
+        ))
+    }
+
+    /// One error of each cause, built by the production mapping functions
+    /// (mirror of `sink_cause_errors`), for the hint tests.
+    #[cfg(test)]
+    fn broker_sink_cause_errors(sink: &std::path::Path) -> Vec<(BrokerSinkHintCause, NonoError)> {
+        let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path, or run nono from a working \
+                         directory under your user profile (USERPROFILE)"
+            .to_string();
+        vec![
+            (
+                BrokerSinkHintCause::CreateFailed,
+                broker_sink_error_hint(
+                    NonoError::DaclApplyFailed {
+                        path: sink.to_path_buf(),
+                        hresult: 5,
+                        hint: core_hint.clone(),
+                    },
+                    sink,
+                    BrokerSinkHintCause::CreateFailed,
+                ),
+            ),
+            (
+                BrokerSinkHintCause::DescriptorUnreadable,
+                broker_descriptor_unreadable_error(
+                    NonoError::DaclApplyFailed {
+                        path: sink.to_path_buf(),
+                        hresult: 5,
+                        hint: core_hint.clone(),
+                    },
+                    sink,
+                ),
+            ),
+            (
+                BrokerSinkHintCause::DescriptorUnreadable,
+                broker_descriptor_unreadable_error(
+                    NonoError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the sink is a reparse point",
+                    )),
+                    sink,
+                ),
+            ),
+            (
+                BrokerSinkHintCause::LegacyGuardFailed,
+                broker_sink_error_hint(
+                    NonoError::LabelApplyFailed {
+                        path: sink.to_path_buf(),
+                        hresult: 5,
+                        hint: core_hint,
+                    },
+                    sink,
+                    BrokerSinkHintCause::LegacyGuardFailed,
+                ),
+            ),
+            (
+                BrokerSinkHintCause::BroadGrant,
+                broker_broad_grant_error(sink),
+            ),
+        ]
+    }
+
     /// Mirror of `receipt_sink.rs::ensure_sink_guarded` (plans 46 and
     /// 126.1-57):
     ///
@@ -1739,9 +2096,12 @@ mod broker {
         broker_sink_test_hooks::run_held(sink);
 
         if let Some(sid) = package_sid {
-            nono::deny_sid_on_path(sink, sid, DENY_MASK)?;
+            nono::deny_sid_on_path(sink, sid, DENY_MASK).map_err(|e| {
+                broker_sink_error_hint(e, dir, BrokerSinkHintCause::LegacyGuardFailed)
+            })?;
         }
-        nono::try_set_mandatory_label(sink, LABEL_MASK)?;
+        nono::try_set_mandatory_label(sink, LABEL_MASK)
+            .map_err(|e| broker_sink_error_hint(e, dir, BrokerSinkHintCause::LegacyGuardFailed))?;
 
         drop(held);
         Ok(())
@@ -1805,8 +2165,10 @@ mod broker {
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 NonoError::Snapshot(format!(
-                    "broker receipt sink: failed to create the sink's parent directory {} ({e})",
-                    parent.display()
+                    "broker receipt sink: failed to create the sink's parent directory {} ({e}): \
+                     {}",
+                    parent.display(),
+                    broker_sink_hint_text(dir, BrokerSinkHintCause::CreateFailed)
                 ))
             })?;
         }
@@ -1818,7 +2180,11 @@ mod broker {
             Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
                 Ok(())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(broker_sink_error_hint(
+                e,
+                dir,
+                BrokerSinkHintCause::CreateFailed,
+            )),
         }
     }
 
@@ -1858,12 +2224,13 @@ mod broker {
     }
 
     /// Mirror of `descriptor_unreadable_error`: a verdict read failure as
-    /// `Snapshot`.
+    /// `Snapshot`, with the DescriptorUnreadable hint (a read is never
+    /// reported as "apply").
     fn broker_descriptor_unreadable_error(err: NonoError, dir: &std::path::Path) -> NonoError {
         match broker_verdict_read_detail(&err) {
             Some(detail) => NonoError::Snapshot(format!(
-                "broker receipt sink: cannot hold and classify the sink {} ({detail})",
-                dir.display()
+                "broker receipt sink: cannot hold and classify the sink ({detail}): {}",
+                broker_sink_hint_text(dir, BrokerSinkHintCause::DescriptorUnreadable)
             )),
             None => err,
         }
@@ -1872,15 +2239,12 @@ mod broker {
     /// Mirror of `refuse_broad_grant`: a Legacy sink on which a broad
     /// principal holds a right in [`MIRROR_REACL_OR_DELETE_CLASS`]
     /// ([`broker_broad_principal_can_reacl_or_delete`]) is refused, with no
-    /// write.
+    /// write, with the BroadGrant remedy.
     fn broker_refuse_broad_grant(held: &BrokerHeldVerdict) -> NonoResult<()> {
         if held.verdict.0 == BrokerSinkShape::Legacy
             && broker_broad_principal_can_reacl_or_delete(&held.sddl)
         {
-            return Err(NonoError::Snapshot(format!(
-                "broker receipt sink: the receipt sink {} {MIRROR_BROAD_GRANT_REFUSAL}",
-                held.held.path().display()
-            )));
+            return Err(broker_broad_grant_error(held.held.path()));
         }
         Ok(())
     }
@@ -2316,7 +2680,21 @@ mod broker {
                 return;
             }
         };
-        if let Err(e) = ensure_broker_receipt_sink_guarded(&sink_dir, package_sid_for_guard) {
+        broker_emit_receipt_into(&sink_dir, session_id, &receipt, package_sid_for_guard);
+    }
+
+    /// Guard `sink_dir`, then write `receipt` into it; every failure degrades
+    /// VISIBLY (D-04, a `tracing::warn!`). The error is the LAST field of
+    /// each warning, so its rendered text (a sink remedy ending on
+    /// [`MIRROR_REMEDY_TERMINATOR`], plus any ` (HRESULT: 0x..)` suffix) ends
+    /// the logged line: nothing lands after a command line.
+    fn broker_emit_receipt_into(
+        sink_dir: &std::path::Path,
+        session_id: &str,
+        receipt: &nono::EnforcementReceipt,
+        package_sid_for_guard: Option<&str>,
+    ) {
+        if let Err(e) = ensure_broker_receipt_sink_guarded(sink_dir, package_sid_for_guard) {
             tracing::warn!(
                 error = %e,
                 "broker: failed to guard the receipt sink directory — degrading visibly \
@@ -2324,9 +2702,9 @@ mod broker {
             );
             return;
         }
-        match BrokerReceiptWriter::new(session_id, &sink_dir) {
+        match BrokerReceiptWriter::new(session_id, sink_dir) {
             Ok(mut writer) => {
-                if let Err(e) = writer.write_receipt(&receipt) {
+                if let Err(e) = writer.write_receipt(receipt) {
                     tracing::warn!(
                         error = %e,
                         "broker: failed to write enforcement receipt — degrading visibly (D-04)"
@@ -5090,6 +5468,287 @@ mod broker {
                 "not the hardened create: {sddl}"
             );
             assert!(label.is_some(), "the Legacy guard ran on the planted dir");
+        }
+
+        // ── Phase 126.1 plan 60: the CLI's remedy (plan 58), mirrored ──
+
+        /// The CLI's committed 12-line block for `C:\ProgramData\nono\receipts`.
+        const SINK_SETUP_BLOCK_FILE: &str = include_str!("../../nono-cli/src/sink_setup_block.txt");
+
+        /// The CLI's committed full hint texts (`sink_hint_texts_match_file`
+        /// asserts they are the CLI's `sink_hint_text`).
+        const SINK_HINT_TEXTS_FILE: &str = include_str!("../../nono-cli/src/sink_hint_texts.txt");
+
+        /// The four causes and their distinguishing phrases (the CLI's
+        /// `CAUSE_PHRASES`).
+        const CAUSE_PHRASES: [(BrokerSinkHintCause, &str); 4] = [
+            (BrokerSinkHintCause::CreateFailed, "could not be created"),
+            (
+                BrokerSinkHintCause::DescriptorUnreadable,
+                "could not be read",
+            ),
+            (
+                BrokerSinkHintCause::LegacyGuardFailed,
+                "is not in the hardened shape, and this account cannot guard it",
+            ),
+            (
+                BrokerSinkHintCause::BroadGrant,
+                "any local user can re-ACL or delete records on this sink",
+            ),
+        ];
+
+        fn phrase_of(cause: BrokerSinkHintCause) -> &'static str {
+            CAUSE_PHRASES
+                .iter()
+                .find(|(c, _)| *c == cause)
+                .map(|(_, p)| *p)
+                .unwrap()
+        }
+
+        fn cause_named(name: &str) -> BrokerSinkHintCause {
+            match name {
+                "CreateFailed" => BrokerSinkHintCause::CreateFailed,
+                "DescriptorUnreadable" => BrokerSinkHintCause::DescriptorUnreadable,
+                "LegacyGuardFailed" => BrokerSinkHintCause::LegacyGuardFailed,
+                "BroadGrant" => BrokerSinkHintCause::BroadGrant,
+                other => panic!("unknown cause {other:?}"),
+            }
+        }
+
+        /// `@@ <cause> <sink>` sections of the hint-texts file (the CLI test's
+        /// reader).
+        fn hint_text_sections(file: &str) -> Vec<(String, PathBuf, String)> {
+            let mut out: Vec<(String, PathBuf, Vec<&str>)> = Vec::new();
+            for line in file.lines() {
+                if let Some(header) = line.strip_prefix("@@ ") {
+                    let (cause, sink) = header.split_once(' ').unwrap();
+                    out.push((cause.to_string(), PathBuf::from(sink), Vec::new()));
+                } else {
+                    out.last_mut()
+                        .unwrap_or_else(|| panic!("a body line before any @@ header: {line}"))
+                        .2
+                        .push(line);
+                }
+            }
+            out.into_iter()
+                .map(|(cause, sink, body)| (cause, sink, body.join("\n")))
+                .collect()
+        }
+
+        /// The command lines of a rendered text: strictly between the header
+        /// and the line that starts with the terminator.
+        fn command_lines(text: &str) -> Vec<&str> {
+            let lines: Vec<&str> = text.lines().collect();
+            let header = lines
+                .iter()
+                .position(|l| *l == MIRROR_REMEDY_HEADER)
+                .unwrap_or_else(|| panic!("no header line in {text}"));
+            let end = lines
+                .iter()
+                .position(|l| l.starts_with(MIRROR_REMEDY_TERMINATOR))
+                .unwrap_or_else(|| panic!("no terminator line in {text}"));
+            assert!(
+                end > header + 1,
+                "no command between header and terminator: {text}"
+            );
+            lines[header + 1..end].to_vec()
+        }
+
+        /// Plan 126.1-60: the broker's block for the default sink (plain and
+        /// verbatim spellings) is exactly the CLI's committed block; a sink
+        /// whose parent is a system directory gets the 8-line block (no
+        /// parent lines) with the prose note.
+        #[test]
+        fn broker_setup_block_matches_cli() {
+            let want: Vec<&str> = SINK_SETUP_BLOCK_FILE.lines().collect();
+            assert_eq!(want.len(), 12, "blind: the file holds the 12-line block");
+            for sink in [
+                r"C:\ProgramData\nono\receipts",
+                r"\\?\C:\ProgramData\nono\receipts",
+            ] {
+                let got = broker_sink_setup_block(std::path::Path::new(sink))
+                    .unwrap()
+                    .commands();
+                assert_eq!(
+                    got,
+                    want,
+                    "{sink}: the broker block differs from sink_setup_block.txt:\n{}",
+                    got.join("\n")
+                );
+            }
+            for sink in [r"C:\receipts", r"\\?\C:\receipts"] {
+                let block = broker_sink_setup_block(std::path::Path::new(sink)).unwrap();
+                let commands = block.commands();
+                assert_eq!(commands.len(), 8, "{sink}: {commands:?}");
+                assert!(block.parent.is_empty(), "{sink}: no parent lines");
+                assert_eq!(
+                    commands.iter().filter(|c| c.starts_with("takeown")).count(),
+                    1,
+                    "{sink}: {commands:?}"
+                );
+                assert!(
+                    block
+                        .notes
+                        .iter()
+                        .any(|n| n.contains("is a system directory")),
+                    "{sink}: {:?}",
+                    block.notes
+                );
+            }
+        }
+
+        /// Plan 126.1-60 (R5-B-WR-01 hint half): the broker's full hint is
+        /// the CLI's, for each cause on the default sink and for a
+        /// system-directory parent, compared with the CLI's committed output.
+        #[test]
+        fn broker_hint_matches_cli_texts() {
+            let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
+            assert!(sections.len() >= 5, "blind: {} sections", sections.len());
+            let mut causes = std::collections::BTreeSet::new();
+            for (cause, sink, body) in &sections {
+                causes.insert(cause.clone());
+                let got = broker_sink_hint_text(sink, cause_named(cause));
+                assert_eq!(
+                    &got,
+                    body,
+                    "{cause} {}: the broker hint differs from the CLI's",
+                    sink.display()
+                );
+            }
+            assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+        }
+
+        /// Mirror of `sink_hint_cause_specific` and `sink_hint_ends_with_prose`:
+        /// each error built by the broker's production mapping names its own
+        /// cause and no other on its first line, carries the whole block,
+        /// never the core's per-user `(OI)(CI)F` grant or the user profile,
+        /// and ends on the terminator (plus ` (HRESULT: 0x..)` for the
+        /// label/DACL variants); no command line carries `HRESULT`.
+        #[test]
+        fn broker_hint_cause_specific() {
+            let sink = PathBuf::from(r"C:\ProgramData\nono\receipts");
+            let forbidden = [
+                "S-1-5-21-",
+                "FullControl",
+                "user profile",
+                "USERPROFILE",
+                "working directory",
+            ];
+            let commands = broker_sink_setup_block(&sink).unwrap().commands();
+            let errors = broker_sink_cause_errors(&sink);
+            assert_eq!(
+                errors.len(),
+                5,
+                "blind: one error per cause plus the Io read"
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for (cause, err) in &errors {
+                seen.insert(format!("{cause:?}"));
+                let text = err.to_string();
+                let first = text.lines().next().unwrap();
+                assert!(
+                    first.contains(phrase_of(*cause)),
+                    "{cause:?}: the first line does not name the cause: {text}"
+                );
+                for (other, other_phrase) in CAUSE_PHRASES {
+                    if other != *cause {
+                        assert!(
+                            !text.contains(other_phrase),
+                            "{cause:?} says {other:?}: {text}"
+                        );
+                    }
+                }
+                assert!(text.contains(&sink.display().to_string()), "{text}");
+                let lines: Vec<&str> = text.lines().collect();
+                for command in &commands {
+                    assert!(
+                        lines.contains(&command.as_str()),
+                        "{cause:?}: {command} missing: {text}"
+                    );
+                }
+                for bad in forbidden {
+                    assert!(!text.contains(bad), "{cause:?}: {bad:?} in {text}");
+                }
+                // The parent lines grant SYSTEM and Administrators
+                // `(OI)(CI)F`; no other principal gets it.
+                for (at, _) in text.match_indices(":(OI)(CI)F") {
+                    let before = &text[..at];
+                    assert!(
+                        before.ends_with("*S-1-5-18") || before.ends_with("*S-1-5-32-544"),
+                        "{cause:?}: a full-control grant to another principal: {text}"
+                    );
+                }
+                if *cause == BrokerSinkHintCause::DescriptorUnreadable {
+                    assert!(
+                        !text.contains("Failed to apply"),
+                        "a read failure is reported as apply: {text}"
+                    );
+                }
+                let suffix = match err {
+                    NonoError::LabelApplyFailed { hresult, .. }
+                    | NonoError::DaclApplyFailed { hresult, .. } => {
+                        format!(" (HRESULT: 0x{hresult:08X})")
+                    }
+                    NonoError::Snapshot(_) => String::new(),
+                    other => panic!("{cause:?}: unexpected variant {other:?}"),
+                };
+                let want_last = format!("{MIRROR_REMEDY_TERMINATOR}{suffix}");
+                assert_eq!(
+                    text.lines().last(),
+                    Some(want_last.as_str()),
+                    "{cause:?}: the last line is not the terminator: {text}"
+                );
+                for line in command_lines(&text) {
+                    assert!(
+                        !line.contains("HRESULT"),
+                        "{cause:?}: a command line carries HRESULT: {line}"
+                    );
+                }
+            }
+            assert_eq!(seen.len(), 4, "every cause rendered: {seen:?}");
+        }
+
+        /// The broker's visible degrade (D-04) for a broad-grant sink: the
+        /// logged warning carries the BroadGrant remedy and the log ends on
+        /// the terminator (nothing lands after a command line); nothing is
+        /// written.
+        #[test]
+        fn broker_hint_logged_ends_on_prose() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let sink = root.join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let status = std::process::Command::new("icacls")
+                .arg(&sink)
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls must add the broad grant");
+            let before = descriptor_and_labels(&sink);
+
+            let logs = capture_logs(|| {
+                broker_emit_receipt_into(
+                    &sink,
+                    "logged-hint",
+                    &sample_receipt(),
+                    Some(TEST_PACKAGE_SID),
+                )
+            });
+            assert!(
+                logs.contains(phrase_of(BrokerSinkHintCause::BroadGrant)),
+                "{logs}"
+            );
+            assert_eq!(
+                logs.lines().rev().find(|l| !l.trim().is_empty()),
+                Some(MIRROR_REMEDY_TERMINATOR),
+                "the log ends on the terminator: {logs}"
+            );
+            for line in command_lines(&logs) {
+                assert!(!line.contains("HRESULT"), "{line}");
+            }
+            assert_eq!(descriptor_and_labels(&sink), before, "nothing written");
+            assert!(std::fs::read_dir(&sink).unwrap().next().is_none());
         }
 
         /// R5-B-WR-05 (broker half): an absolute base that is not owned by
