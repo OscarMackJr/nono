@@ -83,12 +83,9 @@ impl SpiffeJwtSource {
                 .unwrap_or(i64::MIN),
         };
         let exp_ts = svid.expiry().unix_timestamp();
-        let remaining = exp_ts - now_ts;
+        let remaining = remaining_secs(exp_ts, now_ts)?;
         if remaining <= 0 {
-            return Err(ProxyError::Credential(format!(
-                "SPIFFE JWT-SVID has already expired ({}s ago); check SPIRE JWT TTL and system clock skew",
-                -remaining
-            )));
+            return Err(expired_error(remaining));
         }
         check_nbf(svid.token(), now_ts)?;
         if remaining < JWT_REFRESH_SECS {
@@ -100,6 +97,25 @@ impl SpiffeJwtSource {
         let spiffe_id = svid.spiffe_id().to_string();
         Ok((Zeroizing::new(svid.token().to_string()), spiffe_id))
     }
+}
+
+// Seconds from `now_ts` to `exp_ts` (R5-A-IN-06). Both are outside values:
+// `now_ts` falls back to `i64::MAX`/`i64::MIN` on an extreme clock and the
+// expiry comes from the SVID, so an unchecked subtraction could wrap past the
+// expiry check. An unrepresentable difference is an error (fail closed).
+fn remaining_secs(exp_ts: i64, now_ts: i64) -> Result<i64> {
+    exp_ts
+        .checked_sub(now_ts)
+        .ok_or_else(|| ProxyError::Credential("SPIFFE JWT-SVID expiry out of range".to_string()))
+}
+
+// The "already expired" error. `unsigned_abs` cannot overflow, unlike
+// negating `i64::MIN`.
+fn expired_error(remaining: i64) -> ProxyError {
+    ProxyError::Credential(format!(
+        "SPIFFE JWT-SVID has already expired ({}s ago); check SPIRE JWT TTL and system clock skew",
+        remaining.unsigned_abs()
+    ))
 }
 
 // Rejects a JWT whose `nbf` claim is in the future. SPIRE has already verified the
@@ -161,7 +177,30 @@ pub fn delegation_from_jwt(token: &str) -> Option<nono::undo::SpiffeDelegationCo
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::*;
     use spiffe_workload::JwtSource;
+
+    /// R5-A-IN-06: the remaining lifetime is checked arithmetic. Both
+    /// overflow directions are an error, not a wrapped value that could pass
+    /// the expiry check; the expired message formats an `i64::MIN` age.
+    #[test]
+    fn spiffe_remaining_checked() {
+        for (exp_ts, now_ts) in [(i64::MAX, i64::MIN), (i64::MIN, i64::MAX), (i64::MAX, -1)] {
+            let err = remaining_secs(exp_ts, now_ts).expect_err("overflow must be an error");
+            assert!(
+                matches!(&err, ProxyError::Credential(m) if m == "SPIFFE JWT-SVID expiry out of range"),
+                "({exp_ts}, {now_ts}): {err}"
+            );
+        }
+        assert_eq!(remaining_secs(1_700_000_600, 1_700_000_000).unwrap(), 600);
+        assert_eq!(remaining_secs(1_700_000_000, 1_700_000_042).unwrap(), -42);
+        assert_eq!(remaining_secs(i64::MIN, 0).unwrap(), i64::MIN);
+        assert_eq!(remaining_secs(0, i64::MIN + 1).unwrap(), i64::MAX);
+
+        assert!(expired_error(-42).to_string().contains("(42s ago)"));
+        let min = expired_error(i64::MIN).to_string();
+        assert!(min.contains("(9223372036854775808s ago)"), "{min}");
+    }
 
     #[tokio::test]
     async fn test_jwt_source_fails_closed_on_missing_socket() {

@@ -66,6 +66,12 @@ const EXPIRY_BUFFER_SECS: u64 = 30;
 /// Default TTL when the token endpoint omits `expires_in`.
 const DEFAULT_EXPIRES_IN_SECS: u64 = 3600;
 
+/// Upper bound on a token endpoint's `expires_in` (365 days), applied at
+/// parse time (R5-A-WR-04). `expires_in` is an outside value: unclamped, a
+/// huge one made `Instant::now() + expires_in` panic at proxy start or on a
+/// refresh. A token that claims to live longer is refreshed after a year.
+const MAX_EXPIRES_IN_SECS: u64 = 365 * 24 * 3600;
+
 /// Timeout for the TCP connect + TLS handshake + HTTP exchange.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -120,6 +126,36 @@ impl std::fmt::Debug for TokenCache {
 struct CachedToken {
     access_token: Zeroizing<String>,
     expires_at: Instant,
+}
+
+/// `now + d`, or `None` when the deadline is not representable as an
+/// `Instant` (R5-A-WR-04). Every `Instant + Duration` in this module goes
+/// through here, so no duration can panic the proxy.
+fn deadline_after(d: Duration) -> Option<Instant> {
+    Instant::now().checked_add(d)
+}
+
+/// The initial `expires_at` of a cache: an unrepresentable deadline is an
+/// error, so a cache is never built on a bad deadline.
+fn initial_expires_at(expires_in: Duration) -> Result<Instant> {
+    deadline_after(expires_in)
+        .ok_or_else(|| ProxyError::OAuth2Exchange("token expires_in out of range".to_string()))
+}
+
+/// The `expires_at` after a refresh. An unrepresentable deadline is logged
+/// (fixed text) and becomes `now`, so the next call refreshes again; the
+/// refresh path has no error channel in [`TokenCache::get_or_refresh`].
+fn refreshed_expires_at(expires_in: Duration) -> Instant {
+    deadline_after(expires_in).unwrap_or_else(|| {
+        warn!("OAuth2 token expires_in out of range; the token will be refreshed on next use");
+        Instant::now()
+    })
+}
+
+/// True while `expires_at` is more than [`EXPIRY_BUFFER_SECS`] away. An
+/// unrepresentable `now + buffer` counts as not fresh (refresh).
+fn still_fresh(expires_at: Instant) -> bool {
+    deadline_after(Duration::from_secs(EXPIRY_BUFFER_SECS)).is_some_and(|t| t < expires_at)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -178,7 +214,7 @@ impl TokenCache {
         let (access_token, expires_in) =
             runtime_handle.block_on(exchange_token(&config, &tls_connector))?;
 
-        let expires_at = Instant::now() + expires_in;
+        let expires_at = initial_expires_at(expires_in)?;
         debug!(
             "OAuth2 initial token acquired, expires in {}s",
             expires_in.as_secs()
@@ -206,7 +242,7 @@ impl TokenCache {
         // Fast path — token still valid.
         {
             let guard = self.token.read().await;
-            if Instant::now() + Duration::from_secs(EXPIRY_BUFFER_SECS) < guard.expires_at {
+            if still_fresh(guard.expires_at) {
                 return guard.access_token.clone();
             }
         }
@@ -215,7 +251,7 @@ impl TokenCache {
         let mut guard = self.token.write().await;
 
         // Double-check after acquiring write lock (another task may have refreshed).
-        if Instant::now() + Duration::from_secs(EXPIRY_BUFFER_SECS) < guard.expires_at {
+        if still_fresh(guard.expires_at) {
             return guard.access_token.clone();
         }
 
@@ -225,8 +261,11 @@ impl TokenCache {
                     "OAuth2 token refreshed, expires in {}s",
                     expires_in.as_secs()
                 );
+                // The deadline is known before the token is swapped in, so
+                // the cache is never half-updated (R5-A-WR-04).
+                let expires_at = refreshed_expires_at(expires_in);
                 guard.access_token = new_token;
-                guard.expires_at = Instant::now() + expires_in;
+                guard.expires_at = expires_at;
                 guard.access_token.clone()
             }
             Err(e) => {
@@ -661,10 +700,12 @@ fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
 
     let access_token = take_access_token(&mut value)?;
 
+    // Clamped at parse (R5-A-WR-04): both caches take their deadline from here.
     let expires_in_secs = value
         .get("expires_in")
         .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_EXPIRES_IN_SECS);
+        .unwrap_or(DEFAULT_EXPIRES_IN_SECS)
+        .min(MAX_EXPIRES_IN_SECS);
 
     Ok((access_token, Duration::from_secs(expires_in_secs)))
 }
@@ -748,6 +789,7 @@ impl SpiffeAssertionTokenCache {
         )
         .await?;
 
+        let expires_at = initial_expires_at(expires_in)?;
         debug!(
             "OAuth2 jwt-bearer initial token acquired for {}, expires in {}s",
             workload_spiffe_id,
@@ -757,7 +799,7 @@ impl SpiffeAssertionTokenCache {
         Ok(Self {
             token: Arc::new(RwLock::new(CachedToken {
                 access_token,
-                expires_at: Instant::now() + expires_in,
+                expires_at,
             })),
             jwt_source,
             token_url,
@@ -781,14 +823,14 @@ impl SpiffeAssertionTokenCache {
     pub async fn get_or_refresh(&self) -> Result<Zeroizing<String>> {
         {
             let guard = self.token.read().await;
-            if Instant::now() + Duration::from_secs(EXPIRY_BUFFER_SECS) < guard.expires_at {
+            if still_fresh(guard.expires_at) {
                 return Ok(guard.access_token.clone());
             }
         }
 
         let mut guard = self.token.write().await;
         // Double-check after acquiring write lock (another task may have refreshed).
-        if Instant::now() + Duration::from_secs(EXPIRY_BUFFER_SECS) < guard.expires_at {
+        if still_fresh(guard.expires_at) {
             return Ok(guard.access_token.clone());
         }
 
@@ -806,8 +848,10 @@ impl SpiffeAssertionTokenCache {
                     "OAuth2 jwt-bearer token refreshed, expires in {}s",
                     expires_in.as_secs()
                 );
+                // Deadline first, then the swap (R5-A-WR-04).
+                let expires_at = refreshed_expires_at(expires_in);
                 guard.access_token = new_token;
-                guard.expires_at = Instant::now() + expires_in;
+                guard.expires_at = expires_at;
                 Ok(guard.access_token.clone())
             }
             // SVID fetch failed - workload identity is gone; fail the
@@ -995,6 +1039,171 @@ mod tests {
         let token = cache.get_or_refresh().await;
         // Should still get the stale token (graceful degradation).
         assert_eq!(token.as_str(), "stale_token");
+    }
+
+    // ── R5-A-WR-04 / R5-A-IN-06: time arithmetic on outside values ───────
+
+    const HUGE_EXPIRES_JSON: &str =
+        r#"{"access_token":"TOKEN-SENTINEL-VALUE","expires_in":18446744073709551615}"#;
+    const YEAR: Duration = Duration::from_secs(MAX_EXPIRES_IN_SECS);
+
+    #[test]
+    fn token_response_expires_in_clamped() {
+        let (token, expires_in) = parse_token_response(HUGE_EXPIRES_JSON).unwrap();
+        assert_eq!(token.as_str(), TOKEN);
+        assert_eq!(expires_in, Duration::from_secs(MAX_EXPIRES_IN_SECS));
+        assert_eq!(MAX_EXPIRES_IN_SECS, 365 * 24 * 3600);
+        // At the bound and below it, unchanged.
+        let at = format!(r#"{{"access_token":"t","expires_in":{MAX_EXPIRES_IN_SECS}}}"#);
+        assert_eq!(parse_token_response(&at).unwrap().1, YEAR);
+        let small = r#"{"access_token":"t","expires_in":60}"#;
+        assert_eq!(
+            parse_token_response(small).unwrap().1,
+            Duration::from_secs(60)
+        );
+    }
+
+    /// `expires_at` lies within a minute of `now + 365 days`.
+    fn assert_about_a_year(expires_at: Instant) {
+        let lo = Instant::now()
+            .checked_add(YEAR - Duration::from_secs(60))
+            .unwrap();
+        let hi = Instant::now()
+            .checked_add(YEAR + Duration::from_secs(60))
+            .unwrap();
+        assert!(lo < expires_at && expires_at < hi, "expires_at not ~1 year");
+    }
+
+    /// A token endpoint answering `expires_in: u64::MAX` at proxy start
+    /// (`TokenCache::new`, inside `CredentialStore::load`): Ok, deadline at the
+    /// clamp, no panic.
+    #[test]
+    fn token_cache_new_huge_expires_no_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+        let (port, server) = serve_once(http_response("200 OK", HUGE_EXPIRES_JSON));
+        let config = OAuth2ExchangeConfig {
+            token_url: format!("http://127.0.0.1:{port}/token"),
+            client_id: Zeroizing::new("cid".to_string()),
+            client_secret: Zeroizing::new("csec".to_string()),
+            scope: String::new(),
+        };
+        let cache = TokenCache::new(config, wr02_connector()).unwrap();
+        server.join().unwrap();
+        let guard = rt.block_on(cache.token.read());
+        assert_eq!(guard.access_token.as_str(), TOKEN);
+        assert_about_a_year(guard.expires_at);
+    }
+
+    /// Without the clamp, the checked path is an error at start, never a
+    /// panic, and a refresh degrades to "refresh on next use".
+    #[test]
+    fn token_cache_unrepresentable_deadline_fails_closed() {
+        for d in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            assert!(deadline_after(d).is_none());
+            let err = initial_expires_at(d).unwrap_err();
+            assert!(
+                matches!(&err, ProxyError::OAuth2Exchange(m) if m == "token expires_in out of range"),
+                "{err}"
+            );
+            let at = refreshed_expires_at(d);
+            assert!(at <= Instant::now(), "refresh deadline must be now");
+            assert!(
+                !still_fresh(at),
+                "an unrepresentable deadline forces a refresh"
+            );
+        }
+        assert!(still_fresh(Instant::now().checked_add(YEAR).unwrap()));
+        assert!(!still_fresh(
+            Instant::now()
+                .checked_add(Duration::from_secs(EXPIRY_BUFFER_SECS - 1))
+                .unwrap()
+        ));
+    }
+
+    /// The refresh path with the same endpoint returns the new token, sets a
+    /// clamped deadline, and the next call is served from the cache (no
+    /// refresh loop: the endpoint answers once).
+    #[tokio::test]
+    async fn token_cache_refresh_huge_expires_no_panic() {
+        let (port, server) = serve_once(http_response("200 OK", HUGE_EXPIRES_JSON));
+        let cache = wr02_cache(&format!("http://127.0.0.1:{port}/token"));
+        assert_eq!(cache.get_or_refresh().await.as_str(), TOKEN);
+        server.join().unwrap();
+        let first = cache.token.read().await.expires_at;
+        assert_about_a_year(first);
+        assert_eq!(cache.get_or_refresh().await.as_str(), TOKEN);
+        assert_eq!(
+            cache.token.read().await.expires_at,
+            first,
+            "the second call must not refresh"
+        );
+    }
+
+    /// Production part of a module source: everything before the
+    /// `#[cfg(test)]` item that opens `mod tests` (an item boundary, not the
+    /// first `#[cfg(test)]` substring), with `//` comment lines removed.
+    fn production_part(src: &str) -> String {
+        let lines: Vec<&str> = src.lines().collect();
+        let cut = (0..lines.len())
+            .find(|&i| {
+                lines[i] == "#[cfg(test)]"
+                    && lines[i + 1..]
+                        .iter()
+                        .find(|l| !l.starts_with("#["))
+                        .is_some_and(|l| l.starts_with("mod tests"))
+            })
+            .expect("a #[cfg(test)] mod tests item");
+        lines[..cut]
+            .iter()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `s` with every whitespace character removed, so a respelling across
+    /// spaces or lines is the same text.
+    fn no_ws(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// Secondary guard (structural): no `Instant::now() +` in oauth2.rs's
+    /// production code and no `- now_ts` in spiffe.rs's. The behaviour tests
+    /// above are the primary guards.
+    #[test]
+    fn time_arithmetic_checked_structurally() {
+        let oauth2 = production_part(include_str!("oauth2.rs"));
+        let spiffe = production_part(include_str!("spiffe.rs"));
+        assert!(
+            oauth2.contains("async fn exchange_assertion_for_token(")
+                && oauth2.contains("fn still_fresh(")
+                && !oauth2.contains("fn time_arithmetic_checked_structurally"),
+            "non-vacuity: oauth2.rs production part"
+        );
+        assert!(
+            spiffe.contains("pub fn delegation_from_jwt(")
+                && spiffe.contains("fn remaining_secs(")
+                && !spiffe.contains("fn spiffe_remaining_checked"),
+            "non-vacuity: spiffe.rs production part"
+        );
+        let (oauth2, spiffe) = (no_ws(&oauth2), no_ws(&spiffe));
+        assert!(
+            !oauth2.contains("Instant::now()+"),
+            "unchecked `Instant::now() +` in oauth2.rs production code"
+        );
+        assert!(
+            !spiffe.contains("-now_ts"),
+            "unchecked `- now_ts` in spiffe.rs production code"
+        );
+        assert!(spiffe.contains("checked_sub(now_ts)"));
+        // The matchers catch the old forms in any spacing.
+        assert!(no_ws("let t = Instant::now()\n        + expires_in;").contains("Instant::now()+"));
+        assert!(no_ws("let remaining = exp_ts - now_ts;").contains("-now_ts"));
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────
