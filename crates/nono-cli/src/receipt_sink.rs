@@ -1441,15 +1441,57 @@ pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
     Ok(sink_setup_block(sink)?.commands())
 }
 
-/// The sink-specific remedy text (R4-B-WR-03). Never suggests a per-user
-/// grant and never mentions the user profile or the working directory.
-fn sink_hint_text(sink: &Path) -> String {
-    let mut text = format!(
-        "the receipt sink {} is not in the hardened shape, and this account cannot guard it \
-         (see proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'). An administrator \
+/// Why a sink hint is printed (plan 126.1-58, R5-B-IN-03, plan checker
+/// warning 8). Each cause has its own first sentence; all share the setup
+/// block and the prose terminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkHintCause {
+    /// A missing sink (or its parent) could not be created.
+    CreateFailed,
+    /// The sink could not be held, or its descriptor or label could not be
+    /// READ (never reported as an "apply" failure).
+    DescriptorUnreadable,
+    /// A Legacy sink whose DENY ACE or label this account could not write.
+    LegacyGuardFailed,
+    /// A Legacy sink with a broad grant ([`broad_principal_can_reacl_or_delete`]).
+    BroadGrant,
+}
+
+impl SinkHintCause {
+    /// The cause's first sentence, naming the sink.
+    fn first_sentence(self, shown: &str) -> String {
+        match self {
+            Self::CreateFailed => {
+                format!("the receipt sink {shown} could not be created in the hardened shape.")
+            }
+            Self::DescriptorUnreadable => format!(
+                "the receipt sink {shown} could not be read: it could not be held, or its \
+                 security descriptor or label could not be read, so it cannot be classified."
+            ),
+            Self::LegacyGuardFailed => format!(
+                "the receipt sink {shown} is not in the hardened shape, and this account cannot \
+                 guard it."
+            ),
+            Self::BroadGrant => format!(
+                "any local user can re-ACL or delete records on this sink; nono does not write \
+                 there. The receipt sink {shown} {BROAD_GRANT_REFUSAL}."
+            ),
+        }
+    }
+}
+
+/// The sink-specific remedy text (R4-B-WR-03, plan 126.1-58): the cause's
+/// first sentence, prose notes, [`REMEDY_HEADER`], one command per line,
+/// then [`REMEDY_TERMINATOR`], so whatever the caller appends (the
+/// ` (HRESULT: 0x..)` suffix, a RequireReceipts wrapping) lands on prose.
+/// Never suggests a per-user grant and never mentions the user profile or
+/// the working directory.
+fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
+    let mut text = cause.first_sentence(&sink.display().to_string());
+    text.push_str(
+        " See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator \
          can bring it to the hardened shape, without moving, rewriting or deleting any existing \
          record, by running the commands below in an elevated PowerShell.",
-        sink.display()
     );
     match sink_setup_block(sink) {
         Ok(block) => {
@@ -1461,31 +1503,122 @@ fn sink_hint_text(sink: &Path) -> String {
             text.push_str(&render_command_block(&block.commands()));
         }
         Err(_) => text.push_str(
-            " (no commands printed: the sink path holds a character that cannot be quoted \
-             safely; provision the shape from section 6.4 by hand)",
+            " No commands are printed: the sink path holds a character that cannot be quoted \
+             safely; provision the shape from section 6.4 by hand.",
         ),
     }
     text
 }
 
-/// Re-raise a `LabelApplyFailed`/`DaclApplyFailed` raised while guarding the
-/// sink as the SAME variant (path and code kept) with the sink-specific hint.
-/// Every other error passes through unchanged. No new `NonoError` variant:
-/// nono-ffi matches the enum exhaustively.
-fn sink_error_hint(err: NonoError, sink: &Path) -> NonoError {
+/// Re-raise a `LabelApplyFailed`/`DaclApplyFailed` raised while creating or
+/// guarding the sink as the SAME variant (path and code kept) with the
+/// sink-specific hint for `cause`. Every other error passes through
+/// unchanged. No new `NonoError` variant: nono-ffi matches the enum
+/// exhaustively.
+fn sink_error_hint(err: NonoError, sink: &Path, cause: SinkHintCause) -> NonoError {
     match err {
         NonoError::LabelApplyFailed { path, hresult, .. } => NonoError::LabelApplyFailed {
             path,
             hresult,
-            hint: sink_hint_text(sink),
+            hint: sink_hint_text(sink, cause),
         },
         NonoError::DaclApplyFailed { path, hresult, .. } => NonoError::DaclApplyFailed {
             path,
             hresult,
-            hint: sink_hint_text(sink),
+            hint: sink_hint_text(sink, cause),
         },
         other => other,
     }
+}
+
+/// The one-line detail of a verdict READ failure (an `Io` error from the
+/// holding open or the walk, or a descriptor/label read the core reports as
+/// `DaclApplyFailed`/`LabelApplyFailed`), never worded as an "apply"
+/// failure. `None` for any other error.
+fn verdict_read_detail(err: &NonoError) -> Option<String> {
+    match err {
+        NonoError::Io(io) => Some(io.to_string()),
+        NonoError::LabelApplyFailed { hresult, .. }
+        | NonoError::DaclApplyFailed { hresult, .. } => Some(format!(
+            "a security descriptor read failed with OS error 0x{hresult:08X}"
+        )),
+        _ => None,
+    }
+}
+
+/// A verdict read failure as `Snapshot`, with the DescriptorUnreadable hint.
+fn descriptor_unreadable_error(err: NonoError, dir: &Path) -> NonoError {
+    match verdict_read_detail(&err) {
+        Some(detail) => NonoError::Snapshot(format!(
+            "receipt_sink: cannot hold and classify the sink ({detail}): {}",
+            sink_hint_text(dir, SinkHintCause::DescriptorUnreadable)
+        )),
+        None => err,
+    }
+}
+
+/// The broad-grant refusal (plan 126.1-57) with its remedy (plan 126.1-58,
+/// plan checker warning 8).
+fn broad_grant_error(sink: &Path) -> NonoError {
+    NonoError::Snapshot(format!(
+        "receipt_sink: {}",
+        sink_hint_text(sink, SinkHintCause::BroadGrant)
+    ))
+}
+
+/// One error of each cause, built by the production mapping functions, for
+/// the hint tests (receipt_sink and `main.rs`'s PowerShell parser test).
+#[cfg(test)]
+pub(crate) fn sink_cause_errors(sink: &Path) -> Vec<(SinkHintCause, NonoError)> {
+    let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path".to_string();
+    vec![
+        (
+            SinkHintCause::CreateFailed,
+            sink_error_hint(
+                NonoError::DaclApplyFailed {
+                    path: sink.to_path_buf(),
+                    hresult: 5,
+                    hint: core_hint.clone(),
+                },
+                sink,
+                SinkHintCause::CreateFailed,
+            ),
+        ),
+        (
+            SinkHintCause::DescriptorUnreadable,
+            descriptor_unreadable_error(
+                NonoError::DaclApplyFailed {
+                    path: sink.to_path_buf(),
+                    hresult: 5,
+                    hint: core_hint.clone(),
+                },
+                sink,
+            ),
+        ),
+        (
+            SinkHintCause::DescriptorUnreadable,
+            descriptor_unreadable_error(
+                NonoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the sink is a reparse point",
+                )),
+                sink,
+            ),
+        ),
+        (
+            SinkHintCause::LegacyGuardFailed,
+            sink_error_hint(
+                NonoError::LabelApplyFailed {
+                    path: sink.to_path_buf(),
+                    hresult: 5,
+                    hint: core_hint,
+                },
+                sink,
+                SinkHintCause::LegacyGuardFailed,
+            ),
+        ),
+        (SinkHintCause::BroadGrant, broad_grant_error(sink)),
+    ]
 }
 
 /// Resolve the receipt sink directory: `%PROGRAMDATA%\nono\receipts`.
@@ -1811,8 +1944,9 @@ pub(crate) fn create_missing_sink(dir: &Path) -> Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             NonoError::Snapshot(format!(
-                "receipt_sink: failed to create the sink's parent directory {}: {e}",
-                parent.display()
+                "receipt_sink: failed to create the sink's parent directory {} ({e}): {}",
+                parent.display(),
+                sink_hint_text(dir, SinkHintCause::CreateFailed)
             ))
         })?;
     }
@@ -1824,33 +1958,42 @@ pub(crate) fn create_missing_sink(dir: &Path) -> Result<()> {
         Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
             Ok(())
         }
-        Err(e) => Err(sink_error_hint(e, dir)),
+        Err(e) => Err(sink_error_hint(e, dir, SinkHintCause::CreateFailed)),
     }
 }
 
-/// The holding verdict as the guard and the writer use it: an `Io` error
-/// (a reparse point, a non-directory, a path that resolves elsewhere) is
-/// re-raised as `Snapshot` with the sink named; descriptor and label errors
-/// get the sink hint ([`sink_error_hint`]). The production entry point of
-/// the verdict: the caller keeps the returned holds across its writes.
+/// The holding verdict as the guard and the writer use it. Every READ
+/// failure (an `Io` error: a reparse point, a non-directory, a path that
+/// resolves elsewhere; or a descriptor/label read the core reports as
+/// `DaclApplyFailed`/`LabelApplyFailed`) is re-raised as `Snapshot` naming
+/// the sink, with the DescriptorUnreadable hint (plan 126.1-58: a read is
+/// never reported as "apply"). The production entry point of the verdict:
+/// the caller keeps the returned holds across its writes.
 pub(crate) fn held_sink_verdict(dir: &Path) -> Result<HeldVerdict> {
-    sink_verdict_with(dir, mandatory_label_aces_of_file).map_err(|e| match e {
-        NonoError::Io(io) => NonoError::Snapshot(format!(
-            "receipt_sink: cannot hold and classify the sink {}: {io}",
-            dir.display()
-        )),
-        other => sink_error_hint(other, dir),
+    sink_verdict_with(dir, mandatory_label_aces_of_file)
+        .map_err(|e| descriptor_unreadable_error(e, dir))
+}
+
+/// [`held_sink_verdict`] for callers that print their own remedy (the agent
+/// path's refusal) or only log (the revoke): a read failure becomes a
+/// one-line `Snapshot` naming the sink, with no setup block.
+pub(crate) fn held_sink_verdict_unhinted(dir: &Path) -> Result<HeldVerdict> {
+    sink_verdict_with(dir, mandatory_label_aces_of_file).map_err(|e| {
+        match verdict_read_detail(&e) {
+            Some(detail) => NonoError::Snapshot(format!(
+                "receipt_sink: cannot hold and classify the sink {} ({detail})",
+                dir.display()
+            )),
+            None => e,
+        }
     })
 }
 
 /// Refuse a Legacy sink that carries a broad grant
-/// ([`broad_principal_can_reacl_or_delete`]).
+/// ([`broad_principal_can_reacl_or_delete`]), with the BroadGrant remedy.
 fn refuse_broad_grant(held: &HeldVerdict) -> Result<()> {
     if held.verdict.shape == SinkShape::Legacy && broad_principal_can_reacl_or_delete(&held.sddl) {
-        return Err(NonoError::Snapshot(format!(
-            "receipt_sink: the receipt sink {} {BROAD_GRANT_REFUSAL}",
-            held.held.path().display()
-        )));
+        return Err(broad_grant_error(held.held.path()));
     }
     Ok(())
 }
@@ -2081,13 +2224,16 @@ pub fn ensure_sink_guarded(
     warn_legacy_sink_once(sink, &held.verdict.reason);
 
     if let Some(sid) = session_sid {
-        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
+        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK)
+            .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
     }
     if let Some(sid) = package_sid {
-        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK).map_err(|e| sink_error_hint(e, dir))?;
+        deny_sid_on_path(sink, sid, RECEIPT_SINK_DENY_MASK)
+            .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
     }
 
-    try_set_mandatory_label(sink, RECEIPT_SINK_LABEL_MASK).map_err(|e| sink_error_hint(e, dir))?;
+    try_set_mandatory_label(sink, RECEIPT_SINK_LABEL_MASK)
+        .map_err(|e| sink_error_hint(e, dir, SinkHintCause::LegacyGuardFailed))?;
 
     drop(held);
     Ok(())
@@ -2185,7 +2331,7 @@ impl Drop for SinkSidGuard {
     /// ([`nono::open_directory_holding`]) and the DACL is read through the
     /// sink handle, so the revoke lands on the object that was read.
     fn drop(&mut self) {
-        let read = held_sink_verdict(&self.dir).and_then(|held| {
+        let read = held_sink_verdict_unhinted(&self.dir).and_then(|held| {
             let has_ace = sink_dacl_has_ace_for(&held.sddl, held.held.path(), &self.sid)?;
             Ok((held, has_ace))
         });
@@ -4652,7 +4798,7 @@ mod tests {
                 | NonoError::DaclApplyFailed { path, hresult, .. } => (path.clone(), *hresult),
                 _ => unreachable!(),
             };
-            let wrapped = sink_error_hint(original, &sink);
+            let wrapped = sink_error_hint(original, &sink, SinkHintCause::LegacyGuardFailed);
             assert_eq!(label(&wrapped), want_variant, "same variant");
             let (path, hresult, hint) = match &wrapped {
                 NonoError::LabelApplyFailed {
@@ -4692,8 +4838,175 @@ mod tests {
             }
         }
         // Any other error passes through unchanged.
-        let other = sink_error_hint(NonoError::Snapshot("x".to_string()), &sink);
+        let other = sink_error_hint(
+            NonoError::Snapshot("x".to_string()),
+            &sink,
+            SinkHintCause::LegacyGuardFailed,
+        );
         assert!(matches!(other, NonoError::Snapshot(ref m) if m == "x"));
+    }
+
+    /// The four causes and their distinguishing phrases (plan 126.1-58).
+    const CAUSE_PHRASES: [(SinkHintCause, &str); 4] = [
+        (SinkHintCause::CreateFailed, "could not be created"),
+        (SinkHintCause::DescriptorUnreadable, "could not be read"),
+        (
+            SinkHintCause::LegacyGuardFailed,
+            "is not in the hardened shape, and this account cannot guard it",
+        ),
+        (
+            SinkHintCause::BroadGrant,
+            "any local user can re-ACL or delete records on this sink",
+        ),
+    ];
+
+    fn phrase_of(cause: SinkHintCause) -> &'static str {
+        CAUSE_PHRASES
+            .iter()
+            .find(|(c, _)| *c == cause)
+            .map(|(_, p)| *p)
+            .unwrap()
+    }
+
+    /// The command lines of a rendered text: strictly between the header and
+    /// the line that starts with the terminator.
+    fn command_lines(text: &str) -> Vec<&str> {
+        let lines: Vec<&str> = text.lines().collect();
+        let header = lines
+            .iter()
+            .position(|l| *l == REMEDY_HEADER)
+            .unwrap_or_else(|| panic!("no header line in {text}"));
+        let end = lines
+            .iter()
+            .position(|l| l.starts_with(REMEDY_TERMINATOR))
+            .unwrap_or_else(|| panic!("no terminator line in {text}"));
+        assert!(
+            end > header + 1,
+            "no command between header and terminator: {text}"
+        );
+        lines[header + 1..end].to_vec()
+    }
+
+    /// The RequireReceipts wrapping of a sink error, in the exact form
+    /// `exec_strategy_windows/launch.rs::record_receipt_write_outcome`
+    /// builds it.
+    fn require_receipts_wrapped(cause: &NonoError) -> NonoError {
+        NonoError::LayerAttestationFailed {
+            layer: "EnforcementReceiptEmitter".to_string(),
+            reason: format!("receipt sink write failed under require_receipts policy: {cause}"),
+        }
+    }
+
+    /// Plan 126.1-58: four distinct first sentences; each rendered error
+    /// carries its own cause and no other; none suggests a per-user grant or
+    /// the user profile; every error carries the whole setup block.
+    #[test]
+    fn sink_hint_cause_specific() {
+        let sink = PathBuf::from(r"C:\ProgramData\nono\receipts");
+        let forbidden = [
+            "S-1-5-21-",
+            "FullControl",
+            "user profile",
+            "USERPROFILE",
+            "working directory",
+        ];
+        let mut firsts = std::collections::BTreeSet::new();
+        for (cause, phrase) in CAUSE_PHRASES {
+            let hint = sink_hint_text(&sink, cause);
+            let first = hint.lines().next().unwrap();
+            assert!(first.contains(phrase), "{cause:?}: {first}");
+            for (other, other_phrase) in CAUSE_PHRASES {
+                if other != cause {
+                    assert!(
+                        !first.contains(other_phrase),
+                        "{cause:?} says {other:?}: {first}"
+                    );
+                }
+            }
+            assert!(
+                firsts.insert(first.to_string()),
+                "{cause:?}: first sentence repeated"
+            );
+        }
+        let commands = sink_setup_commands(&sink).unwrap();
+        let errors = sink_cause_errors(&sink);
+        assert_eq!(
+            errors.len(),
+            5,
+            "blind: one error per cause plus the Io read"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for (cause, err) in &errors {
+            seen.insert(format!("{cause:?}"));
+            let text = err.to_string();
+            let first = text.lines().next().unwrap();
+            assert!(
+                first.contains(phrase_of(*cause)),
+                "{cause:?}: the first line does not name the cause: {text}"
+            );
+            for (other, other_phrase) in CAUSE_PHRASES {
+                if other != *cause {
+                    assert!(
+                        !text.contains(other_phrase),
+                        "{cause:?} says {other:?}: {text}"
+                    );
+                }
+            }
+            assert!(text.contains(&sink.display().to_string()), "{text}");
+            let lines: Vec<&str> = text.lines().collect();
+            for command in &commands {
+                assert!(
+                    lines.contains(&command.as_str()),
+                    "{cause:?}: {command} missing: {text}"
+                );
+            }
+            for bad in forbidden {
+                assert!(!text.contains(bad), "{cause:?}: {bad:?} in {text}");
+            }
+            if *cause == SinkHintCause::DescriptorUnreadable {
+                assert!(
+                    !text.contains("Failed to apply"),
+                    "a read failure is reported as apply: {text}"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 4, "every cause rendered: {seen:?}");
+    }
+
+    /// Plan 126.1-58 (R5-B-IN-03, R5-C-IN-12, deferred 53 #10): for every
+    /// cause, bare and RequireReceipts-wrapped, the last line of the
+    /// rendered error is the terminator (plus ` (HRESULT: 0x..)` for the
+    /// label/DACL variants), and no command line contains `HRESULT`.
+    #[test]
+    fn sink_hint_ends_with_prose() {
+        let sink = PathBuf::from(r"C:\ProgramData\nono\receipts");
+        for (cause, err) in sink_cause_errors(&sink) {
+            let suffix = match &err {
+                NonoError::LabelApplyFailed { hresult, .. }
+                | NonoError::DaclApplyFailed { hresult, .. } => {
+                    format!(" (HRESULT: 0x{hresult:08X})")
+                }
+                NonoError::Snapshot(_) => String::new(),
+                other => panic!("{cause:?}: unexpected variant {other:?}"),
+            };
+            let want_last = format!("{REMEDY_TERMINATOR}{suffix}");
+            for (form, text) in [
+                ("bare", err.to_string()),
+                ("wrapped", require_receipts_wrapped(&err).to_string()),
+            ] {
+                assert_eq!(
+                    text.lines().last(),
+                    Some(want_last.as_str()),
+                    "{cause:?} {form}: the last line is not the terminator: {text}"
+                );
+                for line in command_lines(&text) {
+                    assert!(
+                        !line.contains("HRESULT"),
+                        "{cause:?} {form}: a command line carries HRESULT: {line}"
+                    );
+                }
+            }
+        }
     }
 
     /// The expected block for the default sink, shared with the broker mirror

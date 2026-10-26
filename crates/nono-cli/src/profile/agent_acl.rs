@@ -1132,9 +1132,6 @@ mod tests {
         assert_eq!(none.commands, outside.commands);
     }
 
-    /// Plan 126.1-58 widened this list by `Get-Item` only (the link checks);
-    /// `Where-Object` joins the in-pipeline commands and `throw` is a
-    /// statement, not a command.
     /// Plan 126.1-58 (R5-C-IN-01): the ancestor remedy never prints a
     /// command twice. When the ancestor IS the sink's parent it prints the
     /// sink block alone (one parent takeown); for a higher ancestor the
@@ -1232,7 +1229,7 @@ mod tests {
         }
     }
 
-    const ALLOWED_HEADS: [&str; 5] = ["takeown", "icacls", "New-Item", "Get-ChildItem", "Get-Item"];
+    use ps_parse::ALLOWED_HEADS;
 
     /// Every printed remedy kind, as (label, full text).
     fn remedy_texts(t: &Tree) -> Vec<(&'static str, String)> {
@@ -1355,68 +1352,12 @@ mod tests {
     #[test]
     fn agent_acl_remedy_parses_in_powershell() {
         let t = tree();
-        let dir = tempfile::tempdir().unwrap();
         let mut version_seen = None;
-        for (i, (label, text)) in remedy_texts(&t).into_iter().enumerate() {
+        for (label, text) in remedy_texts(&t) {
             let commands = block_commands(label, &text);
-            let script = dir.path().join(format!("remedy-{i}.ps1"));
-            std::fs::write(&script, commands.join("\n")).unwrap();
-            let script_text = script.to_str().unwrap();
-            assert!(!script_text.contains('\''), "{script_text}");
-            let probe = [
-                "$t = $null; $e = $null; ",
-                "$ast = [System.Management.Automation.Language.Parser]::ParseFile('",
-                script_text,
-                "', [ref]$t, [ref]$e); ",
-                "'errors=' + $e.Count; ",
-                "foreach ($x in $e) { 'error=' + $x.Message \x7d; ",
-                "if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.ParamBlock) ",
-                "{ 'stmt=block' \x7d; ",
-                "foreach ($s in $ast.EndBlock.Statements) { ",
-                "if ($s -is [System.Management.Automation.Language.PipelineAst]) { ",
-                "'head=' + $s.PipelineElements[0].GetCommandName() \x7d ",
-                "else { 'stmt=' + $s.GetType().Name \x7d \x7d; ",
-                "foreach ($c in $ast.FindAll({ $args[0] -is ",
-                "[System.Management.Automation.Language.CommandAst] \x7d, $true)) { ",
-                "'cmd=' + $c.GetCommandName() \x7d; ",
-                "'psversion=' + $PSVersionTable.PSVersion.ToString()",
-            ]
-            .concat();
-            let out = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
-                .output()
-                .unwrap_or_else(|e| panic!("powershell.exe could not be run: {e}"));
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            assert!(
-                out.status.success(),
-                "{label}: powershell failed: {stdout} {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
-            assert!(lines.contains(&"errors=0"), "{label}: {stdout}\n{text}");
-            assert!(
-                !lines.iter().any(|l| l.starts_with("stmt=")),
-                "{label}: {stdout}"
-            );
-            let heads: Vec<&str> = lines
-                .iter()
-                .filter_map(|l| l.strip_prefix("head="))
-                .collect();
-            assert_eq!(heads.len(), commands.len(), "{label}: {stdout}");
-            for head in &heads {
-                assert!(ALLOWED_HEADS.contains(head), "{label}: head {head}");
-            }
-            for cmd in lines.iter().filter_map(|l| l.strip_prefix("cmd=")) {
-                assert!(
-                    ALLOWED_HEADS.contains(&cmd)
-                        || ["Out-Null", "ForEach-Object", "Where-Object"].contains(&cmd),
-                    "{label}: command {cmd}"
-                );
-            }
-            version_seen = lines
-                .iter()
-                .find_map(|l| l.strip_prefix("psversion="))
-                .map(str::to_string);
+            let report = ps_parse::assert_parses(label, &commands, &text);
+            println!("{label}: throws={}", report.throws);
+            version_seen = Some(report.version);
         }
         println!("powershell_version={version_seen:?}");
         assert!(version_seen.is_some());
@@ -1646,5 +1587,101 @@ mod tests {
         // The REAL chain, no trusted-chain seam: this is UAT evidence.
         let verdict = crate::receipt_sink::sink_verdict(&sink);
         println!("acl_scratch outcome={expect} sink_ok={sink_ok} sink_verdict={verdict:?}");
+    }
+}
+
+/// The Windows PowerShell 5.1 parser check shared by every printed-remedy
+/// test (the agent-profile remedies here, the sink hints in `main.rs`).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod ps_parse {
+    /// Commands that may head a printed line. Plan 126.1-58 widened this by
+    /// `Get-Item` only (the link checks).
+    pub(crate) const ALLOWED_HEADS: [&str; 5] =
+        ["takeown", "icacls", "New-Item", "Get-ChildItem", "Get-Item"];
+
+    /// Commands that may appear inside a pipeline besides the heads. Plan
+    /// 126.1-58 added `Where-Object`; `throw` is a statement, counted
+    /// separately, never a command.
+    pub(crate) const ALLOWED_INNER: [&str; 3] = ["Out-Null", "ForEach-Object", "Where-Object"];
+
+    /// What the parser reported for one script.
+    pub(crate) struct Report {
+        pub(crate) version: String,
+        pub(crate) throws: usize,
+    }
+
+    /// Parse `commands` (one per line) as one script in powershell.exe and
+    /// assert: no parse error, no begin/process/param block, every statement
+    /// a pipeline headed by an [`ALLOWED_HEADS`] command, one statement per
+    /// line, and every command anywhere in [`ALLOWED_HEADS`] or
+    /// [`ALLOWED_INNER`]. A missing powershell.exe is a failure, never a skip.
+    pub(crate) fn assert_parses(label: &str, commands: &[&str], context: &str) -> Report {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("remedy.ps1");
+        std::fs::write(&script, commands.join("\n")).unwrap();
+        let script_text = script.to_str().unwrap();
+        assert!(!script_text.contains('\''), "{script_text}");
+        let probe = [
+            "$t = $null; $e = $null; ",
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('",
+            script_text,
+            "', [ref]$t, [ref]$e); ",
+            "'errors=' + $e.Count; ",
+            "foreach ($x in $e) { 'error=' + $x.Message \x7d; ",
+            "if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.ParamBlock) ",
+            "{ 'stmt=block' \x7d; ",
+            "foreach ($s in $ast.EndBlock.Statements) { ",
+            "if ($s -is [System.Management.Automation.Language.PipelineAst]) { ",
+            "'head=' + $s.PipelineElements[0].GetCommandName() \x7d ",
+            "else { 'stmt=' + $s.GetType().Name \x7d \x7d; ",
+            "foreach ($c in $ast.FindAll({ $args[0] -is ",
+            "[System.Management.Automation.Language.CommandAst] \x7d, $true)) { ",
+            "'cmd=' + $c.GetCommandName() \x7d; ",
+            "foreach ($c in $ast.FindAll({ $args[0] -is ",
+            "[System.Management.Automation.Language.ThrowStatementAst] \x7d, $true)) { ",
+            "'throw=1' \x7d; ",
+            "'psversion=' + $PSVersionTable.PSVersion.ToString()",
+        ]
+        .concat();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
+            .output()
+            .unwrap_or_else(|e| panic!("powershell.exe could not be run: {e}"));
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "{label}: powershell failed: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        assert!(lines.contains(&"errors=0"), "{label}: {stdout}\n{context}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("stmt=")),
+            "{label}: {stdout}"
+        );
+        let heads: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("head="))
+            .collect();
+        assert_eq!(heads.len(), commands.len(), "{label}: {stdout}");
+        for head in &heads {
+            assert!(ALLOWED_HEADS.contains(head), "{label}: head {head}");
+        }
+        for cmd in lines.iter().filter_map(|l| l.strip_prefix("cmd=")) {
+            assert!(
+                ALLOWED_HEADS.contains(&cmd) || ALLOWED_INNER.contains(&cmd),
+                "{label}: command {cmd}"
+            );
+        }
+        let version = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("psversion="))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{label}: no psversion line: {stdout}"));
+        Report {
+            version,
+            throws: lines.iter().filter(|l| **l == "throw=1").count(),
+        }
     }
 }

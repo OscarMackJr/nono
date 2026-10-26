@@ -155,7 +155,7 @@ pub(crate) fn ensure_hardened_sink(dir: &Path) -> Result<()> {
         }
         Ok(_) => {}
     }
-    match crate::receipt_sink::held_sink_verdict(dir) {
+    match crate::receipt_sink::held_sink_verdict_unhinted(dir) {
         Ok(held) if held.verdict.shape == crate::receipt_sink::SinkShape::Hardened => Ok(()),
         Ok(held) => Err(hardened_sink_refusal(
             dir,

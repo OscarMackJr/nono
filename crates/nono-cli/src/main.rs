@@ -346,6 +346,18 @@ fn render_error_for_operator(e: &nono::NonoError) -> Vec<String> {
                  o,IntPtr g,IntPtr d,byte[] s);'; [N.L]::SetNamedSecurityInfoW('<granted-path>',\
                  1,0x10,[IntPtr]::Zero,[IntPtr]::Zero,[IntPtr]::Zero,[byte[]]@(2,0,8,0,0,0,0,0))`"
             ),
+            // Plan 126.1-58 (R5-C-IN-12): the RequireReceipts abort of a
+            // receipt-sink write. Nothing stale is left to clear: the message
+            // above names the sink, the cause and, when it can be printed,
+            // the elevated setup block. A named arm; the core WR-14 mapping
+            // is unchanged.
+            "EnforcementReceiptEmitter" => format!(
+                "nono:   {layer}: machine policy requires receipts (RequireReceipts=1) and this \
+                 launch could not write its enforcement receipt to the receipt sink, so it was \
+                 not started. The message above names the receipt sink and the cause; where it \
+                 prints elevated commands, an administrator runs them as printed, then re-run \
+                 nono."
+            ),
             _ => format!(
                 "nono:   {layer} could not be confirmed at startup. Re-run with `-vv \
                  --log-file <path>` and search that file for `{layer}` — the failing guard \
@@ -785,6 +797,103 @@ mod tests {
                 lines[1]
             );
         }
+    }
+
+    /// Plan 126.1-58 (R5-C-IN-12): the RequireReceipts receipt-sink abort
+    /// gets its own line naming the receipt sink, never the
+    /// ClearStaleLayerResidue `--log-file` line; the other arms are
+    /// unchanged.
+    #[test]
+    fn render_error_for_operator_receipt_emitter_arm() {
+        let e = nono::NonoError::LayerAttestationFailed {
+            layer: "EnforcementReceiptEmitter".to_string(),
+            reason: "receipt sink write failed under require_receipts policy: x".to_string(),
+        };
+        let lines = render_error_for_operator(&e);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("EnforcementReceiptEmitter"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("receipt sink"), "{}", lines[1]);
+        assert!(lines[1].contains("RequireReceipts"), "{}", lines[1]);
+        assert!(!lines[1].contains("--log-file"), "{}", lines[1]);
+        assert!(!lines[1].contains("could not be confirmed"), "{}", lines[1]);
+        // The core mapping is unchanged (WR-14 OPEN: not decided there).
+        assert!(matches!(
+            e.remediation(),
+            Some(nono::NonoRemediation::ClearStaleLayerResidue { .. })
+        ));
+        // The other arms are unchanged.
+        for layer in ["WfpEgressFilters", "JobObjectContainment"] {
+            let other = render_error_for_operator(&nono::NonoError::LayerAttestationFailed {
+                layer: layer.to_string(),
+                reason: "r".to_string(),
+            });
+            assert!(other[1].contains("--log-file"), "{layer}: {}", other[1]);
+            assert!(!other[1].contains("receipt sink"), "{layer}: {}", other[1]);
+        }
+    }
+
+    /// Plan 126.1-58 (R5-B-IN-03, R5-C-IN-12, deferred 53 #10): every command
+    /// line of every sink hint (four causes, plus the Io read form), bare and
+    /// wrapped as the RequireReceipts `LayerAttestationFailed` reason, and as
+    /// `render_error_for_operator` prints them, parses in Windows PowerShell
+    /// and passes the allow-list; no command line contains `HRESULT`, and the
+    /// last rendered line of the error is prose.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn sink_hint_parses_in_powershell() {
+        use crate::profile::agent_acl::ps_parse;
+        use crate::receipt_sink::{REMEDY_HEADER, REMEDY_TERMINATOR};
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let sinks = [
+            std::path::PathBuf::from(r"C:\ProgramData\nono\receipts"),
+            scratch.path().join("nono").join("receipts"),
+        ];
+        let mut version = None;
+        let mut checked = 0usize;
+        for sink in &sinks {
+            for (cause, err) in crate::receipt_sink::sink_cause_errors(sink) {
+                let wrapped = nono::NonoError::LayerAttestationFailed {
+                    layer: "EnforcementReceiptEmitter".to_string(),
+                    reason: format!(
+                        "receipt sink write failed under require_receipts policy: {err}"
+                    ),
+                };
+                for (form, text) in [
+                    ("bare", err.to_string()),
+                    ("wrapped", wrapped.to_string()),
+                    ("rendered", render_error_for_operator(&wrapped).join("\n")),
+                ] {
+                    let label = format!("{cause:?} {form} {}", sink.display());
+                    let lines: Vec<&str> = text.lines().collect();
+                    let header = lines
+                        .iter()
+                        .position(|l| *l == REMEDY_HEADER)
+                        .unwrap_or_else(|| panic!("{label}: no header: {text}"));
+                    let end = lines
+                        .iter()
+                        .position(|l| l.starts_with(REMEDY_TERMINATOR))
+                        .unwrap_or_else(|| panic!("{label}: no terminator: {text}"));
+                    let commands = &lines[header + 1..end];
+                    assert!(!commands.is_empty(), "{label}");
+                    for c in commands {
+                        assert!(!c.contains("HRESULT"), "{label}: {c}");
+                    }
+                    if form != "rendered" {
+                        assert_eq!(end, lines.len() - 1, "{label}: text after the terminator");
+                    }
+                    let report = ps_parse::assert_parses(&label, commands, &text);
+                    assert_eq!(report.throws, 2, "{label}: the two link checks");
+                    version = Some(report.version);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 30, "2 sinks x 5 errors x 3 forms");
+        println!("sink_hint_parses_in_powershell checked={checked} powershell_version={version:?}");
     }
 
     /// Any other error variant renders unchanged from today — only the
