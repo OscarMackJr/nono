@@ -314,7 +314,36 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
 20. **Verify does not check** hard-link counts, `EntryPath::Broker` on broker records, or the in-record `session_id`
     against the file name (plan 126.1-62). A whole session planted under an unused id by another account verifies as
     protected with that account's writer SID (printed). Follow-up: the in-record `session_id` check is cheap.
-21. **Gate footprint on the real sink (this round).** Recorded by plan 126.1-71 Task 2 below.
+21. **Gate footprint on the real sink (this round, plan 126.1-71 Task 2).** Read-only deep snapshot
+    (`Get-SinkSnapshot`, the r6 harness's own function) of `C:\ProgramData\nono\receipts`: BEFORE the gate
+    `sha256=9098843b1e19f1a0f04f33f345f7267138aaa8df238f6aa820f5af6b0b32f490 entries=610` (identical to plan
+    126.1-70's); AFTER three gate passes
+    `sha256=ecdc77c30c06cbd27ba2657dc4d556f557f4625df9e02bd1076e30f12e19a147 entries=627`. Diff: 17 new top-level
+    `<sid>.jsonl` chain files written by the gate's test binaries (by design, `resolve_sink_dir` refuses relocation);
+    ONE new root DENY ACE `(D;;0x1301bf;;;S-1-5-117-2691161004-15442-18867-1728545848)` for a session SID that no
+    longer exists (the known leaked dead-SID ACE class, deferred 21 #2 / 34 #3; consistent with the first workspace
+    sweep being cut by its 5400 s timeout, which kills test processes before their guard reverts); root mtime
+    changed. No existing entry changed (length, timestamp, content hash and descriptor hash all equal) and the
+    mandatory labels are unchanged. Follow-up: none beyond the existing dead-SID cleanup item; the gate is never run
+    concurrently with a UAT phase.
+
+### New gate findings fixed in plan 126.1-71 (recorded, not waved through)
+
+28. **`layer_registry_selfcheck::every_marker_carrying_source_file_is_in_marker_sources` failed** on a plan-58
+    test comment in `crates/nono-cli/src/main.rs` (`// The core mapping is unchanged (WR-14 OPEN: not decided
+    there).`): any tracked `src/*.rs` line carrying both `OPEN` and a finding id is read as a deferral marker that
+    needs a ledger row. It is a cross-reference, not a marker; reworded (b9bbd059). Plans 58-70 never ran this
+    integration test (their gates ran `--bin nono` only); perturbation: putting `OPEN` back fails it again.
+29. **`receipt_schema_producers::every_receipt_construction_uses_the_schema_constant` failed** on plan 62's test
+    helper `receipt_with` (`EnforcementReceipt { token_arm, entry_path, ..sample_receipt(..) }`, no
+    `schema_version`). Fixed by naming `nono::RECEIPT_SCHEMA_VERSION` explicitly (2dfc77a8); the
+    `SCHEMA1-COMPAT-FIXTURE` exemption was not used because this is not a schema-1 fixture. Perturbation: removing
+    the line fails it again.
+30. **The full `cargo test --workspace --all-targets --no-fail-fast` sweep exceeds 90 minutes on this host**
+    (`env_vars.rs` alone 2685 s, CPU-bound nono supervisors re-propagating DACLs over the build tree, deferred 21 #1;
+    `profile_drafts_test` 2063 s, the known console-input stall). The plan-71 sweep was cut by its 5400 s timeout
+    at `profile_validate_strict`; the remaining targets were run explicitly. Follow-up: give the sweep a per-binary
+    timeout, or run `env_vars` and `profile_drafts_test` separately.
 
 ### Upstream-relevant finding (disclosure held)
 
