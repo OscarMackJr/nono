@@ -1088,11 +1088,16 @@ mod tests {
     fn parse_zeroizing_duplicate_key() {
         let body = b"{\"access_token\":\"REAL\",\"access_token\":\"x\"}";
         let before = JSON_ZEROIZED_REPLACED.with(std::cell::Cell::get);
+        let walks_before = walks();
         let parsed = parse_json_zeroizing(body).unwrap();
+        // Measured while the guard is still alive: the only walk so far is
+        // the visitor's zeroize of the replaced value.
+        let walked = walks() - walks_before;
         let replaced = JSON_ZEROIZED_REPLACED.with(std::cell::Cell::get) - before;
         assert_eq!(parsed["access_token"], serde_json::json!("x"));
         assert_eq!(parsed.as_object().unwrap().len(), 1);
-        assert_eq!(replaced, 1, "the replaced value must be zeroized");
+        assert_eq!(replaced, 1, "the replaced value must be counted");
+        assert_eq!(walked, 1, "the replaced value must be zeroized (one walk)");
         assert_eq!(*parsed, serde_json::from_slice::<Value>(body).unwrap());
     }
 
