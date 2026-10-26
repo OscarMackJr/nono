@@ -5985,6 +5985,289 @@ mod broker {
             std::fs::remove_file(&path).unwrap();
         }
 
+        /// `C:\ProgramData` / `C:\ProgramData\nono` as observed on the
+        /// operator's host (copied from the CLI's `sink_acl_probe_tests`
+        /// `legacy_real` fixture): the parent of the emulated legacy sink.
+        const PROGRAMDATA_LIKE_PARENT_SDDL: &str =
+            "D:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)";
+
+        fn wide_z(s: &std::ffi::OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        /// Whether this process token is elevated (`TokenElevation`).
+        fn probe_is_elevated() -> bool {
+            use windows_sys::Win32::Security::{
+                GetTokenInformation, TokenElevation, TOKEN_ELEVATION,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: the pseudo-handle of this process and a valid out-pointer.
+            let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+            assert_ne!(opened, 0, "OpenProcessToken");
+            let token = OwnedHandle(token);
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut size = size_of::<TOKEN_ELEVATION>() as u32;
+            // SAFETY: `token` is a live query token; the buffer is a
+            // TOKEN_ELEVATION of the size passed.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token.raw(),
+                    TokenElevation,
+                    (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                    size,
+                    &mut size,
+                )
+            };
+            assert_ne!(ok, 0, "GetTokenInformation(TokenElevation)");
+            elevation.TokenIsElevated != 0
+        }
+
+        /// Replace `path`'s DACL with the protected DACL of `dacl_sddl` (copy
+        /// of the CLI probe's `set_protected_dacl_sddl`).
+        fn set_protected_dacl_sddl(path: &std::path::Path, dacl_sddl: &str) {
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
+            };
+            use windows_sys::Win32::Security::{
+                GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            };
+            let w = wide_z(OsStr::new(dacl_sddl));
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: `w` is nul-terminated; `sd` is a valid out-pointer.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(
+                ok, 0,
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+            );
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            // SAFETY: `sd` is a valid SD; out-pointers are valid.
+            let ok =
+                unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+            assert!(ok != 0 && present != 0 && !dacl.is_null());
+            let p = wide_z(path.as_os_str());
+            // SAFETY: valid path buffer; `dacl` lives inside `sd` for the call.
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    p.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null(),
+                )
+            };
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { LocalFree(sd) };
+            assert_eq!(status, 0, "SetNamedSecurityInfoW({})", path.display());
+        }
+
+        /// `p` as text for a cmd line: no quoting is needed or accepted.
+        fn probe_path_text(p: &std::path::Path) -> String {
+            let s = p.display().to_string();
+            assert!(
+                !s.contains(' ') && !s.contains('"') && !s.contains('&') && !s.contains('^'),
+                "the probe command must be quote-free and space-free: {s}"
+            );
+            s
+        }
+
+        /// Run `cmd.exe /d /c <command>` on a fresh Low-IL primary token, the
+        /// PTY arm's token (`nono::create_low_integrity_primary_token`), and
+        /// return its exit code.
+        fn run_low_il(command: &str) -> u32 {
+            let token = nono::create_low_integrity_primary_token().unwrap();
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd = PathBuf::from(system_root).join("System32").join("cmd.exe");
+            let line = format!("\"{}\" /d /c {command}", cmd.display());
+            let mut cmd_buf = wide_z(OsStr::new(&line));
+            let app = wide_z(cmd.as_os_str());
+            // SAFETY: STARTUPINFOW / PROCESS_INFORMATION are plain structs.
+            let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            // SAFETY: as above.
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: `token` is a live primary token; the buffers are
+            // nul-terminated; `si`/`pi` are valid for the call.
+            let created = unsafe {
+                CreateProcessAsUserW(
+                    token.raw(),
+                    app.as_ptr(),
+                    cmd_buf.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            assert_ne!(created, 0, "CreateProcessAsUserW(cmd.exe, Low-IL)");
+            let process = OwnedHandle(pi.hProcess);
+            let _thread = OwnedHandle(pi.hThread);
+            // SAFETY: `process` is a live process handle.
+            let waited = unsafe { WaitForSingleObject(process.raw(), 120_000) };
+            if waited != 0 {
+                // SAFETY: live handle; best-effort stop of a hung probe.
+                unsafe {
+                    windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1)
+                };
+            }
+            let mut code: u32 = 0;
+            // SAFETY: live handle, valid out-pointer.
+            unsafe { GetExitCodeProcess(process.raw(), &mut code) };
+            assert_eq!(waited, 0, "the probe child did not finish");
+            code
+        }
+
+        /// Plan 126.1-61 (R5-B-WR-02), live: on the CLI's `legacy_real`
+        /// shape guarded by the broker's real PTY-arm guard
+        /// (`ensure_broker_receipt_sink_guarded(sink, None)`: no DENY ACE,
+        /// the Low NO_READ_UP | NO_EXECUTE_UP label, which removes the
+        /// implicit Medium no-write-up), a real Low-IL child cannot delete
+        /// or rename the segment the broker holds, while it deletes an
+        /// unheld segment in the same sink (positive control). The guard's
+        /// label and the absence of a DENY ACE are read back and asserted
+        /// first. Also observes the broker guard on a hardened sink under a
+        /// user-owned %TEMP% chain (Legacy(UntrustedAncestor)). Scratch only.
+        #[test]
+        #[ignore = "live: spawns a real Low-IL child; run from a non-elevated PowerShell \
+                    (plan 126.1-61)"]
+        fn broker_segment_hold_live_low_il() {
+            assert!(
+                !probe_is_elevated(),
+                "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+            );
+            // No trusted-chain seam may be installed while this runs.
+            let serial = broker_test_sink_chain::serial();
+            let scratch = tempfile::Builder::new()
+                .prefix("nono-broker-hold-probe-")
+                .tempdir()
+                .unwrap();
+            let root = long_form(scratch.path());
+
+            // 1. legacy_real: a user-created sink under a ProgramData-like
+            // parent.
+            let parent = root.join("legacy_real");
+            std::fs::create_dir(&parent).unwrap();
+            set_protected_dacl_sddl(&parent, PROGRAMDATA_LIKE_PARENT_SDDL);
+            let sink = parent.join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let dacl_before = nono::owner_dacl_sddl(&sink).unwrap();
+
+            // 2. The broker's real PTY-arm guard.
+            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+            let verdict = broker_sink_verdict(&sink).unwrap();
+
+            // 3. Read back: one Low label without NO_WRITE_UP, no DENY ACE.
+            let (dacl_after, labels) = descriptor_and_labels(&sink);
+            assert_eq!(labels.len(), 1, "one label ACE: {labels:?}");
+            let label = labels[0];
+            let deny_ace = dacl_after != dacl_before || dacl_after.contains("(D;");
+
+            // 4. The own segment through the real write flow, hold kept.
+            let hold = broker_emit_receipt_into(&sink, "probe-own", &sample_receipt(), None);
+            let segment_held = hold.is_some();
+            let own = sink.join("probe-own.broker.jsonl");
+            // 5. An unheld segment in the same sink, same writer, same DACL.
+            let foreign = sink.join("probe-foreign.broker.jsonl");
+            BrokerReceiptWriter::new("probe-foreign", &sink)
+                .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                .unwrap();
+            let own_bytes = std::fs::read(&own).unwrap();
+
+            // 6. The Low-IL child: rename, then delete (separate children).
+            let own_t = probe_path_text(&own);
+            let foreign_t = probe_path_text(&foreign);
+            let renamed = sink.join("renamed-own.broker.jsonl");
+            let rename_exit = run_low_il(&format!("ren {own_t} renamed-own.broker.jsonl"));
+            let own_rename_denied = !renamed.exists() && own.exists();
+            if renamed.exists() {
+                // Put it back so the delete row measures the same file.
+                std::fs::rename(&renamed, &own).unwrap();
+            }
+            let delete_exit = run_low_il(&format!("del /q {own_t} & del /q {foreign_t}"));
+            let own_delete_denied =
+                std::fs::read(&own).ok().as_deref() == Some(own_bytes.as_slice());
+            let foreign_delete_succeeded = !foreign.exists();
+
+            // 7. The measurement line.
+            let line = format!(
+                "broker_hold_probe shape=legacy_real verdict={verdict:?} \
+                 guard_label_rid=0x{:04x} guard_label_mask=0x{:x} deny_ace={deny_ace} \
+                 segment_held={segment_held} own_rename_denied={own_rename_denied} \
+                 own_delete_denied={own_delete_denied} \
+                 foreign_delete_succeeded_control={foreign_delete_succeeded} \
+                 child_exits={:?}",
+                label.rid,
+                label.mask,
+                [rename_exit, delete_exit]
+            );
+            println!("{line}");
+            drop(hold);
+
+            // Observation (carry-forward from plan 60): the broker guard on a
+            // hardened sink it creates under the user-owned %TEMP% chain.
+            let untrusted = root.join("untrusted").join("receipts");
+            let guard = ensure_broker_receipt_sink_guarded(&untrusted, None);
+            let untrusted_verdict = broker_sink_verdict(&untrusted);
+            let first_line =
+                |e: &NonoError| e.to_string().lines().next().unwrap_or_default().to_string();
+            println!(
+                "broker_untrusted_ancestor_probe verdict={:?} guard={}",
+                untrusted_verdict.as_ref().map(|v| &v.1),
+                match &guard {
+                    Ok(()) => "Ok".to_string(),
+                    Err(e) => format!("Err({})", first_line(e)),
+                }
+            );
+            drop(serial);
+
+            // 9. Clean up.
+            let path = scratch.path().to_path_buf();
+            if let Err(e) = scratch.close() {
+                println!(
+                    "broker_hold_probe scratch root NOT removed ({e}): {} (elevated cleanup: \
+                     Remove-Item -Recurse -Force -LiteralPath '{}')",
+                    path.display(),
+                    path.display()
+                );
+            }
+
+            // 8. The asserted results.
+            assert_eq!(label.rid, 0x1000, "the guard's label is Low: {line}");
+            assert_eq!(
+                label.mask & 0x1,
+                0,
+                "the guard's label has no NO_WRITE_UP: {line}"
+            );
+            assert!(!deny_ace, "the PTY-arm guard adds no DENY ACE: {line}");
+            assert!(segment_held, "the write flow returned no hold: {line}");
+            assert!(
+                foreign_delete_succeeded,
+                "positive control failed (the unheld segment was not deleted): the probe is \
+                 blind: {line}"
+            );
+            assert!(own_delete_denied, "the held segment was deleted: {line}");
+            assert!(own_rename_denied, "the held segment was renamed: {line}");
+        }
+
         /// Plan 126.1-61 (structural secondary guard): in `run`, the `Ran`
         /// write's return value is bound to `segment_hold` before the child's
         /// `WaitForSingleObject(`, and the only `drop(segment_hold)` comes
