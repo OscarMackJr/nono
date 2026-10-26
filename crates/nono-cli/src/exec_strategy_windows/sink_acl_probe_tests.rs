@@ -1384,4 +1384,173 @@ mod probe {
             println!("PASTE| {command}");
         }
     }
+
+    /// `true` when `child` is `parent` or below it, compared component by
+    /// component with ASCII case folded (Windows paths are case-insensitive;
+    /// `Path::starts_with` compares `Normal` components case-sensitively).
+    /// Never a string prefix: `nono-r6-uat` is not under `nono`.
+    fn under_by_component_ci(child: &Path, parent: &Path) -> bool {
+        let c: Vec<_> = child.components().collect();
+        let p: Vec<_> = parent.components().collect();
+        c.len() >= p.len()
+            && p.iter().zip(&c).all(|(a, b)| {
+                a.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            })
+    }
+
+    /// Strip the `\\?\` verbatim prefix `std::fs::canonicalize` returns.
+    fn plain(p: &Path) -> PathBuf {
+        let text = p.to_string_lossy();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
+    }
+
+    /// The round-6 UAT sink (plan 126.1-70) from `NONO_R6_SINK`: the sink
+    /// directory itself, absolute. Refuses an elevated token and any path
+    /// under `<ProgramData>\nono`, as written and, when it exists, as
+    /// canonicalized (component compare, case folded), so these helpers
+    /// never touch the real sink or its parent.
+    fn r6_sink_from_env() -> PathBuf {
+        assert!(
+            !super::super::is_admin_process(),
+            "run NON-elevated: the round-6 helpers measure what a standard user can do"
+        );
+        let sink =
+            PathBuf::from(std::env::var_os("NONO_R6_SINK").expect("NONO_R6_SINK must be set"));
+        assert!(
+            sink.is_absolute(),
+            "NONO_R6_SINK must be absolute: {}",
+            sink.display()
+        );
+        let real_nono = nono::known_folder_program_data().unwrap().join("nono");
+        let mut refused = under_by_component_ci(&sink, &real_nono);
+        if let (Ok(cs), Ok(cn)) = (
+            std::fs::canonicalize(&sink),
+            std::fs::canonicalize(&real_nono),
+        ) {
+            refused |= under_by_component_ci(&plain(&cs), &plain(&cn));
+        }
+        assert!(
+            !refused,
+            "refusing {}: it is under the real {} (the UAT only reads there)",
+            sink.display(),
+            real_nono.display()
+        );
+        sink
+    }
+
+    /// Plan 126.1-70: the scope rule of the round-6 helpers.
+    #[test]
+    fn sink_acl_r6_root_guard_by_component() {
+        let nono_dir = Path::new(r"C:\ProgramData\nono");
+        for inside in [
+            r"C:\ProgramData\nono",
+            r"C:\ProgramData\nono\receipts",
+            r"c:\programdata\NONO\Receipts",
+            r"C:\ProgramData\nono\receipts\x\y",
+        ] {
+            assert!(
+                under_by_component_ci(Path::new(inside), nono_dir),
+                "{inside}"
+            );
+        }
+        for outside in [
+            r"C:\ProgramData\nono-r6-uat\receipts",
+            r"C:\ProgramData\nonoevil",
+            r"C:\ProgramData",
+            r"D:\ProgramData\nono\receipts",
+        ] {
+            assert!(
+                !under_by_component_ci(Path::new(outside), nono_dir),
+                "{outside}"
+            );
+        }
+        assert_eq!(
+            plain(Path::new(r"\\?\C:\ProgramData\nono")),
+            PathBuf::from(r"C:\ProgramData\nono")
+        );
+    }
+
+    /// Operator (plan 126.1-70, `scripts/uat-126.1-r6-sink.ps1 -Phase
+    /// prepare`): the code's own setup block for `NONO_R6_SINK`, one
+    /// `PASTE| <command>` line per command, which the script prints as
+    /// ELEVATED BLOCK R6-A. Reads and writes nothing.
+    #[test]
+    #[ignore = "operator: prints the setup block for NONO_R6_SINK (plan 126.1-70 UAT)"]
+    fn sink_acl_print_setup_block() {
+        let sink = r6_sink_from_env();
+        for command in sink_setup_commands(&sink).unwrap() {
+            println!("PASTE| {command}");
+        }
+    }
+
+    /// Operator (plan 126.1-70): the verdict of `NONO_R6_SINK`, read only
+    /// (the real chain, no trusted-chain seam): `sink_verdict=<shape>(<reason>)`.
+    #[test]
+    #[ignore = "operator: reads the verdict of NONO_R6_SINK (plan 126.1-70 UAT)"]
+    fn sink_verdict_live_print() {
+        let sink = r6_sink_from_env();
+        match sink_verdict(&sink) {
+            Ok(v) => println!(
+                "sink_verdict={:?}({:?}) reason_text={} sink={}",
+                v.shape,
+                v.reason,
+                v.reason,
+                sink.display()
+            ),
+            Err(e) => println!(
+                "sink_verdict=<unreadable: {}> sink={}",
+                e.to_string().lines().next().unwrap_or_default(),
+                sink.display()
+            ),
+        }
+    }
+
+    /// Operator (plan 126.1-70): the hint a standard user gets when the
+    /// legacy guard cannot write `NONO_R6_SINK` (an administrator-owned sink
+    /// with an inherited DACL). The sink must already exist (the guard would
+    /// otherwise create it) and this account must NOT be able to open it for
+    /// `WRITE_DAC` (otherwise the guard would write a DENY ACE and a label);
+    /// both are checked first, so nothing is ever written. Prints the error's
+    /// `Display`, every line prefixed `HINT| `.
+    #[test]
+    #[ignore = "operator: needs an administrator-owned NONO_R6_SINK this account cannot re-ACL \
+                (plan 126.1-70 UAT)"]
+    fn sink_hint_live_print() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let sink = r6_sink_from_env();
+        let meta = std::fs::symlink_metadata(&sink)
+            .unwrap_or_else(|e| panic!("{} must exist: {e}", sink.display()));
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "{} must be a plain directory",
+            sink.display()
+        );
+        let write_dac_open = std::fs::OpenOptions::new()
+            .access_mode(WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&sink);
+        assert!(
+            write_dac_open.is_err(),
+            "this account can re-ACL {}; the guard would write to it, so it is not a hint probe",
+            sink.display()
+        );
+        let sid = super::super::generate_session_sid();
+        match ensure_sink_guarded(&sink, Some(&sid), None) {
+            Ok(()) => {
+                // Not expected after the WRITE_DAC check; undo the only
+                // write the guard can have made with that right missing.
+                let _ = nono::revoke_sid_on_path(&sink, &sid);
+                panic!("the guard succeeded on {}: no hint", sink.display());
+            }
+            Err(e) => {
+                for line in e.to_string().lines() {
+                    println!("HINT| {line}");
+                }
+            }
+        }
+    }
 }
