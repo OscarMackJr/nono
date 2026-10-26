@@ -651,11 +651,13 @@ fn build_token_http_request(
 /// - `expires_in` defaults to [`DEFAULT_EXPIRES_IN_SECS`] if missing.
 ///
 /// The parsed value is held in [`ZeroizeOnDropJson`] (every string zeroized
-/// on every return) and the access token is moved out of it, not copied.
+/// on every return) and the access token is moved out of it, not copied. It
+/// is parsed by [`crate::capture::parse_json_zeroizing`] (R5-A-WR-01), so a
+/// trailing-data, mid-parse or duplicate-key case frees no token unzeroed.
+/// The error text is fixed: a serde_json error can echo the body.
 fn parse_token_response(json: &str) -> Result<(Zeroizing<String>, Duration)> {
-    let mut value = ZeroizeOnDropJson::new(serde_json::from_str(json).map_err(|e| {
-        ProxyError::OAuth2Exchange(format!("invalid JSON from token endpoint: {}", e))
-    })?);
+    let mut value: ZeroizeOnDropJson = crate::capture::parse_json_zeroizing(json.as_bytes())
+        .map_err(|()| ProxyError::OAuth2Exchange("invalid JSON from token endpoint".to_string()))?;
 
     let access_token = take_access_token(&mut value)?;
 
@@ -915,6 +917,22 @@ mod tests {
             "error should mention invalid JSON: {}",
             msg
         );
+    }
+
+    /// R5-A-WR-01: a token body with trailing data is fully parsed before
+    /// the trailing-data check fails; the value is zeroized (the walk hook
+    /// runs) and the error text is fixed (no body bytes).
+    #[test]
+    fn oauth2_parse_trailing_data_zeroized() {
+        let json = "{\"access_token\":\"real-oauth2-token-value\",\"expires_in\":3600}\0";
+        let before = crate::capture::JSON_ZEROIZE_WALKS.with(std::cell::Cell::get);
+        let err = parse_token_response(json).unwrap_err();
+        let after = crate::capture::JSON_ZEROIZE_WALKS.with(std::cell::Cell::get);
+        assert!(after - before >= 1, "the parsed value must be zeroized");
+        let msg = err.to_string();
+        assert!(msg.contains("invalid JSON from token endpoint"), "{msg}");
+        assert!(!msg.contains("real-oauth2-token-value"), "{msg}");
+        assert!(!msg.contains("trailing"), "no serde_json error text: {msg}");
     }
 
     // ── build_token_request_body ─────────────────────────────────────────

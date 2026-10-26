@@ -22,8 +22,13 @@
 //!   into the guarded value, and [`json_to_vec_zeroizing`] serializes it into
 //!   an exact-size zeroizing buffer.
 //!
-//! The guard zeroizes every string and object key on drop. Residuals:
-//! serde_json's internal scratch buffer for escaped strings while parsing,
+//! The guard zeroizes every string and object key on drop. A token-bearing
+//! body is parsed only through [`parse_json_zeroizing`] (R5-A-WR-01): its
+//! zeroizing visitor clears every partial map or array that a mid-parse
+//! error drops and every value a duplicate key replaces, and the guard owns
+//! the parsed value BEFORE serde_json's trailing-data check runs, so a
+//! trailing-data failure drops a guarded value. Residuals: serde_json's
+//! internal scratch buffer for escaped strings while parsing (T-126.1-212),
 //! and the re-serialized forwarded response (it holds phantoms only).
 //!
 //! See `crates/nono-proxy/src/config.rs`'s `CaptureConfig` for the
@@ -35,6 +40,7 @@
 use crate::config::{CaptureResponseField, CaptureResponseFieldKind};
 use crate::error::{ProxyError, Result};
 use base64::Engine as _;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -389,6 +395,10 @@ thread_local! {
     /// this thread (a freed key cannot be inspected afterwards).
     pub(crate) static JSON_ZEROIZED_KEYS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Test-only hook: values replaced by a duplicate object key and
+    /// zeroized by the [`parse_json_zeroizing`] visitor on this thread.
+    pub(crate) static JSON_ZEROIZED_REPLACED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Zeroize every string value AND every object key in `v` (R4-A-WR-03).
@@ -458,6 +468,171 @@ impl std::ops::DerefMut for ZeroizeOnDropJson {
 impl Drop for ZeroizeOnDropJson {
     fn drop(&mut self) {
         zeroize_json_strings(&mut self.0);
+    }
+}
+
+/// Parse a JSON body that may hold real tokens (R5-A-WR-01).
+///
+/// serde_json's `from_slice` runs the value deserializer and then the
+/// trailing-data check (`Deserializer::end`) inside one call. When the check
+/// fails it drops the fully built value, every token included, unzeroed.
+/// Here the parse and the check are split: the value goes into a
+/// [`ZeroizeOnDropJson`] FIRST, then `end()` runs, so a trailing-data
+/// failure drops a guarded value. The value is built by
+/// [`ZeroizingValueSeed`], which zeroizes what a mid-parse error or a
+/// duplicate key would otherwise free unzeroed.
+///
+/// serde_json's recursion limit (128) still applies: it lives in the
+/// `Deserializer`, not in the visitor.
+///
+/// # Errors
+/// `Err(())` on any parse failure. The `serde_json::Error` is discarded at
+/// once: its message can echo input bytes (CR-01).
+pub(crate) fn parse_json_zeroizing(bytes: &[u8]) -> std::result::Result<ZeroizeOnDropJson, ()> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = ZeroizingValueSeed.deserialize(&mut de).map_err(|_| ())?;
+    let guard = ZeroizeOnDropJson::new(value);
+    de.end().map_err(|_| ())?;
+    Ok(guard)
+}
+
+/// Builds a [`Value`] exactly as `serde_json::Value`'s own deserializer does,
+/// but never frees string bytes unzeroed (R5-A-WR-01):
+/// - a map or array whose parse fails part-way is zeroized (with the
+///   pending key) before the error is returned; every enclosing level does
+///   the same, so the whole partial tree is cleared;
+/// - a value replaced by a duplicate key is zeroized, and so is the
+///   duplicate key (the first key is kept, as `Map::insert` keeps it).
+///
+/// Growing the `Vec`/`Map` reallocates handles (pointer, length, capacity),
+/// never string bytes. Without serde_json's `arbitrary_precision` feature
+/// (not enabled in this workspace, checked at plan 126.1-63) numbers arrive
+/// through `visit_i64`/`visit_u64`/`visit_f64`; with it they would arrive as
+/// a private one-entry map, which `parse_zeroizing_equivalent` would catch.
+struct ZeroizingValueSeed;
+
+impl<'de> DeserializeSeed<'de> for ZeroizingValueSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ZeroizingValueVisitor)
+    }
+}
+
+struct ZeroizingValueVisitor;
+
+/// Test hook: counts a duplicate-key value zeroized by the visitor. A whole
+/// fn (not a `#[cfg(test)]` statement) so the payload-surface scan's
+/// brace-depth tracking of `#[cfg(test)]` regions stays exact.
+#[cfg(test)]
+fn note_replaced_zeroized() {
+    JSON_ZEROIZED_REPLACED.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(not(test))]
+fn note_replaced_zeroized() {}
+
+impl<'de> Visitor<'de> for ZeroizingValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+        // One allocation, owned by the value from here on.
+        Ok(Value::String(String::from(v)))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ZeroizingValueSeed.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items: Vec<Value> = Vec::new();
+        loop {
+            match seq.next_element_seed(ZeroizingValueSeed) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => return Ok(Value::Array(items)),
+                Err(e) => {
+                    zeroize_json_strings(&mut Value::Array(items));
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn visit_map<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut map = serde_json::Map::new();
+        loop {
+            let mut key = match access.next_key::<String>() {
+                Ok(Some(key)) => key,
+                Ok(None) => return Ok(Value::Object(map)),
+                Err(e) => {
+                    zeroize_json_strings(&mut Value::Object(map));
+                    return Err(e);
+                }
+            };
+            let value = match access.next_value_seed(ZeroizingValueSeed) {
+                Ok(value) => value,
+                Err(e) => {
+                    key.zeroize();
+                    zeroize_json_strings(&mut Value::Object(map));
+                    return Err(e);
+                }
+            };
+            if let Some(slot) = map.get_mut(key.as_str()) {
+                // Duplicate key: keep the first key and its position, take
+                // the new value (as `Map::insert` does), and zeroize the
+                // replaced value and the duplicate key.
+                let mut replaced = std::mem::replace(slot, value);
+                zeroize_json_strings(&mut replaced);
+                key.zeroize();
+                note_replaced_zeroized();
+            } else {
+                map.insert(key, value);
+            }
+        }
     }
 }
 
@@ -869,5 +1044,94 @@ mod tests {
         assert_eq!(JSON_ZEROIZE_WALKS.with(std::cell::Cell::get) - before, 1);
         assert!(deny_after_parse(serde_json::json!({"other": "x"})).is_ok());
         assert_eq!(JSON_ZEROIZE_WALKS.with(std::cell::Cell::get) - before, 2);
+    }
+
+    fn walks() -> usize {
+        JSON_ZEROIZE_WALKS.with(std::cell::Cell::get)
+    }
+
+    /// R5-A-WR-01: a whole token body followed by a `\0` is parsed, then the
+    /// trailing-data check fails. The guard already owns the value, so the
+    /// error drops a zeroized value.
+    #[test]
+    fn parse_zeroizing_trailing_data() {
+        let body = b"{\"access_token\":\"REAL\",\"expires_in\":3600}\0";
+        let before = walks();
+        assert!(parse_json_zeroizing(body).is_err());
+        assert!(
+            walks() - before >= 1,
+            "the parsed value must be zeroized when end() fails"
+        );
+    }
+
+    /// A truncated body: the visitor zeroizes the partial map (holding the
+    /// access token already parsed) and the pending key.
+    #[test]
+    fn parse_zeroizing_mid_parse_error() {
+        // Cut the complete body short after the second key (the literal
+        // stays brace-balanced for the payload-surface scan).
+        let full: &[u8] = b"{\"access_token\":\"REAL\",\"refresh_token\":\"R2\"}";
+        // Drop the last 5 bytes: `"R2"` and the closing brace.
+        let body = &full[..full.len() - 5];
+        assert!(body.ends_with(b"\"refresh_token\":"));
+        let before = walks();
+        assert!(parse_json_zeroizing(body).is_err());
+        assert!(
+            walks() - before >= 1,
+            "the partial map must be zeroized on a mid-parse error"
+        );
+    }
+
+    /// A duplicate key: the replaced value (the first `REAL`) is zeroized on
+    /// the success path; the kept value is the last one, as serde_json keeps.
+    #[test]
+    fn parse_zeroizing_duplicate_key() {
+        let body = b"{\"access_token\":\"REAL\",\"access_token\":\"x\"}";
+        let before = JSON_ZEROIZED_REPLACED.with(std::cell::Cell::get);
+        let parsed = parse_json_zeroizing(body).unwrap();
+        let replaced = JSON_ZEROIZED_REPLACED.with(std::cell::Cell::get) - before;
+        assert_eq!(parsed["access_token"], serde_json::json!("x"));
+        assert_eq!(parsed.as_object().unwrap().len(), 1);
+        assert_eq!(replaced, 1, "the replaced value must be zeroized");
+        assert_eq!(*parsed, serde_json::from_slice::<Value>(body).unwrap());
+    }
+
+    /// The visitor builds exactly the value serde_json's own deserializer
+    /// builds, and serde_json's recursion limit still refuses deep nesting.
+    #[test]
+    fn parse_zeroizing_equivalent() {
+        let bodies: &[&str] = &[
+            "{}",
+            "[]",
+            "null",
+            "true",
+            "false",
+            "0",
+            "-1",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "1.5",
+            "-2.5e-10",
+            "1e300",
+            "\"plain\"",
+            r#""esc \" \\ \/ \n \t \u0001 \ud83d\ude00""#,
+            "\"h\u{e9}llo \u{2713} \u{1f600}\"",
+            "{\"a\":{\"b\":[1,2,{\"c\":\"d\"}]},\"e\":null,\"f\":true}",
+            "[1,\"two\",3.0,false,null,[],{}]",
+            "{\"z\":1,\"a\":2,\"m\":3}",
+            "  {\"access_token\":\"tok\",\"expires_in\":3600,\"scope\":\"a b\"}  ",
+            "{\"k\":{},\"l\":[],\"\":\"empty key\"}",
+        ];
+        assert_eq!(bodies.len(), 20);
+        for body in bodies {
+            let ours = parse_json_zeroizing(body.as_bytes()).unwrap();
+            let theirs: Value = serde_json::from_slice(body.as_bytes()).unwrap();
+            assert_eq!(*ours, theirs, "{body}");
+            // Key order is kept too (preserve_order).
+            assert_eq!(ours.to_string(), theirs.to_string(), "{body}");
+        }
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json_zeroizing(deep.as_bytes()).is_err());
+        assert!(serde_json::from_slice::<Value>(deep.as_bytes()).is_err());
     }
 }

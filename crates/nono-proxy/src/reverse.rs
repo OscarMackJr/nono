@@ -3216,14 +3216,19 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     // R4-A-WR-03: the parsed value holds the real tokens (and response-
     // derived object keys) until the rewrite; the guard zeroizes every
     // string and key on every exit path below, deny paths included.
-    let mut body = match serde_json::from_slice::<Value>(body_bytes) {
-        Ok(v) => crate::capture::ZeroizeOnDropJson::new(v),
-        Err(_) => {
-            deny("response body on a capture-declared route is not parseable JSON").await;
-            send_error(stream, 502, "Bad Gateway").await?;
-            return Ok(());
-        }
-    };
+    //
+    // R5-A-WR-01: `parse_json_zeroizing` puts the value in the guard BEFORE
+    // the trailing-data check, and zeroizes partial and duplicate-key
+    // values, so a parse failure here frees no token unzeroed either.
+    let mut body: crate::capture::ZeroizeOnDropJson =
+        match crate::capture::parse_json_zeroizing(body_bytes) {
+            Ok(guard) => guard,
+            Err(()) => {
+                deny("response body on a capture-declared route is not parseable JSON").await;
+                send_error(stream, 502, "Bad Gateway").await?;
+                return Ok(());
+            }
+        };
 
     // Step 6: rewrite configured fields to phantoms. `admitted_consumers`
     // is the route's own name — the minimal viable admission scope for
@@ -3941,8 +3946,12 @@ mod capture_relay_tests {
             .unwrap()
             .starts_with("HTTP/1.1 502"));
 
-        // Deny paths before parsing: nothing was parsed, so there is no
-        // value to zeroize (the bytes are in the zeroizing read buffer).
+        // Deny paths that fail before any value is built: "not json" fails
+        // at its first literal (no string was allocated) and the bad chunked
+        // body fails at decode, so there is no value to zeroize (the bytes
+        // are in the zeroizing read buffer). A body that IS parsed and then
+        // fails (trailing data, a later entry) is zeroized: see
+        // capture_relay_trailing_data_zeroized.
         let not_json = leak_response("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n", b"not json");
         let bad_chunks = leak_response(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -3963,6 +3972,48 @@ mod capture_relay_tests {
                 "{name}"
             );
         }
+    }
+
+    /// R5-A-WR-01: a valid token body followed by one trailing byte IS
+    /// parsed in full before the trailing-data check fails. The relay denies
+    /// once with a 502, and the parsed value is zeroized (the walk hook runs)
+    /// instead of being dropped unzeroed inside serde_json.
+    #[tokio::test]
+    async fn capture_relay_trailing_data_zeroized() {
+        let body: &[u8] = b"{\"access_token\":\"real-secret-token-value\",\"expires_in\":3600}\0";
+        let upstream = leak_response(
+            &format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            body,
+        );
+        let capture = capture_config_with_field("access_token");
+        let store = crate::capture::CapturePhantomStore::new();
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let before = json_walks();
+        let (result, received) = run_relay_with_capture_audited(
+            upstream,
+            &capture,
+            &store,
+            "testroute",
+            Some(&audit_log),
+        )
+        .await;
+        result.unwrap();
+        assert!(
+            json_walks() - before >= 1,
+            "the parsed value must be zeroized on the trailing-data deny"
+        );
+        let text = String::from_utf8(received).unwrap();
+        assert!(text.starts_with("HTTP/1.1 502"), "{text}");
+        assert!(!text.contains("real-secret-token-value"), "{text}");
+        let events = audit::drain_audit_events(&audit_log);
+        assert_eq!(events.len(), 1, "exactly one denial: {events:?}");
+        let reason = events[0].reason.clone().unwrap_or_default();
+        assert!(reason.contains("is not parseable JSON"), "{reason}");
+        assert!(!reason.contains("real-secret-token-value"), "{reason}");
     }
 
     #[tokio::test]

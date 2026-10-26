@@ -227,8 +227,12 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
 /// told to look for (see the module doc-comment).
 const KNOWN_SITES: &[(&str, &str)] = &[
     // `crates/nono-proxy/src/reverse.rs::relay_response_with_capture` --
-    // reads and rewrites Phase 114 capture-declared response fields.
-    ("relay_response_with_capture", "from_slice"),
+    // reads and rewrites Phase 114 capture-declared response fields. Since
+    // plan 126.1-63 (R5-A-WR-01) it parses through
+    // `capture.rs::parse_json_zeroizing`, whose
+    // `serde_json::Deserializer::from_slice` is NOT one of this scan's
+    // CALL_PATTERNS today (plan 126.1-64 widens the class to it); only the
+    // response re-serialization remains a site here.
     ("relay_response_with_capture", "to_vec"),
     // `crates/nono-proxy/src/reverse.rs::resolve_capture_request_body` --
     // resolves a minted phantom back to its real captured token in the
