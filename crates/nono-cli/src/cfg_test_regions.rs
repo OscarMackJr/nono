@@ -848,6 +848,28 @@ impl ProductionScan {
     ///
     /// If the production/test split of the scanned file is not correct.
     pub fn assert_split_is_correct(&self, label: &str) {
+        self.assert_no_misclassification(label);
+        assert!(
+            !self.skipped_regions.is_empty(),
+            "non-vacuity: no `#[cfg(test)]` module region was excluded from {label}, so the \
+             caller is scanning the whole file including test assertions that legitimately \
+             name whatever it is hunting for. Either the file lost its test modules, or \
+             cfg_test_regions no longer recognises them."
+        );
+    }
+
+    /// Checks 1-3 of [`Self::assert_split_is_correct`] (no over-claim, no
+    /// leaked test attribute), without requiring that a region was skipped.
+    ///
+    /// For directory scans, where a production file may legitimately have no
+    /// test module at all (plan 126.1-69). Callers that use this instead of
+    /// [`Self::assert_split_is_correct`] MUST still assert a late-file
+    /// production symbol is present.
+    ///
+    /// # Panics
+    ///
+    /// If the scan over-claimed or leaked test code.
+    pub fn assert_no_misclassification(&self, label: &str) {
         assert!(
             self.unterminated_block_comment.is_none(),
             "WR-02: a block comment opened at {label}:{:?} was never closed, so every line \
@@ -874,14 +896,54 @@ impl ProductionScan {
             leaked.len(),
             leaked.first().map(|i| i + 1)
         );
-        assert!(
-            !self.skipped_regions.is_empty(),
-            "non-vacuity: no `#[cfg(test)]` module region was excluded from {label}, so the \
-             caller is scanning the whole file including test assertions that legitimately \
-             name whatever it is hunting for. Either the file lost its test modules, or \
-             cfg_test_regions no longer recognises them."
-        );
     }
+
+    /// The production CODE text: every kept line's code text, in source
+    /// order, each followed by `\n`.
+    #[must_use]
+    pub fn code(&self) -> String {
+        let mut out = String::new();
+        for (_, line) in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Plan 126.1-69 (orchestrator addendum A): the production code of a whole
+/// source file, for structural guards that used to read
+/// `src.split("#[cfg(test)]").next()`. That prefix ends at the first
+/// `#[cfg(test)]` TEXT, which can be a doc comment or a test-only helper high
+/// in the file, so everything below it was invisible to the guard.
+///
+/// This is [`scan_production`] (item-aware, comments removed) over the WHOLE
+/// file, checked with [`ProductionScan::assert_split_is_correct`], so a scan
+/// that over-claims (drops production text) or leaks a test module fails
+/// loudly. Callers still assert a known late-file production symbol.
+///
+/// # Panics
+///
+/// If the production/test split of `src` is not correct.
+#[must_use]
+pub fn production_code(src: &str, label: &str) -> String {
+    let scan = scan_production(src);
+    scan.assert_split_is_correct(label);
+    scan.code()
+}
+
+/// [`production_code`] for a file that may legitimately have no test module
+/// (a directory scan): checked with
+/// [`ProductionScan::assert_no_misclassification`] only.
+///
+/// # Panics
+///
+/// If the scan over-claimed or leaked test code.
+#[must_use]
+pub fn production_code_of_any(src: &str, label: &str) -> String {
+    let scan = scan_production(src);
+    scan.assert_no_misclassification(label);
+    scan.code()
 }
 
 /// The source lines of one attribute starting at `idx`, joined, plus how many
@@ -2044,5 +2106,51 @@ fn leaked() {}
     #[should_panic(expected = "non-vacuity")]
     fn assert_split_is_correct_rejects_a_scan_with_no_regions() {
         scan_production("fn only_production() {}\n").assert_split_is_correct("fixture.rs");
+    }
+
+    /// Plan 126.1-69 (addendum A): `production_code` reads the whole file. A
+    /// doc comment quoting `#[cfg(test)]` and a test-only helper high in the
+    /// file (where the old `split("#[cfg(test)]")` cut stopped) hide nothing
+    /// below them; the helper and the test module are removed.
+    #[test]
+    fn production_code_reads_below_the_first_cfg_test_text() {
+        let src = "\
+/// The tests below are behind `#[cfg(test)]`.
+fn early() {}
+#[cfg(test)]
+fn test_only_helper() {}
+fn late_production() { std::fs::remove_file(\"x\"); }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { late_production(); }
+}
+";
+        let old_prefix = src.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(!old_prefix.contains("late_production"), "fixture shape");
+        let code = super::production_code(src, "fixture.rs");
+        assert!(code.contains("fn early()"), "{code}");
+        assert!(code.contains("fn late_production()"), "{code}");
+        assert!(code.contains("std::fs::remove_file("), "{code}");
+        assert!(!code.contains("test_only_helper"), "{code}");
+        assert!(!code.contains("fn t()"), "{code}");
+        assert!(
+            !code.contains("The tests below"),
+            "comments are removed: {code}"
+        );
+    }
+
+    /// `production_code_of_any` accepts a file with no test module, and
+    /// still fails on a leaked test attribute.
+    #[test]
+    fn production_code_of_any_accepts_a_file_without_tests() {
+        let code = super::production_code_of_any("fn only_production() {}\n", "fixture.rs");
+        assert_eq!(code, "fn only_production() {}\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "WR-01/WR-02")]
+    fn production_code_of_any_rejects_a_leaked_test_attribute() {
+        let _ = super::production_code_of_any("#[test]\nfn leaked() {}\n", "fixture.rs");
     }
 }

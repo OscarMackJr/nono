@@ -864,14 +864,26 @@ mod tests {
 
     #[test]
     fn hook_call_sites_expand_before_validating() {
-        for (name, src) in [
-            ("hook_runtime.rs", include_str!("hook_runtime.rs")),
+        // Plan 126.1-69: the whole file's production code (item-aware,
+        // comments removed), not the text above the first `#[cfg(test)]`
+        // substring; the last production fn must be in it (anti-vacuity).
+        for (name, src, late_symbol) in [
+            (
+                "hook_runtime.rs",
+                include_str!("hook_runtime.rs"),
+                "fn kill_process_group(",
+            ),
             (
                 "hook_runtime_windows.rs",
                 include_str!("hook_runtime_windows.rs"),
+                "fn read_env_file(",
             ),
         ] {
-            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let prod = crate::cfg_test_regions::production_code(src, name);
+            assert!(
+                prod.contains(late_symbol),
+                "non-vacuity: {name} production code lacks {late_symbol}"
+            );
             let mut calls = 0;
             for line in prod.lines() {
                 let t = line.trim();

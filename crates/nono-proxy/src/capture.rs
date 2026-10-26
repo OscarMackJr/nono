@@ -775,15 +775,30 @@ mod tests {
 
     /// Automated (not prose) structural assertion that the PRODUCTION code
     /// in this module never touches disk (D-08: real tokens are
-    /// in-memory, session-scoped only). Scans only the source up to the
-    /// `#[cfg(test)]` marker, so the banned-pattern string literals inside
+    /// in-memory, session-scoped only). Scans the whole file's production
+    /// text with every top-level `#[cfg(test)]` item removed (plan 126.1-69:
+    /// the old cut at the first `#[cfg(test)]` substring stopped at a doc
+    /// comment near line 365), so the banned-pattern string literals inside
     /// THIS test do not self-match.
     #[test]
     fn capture_store_holds_only_in_memory() {
-        let source =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/capture.rs"))
-                .unwrap();
-        let production_source = source.split("#[cfg(test)]").next().unwrap();
+        let production_source =
+            crate::reverse::reverse_close_tests::production_text_of("capture.rs");
+        // Anti-vacuity: the last production fns of the file are scanned, and
+        // this test module is not.
+        for late in [
+            "pub(crate) fn json_to_vec_zeroizing(",
+            "fn write_json<W: std::io::Write>(",
+        ] {
+            assert!(
+                production_source.contains(late),
+                "non-vacuity: capture.rs production text lacks {late}"
+            );
+        }
+        assert!(
+            !production_source.contains("fn capture_store_holds_only_in_memory"),
+            "the test module must not be scanned"
+        );
         for banned in ["std::fs::", "File::create", ".write("] {
             assert!(
                 !production_source.contains(banned),

@@ -1202,11 +1202,26 @@ mod tests {
     /// and prints the aggregate summary after it.
     #[test]
     fn restore_sites_report_links() {
-        for (name, src) in [
-            ("rollback_commands.rs", include_str!("rollback_commands.rs")),
-            ("rollback_ui.rs", include_str!("rollback_ui.rs")),
+        // Plan 126.1-69: the whole file's production code (item-aware), not
+        // the text above the first `#[cfg(test)]` substring; the last
+        // production fn of each file must be in it (anti-vacuity).
+        for (name, src, late_symbol) in [
+            (
+                "rollback_commands.rs",
+                include_str!("rollback_commands.rs"),
+                "fn format_size_with_unreadable(",
+            ),
+            (
+                "rollback_ui.rs",
+                include_str!("rollback_ui.rs"),
+                "fn print_change_details(",
+            ),
         ] {
-            let prod = src.split("#[cfg(test)]").next().expect("split");
+            let prod = crate::cfg_test_regions::production_code(src, name);
+            assert!(
+                prod.contains(late_symbol),
+                "non-vacuity: {name} production code lacks {late_symbol}"
+            );
             let find =
                 |pat: &str| -> Vec<usize> { prod.match_indices(pat).map(|(i, _)| i).collect() };
             let restores = find(".restore_to(");

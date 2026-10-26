@@ -11125,7 +11125,7 @@ async fn stalled_client_pair() -> (TcpStream, TcpStream, String) {
 /// bounded time instead of hanging.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod reverse_close_tests {
+pub(crate) mod reverse_close_tests {
     use super::*;
     use crate::config::RouteConfig;
     use std::sync::Mutex;
@@ -11676,7 +11676,7 @@ mod reverse_close_tests {
     /// level (indented) `#[cfg(test)]` is kept as production text, which only
     /// makes the structural tests stricter. Closing braces are spelled `\x7d`
     /// so the payload surface scan's brace counter stays balanced.
-    pub(super) fn production_text_of(file: &str) -> String {
+    pub(crate) fn production_text_of(file: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join(file);
@@ -11717,6 +11717,19 @@ mod reverse_close_tests {
                     break;
                 }
             }
+        }
+        // Plan 126.1-69: the under-claim direction fails loudly too. A test
+        // module the stripper did not remove (an indented one inside a
+        // production module, say) brings its test attributes with it.
+        if let Some(leak) = out.lines().position(|l| {
+            let t = l.trim_start();
+            t.starts_with("#[test]") || t.starts_with("#[tokio::test")
+        }) {
+            panic!(
+                "{file}: a test attribute survived into the production text (output line {}): \
+                 a #[cfg(test)] module was not removed",
+                leak + 1
+            );
         }
         out
     }

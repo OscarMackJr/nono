@@ -12256,6 +12256,19 @@ mod agent_hold_job_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("exec_strategy_windows");
+        // Plan 126.1-69 anti-vacuity: a production symbol far below the
+        // first `#[cfg(test)]` text of each owner file must be in its scanned
+        // production code.
+        fn late_symbol_of(name: &str) -> Option<&'static str> {
+            match name {
+                "launch.rs" => Some("pub(crate) fn is_windows_detached_launch("),
+                "mod.rs" => Some("pub(crate) fn resolve_interpreter_paths("),
+                "agent_session.rs" => Some("impl AgentLaunchSteps for ProductionSteps"),
+                _ => None,
+            }
+        }
+        const DAEMON_LATE_SYMBOL: &str = "pub(crate) fn delete_app_container_profile(";
+        let mut daemon_late_symbol_seen = false;
         // (guard type, needles, files allowed to mention it in production code)
         let guards: [(&str, &[&str], &[&str]); 3] = [
             (
@@ -12284,10 +12297,18 @@ mod agent_hold_job_tests {
                 }
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 let src = std::fs::read_to_string(&path).unwrap();
-                let production = src.split("#[cfg(test)]").next().unwrap();
+                // Plan 126.1-69: the whole file's production code
+                // (item-aware, comments removed), not the text above the
+                // first `#[cfg(test)]` substring.
+                let production = crate::cfg_test_regions::production_code_of_any(&src, &name);
+                if let Some(late) = late_symbol_of(&name) {
+                    assert!(
+                        production.contains(late),
+                        "non-vacuity: {name} production code lacks {late}"
+                    );
+                }
                 let hits = production
                     .lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
                     .filter(|l| needles.iter().any(|n| l.contains(n)))
                     .count();
                 matches_by_file.push((name, hits));
@@ -12337,10 +12358,12 @@ mod agent_hold_job_tests {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&path).unwrap();
-            let production = src.split("#[cfg(test)]").next().unwrap();
+            let production = crate::cfg_test_regions::production_code_of_any(&src, &name);
+            if name == "reap.rs" {
+                daemon_late_symbol_seen = production.contains(DAEMON_LATE_SYMBOL);
+            }
             let hits = production
                 .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
                 .filter(|l| l.contains("SinkSidGuard"))
                 .count();
             if hits > 0 {
@@ -12354,6 +12377,10 @@ mod agent_hold_job_tests {
         assert!(
             daemon_hits > 0,
             "vacuous scan: daemon tenant guard not found"
+        );
+        assert!(
+            daemon_late_symbol_seen,
+            "non-vacuity: reap.rs production code lacks {DAEMON_LATE_SYMBOL}"
         );
     }
 }

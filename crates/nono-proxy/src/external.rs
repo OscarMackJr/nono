@@ -315,8 +315,17 @@ mod tests {
     /// resolving `check_host` (the enterprise proxy resolves the name).
     #[test]
     fn external_path_uses_name_only_gate_not_resolving_check() {
-        let src = include_str!("external.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
+        // Plan 126.1-69: the whole file's production text, item-aware, not
+        // the text above the first `#[cfg(test)]` substring.
+        let prod = crate::reverse::reverse_close_tests::production_text_of("external.rs");
+        assert!(
+            prod.contains("async fn send_response("),
+            "non-vacuity: external.rs production text lacks its last fn"
+        );
+        assert!(
+            !prod.contains("fn external_path_uses_name_only_gate_not_resolving_check"),
+            "the test module must not be scanned"
+        );
         let resolving = concat!("filter.check_", "host(");
         let name_only = concat!("filter.check_name_", "only(");
         assert!(

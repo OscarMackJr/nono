@@ -2449,13 +2449,19 @@ mod tests {
 
     #[test]
     fn agent_end_record_no_fallback_to_user_key_in_source() {
-        let src = include_str!("agent_session.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        // Plan 126.1-69: the whole file's production code (item-aware,
+        // comments removed), not the text above the first `#[cfg(test)]`
+        // substring (line ~363, a test-only helper).
+        let body = crate::cfg_test_regions::production_code(
+            include_str!("agent_session.rs"),
+            "agent_session.rs",
+        );
+        assert!(
+            body.contains("impl AgentLaunchSteps for ProductionSteps"),
+            "non-vacuity: the production code reaches the launch steps"
+        );
         for line in body.lines() {
             let t = line.trim();
-            if t.starts_with("//") {
-                continue;
-            }
             assert!(
                 !t.to_ascii_lowercase().contains("fallback"),
                 "unexpected fallback code: {t}"
