@@ -25,8 +25,17 @@
 #   attempt denied); the seeded record and projection re-hashed (unchanged) and their icacls
 #   compared with the prepare log ignoring the (I) inheritance markers; a new chain file
 #   written by the probe.
-# Both phases: the real C:\ProgramData\nono\receipts is only READ, and a before/after check
-# (entry count, newest LastWriteTime) proves it was not touched.
+# Both phases: no step writes to the real C:\ProgramData\nono\receipts by design. Plan
+# 126.1-70 (R5-C-WR-04): `real_sink_untouched` compares a READ-only deep snapshot taken
+# before and after (Get-SinkSnapshot: owner+DACL SDDL, mandatory labels, and a recursive
+# listing of every entry's length, LastWriteTimeUtc, content SHA-256 and descriptor SHA-256).
+#
+#   powershell -NoProfile -File scripts/uat-126.1-r5-sink.ps1 -SelfTest
+#
+# shows, on a fresh %TEMP% scratch tree only, that the snapshot detects (a) an added ACE on a
+# nested file, (b) an in-place, same-length content change of a nested file with its
+# LastWriteTime restored, and (c) a mandatory label on a nested directory and (c2) on the
+# root. It never touches the real sink.
 #
 # -ScratchBase (default C:\ProgramData) moves the scratch tree, e.g. to $env:TEMP for a
 # local dry run of (c)-(e). The scratch root must not be under <ProgramData>\nono.
@@ -35,13 +44,19 @@
 # 2 = refused because the shell is elevated.
 
 param(
-    [Parameter(Mandatory = $true)]
     [ValidateSet('prepare', 'verify')]
     [string]$Phase,
-    [string]$ScratchBase = 'C:\ProgramData'
+    [string]$ScratchBase = 'C:\ProgramData',
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SelfTest) {
+    if ($Phase) { Write-Host "FAIL: -SelfTest takes no -Phase."; exit 1 }
+} elseif (-not $Phase) {
+    Write-Host "FAIL: give -Phase prepare|verify, or -SelfTest."
+    exit 1
+}
 # cargo writes progress to stderr; never promote that to a terminating error.
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -59,7 +74,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-Write-Host ("Round-5 receipt-sink UAT (phase 126.1, plan 53), phase: {0}" -f $Phase)
+Write-Host ("Round-5 receipt-sink UAT (phase 126.1, plan 53), phase: {0}" -f $(if ($SelfTest) { 'self-test (plan 126.1-70)' } else { $Phase }))
 Write-Host ("whoami:   {0}" -f (& whoami))
 Write-Host ("Elevated: {0}" -f $isAdmin)
 
@@ -88,7 +103,8 @@ $realSink = Join-Path $realNono 'receipts'
 $root = Join-Path ([System.IO.Path]::GetFullPath($ScratchBase)) 'nono-r5-uat'
 $sink = Join-Path $root 'receipts'
 $statePath = Join-Path $env:TEMP 'uat-126.1-r5-sink-state.json'
-$logPath = Join-Path $env:TEMP ("uat-126.1-r5-sink-{0}-{1}.log" -f $Phase, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$logName = if ($SelfTest) { 'selftest' } else { $Phase }
+$logPath = Join-Path $env:TEMP ("uat-126.1-r5-sink-{0}-{1}.log" -f $logName, (Get-Date -Format 'yyyyMMdd-HHmmss'))
 Write-Host ("Scratch:  {0}" -f $root)
 Write-Host ("Log:      {0}" -f $logPath)
 Write-Host ""
@@ -141,7 +157,7 @@ function Invoke-LiveTest {
     if ($text -match 'test result: ok\. (\d+) passed') { $passed = [int]$Matches[1] }
     $lineOk = $text -match ("test [^\r\n]*::{0} \.\.\. ok" -f $Name)
     $out | Where-Object {
-        $_ -match '^(running \d+ test|test .+ \.\.\. |test result:|sink_acl_|chain_hold_probe|real_sink_shape|thread .+ panicked|error)'
+        $_ -match '^(running \d+ test|test .+ \.\.\. |test result:|sink_acl_|chain_hold_probe|real_sink_shape|real_sink_verdict|thread .+ panicked|error)'
     } | ForEach-Object { Write-Host "  $_" }
     return @{ Output = $out; Exit = $exit; Passed = $passed; Ok = (($exit -eq 0) -and ($passed -ge 1) -and $lineOk) }
 }
@@ -162,15 +178,143 @@ function Get-Field {
     return $null
 }
 
-# READ-only snapshot of the real sink: entry count and newest LastWriteTime.
-function Get-RealSinkSnapshot {
-    if (-not (Test-Path -LiteralPath $realSink)) { return 'absent' }
-    $items = @(Get-ChildItem -LiteralPath $realSink -Force -ErrorAction SilentlyContinue)
-    $newest = 0
-    foreach ($i in $items) { if ($i.LastWriteTimeUtc.Ticks -gt $newest) { $newest = $i.LastWriteTimeUtc.Ticks } }
-    $self = (Get-Item -LiteralPath $realSink -Force).LastWriteTimeUtc.Ticks
-    return ("entries={0} newest={1} dir={2}" -f $items.Count, $newest, $self)
+# BEGIN Get-SinkSnapshot (plan 126.1-70, R5-C-WR-04; the same text in every UAT script)
+# READ-only deep snapshot of a directory tree. Nothing is written, created or re-ACLed:
+# descriptors are read through .NET (Owner and Access sections only; Audit would need
+# SeSecurityPrivilege), labels through `icacls <path> /T /L` (display only, stderr kept out of
+# the error stream: the real sink's dead-SID ACEs print "trust relationship" errors), and
+# content through a read-only, share-everything open. Returns one string, one fact per line:
+#   sddl=<root Owner+Access SDDL or 'unreadable'>
+#   root_mtime=<root LastWriteTimeUtc ticks>
+#   icacls_exit=<n> icacls_stderr_lines=<n>
+#   label|<rel>|<Mandatory Label ACE text>          (every labelled entry, root = '.')
+#   entry|<rel>|<length or 'd'>|<LastWriteTimeUtc ticks>|<content>|<descriptor>
+# where <content> is the SHA-256 of the file bytes, 'dir', 'link' or 'unreadable', and
+# <descriptor> is the SHA-256 of the entry's Owner+Access SDDL, 'link' or 'unreadable'.
+# Links (reparse points) are listed, never followed or read through. Lines are sorted
+# ordinally, so equal trees give byte-equal snapshots.
+function Get-SinkSnapshot {
+    param([string]$Path)
+    if (-not [System.IO.Directory]::Exists($Path)) { return 'absent' }
+    $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hex = { param([byte[]]$Bytes) (($Bytes | ForEach-Object { $_.ToString('x2') }) -join '') }
+        $rootInfo = New-Object System.IO.DirectoryInfo($Path)
+        $rootFull = $rootInfo.FullName.TrimEnd('\')
+        $head = New-Object System.Collections.Generic.List[string]
+        $body = New-Object System.Collections.Generic.List[string]
+        try {
+            $head.Add('sddl=' + $rootInfo.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections))
+        } catch {
+            $head.Add('sddl=unreadable')
+        }
+        $head.Add('root_mtime=' + $rootInfo.LastWriteTimeUtc.Ticks)
+
+        # Recursive listing; a reparse point is listed and never descended into.
+        $known = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+        $known[$rootFull] = '.'
+        $pending = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $pending.Push($rootInfo)
+        while ($pending.Count -gt 0) {
+            $dir = $pending.Pop()
+            $dirRel = '.'
+            if ($dir.FullName.TrimEnd('\').Length -gt $rootFull.Length) { $dirRel = $dir.FullName.Substring($rootFull.Length + 1) }
+            try {
+                $children = @($dir.GetFileSystemInfos())
+            } catch {
+                $body.Add(('entry|{0}|enumerate-unreadable' -f $dirRel))
+                continue
+            }
+            foreach ($e in $children) {
+                $rel = $e.FullName.Substring($rootFull.Length + 1)
+                $known[$e.FullName] = $rel
+                $isLink = ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+                $isDir = ($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0
+                $length = 'd'
+                $content = 'dir'
+                $descriptor = 'link'
+                if ($isLink) {
+                    $content = 'link'
+                } else {
+                    try {
+                        $sddl = $e.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections)
+                        $descriptor = & $hex ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sddl)))
+                    } catch {
+                        $descriptor = 'unreadable'
+                    }
+                }
+                if (-not $isDir) {
+                    $length = $e.Length
+                    if (-not $isLink) {
+                        $content = 'unreadable'
+                        $stream = $null
+                        try {
+                            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+                            $stream = New-Object System.IO.FileStream($e.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+                            $content = & $hex ($sha.ComputeHash($stream))
+                        } catch {
+                            $content = 'unreadable'
+                        } finally {
+                            if ($stream) { $stream.Dispose() }
+                        }
+                    }
+                }
+                $body.Add(('entry|{0}|{1}|{2}|{3}|{4}' -f $rel, $length, $e.LastWriteTimeUtc.Ticks, $content, $descriptor))
+                if ($isDir -and -not $isLink) { $pending.Push($e) }
+            }
+        }
+
+        # Mandatory labels of every entry: one display-only icacls over the tree.
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = @(& icacls $rootFull /T /L /Q 2>&1)
+            $icaclsExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        $outLines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+        $errCount = @($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count
+        $head.Add(('icacls_exit={0} icacls_stderr_lines={1}' -f $icaclsExit, $errCount))
+        $current = '?'
+        foreach ($line in $outLines) {
+            if ($line.Trim() -eq '') { continue }
+            $ace = $line.Trim()
+            if ($line -notmatch '^\s') {
+                # An object's first line: "<full path> <first ACE>". Take the longest known
+                # path that the line starts with, followed by a space.
+                $current = '?'
+                $best = -1
+                for ($i = $line.IndexOf(' '); $i -gt 0; $i = $line.IndexOf(' ', $i + 1)) {
+                    $candidate = $line.Substring(0, $i)
+                    if ($known.ContainsKey($candidate)) { $current = $known[$candidate]; $best = $i }
+                }
+                if ($best -gt 0) { $ace = $line.Substring($best + 1).Trim() }
+            }
+            if ($ace -match 'Mandatory Label') { $body.Add(('label|{0}|{1}' -f $current, $ace)) }
+        }
+        $body.Sort([StringComparer]::Ordinal)
+        return ((@($head) + @($body)) -join "`n")
+    } finally {
+        $sha.Dispose()
+    }
 }
+
+# The console form of a snapshot: its own SHA-256 and the number of entry lines.
+function Get-SinkSnapshotSummary {
+    param([string]$Snapshot)
+    if ($Snapshot -eq 'absent') { return 'absent' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Snapshot)) | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally {
+        $sha.Dispose()
+    }
+    $entries = @($Snapshot -split "`n" | Where-Object { $_.StartsWith('entry|') }).Count
+    return ('sha256={0} entries={1}' -f $digest, $entries)
+}
+# END Get-SinkSnapshot
 
 # Run a native command without letting its stderr become a terminating error
 # (Windows PowerShell 5.1 turns redirected stderr into ErrorRecords). Returns
@@ -241,17 +385,98 @@ function Get-NormalizedAcl {
     }
 }
 
+# -SelfTest (plan 126.1-70, R5-C-WR-04): every change class the real-sink check claims to see
+# is made on a fresh %TEMP% scratch tree and must change the snapshot. Each case starts from a
+# restored tree whose snapshot equals the baseline, so each detection is the case's own.
+if ($SelfTest) {
+    $st = Join-Path $env:TEMP ("uat-snapshot-selftest-{0}" -f $PID)
+    if (Test-Path -LiteralPath $st) { Write-Host "FAIL: $st already exists."; exit 1 }
+    if (Test-PathUnder $st $realNono) { Write-Host "FAIL: $st is under $realNono."; exit 1 }
+    $sub = Join-Path $st 'session-0001'
+    $file = Join-Path $sub 'session-0001.receipt.json'
+    New-Item -ItemType Directory -Force -Path $sub | Out-Null
+    [System.IO.File]::WriteAllText($file, '{"outcome":"Ran"}')
+    [System.IO.File]::WriteAllText((Join-Path $st 'session-0001.jsonl'), "{}`n")
+    $stOk = $true
+    function Test-Detects {
+        param([string]$Case, [string]$Base, [string]$Changed)
+        $detected = ($Base -ne $Changed)
+        $diff = @(Compare-Object @($Base -split "`n") @($Changed -split "`n") | ForEach-Object { '{0} {1}' -f $_.SideIndicator, $_.InputObject })
+        Add-Log (@("===== self-test $Case =====") + $diff)
+        $detail = if ($detected) { 'snapshot changed: ' + ($diff -join ' ; ') } else { 'snapshot UNCHANGED: the change was not detected' }
+        return (Write-Check ("self-test {0}" -f $Case) $detected $detail)
+    }
+    try {
+        $base = Get-SinkSnapshot $st
+        Add-Log @('===== self-test baseline =====', $base)
+        $again = Get-SinkSnapshot $st
+        $stOk = (Write-Check 'self-test baseline is deterministic' (($base -eq $again) -and $base.StartsWith('sddl=O:')) (Get-SinkSnapshotSummary $base)) -and $stOk
+
+        # (a) an added ACE on the nested file (descriptor only; LastWriteTime is unchanged)
+        $r = Invoke-Native 'icacls' @($file, '/grant', '*S-1-5-32-545:(R)')
+        if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (a) setup' $false ("icacls /grant exit {0}: {1}" -f $r.Exit, ($r.Out + $r.Err -join ' '))) -and $stOk }
+        $stOk = (Test-Detects '(a) ACE added to a nested file (DACL change)' $base (Get-SinkSnapshot $st)) -and $stOk
+        $r = Invoke-Native 'icacls' @($file, '/remove:g', '*S-1-5-32-545')
+        $stOk = (Write-Check 'self-test (a) restored' (($r.Exit -eq 0) -and ((Get-SinkSnapshot $st) -eq $base)) 'ACE removed; snapshot equals the baseline again') -and $stOk
+
+        # (b) one byte rewritten in place (same length), LastWriteTime put back
+        $mtime = [System.IO.File]::GetLastWriteTimeUtc($file)
+        $bytes = [System.IO.File]::ReadAllBytes($file)
+        $w = [System.IO.File]::OpenWrite($file)
+        try { $w.WriteByte([byte](($bytes[0] + 1) % 256)) } finally { $w.Dispose() }
+        [System.IO.File]::SetLastWriteTimeUtc($file, $mtime)
+        $changed = Get-SinkSnapshot $st
+        $sameLength = ((Get-Item -LiteralPath $file -Force).Length -eq $bytes.Length)
+        $stOk = (Write-Check 'self-test (b) setup' $sameLength ("length {0}, LastWriteTimeUtc restored to {1}" -f $bytes.Length, $mtime.Ticks)) -and $stOk
+        $stOk = (Test-Detects '(b) nested file content rewritten in place, timestamp restored' $base $changed) -and $stOk
+        [System.IO.File]::WriteAllBytes($file, $bytes)
+        [System.IO.File]::SetLastWriteTimeUtc($file, $mtime)
+        $stOk = (Write-Check 'self-test (b) restored' ((Get-SinkSnapshot $st) -eq $base) 'content and timestamp restored; snapshot equals the baseline again') -and $stOk
+
+        # (c) a Low label on the nested directory, (c2) on the root (the owner may lower a label)
+        $r = Invoke-Native 'icacls' @($sub, '/setintegritylevel', 'L')
+        if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (c) setup' $false ("icacls /setintegritylevel exit {0}: {1}" -f $r.Exit, ($r.Out + $r.Err -join ' '))) -and $stOk }
+        $afterC = Get-SinkSnapshot $st
+        $stOk = (Test-Detects '(c) Low label set on a nested directory (label change)' $base $afterC) -and $stOk
+        $r = Invoke-Native 'icacls' @($st, '/setintegritylevel', 'L')
+        if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (c2) setup' $false ("icacls /setintegritylevel exit {0}" -f $r.Exit)) -and $stOk }
+        $stOk = (Test-Detects '(c2) Low label set on the root as well (label change, against the snapshot after c)' $afterC (Get-SinkSnapshot $st)) -and $stOk
+
+        # (d) owner: a non-elevated token can only own as itself, so a foreign owner cannot be
+        # assigned here. Measured, never counted as a detection.
+        $r = Invoke-Native 'icacls' @($file, '/setowner', '*S-1-5-32-544')
+        if ($r.Exit -eq 0) {
+            $stOk = (Test-Detects '(d) owner changed on a nested file' $base (Get-SinkSnapshot $st)) -and $stOk
+        } else {
+            Write-Host ("[INFO] self-test (d) owner change - not exercisable non-elevated (icacls /setowner exit {0}); the owner is the O: part of the same Owner+Access SDDL whose hash case (a) shows is compared" -f $r.Exit)
+        }
+    } finally {
+        Remove-Item -Recurse -Force -LiteralPath $st -ErrorAction SilentlyContinue
+    }
+    $gone = -not (Test-Path -LiteralPath $st)
+    $stOk = (Write-Check 'self-test scratch removed' $gone $st) -and $stOk
+    Write-Host ""
+    if ($stOk) {
+        Write-Host "RESULT: PASS (all checks). Log: $logPath"
+        exit 0
+    }
+    Write-Host "RESULT: FAIL (see FAIL rows above). Log: $logPath"
+    exit 1
+}
+
 $allOk = $true
 $allOk = (Write-Check 'Elevation' (-not $isAdmin) 'shell is non-elevated; an elevated shell is refused with exit 2') -and $allOk
-$realBefore = Get-RealSinkSnapshot
-Add-Log @("real sink before: $realBefore")
+$realBefore = Get-SinkSnapshot $realSink
+Add-Log @("===== real sink before (read only): $realSink =====", $realBefore)
+Write-Host ("Real sink (read only): {0} [{1}]" -f $realSink, (Get-SinkSnapshotSummary $realBefore))
 $cleanup = @()
 
 if ($Phase -eq 'prepare') {
     # (a) real sink shape and ACL, READ only
     $a = Invoke-LiveTest 'sink_acl_shape_live_readonly'
-    $shapeLine = ($a.Output | Where-Object { $_ -match '^real_sink_shape=' } | Select-Object -First 1)
-    $allOk = (Write-Check '(a) Real sink shape read (read-only)' ($a.Ok -and [bool]$shapeLine) $(if ($shapeLine) { $shapeLine } else { 'no real_sink_shape= line' })) -and $allOk
+    # The test prints `real_sink_verdict=<shape>(<reason>)` since plan 126.1-56.
+    $shapeLine = ($a.Output | Where-Object { $_ -match '^real_sink_(verdict|shape)=' } | Select-Object -First 1)
+    $allOk = (Write-Check '(a) Real sink shape read (read-only)' ($a.Ok -and [bool]$shapeLine) $(if ($shapeLine) { $shapeLine } else { 'no real_sink_verdict= line' })) -and $allOk
     $realAclRun = Invoke-Native 'icacls' @($realSink)
     $realAcl = @($realAclRun.Out)
     Add-Log (@("===== icacls $realSink (read only) =====") + $realAclRun.Out + $realAclRun.Err)
@@ -373,9 +598,12 @@ if ($Phase -eq 'prepare') {
     Add-Log (@("===== icacls $sink (after the setup) =====") + $sinkAcl.Out + $sinkAcl.Err + @("sddl: " + (Get-ObjectSddl $sink)))
 }
 
-$realAfter = Get-RealSinkSnapshot
-Add-Log @("real sink after: $realAfter")
-$allOk = (Write-Check 'real_sink_untouched' ($realBefore -eq $realAfter) ("{0} (before {1}, after {2})" -f $realSink, $realBefore, $realAfter)) -and $allOk
+$realAfter = Get-SinkSnapshot $realSink
+Add-Log @("===== real sink after (read only): $realSink =====", $realAfter)
+# Non-vacuity: an existing sink whose own descriptor could not be read would compare equal
+# on 'unreadable' alone.
+$realReadable = ($realBefore -eq 'absent') -or $realBefore.StartsWith('sddl=O:')
+$allOk = (Write-Check 'real_sink_untouched' (($realBefore -eq $realAfter) -and $realReadable) ("{0}: owner+DACL SDDL, mandatory labels and recursive (path, length, LastWriteTimeUtc, content SHA-256, descriptor SHA-256) compared read-only; before {1}, after {2}; snapshots in the log" -f $realSink, (Get-SinkSnapshotSummary $realBefore), (Get-SinkSnapshotSummary $realAfter))) -and $allOk
 
 if ($cleanup.Count -gt 0) {
     Write-Host ""

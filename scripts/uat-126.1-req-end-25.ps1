@@ -23,9 +23,12 @@
 # tests' cfg(test) sink override, plan 126.1-46: the sink is <root>\nono\receipts,
 # auto-created hardened by the writer), and removes the variable and the scratch root at
 # exit. A hardened sink that holds chain files cannot be removed non-elevated (by
-# design); the script then prints the elevated Remove-Item for it. The real
-# C:\ProgramData\nono\receipts is only READ: its entry count and newest LastWriteTime
-# are recorded before and after, and the check `real_sink_untouched` requires them equal.
+# design); the script then prints the elevated Remove-Item for it. No step writes to the
+# real C:\ProgramData\nono\receipts by design. Plan 126.1-70 (R5-C-WR-04): the check
+# `real_sink_untouched` compares a READ-only deep snapshot taken before and after
+# (Get-SinkSnapshot: owner+DACL SDDL, mandatory labels, and a recursive listing of every
+# entry's length, LastWriteTimeUtc, content SHA-256 and descriptor SHA-256). The full
+# snapshots go to a log; the console shows their SHA-256 and entry count.
 
 $ErrorActionPreference = 'Stop'
 # cargo writes progress to stderr; never promote that to a terminating error.
@@ -75,18 +78,149 @@ $head = (& git rev-parse --short HEAD 2>$null)
 Write-Host ("Repo:     {0}" -f $repoRoot)
 Write-Host ("HEAD:     {0}" -f $head)
 
-# READ-only snapshot of the real machine sink: entry count and newest LastWriteTime.
+# READ-only deep snapshot of the real machine sink (plan 126.1-70, R5-C-WR-04).
 $programData = [Environment]::GetFolderPath('CommonApplicationData')
 $realSink = Join-Path $programData 'nono\receipts'
-function Get-RealSinkSnapshot {
-    if (-not (Test-Path -LiteralPath $realSink)) { return 'absent' }
-    $items = @(Get-ChildItem -LiteralPath $realSink -Force -ErrorAction SilentlyContinue)
-    $newest = 0
-    foreach ($i in $items) { if ($i.LastWriteTimeUtc.Ticks -gt $newest) { $newest = $i.LastWriteTimeUtc.Ticks } }
-    $self = (Get-Item -LiteralPath $realSink -Force).LastWriteTimeUtc.Ticks
-    return ("entries={0} newest={1} dir={2}" -f $items.Count, $newest, $self)
+# BEGIN Get-SinkSnapshot (plan 126.1-70, R5-C-WR-04; the same text in every UAT script)
+# READ-only deep snapshot of a directory tree. Nothing is written, created or re-ACLed:
+# descriptors are read through .NET (Owner and Access sections only; Audit would need
+# SeSecurityPrivilege), labels through `icacls <path> /T /L` (display only, stderr kept out of
+# the error stream: the real sink's dead-SID ACEs print "trust relationship" errors), and
+# content through a read-only, share-everything open. Returns one string, one fact per line:
+#   sddl=<root Owner+Access SDDL or 'unreadable'>
+#   root_mtime=<root LastWriteTimeUtc ticks>
+#   icacls_exit=<n> icacls_stderr_lines=<n>
+#   label|<rel>|<Mandatory Label ACE text>          (every labelled entry, root = '.')
+#   entry|<rel>|<length or 'd'>|<LastWriteTimeUtc ticks>|<content>|<descriptor>
+# where <content> is the SHA-256 of the file bytes, 'dir', 'link' or 'unreadable', and
+# <descriptor> is the SHA-256 of the entry's Owner+Access SDDL, 'link' or 'unreadable'.
+# Links (reparse points) are listed, never followed or read through. Lines are sorted
+# ordinally, so equal trees give byte-equal snapshots.
+function Get-SinkSnapshot {
+    param([string]$Path)
+    if (-not [System.IO.Directory]::Exists($Path)) { return 'absent' }
+    $sections = [System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Access
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hex = { param([byte[]]$Bytes) (($Bytes | ForEach-Object { $_.ToString('x2') }) -join '') }
+        $rootInfo = New-Object System.IO.DirectoryInfo($Path)
+        $rootFull = $rootInfo.FullName.TrimEnd('\')
+        $head = New-Object System.Collections.Generic.List[string]
+        $body = New-Object System.Collections.Generic.List[string]
+        try {
+            $head.Add('sddl=' + $rootInfo.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections))
+        } catch {
+            $head.Add('sddl=unreadable')
+        }
+        $head.Add('root_mtime=' + $rootInfo.LastWriteTimeUtc.Ticks)
+
+        # Recursive listing; a reparse point is listed and never descended into.
+        $known = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+        $known[$rootFull] = '.'
+        $pending = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+        $pending.Push($rootInfo)
+        while ($pending.Count -gt 0) {
+            $dir = $pending.Pop()
+            $dirRel = '.'
+            if ($dir.FullName.TrimEnd('\').Length -gt $rootFull.Length) { $dirRel = $dir.FullName.Substring($rootFull.Length + 1) }
+            try {
+                $children = @($dir.GetFileSystemInfos())
+            } catch {
+                $body.Add(('entry|{0}|enumerate-unreadable' -f $dirRel))
+                continue
+            }
+            foreach ($e in $children) {
+                $rel = $e.FullName.Substring($rootFull.Length + 1)
+                $known[$e.FullName] = $rel
+                $isLink = ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+                $isDir = ($e.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0
+                $length = 'd'
+                $content = 'dir'
+                $descriptor = 'link'
+                if ($isLink) {
+                    $content = 'link'
+                } else {
+                    try {
+                        $sddl = $e.GetAccessControl($sections).GetSecurityDescriptorSddlForm($sections)
+                        $descriptor = & $hex ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sddl)))
+                    } catch {
+                        $descriptor = 'unreadable'
+                    }
+                }
+                if (-not $isDir) {
+                    $length = $e.Length
+                    if (-not $isLink) {
+                        $content = 'unreadable'
+                        $stream = $null
+                        try {
+                            $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+                            $stream = New-Object System.IO.FileStream($e.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+                            $content = & $hex ($sha.ComputeHash($stream))
+                        } catch {
+                            $content = 'unreadable'
+                        } finally {
+                            if ($stream) { $stream.Dispose() }
+                        }
+                    }
+                }
+                $body.Add(('entry|{0}|{1}|{2}|{3}|{4}' -f $rel, $length, $e.LastWriteTimeUtc.Ticks, $content, $descriptor))
+                if ($isDir -and -not $isLink) { $pending.Push($e) }
+            }
+        }
+
+        # Mandatory labels of every entry: one display-only icacls over the tree.
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $raw = @(& icacls $rootFull /T /L /Q 2>&1)
+            $icaclsExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
+        $outLines = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+        $errCount = @($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count
+        $head.Add(('icacls_exit={0} icacls_stderr_lines={1}' -f $icaclsExit, $errCount))
+        $current = '?'
+        foreach ($line in $outLines) {
+            if ($line.Trim() -eq '') { continue }
+            $ace = $line.Trim()
+            if ($line -notmatch '^\s') {
+                # An object's first line: "<full path> <first ACE>". Take the longest known
+                # path that the line starts with, followed by a space.
+                $current = '?'
+                $best = -1
+                for ($i = $line.IndexOf(' '); $i -gt 0; $i = $line.IndexOf(' ', $i + 1)) {
+                    $candidate = $line.Substring(0, $i)
+                    if ($known.ContainsKey($candidate)) { $current = $known[$candidate]; $best = $i }
+                }
+                if ($best -gt 0) { $ace = $line.Substring($best + 1).Trim() }
+            }
+            if ($ace -match 'Mandatory Label') { $body.Add(('label|{0}|{1}' -f $current, $ace)) }
+        }
+        $body.Sort([StringComparer]::Ordinal)
+        return ((@($head) + @($body)) -join "`n")
+    } finally {
+        $sha.Dispose()
+    }
 }
-$realBefore = Get-RealSinkSnapshot
+
+# The console form of a snapshot: its own SHA-256 and the number of entry lines.
+function Get-SinkSnapshotSummary {
+    param([string]$Snapshot)
+    if ($Snapshot -eq 'absent') { return 'absent' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Snapshot)) | ForEach-Object { $_.ToString('x2') }) -join '')
+    } finally {
+        $sha.Dispose()
+    }
+    $entries = @($Snapshot -split "`n" | Where-Object { $_.StartsWith('entry|') }).Count
+    return ('sha256={0} entries={1}' -f $digest, $entries)
+}
+# END Get-SinkSnapshot
+$realLogPath = Join-Path $env:TEMP ("uat-126.1-req-end-25-realsink-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$realBefore = Get-SinkSnapshot $realSink
+@("===== real sink before (read only): $realSink =====", $realBefore) | Add-Content -LiteralPath $realLogPath -Encoding UTF8
 
 # Scratch sink root for the live tests (plan 126.1-53).
 $scratchRoot = Join-Path $env:TEMP ("nono-r5-live-{0}" -f $PID)
@@ -94,7 +228,8 @@ New-Item -ItemType Directory -Force -Path $scratchRoot | Out-Null
 $savedLiveRoot = $env:NONO_LIVE_SINK_ROOT
 $env:NONO_LIVE_SINK_ROOT = $scratchRoot
 Write-Host ("Scratch sink root (NONO_LIVE_SINK_ROOT): {0}" -f $scratchRoot)
-Write-Host ("Real sink (read only): {0} [{1}]" -f $realSink, $realBefore)
+Write-Host ("Real sink (read only): {0} [{1}]" -f $realSink, (Get-SinkSnapshotSummary $realBefore))
+Write-Host ("Real sink snapshot log: {0}" -f $realLogPath)
 
 # Chain file in the scratch receipt sink; the live run appends a record to it.
 $chainPath = Join-Path $scratchRoot ("nono\receipts\{0}.jsonl" -f $SessionId)
@@ -289,8 +424,12 @@ $afterOk = $false
 if ($null -ne $gcAfter) { $afterParsed = 0; if ([int]::TryParse($gcAfter, [ref]$afterParsed)) { $afterOk = ($afterParsed -ge 1) } }
 $allOk = (Write-Check 'Grandchild outlived the main child (liveness_samples_after_main_exit>=1)' $afterOk $(if ($null -eq $gcAfter) { 'field missing from the measurement line' } else { "liveness_samples_after_main_exit=$gcAfter" })) -and $allOk
 
-$realAfter = Get-RealSinkSnapshot
-$allOk = (Write-Check 'real_sink_untouched' ($realBefore -eq $realAfter) ("{0} (before {1}, after {2})" -f $realSink, $realBefore, $realAfter)) -and $allOk
+$realAfter = Get-SinkSnapshot $realSink
+@("===== real sink after (read only): $realSink =====", $realAfter) | Add-Content -LiteralPath $realLogPath -Encoding UTF8
+# Non-vacuity: an existing sink whose own descriptor could not be read would compare equal
+# on 'unreadable' alone.
+$realReadable = ($realBefore -eq 'absent') -or $realBefore.StartsWith('sddl=O:')
+$allOk = (Write-Check 'real_sink_untouched' (($realBefore -eq $realAfter) -and $realReadable) ("{0}: owner+DACL SDDL, mandatory labels and recursive (path, length, LastWriteTimeUtc, content SHA-256, descriptor SHA-256) compared read-only; before {1}, after {2}; snapshots in {3}" -f $realSink, (Get-SinkSnapshotSummary $realBefore), (Get-SinkSnapshotSummary $realAfter), $realLogPath)) -and $allOk
 
 Write-Host ""
 if ($allOk) {
