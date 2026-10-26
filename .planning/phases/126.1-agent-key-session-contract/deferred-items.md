@@ -189,3 +189,9 @@ R4-A-IN-07 were fixed in plans 126.1-50/51, R4-B-IN-01..05 in plans 126.1-47 and
    R5-A-IN-03. Pre-existing (not caused by plan 64; its new `#[cfg(test)]` items sit below that line and do not move the
    cut). Follow-up: give these four tests the item-aware `production_text()` of `reverse_close_tests`, plus an
    anti-vacuity assert that the region contains `pub async fn relay_response_with_capture<`.
+   **RESOLVED in plan 126.1-65 (a036bc8f).** The four tests (and `wr01_structural_url_parse_allowlist`) read
+   `reverse_close_tests::production_text_of(file)`, an item-aware removal of every top-level `#[cfg(test)]` item over
+   the whole file, and `assert_full_reverse_production` requires `find_header_end`, `relay_response_with_capture` and
+   `transform_query_param`. Perturbation: a production `Url::parse` added above `transform_query_param` (line ~5492)
+   fails `wr01_structural_all_upstream_parses_are_gated` (`left: 2 right: 1`). Reading config.rs past its first
+   `#[cfg(test)]` exposed its production `Url::parse` in `forward_path_matches_policy`, now reviewed and allowlisted.
