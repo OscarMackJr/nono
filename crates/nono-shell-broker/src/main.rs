@@ -6851,6 +6851,19 @@ mod broker {
         /// fails closed with the LegacyGuardFailed first sentence.
         #[test]
         fn broker_legacy_guard_writes_medium() {
+            // The guard runs under a thread-local log capture (output
+            // discarded). This test emits the Legacy warning; hitting that
+            // tracing callsite for the first time on a thread with NO
+            // subscriber, while a log-capturing test (broker_race_classified,
+            // broker_legacy_warns_once_per_path) registers its own, can cache
+            // the callsite's interest as "never", and that test then captures
+            // nothing (measured: 1 of 12 runs of these two tests alone, about
+            // half the full runs).
+            let guard = |sink: &std::path::Path, sid: Option<&str>| {
+                let mut out = None;
+                capture_logs(|| out = Some(ensure_broker_receipt_sink_guarded(sink, sid)));
+                out.unwrap()
+            };
             let scratch = tempfile::tempdir().unwrap();
             let root = long_form(scratch.path());
             let medium = nono::MandatoryLabelAce {
@@ -6862,7 +6875,7 @@ mod broker {
             // No label before: exactly Medium NO_WRITE_UP after.
             let sink = legacy_real_probe_sink(&root, "plain");
             assert!(descriptor_and_labels(&sink).1.is_empty(), "precondition");
-            ensure_broker_receipt_sink_guarded(&sink, Some(TEST_PACKAGE_SID)).unwrap();
+            guard(&sink, Some(TEST_PACKAGE_SID)).unwrap();
             assert_eq!(descriptor_and_labels(&sink).1, vec![medium]);
             assert!(
                 descriptor_and_labels(&sink).0.contains("(D;"),
@@ -6872,14 +6885,14 @@ mod broker {
             // The phase-118 Low label is replaced: one ACE remains.
             let sink = legacy_real_probe_sink(&root, "low");
             nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
-            ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+            guard(&sink, None).unwrap();
             assert_eq!(descriptor_and_labels(&sink).1, vec![medium]);
 
             // Read-back fails closed when the label did not land.
             let sink = legacy_real_probe_sink(&root, "skipped");
             nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
             broker_sink_test_hooks::skip_next_label();
-            let err = ensure_broker_receipt_sink_guarded(&sink, None).unwrap_err();
+            let err = guard(&sink, None).unwrap_err();
             let text = err.to_string();
             let first =
                 BrokerSinkHintCause::LegacyGuardFailed.first_sentence(&sink.display().to_string());

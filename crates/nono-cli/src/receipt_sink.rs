@@ -3300,6 +3300,18 @@ mod tests {
         flags: 0,
     };
 
+    /// `ensure_sink_guarded(sink, session_sid, None)` under a thread-local
+    /// log capture (output discarded). The plan-74 tests emit the Legacy
+    /// warning; hitting that tracing callsite for the first time on a thread
+    /// with NO subscriber, while a log-capturing test registers its own, can
+    /// cache the callsite's interest as "never", and that test then captures
+    /// nothing (measured on the broker mirror in plan 126.1-74).
+    fn guard_captured(sink: &Path, session_sid: Option<&str>) -> Result<()> {
+        let mut out = None;
+        capture_logs(|| out = Some(ensure_sink_guarded(sink, session_sid, None)));
+        out.unwrap()
+    }
+
     /// Plan 126.1-74 (R6-B-CR-01): on a `legacy_real` sink the Legacy guard
     /// writes exactly the Medium NO_WRITE_UP label (the setup block's
     /// `/setintegritylevel M` shape) and the DENY ACE.
@@ -3309,7 +3321,7 @@ mod tests {
         let sink = legacy_real_sink(&long_form(scratch.path()));
         assert!(label_aces(&sink).is_empty(), "precondition: no label");
 
-        ensure_sink_guarded(&sink, Some(TEST_SESSION_SID), None).unwrap();
+        guard_captured(&sink, Some(TEST_SESSION_SID)).unwrap();
 
         assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
         assert!(
@@ -3342,7 +3354,7 @@ mod tests {
             "the Low label fails the rule"
         );
 
-        ensure_sink_guarded(&sink, None, None).unwrap();
+        guard_captured(&sink, None).unwrap();
 
         assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
     }
@@ -3360,7 +3372,7 @@ mod tests {
 
         // No label at all.
         legacy_label_seam::skip_next();
-        let err = ensure_sink_guarded(&sink, None, None).unwrap_err();
+        let err = guard_captured(&sink, None).unwrap_err();
         let text = err.to_string();
         assert!(matches!(err, NonoError::Snapshot(_)), "{err:?}");
         assert!(
@@ -3376,9 +3388,7 @@ mod tests {
         nono::try_set_mandatory_label_at(&sink, MandatoryLevel::Low, PHASE_118_LOW_LABEL_MASK)
             .unwrap();
         legacy_label_seam::skip_next();
-        let text = ensure_sink_guarded(&sink, None, None)
-            .unwrap_err()
-            .to_string();
+        let text = guard_captured(&sink, None).unwrap_err().to_string();
         assert!(text.lines().next().unwrap().contains(&first), "{text}");
         assert!(
             text.contains("(read [rid=0x1000 mask=0x6 flags=0x0])"),
@@ -3387,7 +3397,7 @@ mod tests {
 
         // Positive control: the seam is consumed, so the guard now writes.
         assert!(!legacy_label_seam::take_skip(), "the seam is one-shot");
-        ensure_sink_guarded(&sink, None, None).unwrap();
+        guard_captured(&sink, None).unwrap();
         assert_eq!(label_aces(&sink), vec![MEDIUM_NO_WRITE_UP]);
     }
 
