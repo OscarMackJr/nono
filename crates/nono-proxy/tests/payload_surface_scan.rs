@@ -457,7 +457,9 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
             let closes_braced = r.entered && depth <= r.depth;
             let closes_braceless =
                 !r.entered && depth == r.depth && nest == r.nest && trimmed.ends_with(';');
-            region = if closes_braced || closes_braceless {
+            // The enclosing block ended: no item can still be open.
+            let left_scope = depth < r.depth;
+            region = if closes_braced || closes_braceless || left_scope {
                 None
             } else {
                 Some(r)
@@ -649,8 +651,10 @@ fn panics_loudly_when_fed_a_function_free_source() {
 /// function opens no region. Both shapes that desynced the old brace-depth
 /// rule are covered: the bare statement before more code at the same depth
 /// (the `zeroize_json_strings` shape) and the bare statement before a
-/// `\x7d else \x7b` line (the plan 126.1-63 `visit_map` shape). A site
-/// after either is discovered.
+/// `\x7d else \x7b` line (the plan 126.1-63 `visit_map` shape). So is a
+/// `#[cfg(test)]` on a match arm, whose target ends in `,` (neither a block
+/// nor a `;`), so only the item rule keeps it from opening a region that
+/// would swallow the next arm. A site after each is discovered.
 #[test]
 fn statement_level_cfg_test_hides_no_site() {
     let synthetic = "\
@@ -664,6 +668,11 @@ fn production_walk(v: &mut Value, body: &[u8]) {
     \x7d else {
         let b = serde_json::to_vec(&a).unwrap_or_default();
     \x7d
+    let c = match a {
+        #[cfg(test)]
+        Value::Null => Vec::new(),
+        other => serde_json::to_vec(&other).unwrap_or_default(),
+    \x7d;
 \x7d
 ";
     let sites = payload_touching_sites(synthetic);
@@ -672,6 +681,7 @@ fn production_walk(v: &mut Value, body: &[u8]) {
         kinds,
         vec![
             ("production_walk", "from_slice"),
+            ("production_walk", "to_vec"),
             ("production_walk", "to_vec")
         ],
         "a statement-level #[cfg(test)] must hide nothing: {sites:?}"
