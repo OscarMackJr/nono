@@ -1971,6 +1971,103 @@ mod tests {
             .to_string();
             assert!(err.contains("session_hooks."), "{err}");
         }
+        // R5-C-WR-02: through the destructured bindings, each field is named
+        // exactly, by both entry points.
+        for (extra, field) in [
+            (
+                format!(r#""session_hooks": {{"before": {SC_HOOK}}}"#),
+                "session_hooks.before is not allowed",
+            ),
+            (
+                format!(r#""session_hooks": {{"after": {SC_HOOK}}}"#),
+                "session_hooks.after is not allowed",
+            ),
+            (
+                format!(r#""hooks": {SC_HOOKS_MAP}"#),
+                "must be self-contained: hooks is not allowed",
+            ),
+        ] {
+            for r in sc_parse_both(&sc_agent_json(&extra)) {
+                let err = r.map(|_| ()).unwrap_err().to_string();
+                assert!(err.contains(field), "{field}: {err}");
+            }
+        }
+        // Empty carriers are not refused: the refusal is on content.
+        for r in sc_parse_both(&sc_agent_json(r#""session_hooks": {}, "hooks": {}"#)) {
+            assert!(r.is_ok(), "empty session_hooks/hooks must be accepted");
+        }
+    }
+
+    /// R5-C-WR-02: a `custom_credentials` route is class (d): each value is
+    /// destructured exhaustively and the profile is accepted exactly as
+    /// before, while the user-key reuse rule still refuses a route that
+    /// reaches the user key.
+    #[test]
+    fn agent_self_contained_custom_credentials_classified() {
+        let route = r#""network": {"custom_credentials": {"tool": {
+                "upstream": "https://x.example.com",
+                "credential_key": "env://OTHER_TOKEN",
+                "inject_header": "X-Api-Key",
+                "credential_format": "{}",
+                "env_var": "OTHER_API_KEY"}}}"#;
+        for r in sc_parse_both(&sc_agent_json(route)) {
+            let p = r.expect("a custom_credentials route must stay accepted");
+            assert!(p.agent.is_some());
+            assert_eq!(p.network.custom_credentials.len(), 1);
+        }
+        // Inside an override block too.
+        let nested = format!(r#""platform_overrides": {{"windows": {{{route}}}}}"#);
+        for r in sc_parse_both(&sc_agent_json(&nested)) {
+            assert!(r.is_ok(), "override custom_credentials must stay accepted");
+        }
+    }
+
+    /// R5-C-WR-02 structural guard: every struct the self-contained check
+    /// classifies is destructured in `check_self_contained` with no `..`
+    /// rest pattern. Fails on a blind scan (a struct not found).
+    #[test]
+    fn agent_self_contained_destructures_have_no_rest_pattern() {
+        let src = include_str!("mod.rs");
+        let body = fn_body(src, "fn check_self_contained(");
+        let structs = [
+            "Profile",
+            "ProfileMeta",
+            "SecurityConfig",
+            "NetworkConfig",
+            "CustomCredentialDef",
+            "DiagnosticsConfig",
+            "DiagnosticsRedaction",
+            "LinuxConfig",
+            "SecretsConfig",
+            "EnvironmentConfig",
+            "WorkdirConfig",
+            "RollbackConfig",
+            "OpenUrlConfig",
+            "CapabilitiesConfig",
+            "AipcConfig",
+            "CommandsConfig",
+            "SessionHooks",
+            "HooksConfig",
+            "FilesystemConfig",
+            "PolicyPatchConfig",
+        ];
+        for name in structs {
+            let open = format!("let {name} {{");
+            let at = body
+                .find(&open)
+                .unwrap_or_else(|| panic!("{name} is not destructured in check_self_contained"));
+            let rest = &body[at..];
+            let end = rest
+                .find("\x7d = ")
+                .unwrap_or_else(|| panic!("end of the {name} destructure not found"));
+            let pattern = &rest[..end];
+            let code: String = pattern
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!code.contains(".."), "{name} uses a `..` rest pattern");
+        }
     }
 
     #[test]

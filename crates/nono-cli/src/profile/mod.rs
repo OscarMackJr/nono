@@ -3978,6 +3978,10 @@ fn check_self_contained(
     // here until it is classified. None of these fields runs host code or names
     // content from outside this file; each is (c) or (d) for the reason given.
     // A field that does must be refused with `self_contained_refusal` instead.
+    // `SessionHooks` and `HooksConfig` (the host-process carriers) and every
+    // `CustomCredentialDef` value are destructured the same way (R5-C-WR-02);
+    // the leaf `SessionHook` and `HookConfig` are refused wholesale, so their
+    // fields cannot widen what an agent profile runs.
     // Scalars and enums bound `_` in `Profile` above stay `_`: a bool, a
     // `Vec<String>` of names or an `Option<bool>` has no field to add.
     let ProfileMeta {
@@ -4017,11 +4021,57 @@ fn check_self_contained(
         upstream_proxy: _,
         upstream_bypass: _,
         allow_http2: _,
-        // (d) credential route names and definitions authored in this file;
-        // the user-key reuse rule refuses any that reaches the user key.
+        // (d) credential route names authored in this file; the user-key
+        // reuse rule refuses any that reaches the user key.
         credentials: _,
-        custom_credentials: _,
+        // (d) route definitions authored in this file; each value is
+        // destructured below (R5-C-WR-02).
+        custom_credentials,
     } = network;
+    for def in custom_credentials.values() {
+        // R5-C-WR-02: exhaustive, so a new route field fails to compile here
+        // until it is classified. No field names a program: a credential
+        // reference (`credential_key`, `auth.client_secret`) is resolved by
+        // `nono::keystore::load_secret`, which runs only its own fixed
+        // credential-manager binary for a manager scheme, never a path or
+        // command from this file; the user-key reuse rule refuses a reference
+        // that reaches the user key.
+        let CustomCredentialDef {
+            // (d) the upstream URL the proxy forwards this route to.
+            upstream: _,
+            // (d) a credential reference; see above.
+            credential_key: _,
+            // (d) OAuth2 client_credentials settings; its secret is a
+            // credential reference, see above.
+            auth: _,
+            // (d) where and how the proxy injects the credential: header,
+            // URL path or query parameter names and formats.
+            inject_mode: _,
+            inject_header: _,
+            credential_format: _,
+            path_pattern: _,
+            path_replacement: _,
+            query_param_name: _,
+            // (d) the phantom-token variable name given to the child.
+            env_var: _,
+            // (d) method+path filtering rules; they only narrow the route.
+            endpoint_rules: _,
+            // (d) a CA certificate file the proxy trusts for this upstream;
+            // read as data, never run. Its string is scanned by the template
+            // rule like every other string (class (c)).
+            tls_ca: _,
+            // (d) AWS SigV4 profile/region/service names; the proxy answers
+            // such a route 501 and loads no credential for it.
+            aws_auth: _,
+            // (d) SPIFFE Workload API settings: a socket path and audience
+            // the proxy connects to, never a program.
+            spiffe: _,
+            // (d) response-direction token rewrite settings.
+            capture: _,
+            // (d) per-route rate-limit bounds, validated at load.
+            rate_limit: _,
+        } = def;
+    }
     let DiagnosticsConfig {
         // (d) names of diagnostics to hide from post-run output.
         suppress_system_services: _,
@@ -4090,22 +4140,40 @@ fn check_self_contained(
         deny: _,
     } = commands;
 
+    // R5-C-WR-02: the two structs that carry host processes are destructured
+    // exhaustively too, so a new field in either (a third session hook, a
+    // second hook map) fails to compile here (E0027) until it is classified.
+    // Their leaf types `SessionHook` and `HookConfig` need no destructure:
+    // a present `SessionHook` and any `HookConfig` entry are refused
+    // wholesale below, so no field of theirs can widen what an agent profile
+    // runs.
+    let SessionHooks {
+        // (a) a host process run before the sandboxed child; refused when Some.
+        before,
+        // (a) a host process run after the sandboxed child; refused when Some.
+        after,
+    } = session_hooks;
+    let HooksConfig {
+        // (a) hook installation into target applications; refused when non-empty.
+        hooks: hook_map,
+    } = hooks;
+
     if extends.is_some() {
         return Err(self_contained_refusal(label, &format!("{prefix}extends")));
     }
-    if session_hooks.before.is_some() {
+    if before.is_some() {
         return Err(self_contained_refusal(
             label,
             &format!("{prefix}session_hooks.before"),
         ));
     }
-    if session_hooks.after.is_some() {
+    if after.is_some() {
         return Err(self_contained_refusal(
             label,
             &format!("{prefix}session_hooks.after"),
         ));
     }
-    if !hooks.hooks.is_empty() {
+    if !hook_map.is_empty() {
         return Err(self_contained_refusal(label, &format!("{prefix}hooks")));
     }
     if !packs.is_empty() {
