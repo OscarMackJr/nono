@@ -3108,24 +3108,7 @@ fn record_receipt_write_outcome(
     cause: NonoError,
     require_receipts_override: Option<bool>,
 ) -> Result<()> {
-    // A malformed/unreadable machine policy cannot prove receipts are NOT
-    // required fleet-wide — treated the same way `MachineEgressPolicy`'s OWN
-    // doc says a malformed `RequireReceipts` value itself must be treated
-    // (abort, never a silent "off"): an admin who explicitly set this key
-    // gets either the value they configured or a loud abort, never a value
-    // quietly reinterpreted as "off". A read failure here, for whatever
-    // reason, gets the same conservative treatment rather than letting an
-    // unrelated policy-read error quietly relax the posture.
-    let require_receipts = match require_receipts_override {
-        Some(overridden) => overridden,
-        None => match nono::read_machine_egress_policy() {
-            Ok(Some(policy)) => policy.require_receipts,
-            Ok(None) => false,
-            Err(_) => true,
-        },
-    };
-
-    if require_receipts {
+    if require_receipts(require_receipts_override) {
         tracing::warn!(
             target: "nono_security::telemetry_degraded",
             "enforcement receipt emission failed and machine policy requires receipts \
@@ -3142,6 +3125,63 @@ fn record_receipt_write_outcome(
         "enforcement receipt emission failed — proceeding with a downgraded evidentiary \
          claim (D-04): this session's outcome was not durably recorded to the receipt \
          sink: {cause}"
+    );
+    Ok(())
+}
+
+/// Whether machine policy requires receipts (`HKLM\SOFTWARE\Policies\nono\
+/// RequireReceipts`), read only on a failure path. `Some(bool)` is the TEST
+/// SEAM described on [`record_receipt_write_outcome`]; `None` reads the
+/// policy.
+///
+/// A malformed/unreadable machine policy cannot prove receipts are NOT
+/// required fleet-wide — treated the same way `MachineEgressPolicy`'s OWN
+/// doc says a malformed `RequireReceipts` value itself must be treated
+/// (abort, never a silent "off"): an admin who explicitly set this key
+/// gets either the value they configured or a loud abort, never a value
+/// quietly reinterpreted as "off". A read failure here, for whatever
+/// reason, gets the same conservative treatment rather than letting an
+/// unrelated policy-read error quietly relax the posture.
+fn require_receipts(require_receipts_override: Option<bool>) -> bool {
+    match require_receipts_override {
+        Some(overridden) => overridden,
+        None => match nono::read_machine_egress_policy() {
+            Ok(Some(policy)) => policy.require_receipts,
+            Ok(None) => false,
+            Err(_) => true,
+        },
+    }
+}
+
+/// Plan 126.1-67 (R5-C-IN-03): the fixed `nono_security::telemetry_degraded`
+/// text when a non-agent session's live chain file could not be held. The
+/// gate DID write the record; this text never claims the outcome went
+/// unrecorded. No path, no error text.
+const CHAIN_HOLD_DEGRADED_WARNING: &str = "the live chain file could not be held; another \
+     process may delete or replace it on a legacy sink";
+
+/// Plan 126.1-67 (R5-C-IN-03): the D-04 posture of a failed chain-file hold
+/// for a non-agent session, with its own message. Same decision as
+/// [`record_receipt_write_outcome`]: degrade visibly, or abort under
+/// `RequireReceipts`.
+fn record_chain_hold_failure(
+    cause: NonoError,
+    require_receipts_override: Option<bool>,
+) -> Result<()> {
+    if require_receipts(require_receipts_override) {
+        tracing::warn!(
+            target: "nono_security::telemetry_degraded",
+            "the live chain file could not be held and machine policy requires receipts \
+             (RequireReceipts=1); aborting this launch"
+        );
+        return Err(NonoError::LayerAttestationFailed {
+            layer: "EnforcementReceiptEmitter".to_string(),
+            reason: format!("receipt chain hold failed under require_receipts policy: {cause}"),
+        });
+    }
+    tracing::warn!(
+        target: "nono_security::telemetry_degraded",
+        "{CHAIN_HOLD_DEGRADED_WARNING}"
     );
     Ok(())
 }
@@ -4634,41 +4674,112 @@ pub(super) fn open_chain_file_hold(path: &Path) -> std::io::Result<std::fs::File
 
 /// Hold `<sink_dir>\<session_id>.jsonl` (plan 126.1-52 addendum).
 ///
+/// Plan 126.1-67 (R5-B-IN-02): the hold is bound to the file the gate wrote,
+/// not only to its name. Through the HELD handle (no check-then-reopen
+/// window) the file must have the protected chain-file shape
+/// ([`crate::receipt_sink::check_chain_file_shape`]: owner the current user
+/// or SYSTEM/Administrators, the exact protected DACL), and its last record's
+/// `receipt.session_id` must be `session_id`. Identity is "protected shape +
+/// session tail", not a file index (`file_index` is unstable on Rust 1.82):
+/// on a Legacy sink the child cannot CREATE a file (plan 46), so a substitute
+/// comes from another user (foreign owner: refused) or an administrator
+/// (trusted).
+///
 /// # Errors
 ///
-/// `Err` when the session id is not filename-safe or the file cannot be
-/// opened (for example it was never written).
+/// `Err` when the session id is not filename-safe, the file cannot be opened
+/// (for example it was never written) or read, its owner/DACL is not the
+/// protected shape, or its last record does not name this session. The
+/// errors never echo file contents.
 pub(super) fn hold_session_chain_file(sink_dir: &Path, session_id: &str) -> Result<ChainFileHold> {
+    use std::io::Read as _;
     let path = crate::receipt_sink::session_file_path(session_id, sink_dir)?;
-    open_chain_file_hold(&path)
-        .map(|file| ChainFileHold { _file: file })
-        .map_err(|e| {
-            NonoError::Snapshot(format!(
-                "receipt_sink: cannot hold the live chain file {}: {e}",
-                path.display()
-            ))
-        })
+    let mut file = open_chain_file_hold(&path).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: cannot hold the live chain file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let sddl = nono::owner_dacl_sddl_of_file(&file, &path)?;
+    let user = nono::current_user_sid_string()?;
+    crate::receipt_sink::check_chain_file_shape(&sddl, &user).map_err(|reason| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: refusing to hold the live chain file {}: its owner/DACL is not the \
+             protected chain-file shape ({reason})",
+            path.display()
+        ))
+    })?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|_| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: cannot read the held live chain file {}",
+            path.display()
+        ))
+    })?;
+    if last_record_session_id(&content).as_deref() != Some(session_id) {
+        return Err(NonoError::Snapshot(format!(
+            "receipt_sink: refusing to hold the live chain file {}: its last record does not \
+             name this session",
+            path.display()
+        )));
+    }
+    Ok(ChainFileHold { _file: file })
 }
 
-/// Attach the session's chain-file hold to the containment. A launch with no
-/// session id wrote no chain record (the gate already recorded why). For an
-/// agent session a failed hold refuses the launch (the chained record is part
-/// of its contract, plan 20); an ordinary session takes the D-04
-/// degrade-vs-abort posture of a receipt write failure.
-fn attach_session_chain_hold(p: &PostSpawn<'_, '_>) -> Result<()> {
-    let Some(session_id) = p.session_id else {
-        return Ok(());
+/// `receipt.session_id` of the last non-blank line of a chain file; `None`
+/// when there is no such line or it does not parse.
+fn last_record_session_id(content: &str) -> Option<String> {
+    let last = content.lines().rev().find(|l| !l.trim().is_empty())?;
+    let record: serde_json::Value = serde_json::from_str(last).ok()?;
+    record
+        .get("receipt")?
+        .get("session_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Plan 126.1-67 (R5-C-IN-04): the chain-hold attach decision, as a seam the
+/// tests drive directly.
+///
+/// * No session id: the gate wrote no chain record (and already recorded
+///   why); `Ok(None)` and `open` is not called.
+/// * The hold opens: `Ok(Some(hold))`.
+/// * It fails for an agent session: `Err` (the chained record is part of its
+///   contract, plan 20).
+/// * It fails for any other session: [`record_chain_hold_failure`] (degrade
+///   visibly with its own message, or abort under `RequireReceipts`).
+fn chain_hold_outcome(
+    session_id: Option<&str>,
+    is_agent: bool,
+    open: impl FnOnce(&str) -> Result<ChainFileHold>,
+    require_receipts_override: Option<bool>,
+) -> Result<Option<ChainFileHold>> {
+    let Some(session_id) = session_id else {
+        return Ok(None);
     };
-    let held = crate::receipt_sink::resolve_sink_dir()
-        .and_then(|sink_dir| hold_session_chain_file(&sink_dir, session_id));
-    match held {
-        Ok(hold) => {
-            p.containment.attach_chain_hold(hold);
-            Ok(())
-        }
-        Err(e) if p.config.agent_session.is_some() => Err(e),
-        Err(e) => record_receipt_write_outcome(e, None),
+    match open(session_id) {
+        Ok(hold) => Ok(Some(hold)),
+        Err(e) if is_agent => Err(e),
+        Err(e) => record_chain_hold_failure(e, require_receipts_override).map(|()| None),
     }
+}
+
+/// Attach the session's chain-file hold to the containment, as decided by
+/// [`chain_hold_outcome`] with the real opener and the real policy read.
+fn attach_session_chain_hold(p: &PostSpawn<'_, '_>) -> Result<()> {
+    let held = chain_hold_outcome(
+        p.session_id,
+        p.config.agent_session.is_some(),
+        |session_id| {
+            crate::receipt_sink::resolve_sink_dir()
+                .and_then(|sink_dir| hold_session_chain_file(&sink_dir, session_id))
+        },
+        None,
+    )?;
+    if let Some(hold) = held {
+        p.containment.attach_chain_hold(hold);
+    }
+    Ok(())
 }
 
 /// The single failure handler for [`finish_spawned_child`]: release the record
@@ -11808,6 +11919,142 @@ mod agent_hold_job_tests {
             helper.contains("p.containment.attach_chain_hold(hold)"),
             "{helper}"
         );
+        // Plan 126.1-67: the decision itself is the seam `chain_hold_outcome`,
+        // tested by behaviour (`chain_hold_outcome_seam`); this scan is a
+        // SECONDARY guard that the helper routes through it.
+        assert!(helper.contains("chain_hold_outcome("), "{helper}");
+    }
+
+    /// Plan 126.1-67 (R5-B-IN-02): a `<sid>.jsonl` with an inherited DACL (a
+    /// plain write) is refused even when its tail names the session; the
+    /// protected file the real writer produces holds.
+    #[test]
+    fn chain_hold_refuses_foreign_shape() {
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "chain-hold-shape-1";
+        let record = serde_json::json!({ "receipt": { "session_id": sid } });
+        std::fs::write(
+            sink.path().join(format!("{sid}.jsonl")),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        let err = hold_session_chain_file(sink.path(), sid).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is not the protected chain-file shape"),
+            "{err}"
+        );
+
+        let good = "chain-hold-shape-2";
+        crate::receipt_sink::ReceiptWriter::new(good.to_string(), sink.path())
+            .unwrap()
+            .write_receipt(&build_unspawned_refusal_receipt(good))
+            .unwrap();
+        let hold = hold_session_chain_file(sink.path(), good).unwrap();
+        drop(hold);
+    }
+
+    /// Plan 126.1-67 (R5-B-IN-02): a protected chain file whose last record
+    /// names another session is refused, without echoing its contents.
+    #[test]
+    fn chain_hold_refuses_wrong_session_tail() {
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "chain-hold-tail-1";
+        crate::receipt_sink::ReceiptWriter::new(sid.to_string(), sink.path())
+            .unwrap()
+            .write_receipt(&build_unspawned_refusal_receipt("chain-hold-other-9"))
+            .unwrap();
+        let err = hold_session_chain_file(sink.path(), sid).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("its last record does not name this session"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("chain-hold-other-9"),
+            "contents echoed: {text}"
+        );
+    }
+
+    /// Plan 126.1-67 (R5-C-IN-03, R5-C-IN-04): the attach decision, driven
+    /// through the seam with an injected opener and an explicit
+    /// RequireReceipts.
+    #[test]
+    fn chain_hold_outcome_seam() {
+        fn failing(
+            calls: &std::cell::Cell<u32>,
+        ) -> impl FnOnce(&str) -> Result<ChainFileHold> + '_ {
+            move |_| {
+                calls.set(calls.get() + 1);
+                Err(NonoError::Snapshot("held-file-unavailable".to_string()))
+            }
+        }
+
+        // Agent: refuse.
+        let calls = std::cell::Cell::new(0);
+        let agent = chain_hold_outcome(Some("s-1"), true, failing(&calls), Some(false));
+        assert!(agent.is_err(), "an agent session must refuse a failed hold");
+        assert_eq!(calls.get(), 1);
+
+        // Non-agent, RequireReceipts off: degrade with exactly one fixed line.
+        let calls = std::cell::Cell::new(0);
+        let mut degraded = None;
+        let logs = crate::test_links::capture_logs(|| {
+            degraded = Some(chain_hold_outcome(
+                Some("s-2"),
+                false,
+                failing(&calls),
+                Some(false),
+            ));
+        });
+        assert!(
+            matches!(degraded, Some(Ok(None))),
+            "non-agent without RequireReceipts degrades: {degraded:?}"
+        );
+        assert_eq!(calls.get(), 1);
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("nono_security::telemetry_degraded"))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one degrade line: {logs}");
+        assert!(lines[0].contains(CHAIN_HOLD_DEGRADED_WARNING), "{logs}");
+        assert!(
+            !logs.contains("not durably recorded"),
+            "the record WAS written: {logs}"
+        );
+        assert!(!logs.contains("held-file-unavailable"), "{logs}");
+
+        // Non-agent, RequireReceipts on: abort with the emitter shape.
+        let calls = std::cell::Cell::new(0);
+        match chain_hold_outcome(Some("s-3"), false, failing(&calls), Some(true)) {
+            Err(NonoError::LayerAttestationFailed { layer, reason }) => {
+                assert_eq!(layer, "EnforcementReceiptEmitter");
+                assert!(reason.contains("receipt chain hold failed"), "{reason}");
+                assert!(reason.contains("held-file-unavailable"), "{reason}");
+            }
+            other => panic!("RequireReceipts must abort: {other:?}"),
+        }
+
+        // No session id: no hold, the opener is never called.
+        let calls = std::cell::Cell::new(0);
+        let none = chain_hold_outcome(None, true, failing(&calls), Some(true));
+        assert!(matches!(none, Ok(None)), "{none:?}");
+        assert_eq!(calls.get(), 0, "no opener call without a session id");
+
+        // The opener succeeds: the hold is returned for the caller to attach.
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "chain-hold-seam-ok";
+        crate::receipt_sink::ReceiptWriter::new(sid.to_string(), sink.path())
+            .unwrap()
+            .write_receipt(&build_unspawned_refusal_receipt(sid))
+            .unwrap();
+        let held = chain_hold_outcome(
+            Some(sid),
+            true,
+            |s| hold_session_chain_file(sink.path(), s),
+            Some(true),
+        );
+        assert!(matches!(held, Ok(Some(_))), "{held:?}");
     }
 
     /// Plan 126.1-52 addendum: the hold of a session whose chain file was
