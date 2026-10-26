@@ -682,11 +682,22 @@ mod broker {
     /// provisioned by the OS installer and owned by a system principal, never
     /// by an ordinary interactive user).
     ///
+    /// # The known folder, never the argv spelling (plan 126.1-60, R5-B-WR-05)
+    ///
+    /// The base must also canonical-compare equal to
+    /// [`nono::known_folder_program_data`] (the registry-backed known-folder
+    /// table, which an unprivileged user cannot rewrite), and the path
+    /// returned is that known folder in long form ([`nono::long_path_name`])
+    /// joined with `nono\receipts`: the no-follow walk always starts from the
+    /// OS path, as the CLI's `resolve_sink_base` does.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if no base was supplied on argv, if the base is a
-    /// relative path, if its ownership cannot be determined, or if it is owned
-    /// by the current user (a redirection signal).
+    /// relative path, if its ownership cannot be determined, if it is owned
+    /// by the current user (a redirection signal), if the known folder cannot
+    /// be resolved, if either side cannot be canonicalized, or if the base is
+    /// not the known folder.
     fn broker_receipt_sink_dir(base: Option<&std::path::Path>) -> NonoResult<PathBuf> {
         // FAIL CLOSED: no silent fallback to `%PROGRAMDATA%` or to a
         // `C:\ProgramData` literal. An absent base means this broker was not
@@ -723,7 +734,40 @@ mod broker {
                 base.display()
             )));
         }
-        Ok(base.join("nono").join("receipts"))
+        // Plan 126.1-60 (R5-B-WR-05, broker half): the base must BE the
+        // OS-resolved machine-wide ProgramData root, compared after
+        // canonicalizing both sides (a `PathBuf` compare, by component). Either
+        // canonicalize failure is `Err`, never a match. The path returned is the
+        // known folder in long form, never the argv spelling.
+        let known = nono::known_folder_program_data().map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: could not resolve the machine-wide ProgramData root from \
+                 the OS: {e}; refusing to trust the --receipt-sink-base spelling"
+            ))
+        })?;
+        let canonical_base = std::fs::canonicalize(base).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: cannot canonicalize the receipt sink base {} for comparison \
+                 against the OS-resolved ProgramData root: {e}",
+                base.display()
+            ))
+        })?;
+        let canonical_known = std::fs::canonicalize(&known).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: cannot canonicalize the OS-resolved ProgramData root {}: {e}",
+                known.display()
+            ))
+        })?;
+        if canonical_base != canonical_known {
+            return Err(NonoError::Snapshot(format!(
+                "broker receipt sink: the receipt sink base ({}) is not the OS-resolved \
+                 machine-wide ProgramData root ({}); refusing to write receipts there",
+                base.display(),
+                known.display()
+            )));
+        }
+        let long = nono::long_path_name(&known)?;
+        Ok(long.join("nono").join("receipts"))
     }
 
     // ── Hardened-sink mirror (Phase 126.1 plan 46, R4-B-CR-01) ──
@@ -1114,7 +1158,6 @@ mod broker {
 
     /// Mirror of `BROAD_PRINCIPAL_SIDS`: Everyone, Authenticated Users, Users
     /// and Interactive.
-    #[cfg(test)]
     const MIRROR_BROAD_PRINCIPAL_SIDS: [&str; 4] = [
         MIRROR_EVERYONE_SID,
         MIRROR_AUTHENTICATED_USERS_SID,
@@ -1128,10 +1171,9 @@ mod broker {
     /// inherit-only. Fail closed: an unparseable descriptor, a NULL DACL, or
     /// a non-allow/deny ACE type for a broad principal is `true`.
     ///
-    /// Test-only in plan 126.1-59 (the rule is proven equal to the CLI's over
-    /// the shared table); plan 126.1-60 wires the broker's broad-grant refusal
-    /// to it.
-    #[cfg(test)]
+    /// Proven equal to the CLI's over the shared table (plan 126.1-59); the
+    /// broker's guard and writer refuse a Legacy sink it holds for
+    /// ([`broker_refuse_broad_grant`], plan 126.1-60).
     fn broker_broad_principal_can_reacl_or_delete(sddl: &str) -> bool {
         let Some((_, dacl)) = mirror_split_owner_dacl(sddl) else {
             return true;
@@ -1256,8 +1298,9 @@ mod broker {
     ///    top-down, that fails [`broker_classify_ancestor_sddl`] makes the
     ///    sink Legacy([`BrokerLegacyReason::UntrustedAncestor`]).
     ///
-    /// The holds on the sink and its parent across the writes are plan
-    /// 126.1-60/61; here the sink handle lives for the verdict only.
+    /// Test-only since plan 126.1-60: production callers take the holds with
+    /// the verdict ([`broker_held_sink_verdict`]), so a verdict is never read
+    /// and then dropped before a write (mirror of the CLI's `sink_verdict`).
     ///
     /// # Errors
     ///
@@ -1265,7 +1308,72 @@ mod broker {
     /// a path whose long form cannot be read, a reparse point or a
     /// non-directory anywhere in the chain, a final path elsewhere, or a
     /// descriptor, label, final path or current-user SID that cannot be read.
+    #[cfg(test)]
     fn broker_sink_verdict(dir: &std::path::Path) -> NonoResult<BrokerSinkVerdict> {
+        broker_sink_verdict_held(dir).map(|held| held.verdict)
+    }
+
+    /// Mirror of `HeldSink` (plan 126.1-57): the sink and its parent, both
+    /// opened with [`nono::open_directory_holding`] (`FILE_LIST_DIRECTORY`,
+    /// no `FILE_SHARE_DELETE`), so neither can be renamed, deleted or swapped
+    /// while this lives. `path` is the verified long-form spelling every
+    /// write into the sink uses while this is held.
+    #[derive(Debug)]
+    struct BrokerHeldSink {
+        path: PathBuf,
+        _sink: std::fs::File,
+        _parent: std::fs::File,
+    }
+
+    impl BrokerHeldSink {
+        /// The verified long-form sink path the holds name.
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    /// Mirror of `HeldVerdict`: the verdict read from the held sink, the
+    /// owner+DACL SDDL it was read from, and the holds themselves.
+    #[derive(Debug)]
+    struct BrokerHeldVerdict {
+        verdict: BrokerSinkVerdict,
+        sddl: String,
+        held: BrokerHeldSink,
+    }
+
+    /// Mirror of `hold_walked_parent`: hold the sink's parent (the walk's
+    /// last entry) with [`nono::open_directory_holding`], and require its
+    /// final path to be the walked parent, by component.
+    fn broker_hold_walked_parent(walked: &[(PathBuf, String)]) -> NonoResult<std::fs::File> {
+        let invalid = |what: String| {
+            NonoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what))
+        };
+        let (parent, _) = walked
+            .last()
+            .ok_or_else(|| invalid("the sink path has no parent directory".to_string()))?;
+        let held = nono::open_directory_holding(parent)?;
+        let final_path = nono::final_path_of_handle(&held).map_err(|e| {
+            NonoError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "reading the final path of the sink parent {}: {e}",
+                    parent.display()
+                ),
+            ))
+        })?;
+        if !mirror_same_path_by_component(&final_path, parent) {
+            return Err(invalid(format!(
+                "the sink parent {} resolves elsewhere: it opens as {}",
+                parent.display(),
+                final_path.display()
+            )));
+        }
+        Ok(held)
+    }
+
+    /// Mirror of `sink_verdict_with` (plan 126.1-57): the verdict above,
+    /// returning the holding handles (sink and parent) and the sink's SDDL.
+    fn broker_sink_verdict_held(dir: &std::path::Path) -> NonoResult<BrokerHeldVerdict> {
         if !dir.is_absolute() {
             return Err(NonoError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1292,18 +1400,26 @@ mod broker {
 
         let walked = nono::walk_ancestors_no_follow(dir)?;
         broker_check_sink_final_path(&sink, dir, &walked)?;
+        let parent = broker_hold_walked_parent(&walked)?;
 
-        if leaf.0 == BrokerSinkShape::Hardened && !chain_trusted_by_seam {
+        let mut verdict = leaf;
+        if verdict.0 == BrokerSinkShape::Hardened && !chain_trusted_by_seam {
             if let Some((ancestor, _)) = walked
                 .iter()
                 .find(|(_, ancestor_sddl)| broker_classify_ancestor_sddl(ancestor_sddl).is_err())
             {
-                return Ok(broker_legacy(BrokerLegacyReason::UntrustedAncestor(
-                    ancestor.clone(),
-                )));
+                verdict = broker_legacy(BrokerLegacyReason::UntrustedAncestor(ancestor.clone()));
             }
         }
-        Ok(leaf)
+        Ok(BrokerHeldVerdict {
+            verdict,
+            sddl,
+            held: BrokerHeldSink {
+                path: long,
+                _sink: sink,
+                _parent: parent,
+            },
+        })
     }
 
     /// TEST-ONLY trusted-chain seam for the broker (mirror of the CLI's
@@ -1470,10 +1586,18 @@ mod broker {
         Ok(())
     }
 
-    /// `true` when `dir`'s DACL holds any ACE (allow or deny) for `sid`.
+    /// `true` when `dir`'s DACL holds any ACE (allow or deny) for `sid`, read
+    /// by path (tests only; production reads through the held sink).
+    #[cfg(test)]
     fn broker_sink_dacl_has_ace_for(dir: &std::path::Path, sid: &str) -> NonoResult<bool> {
-        let sddl = nono::owner_dacl_sddl(dir)?;
-        let (_, dacl) = mirror_split_owner_dacl(&sddl).ok_or_else(|| {
+        broker_sddl_has_ace_for(&nono::owner_dacl_sddl(dir)?, dir, sid)
+    }
+
+    /// Mirror of `sink_dacl_has_ace_for`: `true` when the sink's owner+DACL
+    /// SDDL (read through the holding handle, see [`BrokerHeldVerdict`])
+    /// holds any ACE (allow or deny) for `sid`.
+    fn broker_sddl_has_ace_for(sddl: &str, dir: &std::path::Path, sid: &str) -> NonoResult<bool> {
+        let (_, dacl) = mirror_split_owner_dacl(sddl).ok_or_else(|| {
             NonoError::Snapshot(format!(
                 "broker receipt sink: unexpected descriptor shape on {}",
                 dir.display()
@@ -1549,22 +1673,33 @@ mod broker {
         }
     }
 
-    /// Mirror of `receipt_sink.rs::ensure_sink_guarded` (plan 46):
+    /// Mirror of `receipt_sink.rs::ensure_sink_guarded` (plans 46 and
+    /// 126.1-57):
     ///
-    /// - **Missing:** create the parent, then the sink ATOMICALLY in the
-    ///   hardened shape (the creating user never holds WRITE_DAC, WRITE_OWNER,
-    ///   DELETE or FILE_DELETE_CHILD on it). A concurrent creator winning the
-    ///   race falls through to classification.
+    /// - **Missing:** [`broker_create_missing_sink`] creates the parent, then
+    ///   the sink ATOMICALLY in the hardened shape (the creating user never
+    ///   holds WRITE_DAC, WRITE_OWNER, DELETE or FILE_DELETE_CHILD on it). A
+    ///   concurrent creator winning the race is classified, never adopted.
     /// - **Hardened:** NO descriptor write at all (no DENY ACE, no label).
-    /// - **Legacy:** D-08's both-not-either guard (DENY ACE + unconditional
-    ///   `NO_READ_UP` mandatory label), mask values mirroring
-    ///   `receipt_sink.rs` exactly. Idempotent.
+    /// - **Legacy:** a broad grant ([`broker_refuse_broad_grant`]) is refused
+    ///   with no write; otherwise the once-per-path `nono_security` warning
+    ///   ([`broker_warn_legacy_sink_once`]), then D-08's both-not-either
+    ///   guard (DENY ACE + unconditional `NO_READ_UP` mandatory label), mask
+    ///   values mirroring `receipt_sink.rs` exactly. Idempotent.
+    ///
+    /// **Writes against the object decided on (plan 126.1-60, mirror of plan
+    /// 126.1-57).** The sink and its parent are opened with
+    /// [`nono::open_directory_holding`] and the verdict is read through those
+    /// handles ([`BrokerHeldVerdict`]); the holds live to the end of this
+    /// function, so the DENY ACE and label writes land, on the held long-form
+    /// path, on the classified object.
     ///
     /// # Errors
     ///
     /// Returns `Err` if the directory cannot be created, exists but is not a
-    /// directory, has an unreadable descriptor or label, or (legacy shape) a
-    /// DENY ACE or the mandatory label cannot be applied.
+    /// directory (or is a reparse point anywhere in its chain), has an
+    /// unreadable descriptor or label, is Legacy with a broad grant, or
+    /// (legacy shape) a DENY ACE or the mandatory label cannot be applied.
     fn ensure_broker_receipt_sink_guarded(
         dir: &std::path::Path,
         package_sid: Option<&str>,
@@ -1579,25 +1714,11 @@ mod broker {
         const LABEL_MASK: u32 =
             SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP;
 
+        // The existence check only decides whether to create; it is not a
+        // trust decision (the holding open below refuses a non-directory).
         match std::fs::symlink_metadata(dir) {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = dir.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        NonoError::Snapshot(format!(
-                            "broker receipt sink: failed to create the sink's parent directory \
-                             {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                match nono::create_dir_with_protected_dacl(dir, &broker_hardened_sink_entries()) {
-                    Ok(()) => {}
-                    Err(NonoError::DaclApplyFailed { hresult, .. })
-                        if hresult == ERROR_ALREADY_EXISTS => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => broker_create_missing_sink(dir)?,
             Err(e) => {
                 return Err(NonoError::Snapshot(format!(
                     "broker receipt sink: cannot inspect sink directory {}: {e}",
@@ -1605,26 +1726,213 @@ mod broker {
                 )))
             }
         }
-        if !dir.is_dir() {
-            return Err(NonoError::Snapshot(format!(
-                "broker receipt sink: sink path {} exists but is not a directory",
-                dir.display()
-            )));
-        }
-        let (shape, reason) = broker_sink_verdict(dir)?;
-        if shape == BrokerSinkShape::Hardened {
+
+        // The holds (sink and parent) live until this function returns.
+        let held = broker_held_sink_verdict(dir)?;
+        if held.verdict.0 == BrokerSinkShape::Hardened {
             return Ok(());
         }
-        tracing::debug!(
-            sink = %dir.display(),
-            reason = %reason,
-            "broker receipt sink: legacy (pre-hardening) shape; applying the phase-118 guard"
-        );
+        broker_refuse_broad_grant(&held)?;
+        let sink = held.held.path();
+        broker_warn_legacy_sink_once(sink, &held.verdict.1);
+        #[cfg(test)]
+        broker_sink_test_hooks::run_held(sink);
+
         if let Some(sid) = package_sid {
-            nono::deny_sid_on_path(dir, sid, DENY_MASK)?;
+            nono::deny_sid_on_path(sink, sid, DENY_MASK)?;
         }
-        nono::try_set_mandatory_label(dir, LABEL_MASK)?;
+        nono::try_set_mandatory_label(sink, LABEL_MASK)?;
+
+        drop(held);
         Ok(())
+    }
+
+    /// TEST-ONLY hooks into the guard flow (mirror of the CLI's
+    /// `sink_race_hook`): `race` runs between a missing sink's parent create
+    /// and its hardened create, so a test can plant a concurrent creator's
+    /// directory there; `held` runs inside the Legacy guard while the sink
+    /// and its parent are held, before the DENY ACE and label writes, so a
+    /// test can prove the holds. Thread-local; compiled only under
+    /// `cfg(test)`.
+    #[cfg(test)]
+    mod broker_sink_test_hooks {
+        use std::cell::RefCell;
+        use std::path::Path;
+
+        type Hook = Box<dyn FnOnce(&Path)>;
+
+        thread_local! {
+            static RACE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+            static HELD: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        }
+
+        /// Install `hook` for the next missing-sink create on this thread.
+        pub(super) fn set_race(hook: impl FnOnce(&Path) + 'static) {
+            RACE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        }
+
+        /// Run (and clear) the installed race hook, if any.
+        pub(super) fn run_race(dir: &Path) {
+            if let Some(hook) = RACE.with(|h| h.borrow_mut().take()) {
+                hook(dir);
+            }
+        }
+
+        /// Install `hook` for the next Legacy guard on this thread.
+        pub(super) fn set_held(hook: impl FnOnce(&Path) + 'static) {
+            HELD.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        }
+
+        /// Run (and clear) the installed held hook, if any.
+        pub(super) fn run_held(dir: &Path) {
+            if let Some(hook) = HELD.with(|h| h.borrow_mut().take()) {
+                hook(dir);
+            }
+        }
+    }
+
+    /// Mirror of `create_missing_sink` (plan 126.1-57): `create_dir_all` the
+    /// parent, then create the sink ATOMICALLY in the hardened shape. A
+    /// concurrent creator that wins the race (`ERROR_ALREADY_EXISTS`) is not
+    /// adopted: the caller classifies whatever is there with the full
+    /// verdict.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when the parent or the sink cannot be created (other than
+    /// `ERROR_ALREADY_EXISTS`).
+    fn broker_create_missing_sink(dir: &std::path::Path) -> NonoResult<()> {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                NonoError::Snapshot(format!(
+                    "broker receipt sink: failed to create the sink's parent directory {} ({e})",
+                    parent.display()
+                ))
+            })?;
+        }
+        #[cfg(test)]
+        broker_sink_test_hooks::run_race(dir);
+        match nono::create_dir_with_protected_dacl(dir, &broker_hardened_sink_entries()) {
+            Ok(()) => Ok(()),
+            // A concurrent creator won the race: the caller classifies it.
+            Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Mirror of `held_sink_verdict`: the holding verdict as the guard and
+    /// the writer use it. Every READ failure (an `Io` error: a reparse point,
+    /// a non-directory, a path that resolves elsewhere; or a descriptor/label
+    /// read the core reports as `DaclApplyFailed`/`LabelApplyFailed`) is
+    /// re-raised as `Snapshot` naming the sink.
+    fn broker_held_sink_verdict(dir: &std::path::Path) -> NonoResult<BrokerHeldVerdict> {
+        broker_sink_verdict_held(dir).map_err(|e| broker_descriptor_unreadable_error(e, dir))
+    }
+
+    /// Mirror of `held_sink_verdict_unhinted`, for the revoke (which only
+    /// logs): a read failure becomes a one-line `Snapshot` naming the sink.
+    fn broker_held_sink_verdict_unhinted(dir: &std::path::Path) -> NonoResult<BrokerHeldVerdict> {
+        broker_sink_verdict_held(dir).map_err(|e| match broker_verdict_read_detail(&e) {
+            Some(detail) => NonoError::Snapshot(format!(
+                "broker receipt sink: cannot hold and classify the sink {} ({detail})",
+                dir.display()
+            )),
+            None => e,
+        })
+    }
+
+    /// Mirror of `verdict_read_detail`: the one-line detail of a verdict READ
+    /// failure, never worded as an "apply" failure. `None` for any other
+    /// error.
+    fn broker_verdict_read_detail(err: &NonoError) -> Option<String> {
+        match err {
+            NonoError::Io(io) => Some(io.to_string()),
+            NonoError::LabelApplyFailed { hresult, .. }
+            | NonoError::DaclApplyFailed { hresult, .. } => Some(format!(
+                "a security descriptor read failed with OS error 0x{hresult:08X}"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Mirror of `descriptor_unreadable_error`: a verdict read failure as
+    /// `Snapshot`.
+    fn broker_descriptor_unreadable_error(err: NonoError, dir: &std::path::Path) -> NonoError {
+        match broker_verdict_read_detail(&err) {
+            Some(detail) => NonoError::Snapshot(format!(
+                "broker receipt sink: cannot hold and classify the sink {} ({detail})",
+                dir.display()
+            )),
+            None => err,
+        }
+    }
+
+    /// Mirror of `refuse_broad_grant`: a Legacy sink on which a broad
+    /// principal holds a right in [`MIRROR_REACL_OR_DELETE_CLASS`]
+    /// ([`broker_broad_principal_can_reacl_or_delete`]) is refused, with no
+    /// write.
+    fn broker_refuse_broad_grant(held: &BrokerHeldVerdict) -> NonoResult<()> {
+        if held.verdict.0 == BrokerSinkShape::Legacy
+            && broker_broad_principal_can_reacl_or_delete(&held.sddl)
+        {
+            return Err(NonoError::Snapshot(format!(
+                "broker receipt sink: the receipt sink {} {MIRROR_BROAD_GRANT_REFUSAL}",
+                held.held.path().display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mirror of `BROAD_GRANT_REFUSAL`: the fixed refusal text of the
+    /// broad-grant rule (no SID, no contents).
+    const MIRROR_BROAD_GRANT_REFUSAL: &str = "grants Everyone, Authenticated Users, Users or \
+         Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to \
+         write receipts into it";
+
+    /// Mirror of `LEGACY_SINK_WARNING`: the Legacy-sink warning text.
+    const MIRROR_LEGACY_SINK_WARNING: &str = "the receipt sink is in the legacy (pre-hardening) \
+         shape; applying the phase-118 guard. An administrator can bring it to the hardened shape \
+         with the setup commands";
+
+    /// Mirror of `LEGACY_SINK_WARNED`: the process-global set of sink paths
+    /// a Legacy warning was already emitted for, ONE `nono_security` warning
+    /// per sink path per process.
+    static BROKER_LEGACY_SINK_WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+    /// Serializes the tests that reset [`BROKER_LEGACY_SINK_WARNED`], so a
+    /// "warns once" test never depends on test order.
+    #[cfg(test)]
+    static BROKER_LEGACY_WARNING_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Clear [`BROKER_LEGACY_SINK_WARNED`]. The caller holds
+    /// [`BROKER_LEGACY_WARNING_SERIAL`].
+    #[cfg(test)]
+    fn reset_broker_legacy_sink_warnings() {
+        BROKER_LEGACY_SINK_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Mirror of `warn_legacy_sink_once`: emit the Legacy-sink warning for
+    /// `dir` unless it was already emitted for that path in this process. It
+    /// names the sink and the fixed reason, never any contents.
+    fn broker_warn_legacy_sink_once(dir: &std::path::Path, reason: &BrokerLegacyReason) {
+        let first = BROKER_LEGACY_SINK_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dir.to_path_buf());
+        if first {
+            tracing::warn!(
+                target: "nono_security",
+                sink = %dir.display(),
+                reason = %reason,
+                "broker receipt sink: {MIRROR_LEGACY_SINK_WARNING}"
+            );
+        }
     }
 
     /// RAII guard that revokes THIS broker session's per-run AppContainer
@@ -1717,11 +2025,21 @@ mod broker {
         /// (where nothing is applied) this performs no DACL write. A read
         /// failure warns and skips the revoke: a stale DENY ACE is
         /// fail-secure.
+        ///
+        /// Plan 126.1-60 (mirror of plan 126.1-57): the sink and its parent
+        /// are held ([`nono::open_directory_holding`]) and the DACL is read
+        /// through the sink handle, so the revoke lands on the object that
+        /// was read.
         fn drop(&mut self) {
-            match broker_sink_dacl_has_ace_for(&self.dir, &self.sid) {
-                Ok(false) => {}
-                Ok(true) => {
-                    if let Err(e) = nono::revoke_sid_on_path(&self.dir, &self.sid) {
+            let read = broker_held_sink_verdict_unhinted(&self.dir).and_then(|held| {
+                let has_ace = broker_sddl_has_ace_for(&held.sddl, held.held.path(), &self.sid)?;
+                Ok((held, has_ace))
+            });
+            match read {
+                Ok((_, false)) => {}
+                Ok((held, true)) => {
+                    // `held` keeps the sink and its parent held across the revoke.
+                    if let Err(e) = nono::revoke_sid_on_path(held.held.path(), &self.sid) {
                         tracing::warn!(
                             dir = %self.dir.display(),
                             sid = %self.sid,
@@ -1791,6 +2109,12 @@ mod broker {
         head: [u8; 32],
         sequence: u64,
         file_path: PathBuf,
+        /// The sink and its parent, held for the writer's whole life (plan
+        /// 126.1-60, mirror of `ReceiptWriter::_held`): opened in
+        /// [`BrokerReceiptWriter::new`] before any read or create, so the
+        /// chain-file create or resume and every append land in the sink
+        /// that was classified.
+        _held: BrokerHeldSink,
     }
 
     impl BrokerReceiptWriter {
@@ -1830,7 +2154,15 @@ mod broker {
             } else {
                 session_id
             };
-            let file_path = sink_dir.join(format!("{safe_id}.broker.jsonl"));
+            // Plan 126.1-60 (mirror of plan 126.1-57): hold the sink and its
+            // parent BEFORE any read or create, re-read the verdict through
+            // the held sink, and refuse the broad-grant shape the guard
+            // refuses (a sink swapped between the guard and this writer is
+            // classified again).
+            let held = broker_held_sink_verdict(sink_dir)?;
+            broker_refuse_broad_grant(&held)?;
+            let held = held.held;
+            let file_path = held.path().join(format!("{safe_id}.broker.jsonl"));
 
             // Plan 46 (R4-B-CR-01): a new segment is created ATOMICALLY with
             // its own protected DACL (the CLI's chain-file entries); an
@@ -1866,6 +2198,7 @@ mod broker {
                 head,
                 sequence,
                 file_path,
+                _held: held,
             })
         }
 
@@ -3987,7 +4320,15 @@ mod broker {
         fn broker_receipt_sink_dir_joins_nono_receipts_onto_a_validated_base() {
             let base = std::path::Path::new(r"C:\ProgramData");
             match broker_receipt_sink_dir(Some(base)) {
-                Ok(dir) => assert_eq!(dir, base.join("nono").join("receipts")),
+                // Plan 126.1-60: the known folder (long form) is joined, never
+                // the argv spelling.
+                Ok(dir) => assert_eq!(
+                    dir,
+                    nono::long_path_name(&nono::known_folder_program_data().unwrap())
+                        .unwrap()
+                        .join("nono")
+                        .join("receipts")
+                ),
                 Err(e) => eprintln!(
                     "skipping join assertion: this host's C:\\ProgramData did not validate: {e}"
                 ),
@@ -4560,6 +4901,231 @@ mod broker {
                 &p(r"C:\ProgramData\nono\receipts"),
                 &p(r"C:\ProgramData\nono\receipts\x")
             ));
+        }
+
+        // ── Phase 126.1 plan 60: the CLI's guard and write flow (plan 57) ──
+
+        /// Mirror of `writer_holds_sink_and_parent`: the guard holds the sink
+        /// and its parent across its Legacy writes (checked from inside the
+        /// guard, through the `held` hook), and the writer holds both for its
+        /// whole life; once either drops, both can be renamed.
+        #[test]
+        fn broker_guard_holds_sink_and_parent() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let parent = root.join("parent");
+            let sink = parent.join("receipts");
+            std::fs::create_dir_all(&sink).unwrap();
+            let sink_moved = parent.join("receipts-moved");
+            let parent_moved = root.join("parent-moved");
+
+            // The guard (a plain, Legacy sink): try both renames while held.
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let record = std::rc::Rc::clone(&seen);
+            let (s, sm, p, pm) = (
+                sink.clone(),
+                sink_moved.clone(),
+                parent.clone(),
+                parent_moved.clone(),
+            );
+            broker_sink_test_hooks::set_held(move |_| {
+                *record.borrow_mut() = Some((
+                    std::fs::rename(&s, &sm).is_err(),
+                    std::fs::rename(&p, &pm).is_err(),
+                ));
+            });
+            let guarded = ensure_broker_receipt_sink_guarded(&sink, None);
+            assert_eq!(
+                *seen.borrow(),
+                Some((true, true)),
+                "the guard holds the sink and its parent across its writes (sink, parent \
+                 rename refused)"
+            );
+            guarded.unwrap();
+
+            // The writer.
+            let mut writer = BrokerReceiptWriter::new("broker-holds", &sink).unwrap();
+            assert!(
+                std::fs::rename(&sink, &sink_moved).is_err(),
+                "the sink cannot be renamed while the writer holds it"
+            );
+            assert!(
+                std::fs::rename(&parent, &parent_moved).is_err(),
+                "the sink's parent cannot be renamed while the writer holds it"
+            );
+            writer.write_receipt(&sample_receipt()).unwrap();
+            drop(writer);
+
+            std::fs::rename(&sink, &sink_moved).expect("the sink is released on drop");
+            std::fs::rename(&sink_moved, &sink).unwrap();
+            std::fs::rename(&parent, &parent_moved).expect("the parent is released on drop");
+        }
+
+        /// Mirror of `guard_refuses_junction_without_writing`: a junction at
+        /// the sink path is refused by the guard and the writer before any
+        /// write; the target's SDDL and labels are unchanged.
+        #[test]
+        fn broker_guard_refuses_junction_without_writing() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            // A plain (Legacy) directory: a guard that followed the junction
+            // would write a DENY ACE and a label on it.
+            let target = root.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let before = descriptor_and_labels(&target);
+            let link = root.join("sink-link");
+            mklink_junction(&link, &target);
+
+            let err =
+                ensure_broker_receipt_sink_guarded(&link, Some(TEST_PACKAGE_SID)).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            let err = BrokerReceiptWriter::new("through-junction", &link).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            assert_eq!(
+                descriptor_and_labels(&target),
+                before,
+                "the target's SDDL and labels are unchanged"
+            );
+            assert!(!broker_sink_dacl_has_ace_for(&target, TEST_PACKAGE_SID).unwrap());
+            assert!(
+                std::fs::read_dir(&target).unwrap().next().is_none(),
+                "nothing was created through the junction"
+            );
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        /// Mirror of `legacy_sink_warns_once_per_path`: a Legacy sink warns
+        /// ONCE per sink path per process, names the sink and the reason, and
+        /// never any contents. Reset under the serial lock.
+        #[test]
+        fn broker_legacy_warns_once_per_path() {
+            let _serial = BROKER_LEGACY_WARNING_SERIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reset_broker_legacy_sink_warnings();
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let (a_path, b_path) = (long_form(a.path()), long_form(b.path()));
+            std::fs::write(a_path.join("planted.jsonl"), b"PLANTED-CONTENT-7f3a").unwrap();
+
+            let logs = capture_logs(|| {
+                ensure_broker_receipt_sink_guarded(&a_path, None).unwrap();
+                ensure_broker_receipt_sink_guarded(&a_path, None).unwrap();
+                ensure_broker_receipt_sink_guarded(&b_path, None).unwrap();
+            });
+            let lines: Vec<&str> = logs
+                .lines()
+                .filter(|l| l.contains("legacy (pre-hardening) shape"))
+                .collect();
+            assert_eq!(lines.len(), 2, "one line per sink path: {logs}");
+            assert!(lines[0].contains(&a_path.display().to_string()), "{logs}");
+            assert!(lines[1].contains(&b_path.display().to_string()), "{logs}");
+            let reason = BrokerLegacyReason::Descriptor.to_string();
+            assert!(lines.iter().all(|l| l.contains(&reason)), "{logs}");
+            assert!(lines.iter().all(|l| l.contains("nono_security")), "{logs}");
+            assert!(!logs.contains("PLANTED-CONTENT"), "no contents: {logs}");
+        }
+
+        /// Mirror of `broad_grant_sink_refused`: a user-owned scratch sink
+        /// given `Users:(OI)(CI)(M,WDAC,WO)` (icacls, non-elevated) is refused
+        /// by the guard and the writer, naming the broad grant, with SDDL and
+        /// labels unchanged and no chain file created.
+        #[test]
+        fn broker_broad_grant_refused() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let sink = root.join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let status = std::process::Command::new("icacls")
+                .arg(&sink)
+                .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M,WDAC,WO)", "/Q"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "icacls must add the broad grant");
+            let before = descriptor_and_labels(&sink);
+            assert!(
+                broker_broad_principal_can_reacl_or_delete(&before.0),
+                "precondition: the broad grant is on disk: {}",
+                before.0
+            );
+
+            let err =
+                ensure_broker_receipt_sink_guarded(&sink, Some(TEST_PACKAGE_SID)).unwrap_err();
+            assert!(err.to_string().contains("broad grant"), "{err}");
+            let err = BrokerReceiptWriter::new("broad-grant", &sink).unwrap_err();
+            assert!(err.to_string().contains("broad grant"), "{err}");
+            assert_eq!(
+                descriptor_and_labels(&sink),
+                before,
+                "SDDL and labels before = after"
+            );
+            assert!(
+                std::fs::read_dir(&sink).unwrap().next().is_none(),
+                "no chain file was created"
+            );
+        }
+
+        /// Mirror of `race_classified_not_adopted` (R5-B-IN-04): a Legacy
+        /// directory planted between the sink's NotFound and its create is
+        /// classified with the full verdict (and its reason), not adopted as
+        /// the hardened create.
+        #[test]
+        fn broker_race_classified() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let sink = root.join("nono").join("receipts");
+            broker_sink_test_hooks::set_race(|dir: &std::path::Path| {
+                std::fs::create_dir(dir).unwrap()
+            });
+            let logs = capture_logs(|| ensure_broker_receipt_sink_guarded(&sink, None).unwrap());
+            assert!(
+                logs.contains(&sink.display().to_string())
+                    && logs.contains(&BrokerLegacyReason::Descriptor.to_string()),
+                "classified Legacy with its reason: {logs}"
+            );
+            let (sddl, label) = descriptor_snapshot(&sink);
+            assert!(
+                !sddl[sddl.find("D:").unwrap()..].starts_with("D:P"),
+                "not the hardened create: {sddl}"
+            );
+            assert!(label.is_some(), "the Legacy guard ran on the planted dir");
+        }
+
+        /// R5-B-WR-05 (broker half): an absolute base that is not owned by
+        /// the current user but is not the OS known folder (`C:\Windows`) is
+        /// refused; the known folder, in any spelling that canonicalizes to
+        /// it, gives the known path (long form) joined with `nono\receipts`.
+        #[test]
+        fn broker_sink_dir_requires_known_folder() {
+            let windows = std::path::Path::new(r"C:\Windows");
+            assert!(
+                !nono::path_is_owned_by_current_user(windows).unwrap(),
+                "precondition: C:\\Windows is not owned by the current user"
+            );
+            let err = broker_receipt_sink_dir(Some(windows)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("is not the OS-resolved machine-wide ProgramData root"),
+                "{err}"
+            );
+
+            let known = nono::known_folder_program_data().unwrap();
+            let want = nono::long_path_name(&known)
+                .unwrap()
+                .join("nono")
+                .join("receipts");
+            let lower = PathBuf::from(known.to_str().unwrap().to_ascii_lowercase());
+            let verbatim = PathBuf::from(format!(r"\\?\{}", known.display()));
+            for spelling in [known.clone(), lower, verbatim] {
+                let got = broker_receipt_sink_dir(Some(&spelling)).unwrap();
+                assert_eq!(
+                    got.as_os_str(),
+                    want.as_os_str(),
+                    "{}: the known folder is returned, not the argv spelling",
+                    spelling.display()
+                );
+            }
         }
 
         #[derive(Clone, Default)]
