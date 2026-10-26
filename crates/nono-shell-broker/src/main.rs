@@ -806,9 +806,7 @@ mod broker {
         "it is capped by OWNER RIGHTS but owned by a user other than the current user";
     const MIRROR_REASON_LABEL: &str =
         "it carries a mandatory label below Medium, or an effective label without NO_WRITE_UP";
-    #[cfg(test)]
     const MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX: &str = "its ancestor ";
-    #[cfg(test)]
     const MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX: &str =
         " is not owned by SYSTEM, Administrators or TrustedInstaller, or lets another principal \
          re-ACL, re-own, rename or delete it";
@@ -832,7 +830,6 @@ mod broker {
         /// A label below Medium, or an effective label without NO_WRITE_UP.
         Label,
         /// The first ancestor, top-down, that fails the Ancestor rule.
-        #[cfg(test)]
         UntrustedAncestor(PathBuf),
     }
 
@@ -843,7 +840,6 @@ mod broker {
                 BrokerLegacyReason::Descriptor => f.write_str(MIRROR_REASON_DESCRIPTOR),
                 BrokerLegacyReason::ForeignOwner => f.write_str(MIRROR_REASON_FOREIGN_OWNER),
                 BrokerLegacyReason::Label => f.write_str(MIRROR_REASON_LABEL),
-                #[cfg(test)]
                 BrokerLegacyReason::UntrustedAncestor(ancestor) => write!(
                     f,
                     "{MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX}{}{MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX}",
@@ -1068,7 +1064,6 @@ mod broker {
 
     /// Mirror of `sddl_flags_inherit_only`: an SDDL ACE flag string carries
     /// `IO` (two-letter tokens).
-    #[cfg(test)]
     fn mirror_sddl_flags_inherit_only(flags: &str) -> bool {
         flags.as_bytes().chunks(2).any(|t| t == b"IO")
     }
@@ -1078,7 +1073,6 @@ mod broker {
     /// Administrators or TrustedInstaller; a missing or NULL DACL fails; only
     /// allow and deny ACEs; deny and inherit-only ACEs are skipped; no other
     /// trustee may hold a right in [`MIRROR_REACL_OR_DELETE_CLASS`].
-    #[cfg(test)]
     fn broker_classify_ancestor_sddl(sddl: &str) -> std::result::Result<(), String> {
         let owner_start = sddl
             .strip_prefix("O:")
@@ -1160,24 +1154,212 @@ mod broker {
         })
     }
 
-    /// Mirror of the leaf half of `sink_verdict`: the sink is opened
-    /// no-follow and its owner, DACL and EVERY label ACE are read through
-    /// that handle and classified for the current user. `Err` when anything
-    /// cannot be read (never Legacy-by-default, never "no label").
-    fn broker_sink_shape(dir: &std::path::Path) -> NonoResult<BrokerSinkShape> {
-        let sink = nono::open_directory_no_follow_read(dir)?;
+    /// Mirror of `same_path_by_component`: a verbatim prefix (`\\?\C:`,
+    /// `\\?\UNC\`) equals its plain form, the drive letter, UNC server/share
+    /// and every `Normal` component compare ASCII case-insensitively,
+    /// everything else exactly, and the component counts must agree. Never a
+    /// string comparison.
+    fn mirror_same_path_by_component(a: &std::path::Path, b: &std::path::Path) -> bool {
+        use std::path::{Component, Prefix};
+
+        fn plain(p: Prefix<'_>) -> Prefix<'_> {
+            match p {
+                Prefix::VerbatimDisk(d) => Prefix::Disk(d),
+                Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+                other => other,
+            }
+        }
+        let mut left = a.components();
+        let mut right = b.components();
+        loop {
+            match (left.next(), right.next()) {
+                (None, None) => return true,
+                (Some(Component::Prefix(x)), Some(Component::Prefix(y))) => {
+                    let same = match (plain(x.kind()), plain(y.kind())) {
+                        (Prefix::Disk(p), Prefix::Disk(q)) => p.eq_ignore_ascii_case(&q),
+                        (Prefix::UNC(s1, h1), Prefix::UNC(s2, h2)) => {
+                            s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2)
+                        }
+                        (p, q) => p == q,
+                    };
+                    if !same {
+                        return false;
+                    }
+                }
+                (Some(Component::Normal(x)), Some(Component::Normal(y))) => {
+                    if !x.eq_ignore_ascii_case(y) {
+                        return false;
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Mirror of `check_sink_final_path`: the final path of the held sink
+    /// handle must be the walk's last entry (the sink's parent, opened
+    /// no-follow) joined with the sink's own name, compared by component.
+    fn broker_check_sink_final_path(
+        sink: &std::fs::File,
+        dir: &std::path::Path,
+        walked: &[(PathBuf, String)],
+    ) -> NonoResult<()> {
+        let invalid = |what: String| {
+            NonoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what))
+        };
+        let name = dir
+            .file_name()
+            .ok_or_else(|| invalid(format!("the sink path {} has no final name", dir.display())))?;
+        let (parent, _) = walked.last().ok_or_else(|| {
+            invalid(format!(
+                "the sink path {} has no parent directory",
+                dir.display()
+            ))
+        })?;
+        let final_path = nono::final_path_of_handle(sink).map_err(|e| {
+            NonoError::Io(std::io::Error::new(
+                e.kind(),
+                format!("reading the final path of the sink {}: {e}", dir.display()),
+            ))
+        })?;
+        let expected = parent.join(name);
+        if !mirror_same_path_by_component(&final_path, &expected) {
+            return Err(invalid(format!(
+                "the sink {} resolves elsewhere: it opens as {}",
+                dir.display(),
+                final_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mirror of `sink_verdict` (plan 126.1-56 order), read from the actual
+    /// object (R5-B-CR-01):
+    ///
+    /// 1. `dir` (absolute) is brought to its long form with
+    ///    [`nono::long_path_name`]: the broker does not trust the argv
+    ///    spelling, and the walk fails closed on an 8.3 component;
+    /// 2. the sink is opened with [`nono::open_directory_holding`] (a reparse
+    ///    point at the sink, or a non-directory, is `Err`), and its owner,
+    ///    DACL and every label ACE are read through THAT handle and
+    ///    classified for the current user ([`broker_classify_sink_sddl`]);
+    /// 3. every ancestor is opened top-down, no-follow, by
+    ///    [`nono::walk_ancestors_no_follow`] (a reparse point at ANY
+    ///    component is `Err`), and the sink handle's final path must equal
+    ///    the walked parent joined with the sink's name, by component;
+    /// 4. a Legacy leaf keeps its own reason; otherwise the first ancestor,
+    ///    top-down, that fails [`broker_classify_ancestor_sddl`] makes the
+    ///    sink Legacy([`BrokerLegacyReason::UntrustedAncestor`]).
+    ///
+    /// The holds on the sink and its parent across the writes are plan
+    /// 126.1-60/61; here the sink handle lives for the verdict only.
+    ///
+    /// # Errors
+    ///
+    /// `Err` (never Legacy-by-default, never "no label") on a relative path,
+    /// a path whose long form cannot be read, a reparse point or a
+    /// non-directory anywhere in the chain, a final path elsewhere, or a
+    /// descriptor, label, final path or current-user SID that cannot be read.
+    fn broker_sink_verdict(dir: &std::path::Path) -> NonoResult<BrokerSinkVerdict> {
+        if !dir.is_absolute() {
+            return Err(NonoError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("the sink path {} is not absolute", dir.display()),
+            )));
+        }
+        let long = nono::long_path_name(dir)?;
+        let dir = long.as_path();
+        // TEST-ONLY trusted-chain seam (mirror of the CLI's plan-56 seam): a
+        // scratch sink under %TEMP% has user-owned ancestors, so the Ancestor
+        // RULE is skipped for a sink under a `TrustedChain` root. The walk
+        // (reparse refusal, final-path check) still runs. No such seam exists
+        // in a non-test build.
+        #[cfg(test)]
+        let chain_trusted_by_seam = broker_test_sink_chain::trusts_chain_of(dir);
+        #[cfg(not(test))]
+        let chain_trusted_by_seam = false;
+
+        let sink = nono::open_directory_holding(dir)?;
         let sddl = nono::owner_dacl_sddl_of_file(&sink, dir)?;
         let labels = nono::mandatory_label_aces_of_file(&sink, dir)?;
         let current_user = nono::current_user_sid_string()?;
-        let (shape, reason) = broker_classify_sink_sddl(&sddl, &labels, &current_user);
-        if shape == BrokerSinkShape::Legacy {
-            tracing::debug!(
-                sink = %dir.display(),
-                reason = %reason,
-                "broker receipt sink: legacy (pre-hardening) shape"
-            );
+        let leaf = broker_classify_sink_sddl(&sddl, &labels, &current_user);
+
+        let walked = nono::walk_ancestors_no_follow(dir)?;
+        broker_check_sink_final_path(&sink, dir, &walked)?;
+
+        if leaf.0 == BrokerSinkShape::Hardened && !chain_trusted_by_seam {
+            if let Some((ancestor, _)) = walked
+                .iter()
+                .find(|(_, ancestor_sddl)| broker_classify_ancestor_sddl(ancestor_sddl).is_err())
+            {
+                return Ok(broker_legacy(BrokerLegacyReason::UntrustedAncestor(
+                    ancestor.clone(),
+                )));
+            }
         }
-        Ok(shape)
+        Ok(leaf)
+    }
+
+    /// TEST-ONLY trusted-chain seam for the broker (mirror of the CLI's
+    /// `test_sink_root::Override::with_trusted_chain`, plan 126.1-56
+    /// semantics): while a [`broker_test_sink_chain::TrustedChain`] lives,
+    /// every ancestor of a sink under its root, from the sink's parent up to
+    /// the volume root, counts as trusted for the Ancestor RULE only;
+    /// [`broker_sink_verdict`] still opens each of them no-follow, refuses a
+    /// reparse point and checks the final path. For %TEMP% scratch roots
+    /// only. Compiled only under `cfg(test)`.
+    #[cfg(test)]
+    mod broker_test_sink_chain {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, MutexGuard, PoisonError};
+
+        static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+        static SERIAL: Mutex<()> = Mutex::new(());
+
+        /// True when a [`TrustedChain`] is installed and `dir` lies under its
+        /// root, compared by component (`Path::starts_with`).
+        pub(super) fn trusts_chain_of(dir: &Path) -> bool {
+            ROOT.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|root| dir.starts_with(root))
+        }
+
+        /// Held by every [`TrustedChain`] and by tests that need no seam to
+        /// be installed.
+        pub(super) fn serial() -> MutexGuard<'static, ()> {
+            SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// RAII: the seam covers `root` while this lives; dropping it (also
+        /// on unwind) clears it.
+        pub(super) struct TrustedChain {
+            _serial: MutexGuard<'static, ()>,
+        }
+
+        impl TrustedChain {
+            pub(super) fn install(root: &Path) -> Self {
+                let serial = serial();
+                // Kept in long form, like the verdict's sink path. A root that
+                // does not exist keeps its spelling (the seam then does not
+                // match, which is stricter).
+                let root = nono::long_path_name(root).unwrap_or_else(|_| root.to_path_buf());
+                *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(root);
+                Self { _serial: serial }
+            }
+        }
+
+        impl Drop for TrustedChain {
+            fn drop(&mut self) {
+                *ROOT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
     }
 
     /// Mirror of `hardened_sink_entries`.
@@ -1429,9 +1611,15 @@ mod broker {
                 dir.display()
             )));
         }
-        if broker_sink_shape(dir)? == BrokerSinkShape::Hardened {
+        let (shape, reason) = broker_sink_verdict(dir)?;
+        if shape == BrokerSinkShape::Hardened {
             return Ok(());
         }
+        tracing::debug!(
+            sink = %dir.display(),
+            reason = %reason,
+            "broker receipt sink: legacy (pre-hardening) shape; applying the phase-118 guard"
+        );
         if let Some(sid) = package_sid {
             nono::deny_sid_on_path(dir, sid, DENY_MASK)?;
         }
@@ -4174,12 +4362,204 @@ mod broker {
             )
         }
 
-        /// A missing `<tmp>/programdata/receipts`, auto-created hardened. It
-        /// stays EMPTY so the parent tempdir can remove it.
-        fn auto_created_sink(parent: &std::path::Path) -> PathBuf {
+        /// The trusted-chain seam for a %TEMP% scratch root. Scratch sink under
+        /// %TEMP% has user-owned ancestors; the chain rule is covered by
+        /// broker_verdict_untrusted_ancestor_is_legacy.
+        fn trusted_chain(root: &std::path::Path) -> broker_test_sink_chain::TrustedChain {
+            broker_test_sink_chain::TrustedChain::install(root)
+        }
+
+        /// A missing `<tmp>/programdata/receipts`, auto-created hardened, with
+        /// the trusted-chain seam on `parent` held for the caller's lifetime
+        /// (scratch sink under %TEMP% has user-owned ancestors; the chain
+        /// rule is covered by broker_verdict_untrusted_ancestor_is_legacy).
+        /// It stays EMPTY so the parent tempdir can remove it.
+        fn auto_created_sink(
+            parent: &std::path::Path,
+        ) -> (PathBuf, broker_test_sink_chain::TrustedChain) {
+            let seam = trusted_chain(parent);
             let sink = parent.join("programdata").join("receipts");
             ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
-            sink
+            (sink, seam)
+        }
+
+        /// `p` in long form without the verbatim prefix (what `mklink`
+        /// accepts and what the no-follow walk compares).
+        fn long_form(p: &std::path::Path) -> PathBuf {
+            let canonical = std::fs::canonicalize(p).unwrap();
+            PathBuf::from(canonical.to_str().unwrap().trim_start_matches(r"\\?\"))
+        }
+
+        fn mklink_junction(link: &std::path::Path, target: &std::path::Path) {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J must succeed");
+        }
+
+        /// The owner, DACL and every label ACE of `dir`, read no-follow.
+        fn descriptor_and_labels(dir: &std::path::Path) -> (String, Vec<nono::MandatoryLabelAce>) {
+            let handle = nono::open_directory_no_follow_read(dir).unwrap();
+            (
+                nono::owner_dacl_sddl_of_file(&handle, dir).unwrap(),
+                nono::mandatory_label_aces_of_file(&handle, dir).unwrap(),
+            )
+        }
+
+        /// Plan 126.1-59 (mirror of `sink_verdict_junction_is_err`): a
+        /// junction at the sink path is refused by the holding open, never
+        /// classified through; the target is unchanged.
+        #[test]
+        fn broker_verdict_junction_is_err() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let (sink, _seam) = auto_created_sink(&root);
+            let before = descriptor_and_labels(&sink);
+            let link = root.join("sink-link");
+            mklink_junction(&link, &sink);
+            assert!(std::fs::metadata(&link).unwrap().is_dir(), "precondition");
+            let err = broker_sink_verdict(&link).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            assert_eq!(
+                descriptor_and_labels(&sink),
+                before,
+                "the target's SDDL and labels are unchanged"
+            );
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        /// Mirror of `sink_verdict_ancestor_junction_is_err`: a junction at
+        /// the sink's PARENT is refused by the top-down walk, though the sink
+        /// itself is a plain directory the holding open accepts.
+        #[test]
+        fn broker_verdict_ancestor_junction_is_err() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let (real_sink, _seam) = auto_created_sink(&root);
+            let real_parent = real_sink.parent().unwrap().to_path_buf();
+            let link = root.join("parent-link");
+            mklink_junction(&link, &real_parent);
+            let through = link.join("receipts");
+            // Precondition: the holding open of the sink path itself succeeds,
+            // so only the walk refuses it.
+            assert!(nono::open_directory_holding(&through).is_ok());
+            let err = broker_sink_verdict(&through).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("reparse point"), "{text}");
+            assert!(
+                text.contains("parent-link"),
+                "the junction is named: {text}"
+            );
+            // Control: the real path is Hardened under the same seam.
+            assert_eq!(broker_sink_verdict(&real_sink).unwrap(), BROKER_HARDENED);
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        /// Mirror of `sink_verdict_untrusted_ancestor_is_legacy`: a hardened
+        /// scratch sink under %TEMP% is Legacy(UntrustedAncestor(first
+        /// failing ancestor, top-down)) without the seam, with the CLI's
+        /// reason text, and Hardened with it. A Legacy leaf keeps its own
+        /// reason.
+        #[test]
+        fn broker_verdict_untrusted_ancestor_is_legacy() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let sink = root.join("nono").join("receipts");
+            {
+                let _seam = trusted_chain(&root);
+                ensure_broker_receipt_sink_guarded(&sink, None).unwrap();
+                assert_eq!(broker_sink_verdict(&sink).unwrap(), BROKER_HARDENED);
+            }
+            let serial = broker_test_sink_chain::serial();
+            let first_failing = nono::walk_ancestors_no_follow(&sink)
+                .unwrap()
+                .into_iter()
+                .find(|(_, sddl)| broker_classify_ancestor_sddl(sddl).is_err())
+                .map(|(p, _)| p)
+                .expect("a %TEMP% tree has a user-owned ancestor");
+            assert!(
+                root.starts_with(&first_failing),
+                "the first failing ancestor ({}) is at or above the scratch root",
+                first_failing.display()
+            );
+            let verdict = broker_sink_verdict(&sink).unwrap();
+            assert_eq!(
+                verdict,
+                broker_legacy(BrokerLegacyReason::UntrustedAncestor(first_failing.clone()))
+            );
+            let text = verdict.1.to_string();
+            assert_eq!(
+                text,
+                format!(
+                    "its ancestor {} is not owned by SYSTEM, Administrators or \
+                     TrustedInstaller, or lets another principal re-ACL, re-own, rename or \
+                     delete it",
+                    first_failing.display()
+                ),
+                "the CLI's UntrustedAncestor text"
+            );
+            // The leaf reason takes priority: a plain (inheriting) directory
+            // in the same untrusted chain is Legacy(Descriptor).
+            let plain = root.join("plain");
+            std::fs::create_dir(&plain).unwrap();
+            assert_eq!(
+                broker_sink_verdict(&plain).unwrap(),
+                broker_legacy(BrokerLegacyReason::Descriptor)
+            );
+            drop(serial);
+            // With the seam: Hardened again.
+            let _seam = trusted_chain(&root);
+            assert_eq!(broker_sink_verdict(&sink).unwrap(), BROKER_HARDENED);
+        }
+
+        /// Mirror of `seam_still_refuses_reparse`: the seam skips only the
+        /// Ancestor RULE. With it on, a junction at `<root>\nono` is still
+        /// refused by the walk.
+        #[test]
+        fn broker_seam_still_refuses_reparse() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let _seam = trusted_chain(&root);
+            let real = root.join("real");
+            let real_sink = real.join("receipts");
+            ensure_broker_receipt_sink_guarded(&real_sink, None).unwrap();
+            assert_eq!(broker_sink_verdict(&real_sink).unwrap(), BROKER_HARDENED);
+            let nono_link = root.join("nono");
+            mklink_junction(&nono_link, &real);
+            let sink = nono_link.join("receipts");
+            assert!(
+                broker_test_sink_chain::trusts_chain_of(&sink),
+                "precondition: the seam covers the sink"
+            );
+            let err = broker_sink_verdict(&sink).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            std::fs::remove_dir(&nono_link).unwrap();
+        }
+
+        /// The verdict refuses a relative sink path (it must not trust the
+        /// argv spelling), and the by-component compare treats a verbatim
+        /// prefix as its plain form and `nonoevil` as not `nono`.
+        #[test]
+        fn broker_verdict_relative_path_and_component_compare() {
+            let err = broker_sink_verdict(std::path::Path::new(r"nono\receipts")).unwrap_err();
+            assert!(err.to_string().contains("not absolute"), "{err}");
+            let p = |s: &str| PathBuf::from(s);
+            assert!(mirror_same_path_by_component(
+                &p(r"\\?\C:\ProgramData\nono\receipts"),
+                &p(r"c:\programdata\NONO\receipts")
+            ));
+            assert!(!mirror_same_path_by_component(
+                &p(r"C:\ProgramData\nonoevil"),
+                &p(r"C:\ProgramData\nono")
+            ));
+            assert!(!mirror_same_path_by_component(
+                &p(r"C:\ProgramData\nono\receipts"),
+                &p(r"C:\ProgramData\nono\receipts\x")
+            ));
         }
 
         #[derive(Clone, Default)]
@@ -4296,8 +4676,8 @@ mod broker {
         #[test]
         fn broker_hardened_sink_writes_nothing() {
             let parent = tempfile::tempdir().unwrap();
-            let sink = auto_created_sink(parent.path());
-            assert_eq!(broker_sink_shape(&sink).unwrap(), BrokerSinkShape::Hardened);
+            let (sink, _seam) = auto_created_sink(parent.path());
+            assert_eq!(broker_sink_verdict(&sink).unwrap(), BROKER_HARDENED);
             let before = descriptor_snapshot(&sink);
             assert!(before.1.is_none(), "the auto-create writes no label");
             let user = nono::current_user_sid_string().unwrap();
@@ -4316,8 +4696,8 @@ mod broker {
             // A plain tempdir (inherited DACL) is Legacy and still gets both guards.
             let legacy = tempfile::tempdir().unwrap();
             assert_eq!(
-                broker_sink_shape(legacy.path()).unwrap(),
-                BrokerSinkShape::Legacy
+                broker_sink_verdict(legacy.path()).unwrap(),
+                broker_legacy(BrokerLegacyReason::Descriptor)
             );
             ensure_broker_receipt_sink_guarded(legacy.path(), Some(TEST_PACKAGE_SID)).unwrap();
             assert!(broker_sink_dacl_has_ace_for(legacy.path(), TEST_PACKAGE_SID).unwrap());
@@ -4331,7 +4711,7 @@ mod broker {
         fn broker_sink_sid_guard_no_write_without_ace() {
             // Hardened: no revoke attempt (it would be denied and warn).
             let parent = tempfile::tempdir().unwrap();
-            let sink = auto_created_sink(parent.path());
+            let (sink, _seam) = auto_created_sink(parent.path());
             assert!(
                 nono::revoke_sid_on_path(&sink, TEST_PACKAGE_SID).is_err(),
                 "precondition: a revoke write on the hardened sink is denied, so any attempt logs"
