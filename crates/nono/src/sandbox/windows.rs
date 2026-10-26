@@ -8366,3 +8366,303 @@ mod ancestor_walk_tests {
         walk_ancestors_no_follow(&long.join("x")).unwrap();
     }
 }
+
+/// Phase 126.1 plan 54 Task 3: live premise probes. `#[ignore]`d; run from a
+/// NON-elevated shell with `--ignored --nocapture`. Each refuses to run
+/// elevated, works only in a `premise-probe-*` scratch tree under
+/// `temp_dir()` that it removes, and prints one `premise_probe <name> ...`
+/// line.
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod premise_probes {
+    use super::{
+        build_protected_acl, create_file_with_protected_dacl, current_user_sid_string,
+        open_directory_holding, open_directory_no_follow_read, read_mandatory_label_ace,
+        strip_verbatim_prefix, walk_ancestors_no_follow, ProtectedAce, HANDLE, OWNER_RIGHTS_SID,
+        PROTECTED_ACE_FULL_CONTROL, PROTECTED_ACE_READ, SE_FILE_OBJECT,
+    };
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::TempDir;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC,
+    };
+
+    fn system32_exe(name: &str) -> PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("windir"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        system_root.join("System32").join(format!("{name}.exe"))
+    }
+
+    fn make_junction(link: &Path, target: &Path) {
+        let output = Command::new(system32_exe("cmd"))
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J failed");
+    }
+
+    /// Whether the current process token is elevated (`TokenElevation`).
+    fn is_elevated() -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is a live
+        // out-pointer.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        assert!(ok != 0, "OpenProcessToken failed");
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        // SAFETY: `token` is a valid token handle; `elevation` is a live,
+        // writable TOKEN_ELEVATION of the size passed.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        // SAFETY: `token` is a valid handle owned here and closed once.
+        unsafe { CloseHandle(token) };
+        assert!(ok != 0, "GetTokenInformation(TokenElevation) failed");
+        elevation.TokenIsElevated != 0
+    }
+
+    /// Refuses to run elevated and returns a `premise-probe-*` scratch tree
+    /// and its long-form, non-verbatim path.
+    fn scratch() -> (TempDir, PathBuf) {
+        assert!(
+            !is_elevated(),
+            "premise probes refuse to run elevated: run them from a non-elevated shell"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix("premise-probe-")
+            .tempdir()
+            .unwrap();
+        let long = strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap());
+        (dir, long)
+    }
+
+    #[test]
+    #[ignore = "live premise probe; run non-elevated with --ignored --nocapture"]
+    fn premise_probe_junction() {
+        let (_guard, root) = scratch();
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir(&target).unwrap();
+        make_junction(&link, &target);
+        let std_metadata_is_dir = std::fs::metadata(&link)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let refused = |r: crate::Result<std::fs::File>| {
+            r.err()
+                .is_some_and(|e| e.to_string().contains("reparse point"))
+        };
+        let holding_refused = refused(open_directory_holding(&link));
+        let read_only_refused = refused(open_directory_no_follow_read(&link));
+        println!(
+            "premise_probe junction std_metadata_is_dir={std_metadata_is_dir} \
+             holding_refused={holding_refused} read_only_refused={read_only_refused}"
+        );
+        assert!(holding_refused && read_only_refused);
+    }
+
+    #[test]
+    #[ignore = "live premise probe; run non-elevated with --ignored --nocapture"]
+    fn premise_probe_held_dir() {
+        let (_guard, root) = scratch();
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        let child_moved = parent.join("child-moved");
+        let parent_moved = root.join("parent-moved");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let held = open_directory_holding(&child).unwrap();
+        let holding_child_rename_denied = match std::fs::rename(&child, &child_moved) {
+            Ok(()) => {
+                std::fs::rename(&child_moved, &child).unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        let holding_child_delete_denied = match std::fs::remove_dir(&child) {
+            Ok(()) => {
+                std::fs::create_dir(&child).unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        let holding_parent_rename_denied = match std::fs::rename(&parent, &parent_moved) {
+            Ok(()) => {
+                std::fs::rename(&parent_moved, &parent).unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        drop(held);
+
+        let read_only = open_directory_no_follow_read(&child).unwrap();
+        let read_only_child_rename_denied = match std::fs::rename(&child, &child_moved) {
+            Ok(()) => {
+                std::fs::rename(&child_moved, &child).unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        drop(read_only);
+
+        println!(
+            "premise_probe held_dir holding_child_rename_denied={holding_child_rename_denied} \
+             holding_child_delete_denied={holding_child_delete_denied} \
+             read_only_child_rename_denied={read_only_child_rename_denied} \
+             holding_parent_rename_denied={holding_parent_rename_denied}"
+        );
+        assert!(holding_child_rename_denied);
+        assert!(holding_child_delete_denied);
+        assert!(
+            !read_only_child_rename_denied,
+            "the read-only open must not hold"
+        );
+    }
+
+    /// Re-applies a protected DACL through an already-open handle.
+    fn set_dacl_by_handle(file: &std::fs::File, dir: &Path, entries: &[ProtectedAce]) -> u32 {
+        use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+        let acl = build_protected_acl(dir, entries, "premise_probe").unwrap();
+        // SAFETY: `file` owns a valid handle for the call; the ACL is owned by
+        // `acl`, alive across the call; owner, group and SACL are null.
+        unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl.0,
+                std::ptr::null(),
+            )
+        }
+    }
+
+    #[test]
+    #[ignore = "live premise probe; run non-elevated with --ignored --nocapture"]
+    fn premise_probe_retained_write_dac() {
+        let (_guard, root) = scratch();
+        let dir = root.join("dac");
+        std::fs::create_dir(&dir).unwrap();
+        let me = current_user_sid_string().unwrap();
+        let open_write_dac = |access: u32| {
+            std::fs::OpenOptions::new()
+                .access_mode(access)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dir)
+        };
+        let retained = open_write_dac(WRITE_DAC | READ_CONTROL).unwrap();
+        let locked = [
+            ProtectedAce {
+                sid: "S-1-5-18".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: "S-1-5-32-544".to_string(),
+                mask: PROTECTED_ACE_FULL_CONTROL,
+                inherit: false,
+            },
+            ProtectedAce {
+                sid: OWNER_RIGHTS_SID.to_string(),
+                mask: PROTECTED_ACE_READ | FILE_TRAVERSE,
+                inherit: false,
+            },
+        ];
+        super::apply_protected_dacl(&dir, &locked).unwrap();
+        let fresh_write_dac_denied = open_write_dac(WRITE_DAC).is_err();
+        let restore = [ProtectedAce {
+            sid: me,
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: true,
+        }];
+        let retained_handle_reacl_succeeded = set_dacl_by_handle(&retained, &dir, &restore) == 0;
+        drop(retained);
+        println!(
+            "premise_probe retained_write_dac fresh_write_dac_denied={fresh_write_dac_denied} \
+             retained_handle_reacl_succeeded={retained_handle_reacl_succeeded}"
+        );
+        assert!(fresh_write_dac_denied);
+        assert!(
+            retained_handle_reacl_succeeded,
+            "RESIDUE: {} keeps a locked DACL and may need an elevated delete",
+            dir.display()
+        );
+        // The restore took: a fresh WRITE_DAC open works again.
+        open_write_dac(WRITE_DAC).unwrap();
+    }
+
+    #[test]
+    #[ignore = "live premise probe; run non-elevated with --ignored --nocapture"]
+    fn premise_probe_inherited_low_label() {
+        let (_guard, root) = scratch();
+        let dir = root.join("low");
+        std::fs::create_dir(&dir).unwrap();
+        let output = Command::new(system32_exe("icacls"))
+            .arg(&dir)
+            .args(["/setintegritylevel", "(OI)(CI)L"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "icacls /setintegritylevel failed");
+        let file = dir.join("protected.txt");
+        let me = current_user_sid_string().unwrap();
+        let entries = [ProtectedAce {
+            sid: me,
+            mask: PROTECTED_ACE_FULL_CONTROL,
+            inherit: false,
+        }];
+        drop(create_file_with_protected_dacl(&file, &entries, FILE_GENERIC_READ).unwrap());
+        let label = read_mandatory_label_ace(&file).unwrap();
+        let file_label_inherited = label.is_some();
+        let (rid, flags) = label.map_or((0, 0), |(rid, _, flags)| (rid, flags));
+        println!(
+            "premise_probe inherited_low_label file_label_inherited={file_label_inherited} \
+             rid=0x{rid:X} flags=0x{flags:X}"
+        );
+    }
+
+    #[test]
+    #[ignore = "live premise probe; run non-elevated with --ignored --nocapture"]
+    fn premise_probe_walk_junction() {
+        let (_guard, root) = scratch();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("x")).unwrap();
+        let junction = root.join("j");
+        make_junction(&junction, &real);
+        let walk_intermediate_junction_refused =
+            walk_ancestors_no_follow(&junction.join("x").join("leaf"))
+                .err()
+                .is_some_and(|e| e.to_string().contains("reparse point"));
+        println!(
+            "premise_probe walk_junction \
+             walk_intermediate_junction_refused={walk_intermediate_junction_refused}"
+        );
+        assert!(walk_intermediate_junction_refused);
+    }
+}
