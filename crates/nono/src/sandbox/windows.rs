@@ -2535,6 +2535,170 @@ pub fn owner_dacl_sddl_of_file(file: &std::fs::File, label: &Path) -> Result<Str
     owner_dacl_sddl_of_sd(sd, label)
 }
 
+/// Builds a `NonoError::Io` for a failed READ: keeps the `io::ErrorKind` of
+/// the underlying error and prefixes the message with `reading <what>`, so a
+/// read failure is never reported as an apply failure (R5-B-IN-03).
+#[cfg(target_os = "windows")]
+fn reading_error(what: &str, err: &std::io::Error) -> NonoError {
+    NonoError::Io(std::io::Error::new(
+        err.kind(),
+        format!("reading {what}: {err}"),
+    ))
+}
+
+/// [`reading_error`] for a Win32 status code (`WIN32_ERROR`).
+#[cfg(target_os = "windows")]
+fn reading_status_error(what: &str, status: u32) -> NonoError {
+    let err = match i32::try_from(status) {
+        Ok(code) => std::io::Error::from_raw_os_error(code),
+        Err(_) => std::io::Error::other(format!("Win32 status 0x{status:08X}")),
+    };
+    reading_error(what, &err)
+}
+
+/// The one no-follow directory open behind [`open_directory_holding`] and
+/// [`open_directory_no_follow_read`].
+///
+/// `CreateFileW(OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
+/// FILE_FLAG_OPEN_REPARSE_POINT)`: the LAST path component is opened as
+/// itself, never followed. The handle is then checked with
+/// `GetFileInformationByHandle`: a reparse point (junction or symbolic link)
+/// or a non-directory is refused. Every failure is `NonoError::Io` and keeps
+/// the `io::ErrorKind` of the OS error (a missing path is `NotFound`).
+#[cfg(target_os = "windows")]
+fn open_directory_no_follow(path: &Path, access: u32, share: u32) -> Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
+    };
+
+    let what = format!("directory {} (no-follow open)", path.display());
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        // SAFETY: `wide_path` is a valid nul-terminated UTF-16 buffer that
+        // outlives the call; the security-attributes and template arguments
+        // are null, which OPEN_EXISTING permits.
+        CreateFileW(
+            wide_path.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(reading_error(&what, &std::io::Error::last_os_error()));
+    }
+    // SAFETY: `handle` is a valid handle just returned by CreateFileW and owned
+    // by nobody else; ownership moves into the File at once, which closes it
+    // on drop (including on every error return below).
+    let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is a plain C struct of integers; the
+    // all-zero bit pattern is valid and it is fully written on success.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call; `info` is a live, writable out-structure.
+        GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info)
+    };
+    if ok == 0 {
+        return Err(reading_error(&what, &std::io::Error::last_os_error()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(NonoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a reparse point (junction or symbolic link); refusing to follow it",
+                path.display()
+            ),
+        )));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(NonoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", path.display()),
+        )));
+    }
+    Ok(file)
+}
+
+/// Opens the directory `path` WITHOUT following a link at its last component
+/// and HOLDS it against rename and delete for as long as the returned handle
+/// lives.
+///
+/// - Access: `FILE_LIST_DIRECTORY | READ_CONTROL | SYNCHRONIZE`.
+///   `FILE_LIST_DIRECTORY` is the directory form of `FILE_READ_DATA` (the
+///   same bit, `0x1`). It is what makes this a hold: an open with no data
+///   access takes no part in share-mode checks (the rule documented on
+///   `open_chain_file_hold` in `nono-cli`'s
+///   `exec_strategy_windows/launch.rs`), so without it the handle would not
+///   restrict anyone.
+/// - Share: `FILE_SHARE_READ | FILE_SHARE_WRITE`, and NO `FILE_SHARE_DELETE`,
+///   so every open that asks for `DELETE` on this directory (a delete or a
+///   rename) fails with a sharing violation while the handle is held.
+/// - `READ_CONTROL` lets the caller read the owner, DACL and label BY HANDLE
+///   ([`owner_dacl_sddl_of_file`], [`mandatory_label_aces_of_file`]).
+///
+/// A reparse point (junction or symbolic link) or a non-directory at `path`
+/// is refused. Only the last component is opened no-follow; use
+/// [`walk_ancestors_no_follow`] for the components above it.
+///
+/// # Errors
+///
+/// `NonoError::Io` (with the OS `io::ErrorKind`) when the open fails, the
+/// object is a reparse point, or it is not a directory.
+#[cfg(target_os = "windows")]
+pub fn open_directory_holding(path: &Path) -> Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
+    };
+    open_directory_no_follow(
+        path,
+        FILE_LIST_DIRECTORY | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
+/// Opens the directory `path` WITHOUT following a link at its last component,
+/// for reading its attributes and security descriptor only. It never
+/// restricts anyone: the access holds no data right (so the handle takes no
+/// part in share-mode checks) and the share mode is
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`. This is the open
+/// the ancestor walk uses, so walking `C:\` or `C:\ProgramData` does not
+/// share-lock them for every other writer.
+///
+/// - Access: `READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE`.
+///
+/// A reparse point (junction or symbolic link) or a non-directory at `path`
+/// is refused.
+///
+/// # Errors
+///
+/// `NonoError::Io` (with the OS `io::ErrorKind`) when the open fails, the
+/// object is a reparse point, or it is not a directory.
+#[cfg(target_os = "windows")]
+pub fn open_directory_no_follow_read(path: &Path) -> Result<std::fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        SYNCHRONIZE,
+    };
+    open_directory_no_follow(
+        path,
+        READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
 /// Returns the SDDL SID string of the user in the current process token.
 ///
 /// # Errors
@@ -3019,16 +3183,228 @@ pub fn low_integrity_label_ace(path: &Path) -> Option<(u32, u32, u8)> {
     read_mandatory_label_ace(path).ok().flatten()
 }
 
-/// Fail-closed variant of [`low_integrity_label_ace`]: `Ok(None)` only when
-/// the label was READ and there is no SACL or no mandatory-label ACE; a
-/// failed read (`GetNamedSecurityInfoW` error) is `Err`, never "no label".
+/// One mandatory-label ACE (`SYSTEM_MANDATORY_LABEL_ACE`) as read back from a
+/// SACL: the integrity RID of its SID (e.g. `0x1000` for Low), its access
+/// `mask` (`NO_WRITE_UP` and friends) and the literal `AceFlags` byte
+/// (`INHERIT_ONLY_ACE`, `INHERITED_ACE`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MandatoryLabelAce {
+    /// Last subauthority of the label SID (the integrity level RID).
+    pub rid: u32,
+    /// The ACE's access mask.
+    pub mask: u32,
+    /// The ACE header's `AceFlags` byte.
+    pub flags: u8,
+}
+
+/// Walks EVERY ACE of `sacl` and returns every mandatory-label ACE, in ACL
+/// order. Fail-closed: a `GetAce` failure, a null ACE or SID pointer, an ACE
+/// that does not fit inside the ACL, a label ACE too short for its SID, or a
+/// label SID with zero subauthorities is an `Err` naming `label`, never a
+/// skipped ACE (R5-B-IN-01). A null `sacl` is "no SACL": `Ok(vec![])`.
 ///
-/// Phase 126.1 plan 46: the receipt-sink shape check must not mistake an
-/// unreadable label for an absent one.
+/// # Safety
+///
+/// `sacl` must be null or point at a readable ACL whose first `AclSize` bytes
+/// are valid for reads for the duration of the call.
+#[cfg(target_os = "windows")]
+unsafe fn label_aces_from_sacl(sacl: *const ACL, label: &Path) -> Result<Vec<MandatoryLabelAce>> {
+    use windows_sys::Win32::Security::GetLengthSid;
+
+    let malformed = |why: String| {
+        NonoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "reading the mandatory label of {}: malformed SACL ({why})",
+                label.display()
+            ),
+        ))
+    };
+    if sacl.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the caller guarantees `sacl` points at a readable ACL header.
+    let (ace_count, acl_size) = unsafe { ((*sacl).AceCount, usize::from((*sacl).AclSize)) };
+    let acl_base = sacl as usize;
+    let mut out = Vec::new();
+    for index in 0..ace_count {
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            // SAFETY: `sacl` is a valid ACL pointer (caller contract); `ace`
+            // is a live out-pointer. GetAce bounds the index by AceCount and
+            // the ACE position by AclSize.
+            GetAce(sacl, u32::from(index), &mut ace)
+        };
+        if ok == 0 {
+            return Err(malformed(format!("GetAce failed for ACE {index}")));
+        }
+        if ace.is_null() {
+            return Err(malformed(format!("GetAce returned a null ACE {index}")));
+        }
+        let offset = (ace as usize)
+            .checked_sub(acl_base)
+            .ok_or_else(|| malformed(format!("ACE {index} lies before the ACL")))?;
+        let header_end = offset
+            .checked_add(size_of::<ACE_HEADER>())
+            .ok_or_else(|| malformed(format!("ACE {index} offset overflows")))?;
+        if header_end > acl_size {
+            return Err(malformed(format!(
+                "ACE {index} header lies outside the ACL"
+            )));
+        }
+        let header = unsafe {
+            // SAFETY: GetAce returned this pointer and the header was just
+            // shown to lie inside the ACL's AclSize bytes.
+            &*(ace as *const ACE_HEADER)
+        };
+        let ace_size = usize::from(header.AceSize);
+        let ace_end = offset
+            .checked_add(ace_size)
+            .ok_or_else(|| malformed(format!("ACE {index} size overflows")))?;
+        if ace_size < size_of::<ACE_HEADER>() || ace_end > acl_size {
+            return Err(malformed(format!(
+                "ACE {index} (size {ace_size}) does not fit inside the ACL"
+            )));
+        }
+        if u32::from(header.AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+            continue;
+        }
+        // Header + Mask + the fixed part of a SID (revision, count, authority).
+        let sid_offset = size_of::<ACE_HEADER>() + size_of::<u32>();
+        if ace_size < sid_offset + 8 {
+            return Err(malformed(format!(
+                "label ACE {index} (size {ace_size}) is too short for a SID"
+            )));
+        }
+        let label_ace = unsafe {
+            // SAFETY: AceType checked above and the ACE's AceSize bytes lie
+            // inside the ACL, covering the header, Mask and SID header.
+            &*(ace as *const SYSTEM_MANDATORY_LABEL_ACE)
+        };
+        let mask = label_ace.Mask;
+        let sid: windows_sys::Win32::Security::PSID =
+            (&label_ace.SidStart as *const u32).cast_mut().cast();
+        if sid.is_null() {
+            return Err(malformed(format!("label ACE {index} has a null SID")));
+        }
+        let subauthority_count = unsafe {
+            // SAFETY: `sid` points at the SID header embedded in the label ACE,
+            // inside the ACE's bounds (checked above).
+            GetSidSubAuthorityCount(sid)
+        };
+        if subauthority_count.is_null() {
+            return Err(malformed(format!(
+                "label ACE {index}: GetSidSubAuthorityCount returned null"
+            )));
+        }
+        let subauthority_count = unsafe {
+            // SAFETY: just checked for non-null; it points into the SID header.
+            *subauthority_count
+        };
+        if subauthority_count == 0 {
+            return Err(malformed(format!(
+                "label ACE {index} SID has zero subauthorities"
+            )));
+        }
+        // SAFETY: the SID header (8 bytes) lies inside the ACE (checked above),
+        // so GetLengthSid reads only the subauthority count it needs.
+        let sid_len = usize::try_from(unsafe { GetLengthSid(sid) })
+            .map_err(|_| malformed(format!("label ACE {index} SID length overflows")))?;
+        if sid_offset
+            .checked_add(sid_len)
+            .is_none_or(|end| end > ace_size)
+        {
+            return Err(malformed(format!(
+                "label ACE {index} SID (length {sid_len}) overruns the ACE (size {ace_size})"
+            )));
+        }
+        let rid = unsafe {
+            // SAFETY: the SID has at least one subauthority and its full length
+            // lies inside the ACE, so the last subauthority pointer is valid.
+            GetSidSubAuthority(sid, u32::from(subauthority_count) - 1)
+        };
+        if rid.is_null() {
+            return Err(malformed(format!(
+                "label ACE {index}: GetSidSubAuthority returned null"
+            )));
+        }
+        let rid = unsafe {
+            // SAFETY: just checked for non-null; it points into the ACE buffer.
+            *rid
+        };
+        out.push(MandatoryLabelAce {
+            rid,
+            mask,
+            flags: header.AceFlags,
+        });
+    }
+    Ok(out)
+}
+
+/// Reads EVERY mandatory-label ACE of the object behind the open file `file`,
+/// BY HANDLE (`GetSecurityInfo(LABEL_SECURITY_INFORMATION)`), so the answer is
+/// about the exact object the caller holds open. `label` names the object in
+/// errors only. The handle needs `READ_CONTROL` (both
+/// [`open_directory_holding`] and [`open_directory_no_follow_read`] have it).
+///
+/// `Ok(vec![])` means the label was READ and there is none.
 ///
 /// # Errors
 ///
-/// `Err` when the label cannot be read.
+/// `NonoError::Io` whose text says "reading the mandatory label of ..." when
+/// the label cannot be read or any ACE is malformed. Never `LabelApplyFailed`.
+#[cfg(target_os = "windows")]
+pub fn mandatory_label_aces_of_file(
+    file: &std::fs::File,
+    label: &Path,
+) -> Result<Vec<MandatoryLabelAce>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        // SAFETY: `file` owns a valid open handle for the duration of the
+        // call; out-pointers are live; on success the SD is freed by
+        // `_sd_guard` and `sacl` points into it.
+        GetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if status != 0 {
+        return Err(reading_status_error(
+            &format!("the mandatory label of {}", label.display()),
+            status,
+        ));
+    }
+    let _sd_guard = OwnedSecurityDescriptor(sd);
+    // SAFETY: `sacl` is null or points into the self-relative SD owned by
+    // `_sd_guard`, alive across this call.
+    unsafe { label_aces_from_sacl(sacl, label) }
+}
+
+/// Fail-closed variant of [`low_integrity_label_ace`]: `Ok(None)` only when
+/// the label was READ and there is no SACL or no mandatory-label ACE; a
+/// failed read (`GetNamedSecurityInfoW` error) or a malformed ACE is `Err`,
+/// never "no label". Returns the FIRST mandatory-label ACE; every ACE is
+/// walked and checked ([`mandatory_label_aces_of_file`] returns all of them,
+/// by handle).
+///
+/// Phase 126.1 plan 46: the receipt-sink shape check must not mistake an
+/// unreadable label for an absent one. Plan 54 (R5-B-IN-01, R5-B-IN-03): a
+/// malformed ACE is no longer skipped, and a read failure is `NonoError::Io`
+/// with "reading the mandatory label of <path>", not `LabelApplyFailed`.
+///
+/// # Errors
+///
+/// `NonoError::Io` when the label cannot be read or an ACE is malformed.
 pub fn read_mandatory_label_ace(path: &Path) -> Result<Option<(u32, u32, u8)>> {
     let wide_path: Vec<u16> = path
         .as_os_str()
@@ -3054,78 +3430,16 @@ pub fn read_mandatory_label_ace(path: &Path) -> Result<Option<(u32, u32, u8)>> {
         )
     };
     if status != 0 {
-        return Err(NonoError::LabelApplyFailed {
-            path: path.to_path_buf(),
-            hresult: status,
-            hint: format!(
-                "GetNamedSecurityInfoW(LABEL_SECURITY_INFORMATION) returned 0x{status:08X} while \
-                 reading the mandatory label of {}",
-                path.display()
-            ),
-        });
+        return Err(reading_status_error(
+            &format!("the mandatory label of {}", path.display()),
+            status,
+        ));
     }
     let _sd_guard = OwnedSecurityDescriptor(security_descriptor);
-    if sacl.is_null() {
-        return Ok(None);
-    }
-
-    let ace_count = unsafe {
-        // SAFETY: `sacl` is populated by GetNamedSecurityInfoW on success.
-        (*sacl).AceCount
-    };
-    for index in 0..ace_count {
-        let mut ace = std::ptr::null_mut();
-        let ok = unsafe {
-            // SAFETY: `sacl` is a valid ACL pointer; `ace` is a valid out-pointer.
-            GetAce(sacl, u32::from(index), &mut ace)
-        };
-        if ok == 0 || ace.is_null() {
-            continue;
-        }
-        let header = unsafe {
-            // SAFETY: `ace` points to a valid ACE entry returned by GetAce.
-            &*(ace as *const ACE_HEADER)
-        };
-        if u32::from(header.AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
-            continue;
-        }
-        let label_ace = unsafe {
-            // SAFETY: AceType checked above; bytes are a SYSTEM_MANDATORY_LABEL_ACE.
-            &*(ace as *const SYSTEM_MANDATORY_LABEL_ACE)
-        };
-        let mask = label_ace.Mask;
-        let sid = (&label_ace.SidStart as *const u32).cast_mut().cast();
-        let subauthority_count = unsafe {
-            // SAFETY: `sid` points to the SID embedded in the label ACE.
-            GetSidSubAuthorityCount(sid)
-        };
-        if subauthority_count.is_null() {
-            continue;
-        }
-        let subauthority_count = unsafe {
-            // SAFETY: subauthority_count was just checked for non-null.
-            *subauthority_count
-        };
-        if subauthority_count == 0 {
-            continue;
-        }
-        let rid = unsafe {
-            // SAFETY: SID has at least one subauthority; final RID pointer is valid.
-            GetSidSubAuthority(sid, u32::from(subauthority_count) - 1)
-        };
-        if rid.is_null() {
-            continue;
-        }
-        return Ok(Some((
-            unsafe {
-                // SAFETY: `rid` was just checked for non-null and points into the ACE buffer.
-                *rid
-            },
-            mask,
-            header.AceFlags,
-        )));
-    }
-    Ok(None)
+    // SAFETY: `sacl` is null or points into the SD owned by `_sd_guard`,
+    // alive across this call.
+    let aces = unsafe { label_aces_from_sacl(sacl, path) }?;
+    Ok(aces.first().map(|ace| (ace.rid, ace.mask, ace.flags)))
 }
 
 /// Reads back the **effective** mandatory-label ACE on `path`, returning
@@ -7483,5 +7797,215 @@ mod protected_dacl_tests {
             "A14 owner re-apply DACL: {:?}",
             apply_protected_dacl(&g, &base_entries()).map(|_| ())
         );
+    }
+}
+
+/// Phase 126.1 plan 54: the no-follow directory opens (holding and read-only),
+/// the all-ACE label reader and its fail-closed read errors.
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod no_follow_tests {
+    use super::{
+        label_aces_from_sacl, mandatory_label_aces_of_file, open_directory_holding,
+        open_directory_no_follow_read, owner_dacl_sddl, owner_dacl_sddl_of_file,
+        read_mandatory_label_ace, try_set_mandatory_label, MandatoryLabelAce, ACL,
+        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    };
+    use crate::error::NonoError;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn system32_exe(name: &str) -> PathBuf {
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("windir"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        system_root.join("System32").join(format!("{name}.exe"))
+    }
+
+    /// Creates a junction `link` -> `target`. Junctions need no privilege, so
+    /// a failure here is a test failure (never a silent skip).
+    fn make_junction(link: &Path, target: &Path) {
+        let output = Command::new(system32_exe("cmd"))
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn holding_open_plain_dir() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("plain");
+        std::fs::create_dir(&dir).unwrap();
+        let held = open_directory_holding(&dir).unwrap();
+        assert_eq!(
+            owner_dacl_sddl_of_file(&held, &dir).unwrap(),
+            owner_dacl_sddl(&dir).unwrap()
+        );
+    }
+
+    #[test]
+    fn holding_open_blocks_rename_and_delete() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("held");
+        let sibling = root.path().join("moved");
+        std::fs::create_dir(&dir).unwrap();
+        let held = open_directory_holding(&dir).unwrap();
+        assert!(
+            std::fs::rename(&dir, &sibling).is_err(),
+            "rename of a held directory must fail"
+        );
+        assert!(
+            std::fs::remove_dir(&dir).is_err(),
+            "delete of a held (empty) directory must fail"
+        );
+        drop(held);
+        std::fs::rename(&dir, &sibling).unwrap();
+        std::fs::remove_dir(&sibling).unwrap();
+    }
+
+    #[test]
+    fn read_only_open_does_not_block() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("read");
+        let sibling = root.path().join("moved");
+        std::fs::create_dir(&dir).unwrap();
+        let handle = open_directory_no_follow_read(&dir).unwrap();
+        std::fs::rename(&dir, &sibling).unwrap();
+        drop(handle);
+        assert!(sibling.is_dir());
+    }
+
+    #[test]
+    fn both_opens_refuse_junction() {
+        let root = tempdir().unwrap();
+        let target = root.path().join("target");
+        let link = root.path().join("link");
+        std::fs::create_dir(&target).unwrap();
+        make_junction(&link, &target);
+        assert!(std::fs::metadata(&link).unwrap().is_dir(), "std follows it");
+        for (name, result) in [
+            ("holding", open_directory_holding(&link)),
+            ("read-only", open_directory_no_follow_read(&link)),
+        ] {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{name} open followed a junction"));
+            assert!(err.to_string().contains("reparse point"), "{name}: {err}");
+        }
+        // Positive control: the target itself opens.
+        open_directory_holding(&target).unwrap();
+        open_directory_no_follow_read(&target).unwrap();
+    }
+
+    #[test]
+    fn both_opens_refuse_file_and_missing() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        let missing = root.path().join("missing");
+        for open in [open_directory_holding, open_directory_no_follow_read] {
+            let err = open(&file).unwrap_err();
+            assert!(err.to_string().contains("not a directory"), "{err}");
+            match open(&missing).unwrap_err() {
+                NonoError::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::NotFound),
+                other => panic!("expected Io(NotFound), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mandatory_label_aces_all_aces() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("labelled");
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let held = open_directory_holding(&dir).unwrap();
+            assert_eq!(mandatory_label_aces_of_file(&held, &dir).unwrap(), vec![]);
+        }
+        try_set_mandatory_label(&dir, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP).unwrap();
+        let held = open_directory_holding(&dir).unwrap();
+        let aces = mandatory_label_aces_of_file(&held, &dir).unwrap();
+        assert_eq!(aces.len(), 1, "{aces:?}");
+        assert_eq!(aces[0].rid, 0x1000);
+        assert_eq!(aces[0].mask, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
+        let by_path = read_mandatory_label_ace(&dir).unwrap();
+        assert_eq!(by_path, Some((aces[0].rid, aces[0].mask, aces[0].flags)));
+    }
+
+    #[test]
+    fn read_failure_is_not_apply() {
+        let root = tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let err = read_mandatory_label_ace(&missing).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Io(_)), "{err:?}");
+        assert!(text.contains("reading"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("apply"), "{text}");
+    }
+
+    /// A hand-built SACL: an 8-byte ACL header followed by one valid
+    /// mandatory-label ACE (Low, mask 1) at offset 8, 20 bytes long. The
+    /// buffer is 64 zeroed bytes, `u32`-aligned, so nothing is ever read
+    /// outside it whatever the header claims.
+    fn hand_built_sacl(ace_count: u16, acl_size: u16) -> [u32; 16] {
+        let mut bytes = [0u8; 64];
+        bytes[0] = 2; // ACL_REVISION
+        bytes[2..4].copy_from_slice(&acl_size.to_le_bytes());
+        bytes[4..6].copy_from_slice(&ace_count.to_le_bytes());
+        // ACE header: type 0x11 (mandatory label), flags 0, size 20.
+        bytes[8] = 0x11;
+        bytes[10..12].copy_from_slice(&20u16.to_le_bytes());
+        // Mask 1.
+        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        // SID S-1-16-4096: revision 1, 1 subauthority, authority 16.
+        bytes[16] = 1;
+        bytes[17] = 1;
+        bytes[23] = 16;
+        bytes[24..28].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            let at = index * 4;
+            *word = u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        }
+        words
+    }
+
+    /// R5-B-IN-01: a second ACE that lies outside the ACL (AceCount 2, AclSize
+    /// covering only the first) must fail the walk, never be skipped.
+    #[test]
+    fn mandatory_label_aces_truncated_second_ace_is_err() {
+        let label = Path::new("hand-built");
+        let good = hand_built_sacl(1, 28);
+        // SAFETY: `good` is a live 64-byte, u32-aligned buffer and its ACL
+        // header claims at most 28 bytes.
+        let aces = unsafe { label_aces_from_sacl(good.as_ptr().cast::<ACL>(), label) }.unwrap();
+        assert_eq!(
+            aces,
+            vec![MandatoryLabelAce {
+                rid: 0x1000,
+                mask: 1,
+                flags: 0
+            }]
+        );
+        let truncated = hand_built_sacl(2, 28);
+        // SAFETY: as above.
+        let result = unsafe { label_aces_from_sacl(truncated.as_ptr().cast::<ACL>(), label) };
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("malformed SACL"), "{err}");
+        assert!(err.to_string().contains("reading"), "{err}");
     }
 }
