@@ -2923,10 +2923,10 @@ fn write_agent_projections(
 }
 
 /// Plan 126.1-52 (R4-B-WR-04): attempts of [`remove_stale_projection_bounded`].
-const STALE_PROJECTION_ATTEMPTS: u32 = 5;
+pub(crate) const STALE_PROJECTION_ATTEMPTS: u32 = 5;
 /// Plan 126.1-52: the pause between two removal attempts (5 attempts span
 /// 200 ms of waiting, inside the 250 ms window the contract names).
-const STALE_PROJECTION_RETRY_GAP: Duration = Duration::from_millis(50);
+pub(crate) const STALE_PROJECTION_RETRY_GAP: Duration = Duration::from_millis(50);
 
 /// Fixed `nono_security` text when a stale projection (the receipt
 /// projection or the agent record) outlived the bounded removal at reconcile

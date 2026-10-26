@@ -46,8 +46,10 @@
 //! about 5 s after a `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT` or
 //! `CTRL_SHUTDOWN_EVENT` handler starts, so those events use
 //! [`CLOSE_EVENT_DRAIN_BOUND`] (0.5 s) and cap the revoke timeout at
-//! [`CLOSE_EVENT_REVOKE_CAP`] (3 s): 0.5 + 3 + 0.5 s (join margin) stays
-//! under 5 s. `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` keep the 2 s + 4 s bounds
+//! [`CLOSE_EVENT_REVOKE_CAP`] (3 s): 0.5 + 3 + 0.5 s (join margin) + 0.4 s
+//! (the stale-projection retry, plan 126.1-66) = 4.4 s stays under 5 s with
+//! a stated slack of at least 0.5 s, checked at compile time
+//! ([`CLOSE_PATH_BOUNDED_WAITS_MILLIS`], plan 126.1-67). `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` keep the 2 s + 4 s bounds
 //! (the process is not ended by the OS there). The refusal emitter the
 //! console path runs also logs under the no-op dispatcher.
 //!
@@ -84,7 +86,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::launch::{drain_job, JobOps, Win32JobOps};
+use super::launch::{
+    drain_job, JobOps, Win32JobOps, STALE_PROJECTION_ATTEMPTS, STALE_PROJECTION_RETRY_GAP,
+};
 use super::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -127,12 +131,41 @@ pub(crate) const REVOKE_JOIN_MARGIN: Duration = Duration::from_millis(500);
 /// The OS's deadline for a console close handler.
 const OS_CLOSE_DEADLINE_MILLIS: u128 = 5_000;
 
+/// Projections the guard's stale retry may remove on the console path
+/// (`.agent.json` and `.receipt.json`, plan 126.1-66).
+const STALE_RETRY_FILES: u128 = 2;
+
+/// Plan 126.1-67 (orchestrator addendum to plan 66): the longest the guard's
+/// stale-projection retry sleeps on the console path, each file through
+/// `remove_stale_projection_bounded` (ATTEMPTS - 1 gaps):
+/// 2 x 4 x 50 ms = 400 ms.
+const CLOSE_PATH_STALE_RETRY_MILLIS: u128 = STALE_RETRY_FILES
+    * (STALE_PROJECTION_ATTEMPTS as u128 - 1)
+    * STALE_PROJECTION_RETRY_GAP.as_millis();
+
+/// Every bounded wait on the console close handler's thread: the job drain,
+/// the revoke worker (cap plus join margin) and the stale-projection retry.
+/// 500 + 3000 + 500 + 400 = 4400 ms.
+///
+/// `ProcessContainment`'s own drain (`release_session_guards`, bounded by
+/// `JOB_DRAIN_BOUND`) is NOT on this clock: it runs on the supervisor's
+/// main thread when `execute_direct` returns, never on the handler thread,
+/// and never under `run_lock`. Only agent sessions install this teardown
+/// handler. If the OS ends the process first, every held handle (records,
+/// chain file, job) closes with it (fail secure).
+const CLOSE_PATH_BOUNDED_WAITS_MILLIS: u128 = CLOSE_EVENT_DRAIN_BOUND.as_millis()
+    + CLOSE_EVENT_REVOKE_CAP.as_millis()
+    + REVOKE_JOIN_MARGIN.as_millis()
+    + CLOSE_PATH_STALE_RETRY_MILLIS;
+
+/// The slack the close path must leave under the OS deadline for its
+/// unbounded-but-short work (the refusal emitter's file I/O, `.end.json`,
+/// thread start). With the waits above the real slack is 600 ms.
+const CLOSE_PATH_MIN_SLACK_MILLIS: u128 = 500;
+
 const _: () = assert!(
-    CLOSE_EVENT_DRAIN_BOUND.as_millis()
-        + CLOSE_EVENT_REVOKE_CAP.as_millis()
-        + REVOKE_JOIN_MARGIN.as_millis()
-        < OS_CLOSE_DEADLINE_MILLIS,
-    "drain + revoke + join margin must fit the OS close deadline"
+    CLOSE_PATH_BOUNDED_WAITS_MILLIS + CLOSE_PATH_MIN_SLACK_MILLIS < OS_CLOSE_DEADLINE_MILLIS,
+    "drain + revoke + join margin + stale retry + slack must fit the OS close deadline"
 );
 
 /// How long a teardown path may wait: the job drain and the revoke timeout cap.
