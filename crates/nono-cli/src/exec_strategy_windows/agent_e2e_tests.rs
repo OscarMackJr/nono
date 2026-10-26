@@ -2397,8 +2397,11 @@ mod e2e {
         let grandchild_dead = first == second;
         // The main child ran its script to the end (its last step is the
         // marker), and the sampler saw the grandchild alive after the main
-        // child left the job. Printed as `heartbeats_after_main_exit` (the
-        // name the UAT row checks): each count is one liveness sample.
+        // child left the job. Printed as `liveness_samples_after_main_exit`
+        // (the name the UAT row checks): the number of job samples taken
+        // after the main child left the job that still showed a process
+        // alive. It counts samples, not heartbeats (plan 126.1-69,
+        // R5-C-IN-07).
         let main_exit_marker = flag.exists();
 
         let paths = context.paths.clone();
@@ -2427,7 +2430,7 @@ mod e2e {
         // The main child's pid is the receipt's (0 when the receipt is gone:
         // nothing is then counted and the probe fails closed).
         let main_pid = receipt_parsed.as_ref().map_or(0, |r| r.pid);
-        let heartbeats_after_main_exit = liveness_after_main_exit(&job_history, main_pid);
+        let liveness_samples_after_main_exit = liveness_after_main_exit(&job_history, main_pid);
 
         // Drive the session finish exactly as execute_sandboxed does.
         let revoked = guard.finish(0);
@@ -2463,7 +2466,7 @@ mod e2e {
              grandchild_delete_denied={grandchild_delete_denied} records_intact={records_intact} \
              last_chain_outcome={last_outcome} grandchild_dead={grandchild_dead} child_exit={exit} \
              revoked={revoked} chain_has_refused={any_refused} \
-             main_exit_marker={main_exit_marker} heartbeats_after_main_exit={heartbeats_after_main_exit}"
+             main_exit_marker={main_exit_marker} liveness_samples_after_main_exit={liveness_samples_after_main_exit}"
         );
         println!("agent_files_acl_live_grandchild results: {result_text:?}");
         println!(
@@ -2485,10 +2488,11 @@ mod e2e {
             "the main child never reached its last step (no main_exit marker)"
         );
         assert!(
-            heartbeats_after_main_exit >= 1,
+            liveness_samples_after_main_exit >= 1,
             "non-vacuity: the grandchild must be alive AFTER the main child left the job (a \
              grandchild that died with the main child must not pass), got \
-             {heartbeats_after_main_exit} samples"
+             liveness_samples_after_main_exit={liveness_samples_after_main_exit} (job samples \
+             taken after the main child left the job)"
         );
         assert!(
             !delete_succeeded,

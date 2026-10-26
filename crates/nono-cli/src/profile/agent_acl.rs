@@ -1577,6 +1577,11 @@ mod tests {
                 )
                 .to_string();
                 println!("{err}");
+                // Plan 126.1-69 (R5-C-IN-07): an explicit end marker and a
+                // blank line, so copying the remedy block cannot pick up the
+                // result line below.
+                println!("----- end of remedy block -----");
+                println!();
             }
             ("accepted", Ok(())) => {
                 crate::agent_session_files::ensure_hardened_sink(&sink).unwrap();

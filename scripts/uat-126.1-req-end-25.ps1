@@ -284,10 +284,10 @@ $allOk = (Write-Check 'Grandchild was running (heartbeats>=3)' $beatsOk $(if ($n
 $gcMarker = Get-GcField $gcLine 'main_exit_marker'
 $allOk = (Write-Check 'Main child reached its last step (main_exit_marker=true)' ($gcMarker -eq 'true') $(if ($null -eq $gcMarker) { 'field missing from the measurement line' } else { "main_exit_marker=$gcMarker" })) -and $allOk
 
-$gcAfter = Get-GcField $gcLine 'heartbeats_after_main_exit'
+$gcAfter = Get-GcField $gcLine 'liveness_samples_after_main_exit'
 $afterOk = $false
 if ($null -ne $gcAfter) { $afterParsed = 0; if ([int]::TryParse($gcAfter, [ref]$afterParsed)) { $afterOk = ($afterParsed -ge 1) } }
-$allOk = (Write-Check 'Grandchild outlived the main child (heartbeats_after_main_exit>=1)' $afterOk $(if ($null -eq $gcAfter) { 'field missing from the measurement line' } else { "heartbeats_after_main_exit=$gcAfter" })) -and $allOk
+$allOk = (Write-Check 'Grandchild outlived the main child (liveness_samples_after_main_exit>=1)' $afterOk $(if ($null -eq $gcAfter) { 'field missing from the measurement line' } else { "liveness_samples_after_main_exit=$gcAfter" })) -and $allOk
 
 $realAfter = Get-RealSinkSnapshot
 $allOk = (Write-Check 'real_sink_untouched' ($realBefore -eq $realAfter) ("{0} (before {1}, after {2})" -f $realSink, $realBefore, $realAfter)) -and $allOk
