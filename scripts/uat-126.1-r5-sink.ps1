@@ -227,6 +227,9 @@ function Get-SinkSnapshot {
                 continue
             }
             foreach ($e in $children) {
+                # Re-read the entry from its own file record: the copy in the parent's
+                # directory index (what enumeration returns) is updated lazily by NTFS.
+                $e.Refresh()
                 $rel = $e.FullName.Substring($rootFull.Length + 1)
                 $known[$e.FullName] = $rel
                 $isLink = ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
@@ -398,13 +401,32 @@ if ($SelfTest) {
     [System.IO.File]::WriteAllText($file, '{"outcome":"Ran"}')
     [System.IO.File]::WriteAllText((Join-Path $st 'session-0001.jsonl'), "{}`n")
     $stOk = $true
+    # A detection counts only when the diff is exactly the claimed change: for an entry field
+    # (4 = content SHA-256, 5 = descriptor SHA-256) one entry line of $Rel replaced by one
+    # that differs in that field alone; for -1, only new `label|<Rel>|` lines.
     function Test-Detects {
-        param([string]$Case, [string]$Base, [string]$Changed)
-        $detected = ($Base -ne $Changed)
-        $diff = @(Compare-Object @($Base -split "`n") @($Changed -split "`n") | ForEach-Object { '{0} {1}' -f $_.SideIndicator, $_.InputObject })
+        param([string]$Case, [string]$Base, [string]$Changed, [string]$Rel, [int]$Field)
+        $b = @($Base -split "`n")
+        $c = @($Changed -split "`n")
+        $removed = @($b | Where-Object { $c -cnotcontains $_ })
+        $added = @($c | Where-Object { $b -cnotcontains $_ })
+        $diff = @($removed | ForEach-Object { '<= ' + $_ }) + @($added | ForEach-Object { '=> ' + $_ })
         Add-Log (@("===== self-test $Case =====") + $diff)
-        $detail = if ($detected) { 'snapshot changed: ' + ($diff -join ' ; ') } else { 'snapshot UNCHANGED: the change was not detected' }
-        return (Write-Check ("self-test {0}" -f $Case) $detected $detail)
+        $ok = $false
+        if ($Field -lt 0) {
+            $ok = ($removed.Count -eq 0) -and ($added.Count -ge 1) -and (@($added | Where-Object { -not $_.StartsWith("label|$Rel|") }).Count -eq 0)
+        } elseif (($removed.Count -eq 1) -and ($added.Count -eq 1)) {
+            $r = $removed[0].Split('|')
+            $a = $added[0].Split('|')
+            if (($r.Count -eq 6) -and ($a.Count -eq 6) -and ($r[0] -eq 'entry') -and ($a[0] -eq 'entry') -and ($r[1] -eq $Rel) -and ($a[1] -eq $Rel)) {
+                $ok = $true
+                for ($i = 2; $i -lt 6; $i++) {
+                    if (($i -eq $Field) -ne ($r[$i] -cne $a[$i])) { $ok = $false }
+                }
+            }
+        }
+        $detail = if ($ok) { 'detected, and only there: ' + ($diff -join ' ; ') } elseif ($diff.Count -eq 0) { 'snapshot UNCHANGED: the change was not detected' } else { 'the diff is not exactly the claimed change: ' + ($diff -join ' ; ') }
+        return (Write-Check ("self-test {0}" -f $Case) $ok $detail)
     }
     try {
         $base = Get-SinkSnapshot $st
@@ -415,7 +437,7 @@ if ($SelfTest) {
         # (a) an added ACE on the nested file (descriptor only; LastWriteTime is unchanged)
         $r = Invoke-Native 'icacls' @($file, '/grant', '*S-1-5-32-545:(R)')
         if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (a) setup' $false ("icacls /grant exit {0}: {1}" -f $r.Exit, ($r.Out + $r.Err -join ' '))) -and $stOk }
-        $stOk = (Test-Detects '(a) ACE added to a nested file (DACL change)' $base (Get-SinkSnapshot $st)) -and $stOk
+        $stOk = (Test-Detects '(a) ACE added to a nested file (DACL change)' $base (Get-SinkSnapshot $st) 'session-0001\session-0001.receipt.json' 5) -and $stOk
         $r = Invoke-Native 'icacls' @($file, '/remove:g', '*S-1-5-32-545')
         $stOk = (Write-Check 'self-test (a) restored' (($r.Exit -eq 0) -and ((Get-SinkSnapshot $st) -eq $base)) 'ACE removed; snapshot equals the baseline again') -and $stOk
 
@@ -428,7 +450,7 @@ if ($SelfTest) {
         $changed = Get-SinkSnapshot $st
         $sameLength = ((Get-Item -LiteralPath $file -Force).Length -eq $bytes.Length)
         $stOk = (Write-Check 'self-test (b) setup' $sameLength ("length {0}, LastWriteTimeUtc restored to {1}" -f $bytes.Length, $mtime.Ticks)) -and $stOk
-        $stOk = (Test-Detects '(b) nested file content rewritten in place, timestamp restored' $base $changed) -and $stOk
+        $stOk = (Test-Detects '(b) nested file content rewritten in place, timestamp restored' $base $changed 'session-0001\session-0001.receipt.json' 4) -and $stOk
         [System.IO.File]::WriteAllBytes($file, $bytes)
         [System.IO.File]::SetLastWriteTimeUtc($file, $mtime)
         $stOk = (Write-Check 'self-test (b) restored' ((Get-SinkSnapshot $st) -eq $base) 'content and timestamp restored; snapshot equals the baseline again') -and $stOk
@@ -437,16 +459,16 @@ if ($SelfTest) {
         $r = Invoke-Native 'icacls' @($sub, '/setintegritylevel', 'L')
         if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (c) setup' $false ("icacls /setintegritylevel exit {0}: {1}" -f $r.Exit, ($r.Out + $r.Err -join ' '))) -and $stOk }
         $afterC = Get-SinkSnapshot $st
-        $stOk = (Test-Detects '(c) Low label set on a nested directory (label change)' $base $afterC) -and $stOk
+        $stOk = (Test-Detects '(c) Low label set on a nested directory (label change)' $base $afterC 'session-0001' -1) -and $stOk
         $r = Invoke-Native 'icacls' @($st, '/setintegritylevel', 'L')
         if ($r.Exit -ne 0) { $stOk = (Write-Check 'self-test (c2) setup' $false ("icacls /setintegritylevel exit {0}" -f $r.Exit)) -and $stOk }
-        $stOk = (Test-Detects '(c2) Low label set on the root as well (label change, against the snapshot after c)' $afterC (Get-SinkSnapshot $st)) -and $stOk
+        $stOk = (Test-Detects '(c2) Low label set on the root as well (label change, against the snapshot after c)' $afterC (Get-SinkSnapshot $st) '.' -1) -and $stOk
 
         # (d) owner: a non-elevated token can only own as itself, so a foreign owner cannot be
         # assigned here. Measured, never counted as a detection.
         $r = Invoke-Native 'icacls' @($file, '/setowner', '*S-1-5-32-544')
         if ($r.Exit -eq 0) {
-            $stOk = (Test-Detects '(d) owner changed on a nested file' $base (Get-SinkSnapshot $st)) -and $stOk
+            $stOk = (Test-Detects '(d) owner changed on a nested file' $base (Get-SinkSnapshot $st) 'session-0001\session-0001.receipt.json' 5) -and $stOk
         } else {
             Write-Host ("[INFO] self-test (d) owner change - not exercisable non-elevated (icacls /setowner exit {0}); the owner is the O: part of the same Owner+Access SDDL whose hash case (a) shows is compared" -f $r.Exit)
         }

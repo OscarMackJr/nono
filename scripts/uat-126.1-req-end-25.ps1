@@ -130,6 +130,9 @@ function Get-SinkSnapshot {
                 continue
             }
             foreach ($e in $children) {
+                # Re-read the entry from its own file record: the copy in the parent's
+                # directory index (what enumeration returns) is updated lazily by NTFS.
+                $e.Refresh()
                 $rel = $e.FullName.Substring($rootFull.Length + 1)
                 $known[$e.FullName] = $rel
                 $isLink = ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
