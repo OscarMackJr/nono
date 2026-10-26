@@ -4748,9 +4748,32 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        std::fs::rename(&sink, &sink_moved).expect("the sink is released on drop");
-        std::fs::rename(&sink_moved, &sink).unwrap();
-        std::fs::rename(&parent, &parent_moved).expect("the parent is released on drop");
+        // Plan 126.1-69 (orchestrator addendum B): AFTER the drop, a rename
+        // may still be denied for a moment by another process that briefly
+        // opened the fresh directory (an endpoint scanner, seen once under
+        // full-suite load). Only these post-drop renames are retried, a
+        // bounded 5 attempts over at most ~400 ms of sleeps, and only on
+        // ERROR_ACCESS_DENIED; the while-held denials above stay strict.
+        fn rename_after_release(from: &Path, to: &Path) -> std::io::Result<()> {
+            const ATTEMPTS: u32 = 5;
+            const PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+            let mut attempt = 1;
+            loop {
+                match std::fs::rename(from, to) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && attempt < ATTEMPTS =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(PAUSE);
+                    }
+                    other => return other,
+                }
+            }
+        }
+        rename_after_release(&sink, &sink_moved).expect("the sink is released on drop");
+        rename_after_release(&sink_moved, &sink).unwrap();
+        rename_after_release(&parent, &parent_moved).expect("the parent is released on drop");
     }
 
     /// A junction at the sink path is refused by the guard before any write:
