@@ -1234,6 +1234,13 @@ mod tests {
                 &["access_token"],
                 Some(("access_token", 2)),
             ),
+            // The key-only path of an array element matches no configured
+            // path: the rewrite never reaches into an array.
+            (
+                r#"{"list":[{"access_token":"t"}]}"#,
+                &["list.access_token"],
+                Some(("access_token", 2)),
+            ),
             (r#"[{"id_token":"t"}]"#, &[], Some(("id_token", 1))),
             (r#"{"access_token":""}"#, &[], None),
             (r#"{"access_token":42}"#, &[], None),
