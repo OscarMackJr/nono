@@ -1931,11 +1931,19 @@ mod broker {
         LegacyGuardFailed,
         /// A Legacy sink with a broad grant.
         BroadGrant,
+        /// A Legacy sink the guard does not write (plan 126.1-75): the
+        /// receipt IS written, with this warning and the remedy.
+        LegacyUnguarded,
     }
 
     impl BrokerSinkHintCause {
         /// Mirror of `SinkHintCause::first_sentence`.
         fn first_sentence(self, shown: &str) -> String {
+            self.first_sentence_with(shown, None)
+        }
+
+        /// Mirror of `SinkHintCause::first_sentence_with` (plan 126.1-75).
+        fn first_sentence_with(self, shown: &str, reason: Option<&BrokerLegacyReason>) -> String {
             match self {
                 Self::CreateFailed => {
                     format!("the receipt sink {shown} could not be created in the hardened shape.")
@@ -1952,6 +1960,13 @@ mod broker {
                     "any local user can re-ACL or delete records on this sink; nono does not \
                      write there. The receipt sink {shown} {MIRROR_BROAD_GRANT_REFUSAL}."
                 ),
+                Self::LegacyUnguarded => {
+                    let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    format!(
+                        "the receipt sink {shown} is not in the hardened shape{why}; \
+                         {MIRROR_LEGACY_UNGUARDED_CONSEQUENCE}"
+                    )
+                }
             }
         }
 
@@ -1973,6 +1988,23 @@ mod broker {
         broker_render_sink_hint(
             sink,
             cause.first_sentence(&sink.display().to_string()),
+            None,
+        )
+    }
+
+    /// Mirror of `LEGACY_UNGUARDED_CONSEQUENCE` (plan 126.1-75).
+    const MIRROR_LEGACY_UNGUARDED_CONSEQUENCE: &str = "receipts are still written to it, but \
+         whoever owns the sink or controls an ancestor of it can rename or delete them.";
+
+    /// Mirror of `legacy_unguarded_hint_text` (plan 126.1-75).
+    fn broker_legacy_unguarded_hint_text(
+        sink: &std::path::Path,
+        reason: &BrokerLegacyReason,
+    ) -> String {
+        broker_render_sink_hint(
+            sink,
+            BrokerSinkHintCause::LegacyUnguarded
+                .first_sentence_with(&sink.display().to_string(), Some(reason)),
             None,
         )
     }
@@ -2130,6 +2162,21 @@ mod broker {
                 broker_broad_grant_error(sink, Some(ancestor)),
             ));
         }
+        // Plan 126.1-75: the LegacyUnguarded warning text, carried as
+        // `Snapshot`, for both of its reasons.
+        let mut reasons = vec![BrokerLegacyReason::ForeignOwner];
+        if let Some(parent) = sink.parent() {
+            reasons.push(BrokerLegacyReason::UntrustedAncestor(parent.to_path_buf()));
+        }
+        for reason in &reasons {
+            errors.push((
+                BrokerSinkHintCause::LegacyUnguarded,
+                NonoError::Snapshot(format!(
+                    "broker receipt sink: {}",
+                    broker_legacy_unguarded_hint_text(sink, reason)
+                )),
+            ));
+        }
         errors
     }
 
@@ -2206,6 +2253,7 @@ mod broker {
         // UntrustedAncestor sink whose labels pass, no descriptor write.
         match broker_legacy_guard_action(&held.verdict.1, &held.labels) {
             BrokerLegacyGuardAction::Unguarded => {
+                broker_warn_legacy_unguarded_once(sink, &held.verdict.1);
                 drop(held);
                 return Ok(());
             }
@@ -2582,6 +2630,34 @@ mod broker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        BROKER_LEGACY_UNGUARDED_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Mirror of `LEGACY_UNGUARDED_WARNED` (plan 126.1-75).
+    static BROKER_LEGACY_UNGUARDED_WARNED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+    /// Mirror of `LEGACY_UNGUARDED_WARNING` (plan 126.1-75).
+    const MIRROR_LEGACY_UNGUARDED_WARNING: &str = "the receipt sink is not in the hardened shape \
+         and the phase-118 guard adds nothing there; writing the receipt unguarded";
+
+    /// Mirror of `warn_legacy_unguarded_once` (plan 126.1-75): the
+    /// LegacyUnguarded warning, the hint as its LAST field, once per sink
+    /// path per process.
+    fn broker_warn_legacy_unguarded_once(dir: &std::path::Path, reason: &BrokerLegacyReason) {
+        let first = BROKER_LEGACY_UNGUARDED_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dir.to_path_buf());
+        if first {
+            tracing::warn!(
+                remedy = %broker_legacy_unguarded_hint_text(dir, reason),
+                "broker receipt sink: {MIRROR_LEGACY_UNGUARDED_WARNING}"
+            );
+        }
     }
 
     /// Mirror of `warn_legacy_sink_once`: emit the Legacy-sink warning for
@@ -5966,9 +6042,9 @@ mod broker {
         /// asserts they are the CLI's `sink_hint_text`).
         const SINK_HINT_TEXTS_FILE: &str = include_str!("../../nono-cli/src/sink_hint_texts.txt");
 
-        /// The four causes and their distinguishing phrases (the CLI's
+        /// The five causes and their distinguishing phrases (the CLI's
         /// `CAUSE_PHRASES`).
-        const CAUSE_PHRASES: [(BrokerSinkHintCause, &str); 4] = [
+        const CAUSE_PHRASES: [(BrokerSinkHintCause, &str); 5] = [
             (BrokerSinkHintCause::CreateFailed, "could not be created"),
             (
                 BrokerSinkHintCause::DescriptorUnreadable,
@@ -5981,6 +6057,10 @@ mod broker {
             (
                 BrokerSinkHintCause::BroadGrant,
                 "any local user can re-ACL or delete records on this sink",
+            ),
+            (
+                BrokerSinkHintCause::LegacyUnguarded,
+                "receipts are still written to it",
             ),
         ];
 
@@ -5998,22 +6078,24 @@ mod broker {
                 "DescriptorUnreadable" => BrokerSinkHintCause::DescriptorUnreadable,
                 "LegacyGuardFailed" => BrokerSinkHintCause::LegacyGuardFailed,
                 "BroadGrant" => BrokerSinkHintCause::BroadGrant,
+                "LegacyUnguarded" => BrokerSinkHintCause::LegacyUnguarded,
                 other => panic!("unknown cause {other:?}"),
             }
         }
 
-        /// `@@ <cause> <sink>` or `@@ BroadGrant <sink> | <ancestor>` (plan
-        /// 126.1-73).
-        type HintSection = (String, PathBuf, Option<PathBuf>, String);
+        /// `@@ <cause> <sink>`, `@@ BroadGrant <sink> | <ancestor>` (plan
+        /// 126.1-73) or `@@ LegacyUnguarded <sink> | <reason>` (plan
+        /// 126.1-75).
+        type HintSection = (String, PathBuf, Option<String>, String);
 
         /// The sections of the hint-texts file (the CLI test's reader).
         fn hint_text_sections(file: &str) -> Vec<HintSection> {
-            let mut out: Vec<(String, PathBuf, Option<PathBuf>, Vec<&str>)> = Vec::new();
+            let mut out: Vec<(String, PathBuf, Option<String>, Vec<&str>)> = Vec::new();
             for line in file.lines() {
                 if let Some(header) = line.strip_prefix("@@ ") {
                     let (cause, rest) = header.split_once(' ').unwrap();
                     let (sink, ancestor) = match rest.split_once(" | ") {
-                        Some((sink, ancestor)) => (sink, Some(PathBuf::from(ancestor))),
+                        Some((sink, extra)) => (sink, Some(extra.to_string())),
                         None => (rest, None),
                     };
                     out.push((cause.to_string(), PathBuf::from(sink), ancestor, Vec::new()));
@@ -6097,22 +6179,30 @@ mod broker {
         #[test]
         fn broker_hint_matches_cli_texts() {
             let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
-            assert!(sections.len() >= 7, "blind: {} sections", sections.len());
+            assert!(sections.len() >= 9, "blind: {} sections", sections.len());
             let mut causes = std::collections::BTreeSet::new();
             let mut ancestor_forms = 0usize;
-            for (cause, sink, ancestor, body) in &sections {
+            let mut unguarded_forms = 0usize;
+            for (cause, sink, extra, body) in &sections {
                 causes.insert(cause.clone());
-                let got = match ancestor {
-                    Some(ancestor) => {
-                        assert_eq!(
-                            cause_named(cause),
-                            BrokerSinkHintCause::BroadGrant,
-                            "{cause}"
-                        );
+                let got = match (cause_named(cause), extra) {
+                    (BrokerSinkHintCause::BroadGrant, Some(ancestor)) => {
                         ancestor_forms += 1;
-                        broker_broad_ancestor_hint_text(sink, ancestor)
+                        broker_broad_ancestor_hint_text(sink, std::path::Path::new(ancestor))
                     }
-                    None => broker_sink_hint_text(sink, cause_named(cause)),
+                    (BrokerSinkHintCause::LegacyUnguarded, Some(reason)) => {
+                        unguarded_forms += 1;
+                        let reason = match reason.split_once(' ') {
+                            None if reason == "ForeignOwner" => BrokerLegacyReason::ForeignOwner,
+                            Some(("UntrustedAncestor", ancestor)) => {
+                                BrokerLegacyReason::UntrustedAncestor(PathBuf::from(ancestor))
+                            }
+                            _ => panic!("{cause}: unknown reason {reason:?}"),
+                        };
+                        broker_legacy_unguarded_hint_text(sink, &reason)
+                    }
+                    (other, Some(extra)) => panic!("{other:?} takes no `| {extra}`"),
+                    (other, None) => broker_sink_hint_text(sink, other),
                 };
                 assert_eq!(
                     &got,
@@ -6121,8 +6211,9 @@ mod broker {
                     sink.display()
                 );
             }
-            assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+            assert_eq!(causes.len(), 5, "every cause covered: {causes:?}");
             assert_eq!(ancestor_forms, 2, "both BroadGrant ancestor forms covered");
+            assert_eq!(unguarded_forms, 2, "both LegacyUnguarded reasons covered");
         }
 
         /// Mirror of `sink_hint_cause_specific` and `sink_hint_ends_with_prose`:
@@ -6145,8 +6236,9 @@ mod broker {
             let errors = broker_sink_cause_errors(&sink);
             assert_eq!(
                 errors.len(),
-                7,
-                "blind: one error per cause plus the Io read and the two BroadGrant ancestor forms"
+                9,
+                "blind: one error per cause plus the Io read, the two BroadGrant ancestor forms \
+                 and the second LegacyUnguarded reason"
             );
             let mut seen = std::collections::BTreeSet::new();
             for (cause, err) in &errors {
@@ -6212,7 +6304,7 @@ mod broker {
                     );
                 }
             }
-            assert_eq!(seen.len(), 4, "every cause rendered: {seen:?}");
+            assert_eq!(seen.len(), 5, "every cause rendered: {seen:?}");
         }
 
         /// The broker's visible degrade (D-04) for a broad-grant sink: the

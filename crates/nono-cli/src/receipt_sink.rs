@@ -1523,11 +1523,22 @@ pub(crate) enum SinkHintCause {
     LegacyGuardFailed,
     /// A Legacy sink with a broad grant ([`broad_principal_can_reacl_or_delete`]).
     BroadGrant,
+    /// A Legacy sink the guard does not write ([`legacy_guard_action`] says
+    /// `Unguarded`, plan 126.1-75): the receipt IS written, with this warning
+    /// and the remedy. Not an error.
+    LegacyUnguarded,
 }
 
 impl SinkHintCause {
     /// The cause's first sentence, naming the sink.
     fn first_sentence(self, shown: &str) -> String {
+        self.first_sentence_with(shown, None)
+    }
+
+    /// [`SinkHintCause::first_sentence`], with the [`LegacyReason`] the
+    /// LegacyUnguarded cause names (plan 126.1-75; production always gives
+    /// it, and every other cause ignores it).
+    fn first_sentence_with(self, shown: &str, reason: Option<&LegacyReason>) -> String {
         match self {
             Self::CreateFailed => {
                 format!("the receipt sink {shown} could not be created in the hardened shape.")
@@ -1544,6 +1555,13 @@ impl SinkHintCause {
                 "any local user can re-ACL or delete records on this sink; nono does not write \
                  there. The receipt sink {shown} {BROAD_GRANT_REFUSAL}."
             ),
+            Self::LegacyUnguarded => {
+                let why = reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                format!(
+                    "the receipt sink {shown} is not in the hardened shape{why}; \
+                     {LEGACY_UNGUARDED_CONSEQUENCE}"
+                )
+            }
         }
     }
 
@@ -1570,6 +1588,24 @@ fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
     render_sink_hint(
         sink,
         cause.first_sentence(&sink.display().to_string()),
+        None,
+    )
+}
+
+/// What a LegacyUnguarded sink does not give (plan 126.1-75): the second
+/// half of the cause's first sentence. Mirrored by the broker
+/// (`MIRROR_LEGACY_UNGUARDED_CONSEQUENCE`).
+const LEGACY_UNGUARDED_CONSEQUENCE: &str = "receipts are still written to it, but whoever owns \
+     the sink or controls an ancestor of it can rename or delete them.";
+
+/// The LegacyUnguarded hint (plan 126.1-75, R6-B-WR-01): the first sentence
+/// naming the sink and `reason`, then the pointer, the notes, the setup
+/// block and the terminator, like every other cause.
+fn legacy_unguarded_hint_text(sink: &Path, reason: &LegacyReason) -> String {
+    render_sink_hint(
+        sink,
+        SinkHintCause::LegacyUnguarded
+            .first_sentence_with(&sink.display().to_string(), Some(reason)),
         None,
     )
 }
@@ -1684,8 +1720,10 @@ fn broad_grant_error(sink: &Path, ancestor: Option<&Path>) -> NonoError {
 
 /// One error of each cause, built by the production mapping functions, for
 /// the hint tests (receipt_sink and `main.rs`'s PowerShell parser test):
-/// the four causes, the Io read form, and the BroadGrant ancestor form for
-/// the sink's parent and grandparent (plan 126.1-73).
+/// the four error causes, the Io read form, the BroadGrant ancestor form for
+/// the sink's parent and grandparent (plan 126.1-73), and the LegacyUnguarded
+/// warning text for ForeignOwner and for UntrustedAncestor(parent) (plan
+/// 126.1-75).
 #[cfg(test)]
 pub(crate) fn sink_cause_errors(sink: &Path) -> Vec<(SinkHintCause, NonoError)> {
     let core_hint = "grant S-1-5-21-1:(OI)(CI)F on the path".to_string();
@@ -1744,6 +1782,22 @@ pub(crate) fn sink_cause_errors(sink: &Path) -> Vec<(SinkHintCause, NonoError)> 
         errors.push((
             SinkHintCause::BroadGrant,
             broad_grant_error(sink, Some(ancestor)),
+        ));
+    }
+    // Plan 126.1-75: the LegacyUnguarded hint is a warning, not an error;
+    // it is carried here as `Snapshot` (the text the warning logs as its last
+    // field) so the hint tests cover it, for both of its reasons.
+    let mut reasons = vec![LegacyReason::ForeignOwner];
+    if let Some(parent) = sink.parent() {
+        reasons.push(LegacyReason::UntrustedAncestor(parent.to_path_buf()));
+    }
+    for reason in &reasons {
+        errors.push((
+            SinkHintCause::LegacyUnguarded,
+            NonoError::Snapshot(format!(
+                "receipt_sink: {}",
+                legacy_unguarded_hint_text(sink, reason)
+            )),
         ));
     }
     errors
@@ -2097,13 +2151,45 @@ static LEGACY_SINK_WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new()
 #[cfg(test)]
 static LEGACY_WARNING_SERIAL: Mutex<()> = Mutex::new(());
 
-/// Clear [`LEGACY_SINK_WARNED`]. The caller holds [`LEGACY_WARNING_SERIAL`].
+/// Clear [`LEGACY_SINK_WARNED`] and [`LEGACY_UNGUARDED_WARNED`]. The caller
+/// holds [`LEGACY_WARNING_SERIAL`].
 #[cfg(test)]
 fn reset_legacy_sink_warnings() {
     LEGACY_SINK_WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
+    LEGACY_UNGUARDED_WARNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// The process-global set of sink paths the LegacyUnguarded warning was
+/// already emitted for (plan 126.1-75): once per sink path per process.
+static LEGACY_UNGUARDED_WARNED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// The LegacyUnguarded warning's fixed message. The hint naming the sink,
+/// the reason and the remedy is the LAST field (`remedy`), so the logged
+/// line ends on [`REMEDY_TERMINATOR`]. Mirrored by the broker
+/// (`MIRROR_LEGACY_UNGUARDED_WARNING`).
+const LEGACY_UNGUARDED_WARNING: &str = "the receipt sink is not in the hardened shape and the \
+     phase-118 guard adds nothing there; writing the receipt unguarded";
+
+/// Emit the LegacyUnguarded warning for `dir` unless it was already emitted
+/// for that path in this process (plan 126.1-75, R6-B-WR-01: the visible
+/// degrade with the remedy).
+fn warn_legacy_unguarded_once(dir: &Path, reason: &LegacyReason) {
+    let first = LEGACY_UNGUARDED_WARNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(dir.to_path_buf());
+    if first {
+        tracing::warn!(
+            remedy = %legacy_unguarded_hint_text(dir, reason),
+            "receipt_sink: {LEGACY_UNGUARDED_WARNING}"
+        );
+    }
 }
 
 /// Emit the Legacy-sink warning for `dir` unless it was already emitted for
@@ -2498,6 +2584,7 @@ pub fn ensure_sink_guarded(
     // make them. No descriptor write; the visible degrade with the remedy.
     match legacy_guard_action(&held.verdict.reason, &held.labels) {
         LegacyGuardAction::Unguarded => {
+            warn_legacy_unguarded_once(sink, &held.verdict.reason);
             drop(held);
             return Ok(());
         }
@@ -4572,6 +4659,135 @@ mod tests {
         assert_eq!(sink_descriptor_and_labels(&sink), before, "no revoke write");
     }
 
+    /// Plan 126.1-75 (R6-B-WR-01, the visible degrade): two guards on the
+    /// same unguarded sink give exactly ONE LegacyUnguarded warning (the
+    /// remedy naming the sink and the reason, the log ending on the
+    /// terminator) and ONE `nono_security` Legacy warning.
+    #[test]
+    fn unguarded_hint_once_per_path() {
+        let _serial = LEGACY_WARNING_SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset_legacy_sink_warnings();
+        let (_scratch, sink) = capped_scratch_sink();
+        let logs = capture_logs(|| {
+            ensure_sink_guarded(&sink, None, None).unwrap();
+            ensure_sink_guarded(&sink, None, None).unwrap();
+        });
+        assert_eq!(
+            logs.matches(LEGACY_UNGUARDED_WARNING).count(),
+            1,
+            "one LegacyUnguarded warning: {logs}"
+        );
+        assert_eq!(
+            logs.matches(phrase_of(SinkHintCause::LegacyUnguarded))
+                .count(),
+            1,
+            "{logs}"
+        );
+        let first = format!(
+            "the receipt sink {} is not in the hardened shape (its ancestor ",
+            sink.display()
+        );
+        assert!(
+            logs.contains(&first),
+            "names the sink and the reason: {logs}"
+        );
+        assert_eq!(
+            logs.matches("legacy (pre-hardening) shape").count(),
+            1,
+            "one nono_security Legacy warning: {logs}"
+        );
+        assert_eq!(
+            logs.lines()
+                .filter(|l| l.contains("nono_security") && l.contains("legacy (pre-hardening)"))
+                .count(),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            logs.lines().rev().find(|l| !l.trim().is_empty()),
+            Some(REMEDY_TERMINATOR),
+            "the log ends on the terminator: {logs}"
+        );
+    }
+
+    /// Plan 126.1-75 (R6-B-WR-01, the unseamed fresh-host path, live in
+    /// %TEMP%, NO trusted-chain seam): a missing `<scratch>\nono\receipts` is
+    /// created (parent and capped sink) by the guard, classified
+    /// `Legacy(UntrustedAncestor)`, left without any descriptor write (its
+    /// owner+DACL SDDL and labels equal a twin made by `create_missing_sink`
+    /// alone), and the writer then writes one chained record. The chain file
+    /// cannot be deleted by its non-elevated creator (by design), so the
+    /// scratch root stays and is printed as `residue_path`.
+    #[test]
+    fn fresh_host_sink_unseamed() {
+        let scratch = tempfile::Builder::new()
+            .prefix(".tmpfresh")
+            .tempdir()
+            .unwrap();
+        let root = long_form(scratch.path());
+        let parent = root.join("nono");
+        let sink = parent.join(RECEIPT_SINK_DIRNAME);
+        assert!(!parent.exists(), "precondition: a fresh host has no parent");
+        // No seam may be installed while this runs.
+        let serial = test_sink_root::serial();
+
+        let mut out = None;
+        capture_logs(|| out = Some(ensure_sink_guarded(&sink, None, None)));
+        out.unwrap().unwrap();
+        let after_create = sink_descriptor_and_labels(&sink);
+        let verdict = held_sink_verdict(&sink).unwrap().verdict;
+        assert!(
+            verdict.shape == SinkShape::Legacy
+                && matches!(verdict.reason, LegacyReason::UntrustedAncestor(_)),
+            "{verdict:?}"
+        );
+        // What creation alone gives: a twin made by `create_missing_sink`.
+        let twin = parent.join("receipts-twin");
+        create_missing_sink(&twin).unwrap();
+        let twin_descriptor = sink_descriptor_and_labels(&twin);
+        std::fs::remove_dir(&twin).unwrap();
+        assert_eq!(
+            after_create, twin_descriptor,
+            "the guard wrote nothing beyond the create"
+        );
+
+        let id = "fresh-host-unseamed";
+        let writer = ReceiptWriter::new(id.to_string(), &sink).unwrap();
+        writer
+            .write_receipt(&sample_receipt(id, SessionOutcome::Ran))
+            .unwrap();
+        drop(writer);
+        let text = std::fs::read_to_string(sink.join(format!("{id}.jsonl"))).unwrap();
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 1, "{text}");
+        assert_eq!(records[0]["sequence"], 0, "{text}");
+        assert!(records[0]["prev_head"].is_null(), "{text}");
+        assert!(records[0]["chain_head"].is_string(), "{text}");
+        let receipt_written = true;
+        let descriptor_unchanged = sink_descriptor_and_labels(&sink) == after_create;
+        drop(serial);
+        println!(
+            "fresh_host_unseamed verdict={verdict:?} receipt_written={receipt_written} \
+             descriptor_unchanged={descriptor_unchanged}"
+        );
+        let path = scratch.path().to_path_buf();
+        if let Err(e) = scratch.close() {
+            println!(
+                "fresh_host_unseamed scratch root NOT removed ({e}): residue_path='{}'",
+                path.display()
+            );
+        }
+        assert!(
+            descriptor_unchanged,
+            "the write flow made a descriptor write"
+        );
+    }
+
     /// Value of `const NAME: <ty> = <value>;` in `src`, whitespace removed.
     fn mirrored_const(src: &str, name: &str) -> String {
         let key = format!("const {name}:");
@@ -4765,6 +4981,13 @@ mod tests {
             ),
             ("MIRROR_REMEDY_HEADER", REMEDY_HEADER),
             ("MIRROR_REMEDY_TERMINATOR", REMEDY_TERMINATOR),
+            // Plan 126.1-75: the LegacyUnguarded first-sentence half and the
+            // warning message.
+            (
+                "MIRROR_LEGACY_UNGUARDED_CONSEQUENCE",
+                LEGACY_UNGUARDED_CONSEQUENCE,
+            ),
+            ("MIRROR_LEGACY_UNGUARDED_WARNING", LEGACY_UNGUARDED_WARNING),
             ("MIRROR_SINK_HINT_POINTER", SINK_HINT_POINTER),
             ("MIRROR_SINK_HINT_NO_COMMANDS", SINK_HINT_NO_COMMANDS),
             (
@@ -5967,8 +6190,9 @@ mod tests {
         assert!(matches!(other, NonoError::Snapshot(ref m) if m == "x"));
     }
 
-    /// The four causes and their distinguishing phrases (plan 126.1-58).
-    const CAUSE_PHRASES: [(SinkHintCause, &str); 4] = [
+    /// The five causes and their distinguishing phrases (plan 126.1-58;
+    /// LegacyUnguarded, plan 126.1-75).
+    const CAUSE_PHRASES: [(SinkHintCause, &str); 5] = [
         (SinkHintCause::CreateFailed, "could not be created"),
         (SinkHintCause::DescriptorUnreadable, "could not be read"),
         (
@@ -5978,6 +6202,10 @@ mod tests {
         (
             SinkHintCause::BroadGrant,
             "any local user can re-ACL or delete records on this sink",
+        ),
+        (
+            SinkHintCause::LegacyUnguarded,
+            "receipts are still written to it",
         ),
     ];
 
@@ -6053,8 +6281,9 @@ mod tests {
         let errors = sink_cause_errors(&sink);
         assert_eq!(
             errors.len(),
-            7,
-            "blind: one error per cause plus the Io read and the two BroadGrant ancestor forms"
+            9,
+            "blind: one error per cause plus the Io read, the two BroadGrant ancestor forms and \
+             the second LegacyUnguarded reason"
         );
         let mut seen = std::collections::BTreeSet::new();
         for (cause, err) in &errors {
@@ -6091,7 +6320,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 4, "every cause rendered: {seen:?}");
+        assert_eq!(seen.len(), 5, "every cause rendered: {seen:?}");
     }
 
     /// Plan 126.1-58 (R5-B-IN-03, R5-C-IN-12, deferred 53 #10): for every
@@ -6139,17 +6368,19 @@ mod tests {
     /// with `@@ <cause> <sink>`; the body is every line up to the next one.
     const SINK_HINT_TEXTS_FILE: &str = include_str!("sink_hint_texts.txt");
 
-    /// `@@ <cause> <sink>` or, for the BroadGrant ancestor form (plan
-    /// 126.1-73), `@@ BroadGrant <sink> | <ancestor>`.
-    type HintSection = (String, PathBuf, Option<PathBuf>, String);
+    /// `@@ <cause> <sink>`; for the BroadGrant ancestor form (plan
+    /// 126.1-73) `@@ BroadGrant <sink> | <ancestor>`; for LegacyUnguarded
+    /// (plan 126.1-75) `@@ LegacyUnguarded <sink> | ForeignOwner` or
+    /// `... | UntrustedAncestor <ancestor>`.
+    type HintSection = (String, PathBuf, Option<String>, String);
 
     fn hint_text_sections(file: &str) -> Vec<HintSection> {
-        let mut out: Vec<(String, PathBuf, Option<PathBuf>, Vec<&str>)> = Vec::new();
+        let mut out: Vec<(String, PathBuf, Option<String>, Vec<&str>)> = Vec::new();
         for line in file.lines() {
             if let Some(header) = line.strip_prefix("@@ ") {
                 let (cause, rest) = header.split_once(' ').unwrap();
                 let (sink, ancestor) = match rest.split_once(" | ") {
-                    Some((sink, ancestor)) => (sink, Some(PathBuf::from(ancestor))),
+                    Some((sink, extra)) => (sink, Some(extra.to_string())),
                     None => (rest, None),
                 };
                 out.push((cause.to_string(), PathBuf::from(sink), ancestor, Vec::new()));
@@ -6171,6 +6402,7 @@ mod tests {
             "DescriptorUnreadable" => SinkHintCause::DescriptorUnreadable,
             "LegacyGuardFailed" => SinkHintCause::LegacyGuardFailed,
             "BroadGrant" => SinkHintCause::BroadGrant,
+            "LegacyUnguarded" => SinkHintCause::LegacyUnguarded,
             other => panic!("unknown cause {other:?}"),
         }
     }
@@ -6181,18 +6413,30 @@ mod tests {
     #[test]
     fn sink_hint_texts_match_file() {
         let sections = hint_text_sections(SINK_HINT_TEXTS_FILE);
-        assert!(sections.len() >= 7, "blind: {} sections", sections.len());
+        assert!(sections.len() >= 9, "blind: {} sections", sections.len());
         let mut causes = std::collections::BTreeSet::new();
         let mut ancestor_forms = 0usize;
-        for (cause, sink, ancestor, body) in &sections {
+        let mut unguarded_forms = 0usize;
+        for (cause, sink, extra, body) in &sections {
             causes.insert(cause.clone());
-            let got = match ancestor {
-                Some(ancestor) => {
-                    assert_eq!(cause_named(cause), SinkHintCause::BroadGrant, "{cause}");
+            let got = match (cause_named(cause), extra) {
+                (SinkHintCause::BroadGrant, Some(ancestor)) => {
                     ancestor_forms += 1;
-                    broad_ancestor_hint_text(sink, ancestor)
+                    broad_ancestor_hint_text(sink, Path::new(ancestor))
                 }
-                None => sink_hint_text(sink, cause_named(cause)),
+                (SinkHintCause::LegacyUnguarded, Some(reason)) => {
+                    unguarded_forms += 1;
+                    let reason = match reason.split_once(' ') {
+                        None if reason == "ForeignOwner" => LegacyReason::ForeignOwner,
+                        Some(("UntrustedAncestor", ancestor)) => {
+                            LegacyReason::UntrustedAncestor(PathBuf::from(ancestor))
+                        }
+                        _ => panic!("{cause}: unknown reason {reason:?}"),
+                    };
+                    legacy_unguarded_hint_text(sink, &reason)
+                }
+                (other, Some(extra)) => panic!("{other:?} takes no `| {extra}`"),
+                (other, None) => sink_hint_text(sink, other),
             };
             assert_eq!(
                 &got,
@@ -6201,8 +6445,9 @@ mod tests {
                 sink.display()
             );
         }
-        assert_eq!(causes.len(), 4, "every cause covered: {causes:?}");
+        assert_eq!(causes.len(), 5, "every cause covered: {causes:?}");
         assert_eq!(ancestor_forms, 2, "both BroadGrant ancestor forms covered");
+        assert_eq!(unguarded_forms, 2, "both LegacyUnguarded reasons covered");
     }
 
     /// Plan 126.1-58: the CLI's block for `C:\ProgramData\nono\receipts`

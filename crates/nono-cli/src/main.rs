@@ -837,8 +837,9 @@ mod tests {
     }
 
     /// Plan 126.1-58 (R5-B-IN-03, R5-C-IN-12, deferred 53 #10): every command
-    /// line of every sink hint (four causes, plus the Io read form and the
-    /// two BroadGrant ancestor forms of plan 126.1-73), bare and
+    /// line of every sink hint (four causes, plus the Io read form, the two
+    /// BroadGrant ancestor forms of plan 126.1-73 and the two LegacyUnguarded
+    /// reasons of plan 126.1-75), bare and
     /// wrapped as the RequireReceipts `LayerAttestationFailed` reason, and as
     /// `render_error_for_operator` prints them, parses in Windows PowerShell
     /// and passes the allow-list; no command line contains `HRESULT`, and the
@@ -893,7 +894,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 42, "2 sinks x 7 errors x 3 forms");
+        assert_eq!(checked, 54, "2 sinks x 9 errors x 3 forms");
         println!("sink_hint_parses_in_powershell checked={checked} powershell_version={version:?}");
     }
 
