@@ -814,8 +814,6 @@ mod broker {
     const MIRROR_CREATOR_OWNER_SID: &str = "S-1-3-0";
     /// Mirror of `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` (plan 126.1-59).
     const MIRROR_NO_WRITE_UP: u32 = 0x1;
-    /// Mirror of `INHERIT_ONLY_ACE` (the label ACE header flag).
-    const MIRROR_INHERIT_ONLY_ACE: u32 = 0x8;
     /// Mirror of `REACL_OR_DELETE_CLASS` (plan 126.1-56): `FILE_DELETE_CHILD |
     /// DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL`. The
     /// ONE rights class of the Ancestor rule and the broad-grant rule.
@@ -823,7 +821,6 @@ mod broker {
 
     const _: () = {
         use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
-        use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER,
         };
@@ -838,7 +835,6 @@ mod broker {
                     | GENERIC_ALL
         );
         assert!(MIRROR_NO_WRITE_UP == SYSTEM_MANDATORY_LABEL_NO_WRITE_UP);
-        assert!(MIRROR_INHERIT_ONLY_ACE == INHERIT_ONLY_ACE);
     };
 
     // Mirror of `LegacyReason`'s `Display` texts (plan 126.1-59), one named
@@ -848,8 +844,8 @@ mod broker {
     const MIRROR_REASON_DESCRIPTOR: &str = "its owner or DACL is not in the hardened shape";
     const MIRROR_REASON_FOREIGN_OWNER: &str =
         "it is capped by OWNER RIGHTS but owned by a user other than the current user";
-    const MIRROR_REASON_LABEL: &str =
-        "it carries a mandatory label below Medium, or an effective label without NO_WRITE_UP";
+    const MIRROR_REASON_LABEL: &str = "it carries a mandatory label below Medium, or any label \
+         without NO_WRITE_UP (effective or inheritable)";
     const MIRROR_REASON_UNTRUSTED_ANCESTOR_PREFIX: &str = "its ancestor ";
     const MIRROR_REASON_UNTRUSTED_ANCESTOR_SUFFIX: &str =
         " is not owned by SYSTEM, Administrators or TrustedInstaller, or lets another principal \
@@ -871,7 +867,8 @@ mod broker {
         Descriptor,
         /// Capped by OWNER RIGHTS but owned by another user.
         ForeignOwner,
-        /// A label below Medium, or an effective label without NO_WRITE_UP.
+        /// A label below Medium, or any label without NO_WRITE_UP (effective
+        /// or inheritable).
         Label,
         /// The first ancestor, top-down, that fails the Ancestor rule.
         UntrustedAncestor(PathBuf),
@@ -1038,15 +1035,15 @@ mod broker {
         mask
     }
 
-    /// Mirror of `labels_hardened` (R5-B-IN-01): `true` when EVERY label ACE
-    /// passes. Any ACE below Medium fails, inherit-only or not; any EFFECTIVE
-    /// ACE (not inherit-only) without `NO_WRITE_UP` fails. No label passes.
+    /// Mirror of `labels_hardened` (R5-B-IN-01, plan 126.1-73 R6-B-WR-03):
+    /// `true` when EVERY label ACE, effective, inheritable or inherit-only,
+    /// is at least Medium AND carries `NO_WRITE_UP` (an inheritable label
+    /// reaches every chain file as an effective one). The flags play no part.
+    /// No label passes.
     fn mirror_labels_hardened(labels: &[nono::MandatoryLabelAce]) -> bool {
-        labels.iter().all(|ace| {
-            let inherit_only = u32::from(ace.flags) & MIRROR_INHERIT_ONLY_ACE != 0;
-            let no_write_up = ace.mask & MIRROR_NO_WRITE_UP != 0;
-            ace.rid >= MIRROR_MEDIUM_INTEGRITY_RID && (inherit_only || no_write_up)
-        })
+        labels
+            .iter()
+            .all(|ace| ace.rid >= MIRROR_MEDIUM_INTEGRITY_RID && ace.mask & MIRROR_NO_WRITE_UP != 0)
     }
 
     /// Mirror of `classify_sink_sddl` (plan 126.1-55 rules): the DACL
@@ -6645,7 +6642,7 @@ mod broker {
 
             assert!(failures.is_empty(), "{}", failures.join("\n"));
             // Floors, so an emptied or renamed kind cannot pass vacuously.
-            assert!(sink.len() >= 30, "sink rows: {}", sink.len());
+            assert!(sink.len() >= 34, "sink rows: {}", sink.len());
             assert!(ancestor.len() >= 17, "ancestor rows: {}", ancestor.len());
             assert!(broad.len() >= 16, "broad rows: {}", broad.len());
             for reason in ["None", "Descriptor", "ForeignOwner", "Label"] {
@@ -6745,7 +6742,10 @@ mod broker {
             let cli: String = include_str!("../../nono-cli/src/receipt_sink.rs")
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                // The CLI writes the long texts across `\`-continued lines;
+                // with whitespace collapsed a continuation reads ` \ `.
+                .replace(" \\ ", " ");
             for reason in [
                 BrokerLegacyReason::None,
                 BrokerLegacyReason::Descriptor,
@@ -6753,12 +6753,7 @@ mod broker {
                 BrokerLegacyReason::Label,
             ] {
                 let text = reason.to_string();
-                // The CLI writes the long texts across `\`-continued lines.
-                let found = cli.contains(&format!("\"{text}\""))
-                    || cli.contains(&format!(
-                        "\"{}",
-                        text.replace(" NO_WRITE_UP", " \\ NO_WRITE_UP")
-                    ));
+                let found = cli.contains(&format!("\"{text}\""));
                 assert!(found, "{reason:?}: {text:?} is not a CLI LegacyReason text");
             }
             let ancestor =

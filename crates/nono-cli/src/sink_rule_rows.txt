@@ -22,6 +22,8 @@
 #               first). rid 1000 Low, 2000 Medium, 3000 High; mask 1
 #               NO_WRITE_UP, 2 NO_READ_UP; flags 08 INHERIT_ONLY, 0b
 #               (OI)(CI)(IO), 10 INHERITED
+#               The label rule (plan 73): EVERY label ACE, whatever its
+#               flags, must be at least Medium AND carry NO_WRITE_UP.
 #   6. sddl     the owner+DACL SDDL (`O:<owner>D:<dacl>`)
 #   7. note     free text
 #
@@ -34,11 +36,13 @@ sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:S-1-5-80-956008885-34185226
 sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;0x1200a9;;;OW) | current-user owner capped by OW (the auto-create)
 sink | Hardened | None | S-1-5-21-1-2-3-1001 | 2000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | Medium label with NO_WRITE_UP
 sink | Hardened | None | S-1-5-21-1-2-3-1001 | 3000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | High label with NO_WRITE_UP
-sink | Hardened | None | S-1-5-21-1-2-3-1001 | 2000:0:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inherit-only Medium label without NO_WRITE_UP (not effective, not below Medium)
+sink | Hardened | None | S-1-5-21-1-2-3-1001 | 2000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inheritable Medium label WITH NO_WRITE_UP (what chain files inherit is the hardened label)
 sink | Hardened | None | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(D;OICI;FA;;;WD) | a deny ACE never disqualifies
 
 # Legacy: descriptor
 sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;OICI;0x1200a9;;;OW) | OW ACE with inheritance flags
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;IO;0x1200a9;;;OW) | current-user owner, OWNER RIGHTS made inherit-only by an owner change (cap disabled)
+sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;IO;0x1200a9;;;OW) | takeown alone on a writer-created sink
 sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(AU;SA;FA;;;WD) | unknown ACE type in the DACL
 sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200af;;;BU) | Users 0x1200AF with (OI)(CI)
 sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | O:BAD:NO_ACCESS_CONTROL | NULL DACL
@@ -56,6 +60,8 @@ sink | Legacy | Descriptor | S-1-5-21-1-2-3-1001 | - | garbage | not an owner+DA
 sink | Legacy | ForeignOwner | S-1-5-21-1-2-3-1002 | - | O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU)(A;;0x1200a9;;;OW) | capped sink owned by another user (R5-B-CR-01 fix 2)
 
 # Legacy: labels
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:0:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inheritable Medium label without NO_WRITE_UP (chain files inherit it effective, premise 4)
+sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 2000:0:8 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inherit-only Medium label, no OI/CI, without NO_WRITE_UP (every label ACE needs NO_WRITE_UP)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:1:b | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | inherit-only Low label (reaches every chain file)
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:1:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | effective Low label with NO_WRITE_UP
 sink | Legacy | Label | S-1-5-21-1-2-3-1001 | 1000:6:0 | O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;BU) | the phase-118 Low NO_READ_UP / NO_EXECUTE_UP label

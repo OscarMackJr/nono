@@ -21,9 +21,10 @@
 //!   before the cap (plan 54 premise 3);
 //! - there is no CREATOR OWNER ACE;
 //! - EVERY mandatory-label ACE is read (plan 126.1-55, R5-B-IN-01): any label
-//!   below Medium, inherit-only or not, is Legacy (an inheritable Low label
-//!   reaches every chain file, plan 54 premise 4), and so is any effective
-//!   label without `NO_WRITE_UP`. No label is fine (implicit Medium,
+//!   below Medium, or any label without `NO_WRITE_UP`, effective or
+//!   inheritable (inherit-only included), is Legacy (plan 126.1-73,
+//!   R6-B-WR-03: an inheritable label reaches every chain file as an
+//!   EFFECTIVE label, plan 54 premise 4). No label is fine (implicit Medium,
 //!   `NO_WRITE_UP`).
 //!
 //! Deny ACEs never disqualify. Anything else is [`SinkShape::Legacy`], with a
@@ -337,7 +338,6 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_ALL, GENERIC_WRITE,
 };
-use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
     FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
@@ -512,8 +512,8 @@ pub(crate) enum LegacyReason {
     /// The DACL is hardened and capped by OWNER RIGHTS, but the owner is not
     /// the current user (R5-B-CR-01 fix 2).
     ForeignOwner,
-    /// A mandatory label below Medium (inherit-only or not), or an effective
-    /// label without `NO_WRITE_UP` (R5-B-IN-01).
+    /// A mandatory label below Medium, or any label without `NO_WRITE_UP`,
+    /// effective or inheritable (R5-B-IN-01, R6-B-WR-03).
     Label,
     /// The sink itself is hardened, but this ancestor (the first, top-down,
     /// that fails [`classify_ancestor_sddl`]) is owned by, or grants a right
@@ -534,8 +534,8 @@ impl std::fmt::Display for LegacyReason {
                 "it is capped by OWNER RIGHTS but owned by a user other than the current user",
             ),
             LegacyReason::Label => f.write_str(
-                "it carries a mandatory label below Medium, or an effective label without \
-                 NO_WRITE_UP",
+                "it carries a mandatory label below Medium, or any label without NO_WRITE_UP \
+                 (effective or inheritable)",
             ),
             LegacyReason::UntrustedAncestor(ancestor) => write!(
                 f,
@@ -634,17 +634,18 @@ fn dacl_flags_protected(flags: &str) -> bool {
     protected
 }
 
-/// The label rule (R5-B-IN-01): `true` when EVERY label ACE passes. Any ACE
-/// below Medium fails, inherit-only or not (an inheritable Low label reaches
-/// every chain file created in the sink, plan 54 premise 4). Any EFFECTIVE
-/// ACE (not inherit-only) without `NO_WRITE_UP` fails, whatever its level. No
+/// The label rule (R5-B-IN-01, plan 126.1-73 R6-B-WR-03): `true` when EVERY
+/// label ACE, effective, inheritable or inherit-only, is at least Medium AND
+/// carries `NO_WRITE_UP`. The ACE flags play no part: an inheritable label
+/// reaches every chain file created in the sink as an EFFECTIVE label (plan
+/// 54 premise 4), so an inherit-only label without `NO_WRITE_UP` is as weak
+/// as an effective one. No legitimate sink label lacks the bit (the setup
+/// block's `icacls /setintegritylevel M` writes Medium `NO_WRITE_UP`). No
 /// label at all passes: an unlabelled object is implicitly Medium with
 /// `NO_WRITE_UP`.
 fn labels_hardened(labels: &[nono::MandatoryLabelAce]) -> bool {
     labels.iter().all(|ace| {
-        let inherit_only = u32::from(ace.flags) & INHERIT_ONLY_ACE != 0;
-        let no_write_up = ace.mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0;
-        ace.rid >= MEDIUM_INTEGRITY_RID && (inherit_only || no_write_up)
+        ace.rid >= MEDIUM_INTEGRITY_RID && ace.mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP != 0
     })
 }
 
@@ -3828,8 +3829,8 @@ mod tests {
     fn sink_rule_rows_cli() {
         let rows = sink_rows(include_str!("sink_rule_rows.txt"));
         assert!(
-            rows.len() >= 16,
-            "at least 16 sink rows, got {}",
+            rows.len() >= 34,
+            "at least 34 sink rows, got {}",
             rows.len()
         );
         let mut failures = Vec::new();
@@ -4021,7 +4022,6 @@ mod tests {
         // alias SIDs and the broad-principal list.
         for (name, want) in [
             ("MIRROR_NO_WRITE_UP", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
-            ("MIRROR_INHERIT_ONLY_ACE", INHERIT_ONLY_ACE),
             ("MIRROR_REACL_OR_DELETE_CLASS", REACL_OR_DELETE_CLASS),
         ] {
             assert_eq!(
