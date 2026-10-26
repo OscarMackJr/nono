@@ -998,25 +998,73 @@ pub fn label_mask_for_access_mode(mode: crate::AccessMode) -> u32 {
     }
 }
 
+/// The integrity level a mandatory label is set at by
+/// [`try_set_mandatory_label_at`].
+///
+/// An explicit enum (never free-form SDDL), so a caller cannot smuggle any
+/// other ACE into the SACL it writes. The core attaches no meaning to either
+/// level; which object gets which label is the caller's policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MandatoryLevel {
+    /// `SECURITY_MANDATORY_LOW_RID` (0x1000), SDDL alias `LW`.
+    Low,
+    /// `SECURITY_MANDATORY_MEDIUM_RID` (0x2000), SDDL alias `ME`.
+    Medium,
+}
+
+/// The SDDL integrity-level alias of `level`. The only place a
+/// [`MandatoryLevel`] becomes SDDL text.
+fn mandatory_level_sddl_alias(level: MandatoryLevel) -> &'static str {
+    match level {
+        MandatoryLevel::Low => "LW",
+        MandatoryLevel::Medium => "ME",
+    }
+}
+
 /// Applies (or replaces) a `SYSTEM_MANDATORY_LABEL_ACE` at
 /// `SECURITY_MANDATORY_LOW_RID` on `path`, with the ACE `Mask` field set to
 /// `mask` (typically the return value of `label_mask_for_access_mode`).
 ///
-/// Uses `SetNamedSecurityInfoW(SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, ..)`.
-/// Fail-closed: any non-zero return from the FFI surfaces as
-/// `NonoError::LabelApplyFailed`.
-///
-/// The SACL passed to `SetNamedSecurityInfoW` is constructed in-process via
-/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` using an SDDL string
-/// of the form `"S:(ML;;{mask_hex};;;LW)"` where `LW` is the
-/// Low-Integrity-Mandatory-Level alias. This avoids hand-rolling a
-/// `SYSTEM_MANDATORY_LABEL_ACE` byte layout.
+/// This is [`try_set_mandatory_label_at`] with [`MandatoryLevel::Low`]; its
+/// behaviour is unchanged for every existing caller.
 ///
 /// # Errors
 ///
 /// Returns `NonoError::LabelApplyFailed` if the SDDL cannot be parsed, the
 /// SACL cannot be extracted, or `SetNamedSecurityInfoW` returns non-zero.
 pub fn try_set_mandatory_label(path: &Path, mask: u32) -> Result<()> {
+    try_set_mandatory_label_at(path, MandatoryLevel::Low, mask)
+}
+
+/// Applies (or replaces) a `SYSTEM_MANDATORY_LABEL_ACE` at the integrity
+/// `level` on `path`, with the ACE `Mask` field set to `mask`.
+///
+/// Setting a label REPLACES the object's existing label ACE:
+/// `LABEL_SECURITY_INFORMATION` writes the whole label part of the SACL, so a
+/// Low label already present is gone afterwards, not kept beside the new one.
+/// A label at [`MandatoryLevel::Medium`] with
+/// `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP` is the explicit form of the implicit
+/// label every unlabelled object has; writing it removes any lower label.
+///
+/// The caller needs `WRITE_OWNER` on `path` (not implicit for an owner) and
+/// an integrity level at or above `level`: the kernel refuses to set a label
+/// above the caller's own integrity level.
+///
+/// Uses `SetNamedSecurityInfoW(SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, ..)`.
+/// Fail-closed: any non-zero return from the FFI surfaces as
+/// `NonoError::LabelApplyFailed`, whose hint names the level and the mask.
+///
+/// The SACL passed to `SetNamedSecurityInfoW` is constructed in-process via
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` using an SDDL string
+/// of the form `"S:(ML;;{mask_hex};;;{alias})"`, where the alias comes from
+/// `level` (`LW` or `ME`). This avoids hand-rolling a
+/// `SYSTEM_MANDATORY_LABEL_ACE` byte layout.
+///
+/// # Errors
+///
+/// Returns `NonoError::LabelApplyFailed` if the SDDL cannot be parsed, the
+/// SACL cannot be extracted, or `SetNamedSecurityInfoW` returns non-zero.
+pub fn try_set_mandatory_label_at(path: &Path, level: MandatoryLevel, mask: u32) -> Result<()> {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED,
     };
@@ -1027,9 +1075,11 @@ pub fn try_set_mandatory_label(path: &Path, mask: u32) -> Result<()> {
         .chain(std::iter::once(0))
         .collect();
 
-    // Build SDDL: "S:(ML;;<mask-in-hex>;;;LW)" — mandatory-label ACE, Low IL.
-    // SDDL is ASCII-only, so encode_utf16 produces the correct wide form.
-    let sddl = format!("S:(ML;;0x{mask:X};;;LW)");
+    // Build SDDL: "S:(ML;;<mask-in-hex>;;;<alias>)" — mandatory-label ACE at
+    // `level`. SDDL is ASCII-only, so encode_utf16 produces the correct wide
+    // form.
+    let alias = mandatory_level_sddl_alias(level);
+    let sddl = format!("S:(ML;;0x{mask:X};;;{alias})");
     let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -1053,7 +1103,9 @@ pub fn try_set_mandatory_label(path: &Path, mask: u32) -> Result<()> {
         return Err(NonoError::LabelApplyFailed {
             path: path.to_path_buf(),
             hresult,
-            hint: format!("Failed to construct mandatory-label SDDL (mask=0x{mask:X})"),
+            hint: format!(
+                "Failed to construct mandatory-label SDDL (level={level:?}, mask=0x{mask:X})"
+            ),
         });
     }
     let _sd_guard = OwnedSecurityDescriptor(security_descriptor);
@@ -1080,7 +1132,9 @@ pub fn try_set_mandatory_label(path: &Path, mask: u32) -> Result<()> {
         return Err(NonoError::LabelApplyFailed {
             path: path.to_path_buf(),
             hresult,
-            hint: "Failed to extract SACL from constructed mandatory-label SD".to_string(),
+            hint: format!(
+                "Failed to extract SACL from constructed mandatory-label SD (level={level:?}, mask=0x{mask:X})"
+            ),
         });
     }
 
@@ -1158,7 +1212,7 @@ pub fn try_set_mandatory_label(path: &Path, mask: u32) -> Result<()> {
     Err(NonoError::LabelApplyFailed {
         path: path.to_path_buf(),
         hresult: status,
-        hint,
+        hint: format!("{hint} (level={level:?}, mask=0x{mask:X})"),
     })
 }
 
@@ -8228,6 +8282,131 @@ mod no_follow_tests {
         let err = result.unwrap_err();
         assert!(err.to_string().contains("malformed SACL"), "{err}");
         assert!(err.to_string().contains("reading"), "{err}");
+    }
+}
+
+/// Phase 126.1 plan 72 Task 1: the level-parameterised mandatory-label
+/// setter. Live, on `tempfile::tempdir()` directories under %TEMP% only.
+#[cfg(all(test, target_os = "windows"))]
+#[allow(clippy::unwrap_used)]
+mod label_setter_tests {
+    use super::{
+        mandatory_label_aces_of_file, open_directory_holding, try_set_mandatory_label,
+        try_set_mandatory_label_at, MandatoryLabelAce, MandatoryLevel,
+        SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP, SYSTEM_MANDATORY_LABEL_NO_READ_UP,
+        SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+    };
+    use crate::error::NonoError;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn label_aces(dir: &Path) -> Vec<MandatoryLabelAce> {
+        let held = open_directory_holding(dir).unwrap();
+        mandatory_label_aces_of_file(&held, dir).unwrap()
+    }
+
+    #[test]
+    fn label_setter_medium_reads_back() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("medium");
+        std::fs::create_dir(&dir).unwrap();
+        try_set_mandatory_label_at(
+            &dir,
+            MandatoryLevel::Medium,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        )
+        .unwrap();
+        assert_eq!(
+            label_aces(&dir),
+            vec![MandatoryLabelAce {
+                rid: 0x2000,
+                mask: 0x1,
+                flags: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn label_setter_replaces_low() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("low-then-medium");
+        std::fs::create_dir(&dir).unwrap();
+        try_set_mandatory_label(
+            &dir,
+            SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+        )
+        .unwrap();
+        assert_eq!(
+            label_aces(&dir),
+            vec![MandatoryLabelAce {
+                rid: 0x1000,
+                mask: 0x6,
+                flags: 0
+            }]
+        );
+        try_set_mandatory_label_at(
+            &dir,
+            MandatoryLevel::Medium,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        )
+        .unwrap();
+        // Exactly ONE ACE: the Low one is replaced, not kept beside it.
+        assert_eq!(
+            label_aces(&dir),
+            vec![MandatoryLabelAce {
+                rid: 0x2000,
+                mask: 0x1,
+                flags: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn label_setter_low_unchanged() {
+        let root = tempdir().unwrap();
+        for (name, mask) in [
+            ("low-nwu", SYSTEM_MANDATORY_LABEL_NO_WRITE_UP),
+            (
+                "low-nru-nxu",
+                SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_EXECUTE_UP,
+            ),
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            try_set_mandatory_label(&dir, mask).unwrap();
+            assert_eq!(
+                label_aces(&dir),
+                vec![MandatoryLabelAce {
+                    rid: 0x1000,
+                    mask,
+                    flags: 0
+                }],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn label_setter_error_variant() {
+        let root = tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let err = try_set_mandatory_label_at(
+            &missing,
+            MandatoryLevel::Medium,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+        )
+        .unwrap_err();
+        match &err {
+            NonoError::LabelApplyFailed { path, hint, .. } => {
+                assert_eq!(path, &missing);
+                assert!(hint.contains("level=Medium"), "{hint}");
+            }
+            other => panic!("expected LabelApplyFailed, got {other:?}"),
+        }
+        let low = try_set_mandatory_label(&missing, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)
+            .unwrap_err()
+            .to_string();
+        assert!(low.contains("level=Low"), "{low}");
     }
 }
 
