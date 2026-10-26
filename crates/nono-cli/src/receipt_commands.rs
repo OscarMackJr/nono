@@ -54,6 +54,18 @@
 //! hash, is what bounds who could have written it. Every human-readable
 //! and JSON verify-result string in this file is worded to that exact,
 //! narrower claim (T-118-28).
+//!
+//! # Plan 126.1-62 (R5-B-WR-03): provenance and expected segments (Windows)
+//!
+//! A segment's name proves nothing (any local user may add a file to the
+//! sink), so on Windows verify also checks, through the handle it reads the
+//! bytes from, that each segment is the protected chain-file shape, that the
+//! broker segment has the primary's writer, and that the session's segments
+//! are exactly the ones its own launch arm produces: a broker segment is
+//! expected only when the last primary record is `Ran` through the broker,
+//! and an expected one that is absent fails. Pre-plan-45 segments get a
+//! distinct LEGACY verdict. This checks the file's owner/DACL and the
+//! session's writer, not an identity outside the sink.
 
 use crate::cli::{
     ReceiptArgs, ReceiptCommands, ReceiptListArgs, ReceiptShowArgs, ReceiptVerifyArgs,
@@ -65,6 +77,8 @@ use nono::{
     hash_receipt_chain, hash_receipt_event, EnforcementReceipt, LayerAttestationStatus, NonoError,
     Result,
 };
+#[cfg(target_os = "windows")]
+use nono::{SessionOutcome, TokenArm};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -1016,6 +1030,25 @@ fn broker_consistency(primary: &SegmentState, broker: &SegmentState) -> Option<S
     }
 }
 
+/// The broker arm a session's primary records, if its broker segment is
+/// EXPECTED: only when the LAST primary record is `Ran` with `BrokerLaunch` or
+/// `BrokerLaunchNoPty`. A session refused after its launch (a corrective
+/// `Refused` record last, e.g. a failed resume) and any other arm expect no
+/// broker segment. No receipt schema field is involved: the arm each record
+/// already carries answers it.
+#[cfg(target_os = "windows")]
+fn expected_broker_arm(primary_records: &[ReceiptRecord]) -> Option<TokenArm> {
+    match primary_records.last() {
+        Some(record) if record.receipt.outcome == SessionOutcome::Ran => {
+            match record.receipt.token_arm {
+                Some(arm @ (TokenArm::BrokerLaunch | TokenArm::BrokerLaunchNoPty)) => Some(arm),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The whole verify result for one session.
 #[cfg(target_os = "windows")]
 struct VerifyReport {
@@ -1077,15 +1110,60 @@ fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
         .map(|s| load_segment_state(&s.path));
 
     let mut out = Vec::new();
-    if let Some(primary) = &primary {
-        out.push((SegmentKind::Primary, verdict_alone(primary)));
+    // The broker expectation is decided only from a primary segment that
+    // passed its provenance and chain checks; otherwise it is unknown (None)
+    // and verify fails on the primary anyway.
+    let mut expectation: Option<Option<TokenArm>> = None;
+    match &primary {
+        Some(state) => {
+            let verdict = verdict_alone(state);
+            if let (
+                true,
+                SegmentState::Read {
+                    chain: Ok(records), ..
+                },
+            ) = (verdict.is_verified(), state)
+            {
+                expectation = Some(expected_broker_arm(records));
+            }
+            out.push((SegmentKind::Primary, verdict));
+        }
+        None => out.push((
+            SegmentKind::Primary,
+            SegmentVerdict::failed(
+                "FAILED (missing primary segment)",
+                format!(
+                    "{session_id}.jsonl is absent; a broker segment alone is not a session's \
+                     record"
+                ),
+            ),
+        )),
     }
-    if let Some(broker) = &broker {
-        let consistency = primary
-            .as_ref()
-            .and_then(|primary| broker_consistency(primary, broker));
-        let verdict = consistency.unwrap_or_else(|| verdict_alone(broker));
-        out.push((SegmentKind::Broker, verdict));
+    match (&broker, expectation) {
+        (Some(broker), expectation) => {
+            let consistency = primary
+                .as_ref()
+                .and_then(|primary| broker_consistency(primary, broker));
+            let verdict = match (consistency, broker, expectation) {
+                (Some(verdict), _, _) => verdict,
+                (None, SegmentState::Read { .. }, Some(None)) => SegmentVerdict::failed(
+                    "FAILED (not produced by this session's launch)",
+                    "the primary segment's last record is not a Ran launch through the broker, \
+                     so this session expects no broker segment",
+                ),
+                (None, broker, _) => verdict_alone(broker),
+            };
+            out.push((SegmentKind::Broker, verdict));
+        }
+        (None, Some(Some(arm))) => out.push((
+            SegmentKind::Broker,
+            SegmentVerdict::failed(
+                format!("MISSING (expected for token arm {arm:?})"),
+                "the primary segment's last record is a Ran launch through the broker, which \
+                 writes its own segment; it is absent",
+            ),
+        )),
+        (None, _) => {}
     }
     Ok(VerifyReport {
         session_id: session_id.to_string(),
@@ -2271,6 +2349,224 @@ mod tests {
         let lines = verify_report_lines(&report).join("\n");
         assert!(lines.contains(FOREIGN_USER), "{lines}");
         cmd_verify_in_dir(&verify_args("p62-foreign", false), dir.path()).unwrap_err();
+    }
+
+    // -----------------------------------------------------------------
+    // Plan 126.1-62 Task 2: expected segments from the launch arm.
+    // -----------------------------------------------------------------
+
+    #[cfg(target_os = "windows")]
+    fn write_primary(dir: &Path, session_id: &str, records: &[(SessionOutcome, Option<TokenArm>)]) {
+        let records = chain_of(
+            records
+                .iter()
+                .map(|(outcome, arm)| {
+                    receipt_with(session_id, *outcome, *arm, EntryPath::DirectCli)
+                })
+                .collect(),
+        );
+        write_session_fixture(&dir.join(format!("{session_id}.jsonl")), &records);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn write_genuine_broker(dir: &Path, session_id: &str) {
+        write_session_fixture(
+            &dir.join(format!("{session_id}.broker.jsonl")),
+            &broker_records(session_id),
+        );
+    }
+
+    /// A WriteRestricted launch plus a protected, same-writer broker segment:
+    /// the session's launch produced no broker segment.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_unexpected_broker_segment() {
+        let dir = tempdir().unwrap();
+        write_primary(
+            dir.path(),
+            "p62-unexpected",
+            &[(SessionOutcome::Ran, Some(TokenArm::WriteRestricted))],
+        );
+        write_genuine_broker(dir.path(), "p62-unexpected");
+
+        let report = build_verify_report("p62-unexpected", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Broker),
+            "FAILED (not produced by this session's launch)"
+        );
+        cmd_verify_in_dir(&verify_args("p62-unexpected", false), dir.path()).unwrap_err();
+    }
+
+    /// The last primary record is a Ran broker launch and the broker segment
+    /// is absent: MISSING, verify fails (fail-closed).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_expected_broker_missing() {
+        let dir = tempdir().unwrap();
+        write_primary(
+            dir.path(),
+            "p62-missing",
+            &[(SessionOutcome::Ran, Some(TokenArm::BrokerLaunchNoPty))],
+        );
+
+        let report = build_verify_report("p62-missing", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Broker),
+            "MISSING (expected for token arm BrokerLaunchNoPty)"
+        );
+        assert!(!report.all_ok());
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(
+            lines.contains("broker segment: MISSING (expected for token arm BrokerLaunchNoPty)"),
+            "{lines}"
+        );
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p62-missing", json), dir.path()).unwrap_err();
+        }
+    }
+
+    /// Ran (BrokerLaunch), then the corrective Refused record (refused before
+    /// resume), no broker segment: nothing is expected, and it verifies.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_refused_before_resume_no_broker_expected() {
+        let dir = tempdir().unwrap();
+        write_primary(
+            dir.path(),
+            "p62-refused-resume",
+            &[
+                (SessionOutcome::Ran, Some(TokenArm::BrokerLaunch)),
+                (SessionOutcome::Refused, Some(TokenArm::BrokerLaunch)),
+            ],
+        );
+
+        let report = build_verify_report("p62-refused-resume", dir.path()).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(verdict_of(&report, SegmentKind::Broker), "absent");
+        cmd_verify_in_dir(&verify_args("p62-refused-resume", false), dir.path()).unwrap();
+    }
+
+    /// The last (only) primary record is Refused with a broker arm: no broker
+    /// segment is expected.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_broker_arm_not_last_ran() {
+        let dir = tempdir().unwrap();
+        write_primary(
+            dir.path(),
+            "p62-refused-only",
+            &[(SessionOutcome::Refused, Some(TokenArm::BrokerLaunch))],
+        );
+
+        let report = build_verify_report("p62-refused-only", dir.path()).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        cmd_verify_in_dir(&verify_args("p62-refused-only", true), dir.path()).unwrap();
+    }
+
+    /// The broker-arm primary plus a genuine broker segment verifies.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_expected_broker_present_ok() {
+        let dir = tempdir().unwrap();
+        genuine_broker_arm_primary(dir.path(), "p62-present");
+        write_genuine_broker(dir.path(), "p62-present");
+
+        let report = build_verify_report("p62-present", dir.path()).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(verdict_of(&report, SegmentKind::Broker), "verified");
+        assert_eq!(report.provenance_label(), "protected");
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p62-present", json), dir.path()).unwrap();
+        }
+    }
+
+    /// `--json` carries verified:false and an error per failing segment, the
+    /// top-level provenance fields, and no record content: a marker planted
+    /// in a receipt field (and in an unparseable value) is absent.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_json_reports_reasons() {
+        const MARKER: &str = "P62MARKERSECRET";
+        let dir = tempdir().unwrap();
+        // Primary: a protected file whose record carries the marker in a
+        // value the strict parser rejects (an unknown outcome variant).
+        let mut primary = receipt_with(
+            "p62-json",
+            SessionOutcome::Ran,
+            Some(TokenArm::BrokerLaunch),
+            EntryPath::DirectCli,
+        );
+        primary.session_id = format!("p62-json-{MARKER}");
+        let text = records_text(&chain_of(vec![primary]));
+        let text = text.replacen(
+            "\"outcome\":\"Ran\"",
+            &format!("\"outcome\":\"{MARKER}\""),
+            1,
+        );
+        assert!(text.contains(&format!("\"outcome\":\"{MARKER}\"")));
+        write_protected_fixture(
+            &dir.path().join("p62-json.jsonl"),
+            text.as_bytes(),
+            &nono::current_user_sid_string().unwrap(),
+        );
+        // Broker: another account's segment, carrying the marker too.
+        let mut broker = receipt_with("p62-json", SessionOutcome::Ran, None, EntryPath::Broker);
+        broker.session_id = format!("p62-json-{MARKER}");
+        write_protected_fixture(
+            &dir.path().join("p62-json.broker.jsonl"),
+            records_text(&chain_of(vec![broker])).as_bytes(),
+            FOREIGN_USER,
+        );
+
+        let report = build_verify_report("p62-json", dir.path()).unwrap();
+        let json = verify_report_json(&report);
+        assert_eq!(json["verified"], false);
+        assert_eq!(json["provenance"], "failed");
+        assert_eq!(json["provenance_note"], PROVENANCE_NOTE);
+        assert!(json["claim"]
+            .as_str()
+            .unwrap()
+            .contains("does not prove who wrote it"));
+        let segments = json["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        for segment in segments {
+            assert_eq!(segment["verified"], false, "{segment}");
+            let error = segment["error"].as_str().unwrap();
+            assert!(!error.is_empty());
+            assert!(!error.contains(MARKER), "record content echoed: {error}");
+        }
+        assert!(segments[0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("FAILED: "));
+        assert!(segments[1]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("FAILED (foreign writer): "));
+        let rendered = serde_json::to_string(&json).unwrap();
+        assert!(!rendered.contains(MARKER), "{rendered}");
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(!lines.contains(MARKER), "{lines}");
+        cmd_verify_in_dir(&verify_args("p62-json", true), dir.path()).unwrap_err();
+    }
+
+    /// A session id with ONLY a broker segment: the primary is missing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_broker_only_session() {
+        let dir = tempdir().unwrap();
+        write_genuine_broker(dir.path(), "p62-broker-only");
+
+        let report = build_verify_report("p62-broker-only", dir.path()).unwrap();
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Primary),
+            "FAILED (missing primary segment)"
+        );
+        assert!(!report.all_ok());
+        cmd_verify_in_dir(&verify_args("p62-broker-only", false), dir.path()).unwrap_err();
     }
 
     /// Structural secondary guard: the provenance reader opens the file once
