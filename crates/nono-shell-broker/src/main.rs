@@ -2303,35 +2303,89 @@ mod broker {
     /// adopted: the caller classifies whatever is there with the full
     /// verdict.
     ///
+    /// **The parent is held no-follow before the create (mirror of plan
+    /// 126.1-74, R6-B-IN-04).** After `create_dir_all`, the parent is brought
+    /// to long form, opened with [`nono::open_directory_holding`] (a reparse
+    /// point is refused), and its final path must equal the long-form parent
+    /// by component, so a junction at the parent or above it is refused
+    /// before the sink is created through it. The parent stays held across
+    /// the create. The ancestors' ACLs are judged afterwards by the verdict's
+    /// walk, unchanged.
+    ///
     /// # Errors
     ///
     /// `Err` when the parent or the sink cannot be created (other than
-    /// `ERROR_ALREADY_EXISTS`).
+    /// `ERROR_ALREADY_EXISTS`), or when the parent is a link or resolves
+    /// elsewhere.
     fn broker_create_missing_sink(dir: &std::path::Path) -> NonoResult<()> {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                NonoError::Snapshot(format!(
-                    "broker receipt sink: failed to create the sink's parent directory {} ({e}): \
-                     {}",
-                    parent.display(),
+        let (parent, name) = match (dir.parent(), dir.file_name()) {
+            (Some(parent), Some(name)) => (parent, name),
+            _ => {
+                return Err(NonoError::Snapshot(format!(
+                    "broker receipt sink: the sink path {} has no parent directory or no final \
+                     name: {}",
+                    dir.display(),
                     broker_sink_hint_text(dir, BrokerSinkHintCause::CreateFailed)
-                ))
-            })?;
+                )))
+            }
+        };
+        std::fs::create_dir_all(parent).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: failed to create the sink's parent directory {} ({e}): {}",
+                parent.display(),
+                broker_sink_hint_text(dir, BrokerSinkHintCause::CreateFailed)
+            ))
+        })?;
+        let parent_link_error = |detail: String| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: the sink's parent is a link or resolves elsewhere \
+                 ({detail}): {}",
+                broker_sink_hint_text(dir, BrokerSinkHintCause::CreateFailed)
+            ))
+        };
+        if !parent.is_absolute() {
+            return Err(parent_link_error(format!(
+                "the sink parent {} is not absolute",
+                parent.display()
+            )));
         }
+        let long_parent =
+            nono::long_path_name(parent).map_err(|e| parent_link_error(e.to_string()))?;
+        let held_parent = nono::open_directory_holding(&long_parent)
+            .map_err(|e| parent_link_error(e.to_string()))?;
+        let final_parent = nono::final_path_of_handle(&held_parent).map_err(|e| {
+            parent_link_error(format!(
+                "reading the final path of {}: {e}",
+                long_parent.display()
+            ))
+        })?;
+        if !mirror_same_path_by_component(&final_parent, &long_parent) {
+            return Err(parent_link_error(format!(
+                "{} opens as {}",
+                long_parent.display(),
+                final_parent.display()
+            )));
+        }
+        let sink = long_parent.join(name);
         #[cfg(test)]
         broker_sink_test_hooks::run_race(dir);
-        match nono::create_dir_with_protected_dacl(dir, &broker_hardened_sink_entries()) {
-            Ok(()) => Ok(()),
-            // A concurrent creator won the race: the caller classifies it.
-            Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
-                Ok(())
-            }
-            Err(e) => Err(broker_sink_error_hint(
-                e,
-                dir,
-                BrokerSinkHintCause::CreateFailed,
-            )),
-        }
+        let created =
+            match nono::create_dir_with_protected_dacl(&sink, &broker_hardened_sink_entries()) {
+                Ok(()) => Ok(()),
+                // A concurrent creator won the race: the caller classifies it.
+                Err(NonoError::DaclApplyFailed { hresult, .. })
+                    if hresult == ERROR_ALREADY_EXISTS =>
+                {
+                    Ok(())
+                }
+                Err(e) => Err(broker_sink_error_hint(
+                    e,
+                    dir,
+                    BrokerSinkHintCause::CreateFailed,
+                )),
+            };
+        drop(held_parent);
+        created
     }
 
     /// Mirror of `held_sink_verdict`: the holding verdict as the guard and
@@ -6835,6 +6889,57 @@ mod broker {
                 "{text}"
             );
             assert!(!broker_sink_test_hooks::take_skip_label(), "one-shot");
+        }
+
+        /// Plan 126.1-74 (R6-B-IN-04), mirror of
+        /// `create_missing_sink_refuses_parent_junction`: a junction at the
+        /// sink's parent is refused before the sink is created, naming a
+        /// reparse point; nothing is created at the junction's target. A
+        /// junction above the parent is refused too, and a real parent is
+        /// accepted (positive control).
+        #[test]
+        fn broker_create_missing_sink_refuses_parent_junction() {
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let elsewhere = root.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let link = root.join("nono");
+            mklink_junction(&link, &elsewhere);
+            let sink = link.join("receipts");
+
+            let err = broker_create_missing_sink(&sink).unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, NonoError::Snapshot(_)), "{err:?}");
+            assert!(
+                text.contains("the sink's parent is a link or resolves elsewhere")
+                    && text.contains("reparse point"),
+                "{text}"
+            );
+            assert!(
+                text.lines().next().unwrap().contains(
+                    &BrokerSinkHintCause::CreateFailed.first_sentence(&sink.display().to_string())
+                ),
+                "{text}"
+            );
+            assert!(!elsewhere.join("receipts").exists(), "nothing created");
+            assert!(ensure_broker_receipt_sink_guarded(&sink, None).is_err());
+            assert!(!elsewhere.join("receipts").exists());
+
+            // A junction above the parent.
+            let real = root.join("real");
+            std::fs::create_dir(&real).unwrap();
+            let above = root.join("above");
+            mklink_junction(&above, &real);
+            let text = broker_create_missing_sink(&above.join("nono").join("receipts"))
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("opens as"), "{text}");
+            assert!(!real.join("nono").join("receipts").exists());
+
+            // Positive control: a real parent.
+            let sink = root.join("plain").join("receipts");
+            broker_create_missing_sink(&sink).unwrap();
+            assert!(sink.is_dir());
         }
 
         /// Plan 126.1-61 (structural secondary guard): in `run`, the `Ran`

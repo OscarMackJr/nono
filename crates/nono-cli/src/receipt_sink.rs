@@ -2047,30 +2047,79 @@ const LEGACY_SINK_WARNING: &str = "the receipt sink is in the legacy (pre-harden
 /// is there with the full verdict. Shared by [`ensure_sink_guarded`] and the
 /// agent path (`agent_session_files::ensure_hardened_sink`).
 ///
+/// **The parent is held no-follow before the create (plan 126.1-74,
+/// R6-B-IN-04).** After `create_dir_all`, the parent is brought to long form
+/// ([`nono::long_path_name`]; it must exist first, and an 8.3 component would
+/// make the later walk fail closed), opened with
+/// [`nono::open_directory_holding`] (a reparse point at the parent is
+/// refused), and its final path must equal the long-form parent by
+/// component. Because the final path resolves every component, a junction at
+/// the parent OR above it makes the check fail, so the sink is never created
+/// through a link (a junction at `<ProgramData>\nono` is refused before any
+/// directory is created through it). The parent stays held across the create.
+/// The ancestors' ACLs are not judged here: the verdict's no-follow walk does
+/// that afterwards, unchanged. `create_dir_all` itself may still create a
+/// missing parent through a link ABOVE it; the check then refuses before the
+/// sink is created.
+///
 /// # Errors
 ///
 /// `Err` when the parent or the sink cannot be created (other than
-/// `ERROR_ALREADY_EXISTS`).
+/// `ERROR_ALREADY_EXISTS`), or when the parent is a link or resolves
+/// elsewhere.
 pub(crate) fn create_missing_sink(dir: &Path) -> Result<()> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            NonoError::Snapshot(format!(
-                "receipt_sink: failed to create the sink's parent directory {} ({e}): {}",
-                parent.display(),
+    let (parent, name) = match (dir.parent(), dir.file_name()) {
+        (Some(parent), Some(name)) => (parent, name),
+        _ => {
+            return Err(NonoError::Snapshot(format!(
+                "receipt_sink: the sink path {} has no parent directory or no final name: {}",
+                dir.display(),
                 sink_hint_text(dir, SinkHintCause::CreateFailed)
-            ))
-        })?;
+            )))
+        }
+    };
+    std::fs::create_dir_all(parent).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: failed to create the sink's parent directory {} ({e}): {}",
+            parent.display(),
+            sink_hint_text(dir, SinkHintCause::CreateFailed)
+        ))
+    })?;
+    let parent_link_error = |detail: String| {
+        NonoError::Snapshot(format!(
+            "receipt_sink: the sink's parent is a link or resolves elsewhere ({detail}): {}",
+            sink_hint_text(dir, SinkHintCause::CreateFailed)
+        ))
+    };
+    let long_parent = sink_long_form(parent).map_err(|e| parent_link_error(e.to_string()))?;
+    let held_parent =
+        open_directory_holding(&long_parent).map_err(|e| parent_link_error(e.to_string()))?;
+    let final_parent = final_path_of_handle(&held_parent).map_err(|e| {
+        parent_link_error(format!(
+            "reading the final path of {}: {e}",
+            long_parent.display()
+        ))
+    })?;
+    if !same_path_by_component(&final_parent, &long_parent) {
+        return Err(parent_link_error(format!(
+            "{} opens as {}",
+            long_parent.display(),
+            final_parent.display()
+        )));
     }
+    let sink = long_parent.join(name);
     #[cfg(test)]
     sink_race_hook::run(dir);
-    match create_dir_with_protected_dacl(dir, &hardened_sink_entries()) {
+    let created = match create_dir_with_protected_dacl(&sink, &hardened_sink_entries()) {
         Ok(()) => Ok(()),
         // A concurrent creator won the race: the caller classifies it.
         Err(NonoError::DaclApplyFailed { hresult, .. }) if hresult == ERROR_ALREADY_EXISTS => {
             Ok(())
         }
         Err(e) => Err(sink_error_hint(e, dir, SinkHintCause::CreateFailed)),
-    }
+    };
+    drop(held_parent);
+    created
 }
 
 /// The holding verdict as the guard and the writer use it. Every READ
@@ -5437,6 +5486,91 @@ mod tests {
             "not the hardened create: {sddl}"
         );
         assert!(label.is_some(), "the Legacy guard ran on the planted dir");
+    }
+
+    /// Plan 126.1-74 (R6-B-IN-04): a junction at the sink's parent
+    /// (`<scratch>\nono` -> `<scratch>\elsewhere`) is refused before the
+    /// sink is created, naming a reparse point, and nothing is created at
+    /// the junction's target.
+    #[test]
+    fn create_missing_sink_refuses_parent_junction() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let link = root.join("nono");
+        mklink_junction(&link, &elsewhere);
+        let sink = link.join(RECEIPT_SINK_DIRNAME);
+
+        let err = create_missing_sink(&sink).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{err:?}");
+        assert!(
+            text.contains("the sink's parent is a link or resolves elsewhere")
+                && text.contains("reparse point"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .contains(&SinkHintCause::CreateFailed.first_sentence(&sink.display().to_string())),
+            "the CreateFailed hint: {text}"
+        );
+        assert!(
+            !elsewhere.join(RECEIPT_SINK_DIRNAME).exists(),
+            "no sink was created through the junction"
+        );
+        // The guard refuses the same way and creates nothing.
+        assert!(ensure_sink_guarded(&sink, None, None).is_err());
+        assert!(!elsewhere.join(RECEIPT_SINK_DIRNAME).exists());
+    }
+
+    /// Plan 126.1-74: a junction ABOVE the parent makes the parent's final
+    /// path differ from its long form, so the sink is not created through
+    /// it either (`create_dir_all` may already have created the parent
+    /// through the link; the check refuses before the sink).
+    #[test]
+    fn create_missing_sink_refuses_junction_above_parent() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        mklink_junction(&link, &real);
+        let sink = link.join("nono").join(RECEIPT_SINK_DIRNAME);
+
+        let text = create_missing_sink(&sink).unwrap_err().to_string();
+        assert!(
+            text.contains("the sink's parent is a link or resolves elsewhere")
+                && text.contains("opens as"),
+            "{text}"
+        );
+        assert!(
+            !real.join("nono").join(RECEIPT_SINK_DIRNAME).exists(),
+            "no sink was created through the junction"
+        );
+    }
+
+    /// Plan 126.1-74 positive control: with `<scratch>\nono` a real
+    /// directory (here created by `create_dir_all`), the sink is created in
+    /// the hardened shape.
+    #[test]
+    fn create_missing_sink_parent_control() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let sink = root.join("nono").join(RECEIPT_SINK_DIRNAME);
+        create_missing_sink(&sink).unwrap();
+        assert!(sink.is_dir());
+        let sddl = descriptor_snapshot(&sink).0;
+        assert!(
+            sddl[sddl.find("D:").unwrap()..].starts_with("D:P"),
+            "{sddl}"
+        );
+        // An existing real parent is also accepted.
+        let sink2 = root.join("nono").join("receipts2");
+        create_missing_sink(&sink2).unwrap();
+        assert!(sink2.is_dir());
     }
 
     #[test]
