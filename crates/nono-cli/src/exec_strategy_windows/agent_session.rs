@@ -2151,7 +2151,9 @@ mod tests {
                 item[1..item.len() - 1].to_string()
             })
             .collect();
-        assert!(proxy.len() >= 12, "non-vacuity: parsed {proxy:?}");
+        // Non-vacuity only: the list was found and parsed. The size is not
+        // asserted here, so a dropped form fails on the equality below.
+        assert!(!proxy.is_empty(), "non-vacuity: no proxy list parsed");
         let cli: Vec<String> = SHORT_CIRCUIT_FORMS
             .iter()
             .map(|s| (*s).to_string())
