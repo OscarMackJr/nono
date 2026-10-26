@@ -2632,6 +2632,79 @@ mod broker {
         }
     }
 
+    /// Plan 126.1-61 (R5-B-WR-02, mirror of the CLI's `ChainFileHold`): the
+    /// broker's handle on its own live `<sid>.broker.jsonl` segment. RAII:
+    /// dropping it only closes the handle. [`run`] binds the hold returned by
+    /// the `Ran` write and keeps it until the child's wait has returned and
+    /// its exit code has been read, so the Low-IL child cannot delete or
+    /// rename the segment that records it.
+    ///
+    /// Residual: another session's segment, already closed, is not held; a
+    /// hard kill of the broker closes the handle with it.
+    #[derive(Debug)]
+    struct BrokerSegmentHold {
+        _file: std::fs::File,
+    }
+
+    /// The single place the segment hold's share mode is chosen (mirror of
+    /// the CLI's `open_chain_file_hold`): READ and WRITE sharing, so the
+    /// writer's own reopen (a read to resume the chain, an append) keeps
+    /// working, and NO FILE_SHARE_DELETE, so every open that asks for DELETE
+    /// (delete, rename) fails with a sharing violation. The handle itself has
+    /// read access: an open with no data access takes no part in share-mode
+    /// checks.
+    fn broker_open_segment_hold(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+    }
+
+    /// Hold `file_path` and check, through the held handle, that it is the
+    /// protected chain-file shape the writer creates. A substitute (any other
+    /// owner or DACL) is not held.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when the file cannot be opened, its descriptor cannot be read
+    /// through the handle, or it is not the protected chain-file shape.
+    fn broker_hold_segment(file_path: &std::path::Path) -> NonoResult<BrokerSegmentHold> {
+        let file = broker_open_segment_hold(file_path).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: cannot hold the live segment {}: {e}",
+                file_path.display()
+            ))
+        })?;
+        let user_sid = nono::current_user_sid_string()?;
+        let sddl = nono::owner_dacl_sddl_of_file(&file, file_path)?;
+        broker_check_chain_file_shape(&sddl, &user_sid).map_err(|reason| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: refusing to hold {}: its owner/DACL is not the protected \
+                 chain-file shape ({reason})",
+                file_path.display()
+            ))
+        })?;
+        Ok(BrokerSegmentHold { _file: file })
+    }
+
+    /// [`broker_hold_segment`] with D-04's visible degrade: a hold failure is
+    /// one `tracing::warn!` (the error is its last field) and `None`; it
+    /// never changes the session outcome.
+    fn broker_hold_segment_or_warn(file_path: &std::path::Path) -> Option<BrokerSegmentHold> {
+        match broker_hold_segment(file_path) {
+            Ok(hold) => Some(hold),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "broker: could not hold the live receipt segment — degrading visibly \
+                     (D-04); the child may be able to delete or rename it"
+                );
+                None
+            }
+        }
+    }
+
     /// D-03/D-15: resolves+guards the shared sink directory, assembles the
     /// receipt from an already-built `census`, and writes it. Called at
     /// EVERY point [`run`] decides `Ran` or `Refused`, so a receipt exists
@@ -2643,6 +2716,11 @@ mod broker {
     /// function has no `Result` return for exactly that reason; the
     /// broker's actual resume/terminate decision is governed entirely by
     /// `broker_resume_gate`, never by whether the receipt write succeeded.
+    ///
+    /// Plan 126.1-61: after a successful write it returns the hold on the
+    /// segment ([`BrokerSegmentHold`]); `None` when nothing was written or
+    /// the hold failed (both already warned). Only the `Ran` site in [`run`]
+    /// keeps it; the `Refused` sites drop it.
     fn record_broker_receipt(
         session_id: &str,
         pid: u32,
@@ -2650,7 +2728,7 @@ mod broker {
         census: Vec<nono::LayerReceiptRow>,
         package_sid_for_guard: Option<&str>,
         receipt_sink_base: Option<&std::path::Path>,
-    ) {
+    ) -> Option<BrokerSegmentHold> {
         let receipt = nono::EnforcementReceipt {
             schema_version: nono::RECEIPT_SCHEMA_VERSION,
             session_id: session_id.to_string(),
@@ -2677,10 +2755,10 @@ mod broker {
                     "broker: failed to resolve a trustworthy receipt sink directory — degrading \
                      visibly (D-04), not aborting the already-decided session outcome"
                 );
-                return;
+                return None;
             }
         };
-        broker_emit_receipt_into(&sink_dir, session_id, &receipt, package_sid_for_guard);
+        broker_emit_receipt_into(&sink_dir, session_id, &receipt, package_sid_for_guard)
     }
 
     /// Guard `sink_dir`, then write `receipt` into it; every failure degrades
@@ -2688,35 +2766,42 @@ mod broker {
     /// each warning, so its rendered text (a sink remedy ending on
     /// [`MIRROR_REMEDY_TERMINATOR`], plus any ` (HRESULT: 0x..)` suffix) ends
     /// the logged line: nothing lands after a command line.
+    ///
+    /// Plan 126.1-61: after a successful write the segment is held
+    /// ([`broker_hold_segment_or_warn`]) while the writer still holds the
+    /// sink and its parent, and the hold is returned.
     fn broker_emit_receipt_into(
         sink_dir: &std::path::Path,
         session_id: &str,
         receipt: &nono::EnforcementReceipt,
         package_sid_for_guard: Option<&str>,
-    ) {
+    ) -> Option<BrokerSegmentHold> {
         if let Err(e) = ensure_broker_receipt_sink_guarded(sink_dir, package_sid_for_guard) {
             tracing::warn!(
                 error = %e,
                 "broker: failed to guard the receipt sink directory — degrading visibly \
                  (D-04), not aborting the already-decided session outcome"
             );
-            return;
+            return None;
         }
         match BrokerReceiptWriter::new(session_id, sink_dir) {
-            Ok(mut writer) => {
-                if let Err(e) = writer.write_receipt(receipt) {
+            Ok(mut writer) => match writer.write_receipt(receipt) {
+                Ok(()) => broker_hold_segment_or_warn(&writer.file_path),
+                Err(e) => {
                     tracing::warn!(
                         error = %e,
                         "broker: failed to write enforcement receipt — degrading visibly (D-04)"
                     );
+                    None
                 }
-            }
+            },
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     "broker: failed to construct the enforcement-receipt writer — degrading \
                      visibly (D-04)"
                 );
+                None
             }
         }
     }
@@ -3423,7 +3508,14 @@ mod broker {
         // ever execute a single instruction. `census.clone()`: the
         // ResumeThread-failure branch immediately below needs the SAME
         // census again for its own (rare) corrective `Refused` record.
-        record_broker_receipt(
+        //
+        // Plan 126.1-61 (R5-B-WR-02): keep the hold on this broker's own live
+        // segment until the child's wait has returned and its exit code has
+        // been read (dropped explicitly below), so the Low-IL child cannot
+        // delete or rename it. The hold shares READ and WRITE, so the
+        // corrective `Refused` record below still appends. A missing hold is
+        // already a visible warning and never changes the outcome (D-04).
+        let segment_hold = record_broker_receipt(
             &session_id,
             pid,
             nono::SessionOutcome::Ran,
@@ -3502,6 +3594,8 @@ mod broker {
                 "GetExitCodeProcess failed (GetLastError={err})"
             )));
         }
+        // The child has exited and its exit code is read: release the segment.
+        drop(segment_hold);
 
         tracing::info!(child_exit_code = exit_code, "broker: child exited");
         // OwnedHandle Drop closes child_process, child_thread, and low_il_token automatically.
@@ -5733,7 +5827,7 @@ mod broker {
                     "logged-hint",
                     &sample_receipt(),
                     Some(TEST_PACKAGE_SID),
-                )
+                );
             });
             assert!(
                 logs.contains(phrase_of(BrokerSinkHintCause::BroadGrant)),
@@ -5811,6 +5905,124 @@ mod broker {
             tracing::subscriber::with_default(subscriber, f);
             let bytes = buf.0.lock().unwrap().clone();
             String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        /// Plan 126.1-61 (R5-B-WR-02): the hold returned by the real write
+        /// flow makes delete and rename of the segment fail with a sharing
+        /// violation; a second write still appends (sequence 1) while it is
+        /// held; once every hold drops, the file deletes.
+        #[test]
+        fn broker_segment_hold_blocks_delete() {
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let scratch = tempfile::tempdir().unwrap();
+            let root = long_form(scratch.path());
+            let sink = root.join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let id = "segment-hold";
+            let segment = sink.join(format!("{id}.broker.jsonl"));
+
+            let hold = broker_emit_receipt_into(&sink, id, &sample_receipt(), None);
+            assert!(
+                hold.is_some(),
+                "a successful write returns the segment hold"
+            );
+
+            let deleted = std::fs::remove_file(&segment);
+            assert_eq!(
+                deleted.as_ref().map_err(std::io::Error::raw_os_error),
+                Err(Some(ERROR_SHARING_VIOLATION)),
+                "delete of the held segment: {deleted:?}"
+            );
+            let renamed = std::fs::rename(&segment, sink.join("renamed.broker.jsonl"));
+            assert_eq!(
+                renamed.as_ref().map_err(std::io::Error::raw_os_error),
+                Err(Some(ERROR_SHARING_VIOLATION)),
+                "rename of the held segment: {renamed:?}"
+            );
+
+            // The writer's resume read and append still work while held.
+            let second = broker_emit_receipt_into(&sink, id, &sample_receipt(), None);
+            assert!(second.is_some(), "a second write is held too");
+            let contents = std::fs::read_to_string(&segment).unwrap();
+            let lines: Vec<&str> = contents.lines().collect();
+            assert_eq!(lines.len(), 2, "both records were appended");
+            let last: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+            assert_eq!(last["sequence"], 1, "the second record resumes the chain");
+
+            drop(hold);
+            drop(second);
+            std::fs::remove_file(&segment).expect("the segment deletes once unheld");
+        }
+
+        /// Plan 126.1-61: a plain file with an inherited DACL at the segment
+        /// path is not the protected chain-file shape; it is not held, and
+        /// the refusal is exactly one visible warning.
+        #[test]
+        fn broker_segment_hold_refuses_substitute() {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = long_form(scratch.path()).join("substitute.broker.jsonl");
+            std::fs::write(&path, b"{}\n").unwrap();
+
+            let err = broker_hold_segment(&path).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("is not the protected chain-file shape"),
+                "{err}"
+            );
+            let logs = capture_logs(|| {
+                assert!(
+                    broker_hold_segment_or_warn(&path).is_none(),
+                    "a substitute is not held"
+                );
+            });
+            let warnings: Vec<&str> = logs.lines().filter(|l| l.contains("WARN")).collect();
+            assert_eq!(warnings.len(), 1, "exactly one warning: {logs}");
+            assert!(
+                warnings[0].contains("could not hold the live receipt segment"),
+                "{logs}"
+            );
+            // Not held: the substitute deletes.
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        /// Plan 126.1-61 (structural secondary guard): in `run`, the `Ran`
+        /// write's return value is bound to `segment_hold` before the child's
+        /// `WaitForSingleObject(`, and the only `drop(segment_hold)` comes
+        /// after `GetExitCodeProcess(`. The Refused writes are not bound.
+        #[test]
+        fn run_keeps_hold_until_wait() {
+            let src = include_str!("main.rs");
+            let start = src.find("pub fn run(args: BrokerArgs)").unwrap();
+            let end = start + src[start..].find("mod parse_args_tests").unwrap();
+            let body = &src[start..end];
+
+            let bind = "let segment_hold = record_broker_receipt(";
+            assert_eq!(body.matches(bind).count(), 1, "one hold binding in run");
+            let bind_at = body.find(bind).unwrap();
+            let call = &body[bind_at..bind_at + body[bind_at..].find(");").unwrap()];
+            assert!(
+                call.contains("nono::SessionOutcome::Ran"),
+                "the hold is bound at the Ran write: {call}"
+            );
+            let wait_at = body
+                .find("WaitForSingleObject(child_process.raw(), INFINITE)")
+                .unwrap();
+            let exit_at = body
+                .find("GetExitCodeProcess(child_process.raw(), &mut exit_code)")
+                .unwrap();
+            assert!(bind_at < wait_at, "the hold is bound before the wait");
+            let drop_stmt = "drop(segment_hold)";
+            assert_eq!(body.matches(drop_stmt).count(), 1, "one explicit release");
+            let drop_at = body.find(drop_stmt).unwrap();
+            assert!(
+                drop_at > exit_at,
+                "the hold is released only after the exit code is read"
+            );
+            let between = &body[bind_at + bind.len()..wait_at];
+            assert!(
+                !between.contains("segment_hold"),
+                "segment_hold is not moved or dropped before the wait"
+            );
         }
 
         #[test]
