@@ -468,7 +468,7 @@ fn open_and_check(name: &str, canonical: &Path, home: &Path) -> Result<(String, 
             AclRole::ProfileObject,
         ));
     }
-    let final_path = final_path_of(&file).map_err(read_err)?;
+    let final_path = nono::final_path_of_handle(&file).map_err(read_err)?;
     let final_canonical = std::fs::canonicalize(&final_path).unwrap_or(final_path);
     if final_canonical != canonical {
         return Err(refuse(
@@ -500,7 +500,22 @@ fn open_and_check(name: &str, canonical: &Path, home: &Path) -> Result<(String, 
             AclRole::ProfileObject,
         )
     })?;
-    let dir_sddl = nono::owner_dacl_sddl(dir)?;
+    // The profile directory's descriptor is read through a no-follow,
+    // read-only handle (plan 55): a junction or symbolic link there is
+    // refused, never read through.
+    let dir_sddl = nono::open_directory_no_follow_read(dir)
+        .and_then(|handle| nono::owner_dacl_sddl_of_file(&handle, dir))
+        .map_err(|e| {
+            refuse(
+                name,
+                &format!(
+                    "the directory {}: cannot read it without following a link: {e}",
+                    dir.display()
+                ),
+                home,
+                AclRole::ProfileObject,
+            )
+        })?;
     classify_owner_dacl(&dir_sddl, AclRole::ProfileObject).map_err(|why| {
         refuse(
             name,
@@ -524,58 +539,46 @@ fn open_and_check(name: &str, canonical: &Path, home: &Path) -> Result<(String, 
     Ok((text, file_sddl))
 }
 
-/// Walk every ancestor of `dir` (nearest first, up to the volume root) and
-/// apply the Ancestor rule. On the first failure returns the failing ancestor
-/// and the violated rule. A descriptor that cannot be read is a failure of
-/// that ancestor too (fail closed). Split out so a live test can run it over a
-/// scratch root.
+/// Apply the Ancestor rule to every ancestor of `dir` (up to the volume
+/// root). The descriptors are read by [`nono::walk_ancestors_no_follow`]:
+/// top-down, one no-follow open per ancestor, each ancestor's final path
+/// checked by component, so a junction or symbolic link at ANY component is
+/// refused, never read through (plan 55). `dir` must be an absolute long-form
+/// path (an 8.3 component fails closed).
+///
+/// The walk's result is classified nearest first, so the failing ancestor
+/// reported is the nearest one that breaks the rule, as before. A walk error
+/// (a link, a descriptor that cannot be read, a final path elsewhere) is a
+/// failure of the topmost ancestor the walk cannot read (fail closed). Split
+/// out so a live test can run it over a scratch root.
 fn check_ancestors(dir: &Path) -> std::result::Result<(), (PathBuf, String)> {
-    for ancestor in dir.ancestors().skip(1) {
-        let sddl = nono::owner_dacl_sddl(ancestor)
-            .map_err(|e| (ancestor.to_path_buf(), format!("cannot read its ACL: {e}")))?;
-        classify_owner_dacl(&sddl, AclRole::Ancestor)
-            .map_err(|why| (ancestor.to_path_buf(), why))?;
+    let walked = nono::walk_ancestors_no_follow(dir).map_err(|e| {
+        (
+            unreadable_ancestor(dir),
+            format!("cannot read it without following a link: {e}"),
+        )
+    })?;
+    for (ancestor, sddl) in walked.iter().rev() {
+        classify_owner_dacl(sddl, AclRole::Ancestor).map_err(|why| (ancestor.clone(), why))?;
     }
     Ok(())
 }
 
-/// The normalized path the open handle names (`GetFinalPathNameByHandleW`).
-fn final_path_of(file: &std::fs::File) -> std::io::Result<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
-    };
-
-    let mut buf: Vec<u16> = vec![0; 512];
-    for _ in 0..3 {
-        let capacity = u32::try_from(buf.len())
-            .map_err(|_| std::io::Error::other("final path buffer too large"))?;
-        // SAFETY: `file` owns a valid open handle for the duration of the
-        // call, and `buf` is a writable buffer of exactly `capacity` u16s.
-        let written = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buf.as_mut_ptr(),
-                capacity,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        };
-        if written == 0 {
-            return Err(std::io::Error::last_os_error());
+/// The topmost ancestor of `dir` that [`nono::walk_ancestors_no_follow`]
+/// cannot read, found by walking each deeper prefix of `dir` until one
+/// fails. Only called after the full walk failed; if no prefix fails now
+/// (the tree changed), the nearest ancestor is named. The caller has an
+/// `Err` either way.
+fn unreadable_ancestor(dir: &Path) -> PathBuf {
+    let mut chain: Vec<&Path> = dir.ancestors().collect();
+    chain.reverse();
+    for pair in chain.windows(2) {
+        // Walking pair[1] reads every ancestor down to and including pair[0].
+        if nono::walk_ancestors_no_follow(pair[1]).is_err() {
+            return pair[0].to_path_buf();
         }
-        let written = usize::try_from(written)
-            .map_err(|_| std::io::Error::other("final path length overflow"))?;
-        if written < buf.len() {
-            buf.truncate(written);
-            return Ok(PathBuf::from(OsString::from_wide(&buf)));
-        }
-        buf.resize(written, 0);
     }
-    Err(std::io::Error::other(
-        "final path kept growing while it was read",
-    ))
+    dir.parent().unwrap_or(dir).to_path_buf()
 }
 
 /// Test-only seam. The trust test is ENFORCED by default on every thread, so a
@@ -900,6 +903,89 @@ mod tests {
                 dir.display()
             );
         }
+        // The same chain through the production no-follow walk (plan 55):
+        // the ancestors of a profile home directly under %ProgramData% are
+        // %ProgramData% and the volume root. The child need not exist.
+        assert_eq!(
+            check_ancestors(&pd.join("nono-acl-stock-probe")),
+            Ok(()),
+            "the no-follow walk over the stock ancestors"
+        );
+    }
+
+    /// Plan 55 (plan checker warning 7): a junction in the ancestor chain is
+    /// refused by the no-follow walk and named, never read through. The old
+    /// by-path read followed it and classified the target instead.
+    #[test]
+    fn agent_acl_ancestors_walk_refuses_junction() {
+        let scratch = tempfile::Builder::new()
+            .prefix("agent-acl-walk-")
+            .tempdir()
+            .unwrap();
+        // Long form (canonicalize), without the verbatim prefix mklink rejects.
+        let root = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("x")).unwrap();
+        let link = root.join("j");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+        // Precondition: the by-path read follows the junction.
+        assert!(nono::owner_dacl_sddl(&link).is_ok());
+        let (ancestor, why) = check_ancestors(&link.join("x").join("profiles")).unwrap_err();
+        assert_eq!(ancestor, link, "the junction is named: {why}");
+        assert!(
+            why.contains("cannot read it without following a link")
+                && why.contains("reparse point"),
+            "{why}"
+        );
+        // Control: the same chain through the real directory is walked; it
+        // fails only on the Ancestor rule (a user-owned %TEMP% tree), not on
+        // a link.
+        let (_, why) = check_ancestors(&real.join("x").join("profiles")).unwrap_err();
+        assert!(!why.contains("without following a link"), "{why}");
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// The `fn name(` body in `src`, up to the first line that is a lone `\x7d`.
+    fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let start = src
+            .find(&format!("\nfn {name}("))
+            .unwrap_or_else(|| panic!("fn {name} not found"));
+        let body = &src[start..];
+        let end = body
+            .find("\n\x7d\n")
+            .unwrap_or_else(|| panic!("fn {name} has no end"));
+        &body[..end]
+    }
+
+    /// Plan 55 (plan checker warning 7, secondary structural guard): the
+    /// agent-profile chain reads no descriptor by path.
+    #[test]
+    fn agent_acl_profile_dir_read_by_handle() {
+        let src = include_str!("agent_acl.rs");
+        let open = fn_body(src, "open_and_check");
+        let walk = fn_body(src, "check_ancestors");
+        assert!(open.contains("final_path_of_handle(&file)"), "blind scan");
+        for (name, body) in [("open_and_check", open), ("check_ancestors", walk)] {
+            assert!(
+                !body.contains("owner_dacl_sddl("),
+                "{name} reads a descriptor by path"
+            );
+        }
+        assert!(open.contains("nono::open_directory_no_follow_read(dir)"));
+        assert!(open.contains("nono::owner_dacl_sddl_of_file(&handle, dir)"));
+        assert!(walk.contains("nono::walk_ancestors_no_follow(dir)"));
+        assert!(
+            !src.contains(&format!("{} final_path_of(", "fn")),
+            "the local final_path_of is deleted"
+        );
     }
 
     /// Map an icacls rights group like `(OI)(CI)(RD,X)` or `(OI)(CI)F` to an
