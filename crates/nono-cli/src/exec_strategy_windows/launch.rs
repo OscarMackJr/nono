@@ -220,12 +220,14 @@ impl ProcessContainment {
 /// sink tail), or leak both on a drain timeout; without it, exactly the
 /// historical close-only behaviour followed by the sink tail drop.
 ///
-/// Plan 126.1-67 (R5-C-IN-10, R5-B-IN-02): the caller drains whenever a
-/// record hold OR a chain-file hold is present, so a session's held files
-/// are released only once nothing in its job can still use them (a
-/// grandchild alive after `KILL_ON_JOB_CLOSE` starts can no longer delete
-/// the chain file in that window). A session with neither keeps the
-/// close-only release.
+/// Plan 126.1-67 (R5-C-IN-10, R5-B-IN-02) and plan 126.1-76 (R6-C-IN-01):
+/// the caller ([`release_session_guards`]) drains whenever a record hold, a
+/// chain-file hold OR a sink guard is present, so a session's held files and
+/// its sink DENY ACE are released only once nothing in its job can still use
+/// them (a grandchild alive after `KILL_ON_JOB_CLOSE` starts can no longer
+/// delete the chain file, or write the sink after its DENY ACE is revoked,
+/// in that window). A session with none of the three keeps the close-only
+/// release.
 pub(crate) fn release_containment<H, G>(
     job: HANDLE,
     hold: Option<H>,
@@ -279,7 +281,12 @@ impl Drop for ProcessContainment {
 /// (same release point, same leak on a drain timeout); the tuple drops the
 /// sink guard first, then the chain hold. Plan 126.1-67 (R5-C-IN-10,
 /// R5-B-IN-02): a chain hold drains the job first, as a record hold does,
-/// for non-agent sessions too.
+/// for non-agent sessions too. Plan 126.1-76 (R6-C-IN-01): so does a sink
+/// guard alone. The three cases that drain:
+/// - a record hold (agent sessions);
+/// - a chain hold (every session whose gate wrote and held its chain file);
+/// - a sink guard (its revoke must not run while a job process is alive,
+///   also when no chain record was written or held, a D-04 degrade).
 pub(crate) fn release_session_guards<H, G, C>(
     job: HANDLE,
     hold: Option<H>,
@@ -288,7 +295,7 @@ pub(crate) fn release_session_guards<H, G, C>(
     bound: Duration,
     ops: &impl JobOps,
 ) {
-    let drain = hold.is_some() || chain.is_some();
+    let drain = hold.is_some() || chain.is_some() || sink.is_some();
     let tail = (sink.is_some() || chain.is_some()).then_some((sink, chain));
     release_containment(job, hold, tail, drain, bound, ops);
 }
@@ -2391,7 +2398,7 @@ fn apply_startup_attestation_gate(
     expected_session_sid: Option<&str>,
     session_id: Option<&str>,
     agent: Option<&AgentGate<'_>>,
-) -> Result<()> {
+) -> Result<GateReport> {
     // Phase 118 review CR-04: `resolve_sink_dir` is now fallible (a
     // redirected/invalid `%PROGRAMDATA%` is rejected, fail-closed). Routed
     // through the SAME `record_receipt_write_outcome` degrade-vs-abort
@@ -2401,9 +2408,16 @@ fn apply_startup_attestation_gate(
     // routing rather than an unconditional abort.
     let sink_dir = match crate::receipt_sink::resolve_sink_dir() {
         Ok(dir) => dir,
-        Err(e) => return record_receipt_write_outcome(e, None),
+        // Plan 126.1-76: no sink, so no chain record was written.
+        Err(e) => {
+            return record_receipt_write_outcome(e, None).map(|()| GateReport {
+                chain_written: false,
+            })
+        }
     };
-    apply_startup_attestation_gate_for_agent_with_sink_dir(
+    // Plan 126.1-76 (R6-C-IN-02): the sink-dir layer derives the report;
+    // this wrapper returns it unchanged.
+    apply_startup_attestation_gate_reporting_with_sink_dir(
         process,
         containment_job,
         entry_path,
@@ -2418,7 +2432,19 @@ fn apply_startup_attestation_gate(
         // `record_receipt_write_outcome`'s doc).
         None,
         agent,
+        attestation::attest_and_decide,
     )
+}
+
+/// What the gate reports to its caller beyond pass/refuse (plan 126.1-76,
+/// R6-C-IN-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GateReport {
+    /// The gate wrote this session's `Ran` chain record: exactly when
+    /// [`emit_enforcement_receipt_bytes`] returned bytes. `false` on a D-04
+    /// degrade, so the non-agent chain hold is skipped quietly instead of
+    /// warning about a file that was never written.
+    pub(super) chain_written: bool,
 }
 
 /// Phase 126.1 plan 20 (B-IN-06): the ONE rule for the `AgentKeyInjection`
@@ -2530,6 +2556,9 @@ fn apply_startup_attestation_gate_for_agent_with_sink_dir(
 /// seam that lets a test drive the `attest_and_decide(..)` `Err` exit, which
 /// production reaches only through a malformed required-layer name). The
 /// production wrapper above always passes [`attestation::attest_and_decide`].
+/// A thin adapter over [`apply_startup_attestation_gate_reporting_with_sink_dir`]
+/// that drops the [`GateReport`] (plan 126.1-76), so the test entry points
+/// keep their signatures.
 #[allow(clippy::too_many_arguments)]
 fn apply_startup_attestation_gate_with_decider(
     process: HANDLE,
@@ -2545,6 +2574,45 @@ fn apply_startup_attestation_gate_with_decider(
     agent: Option<&AgentGate<'_>>,
     decide: impl FnOnce(attestation::AttestationInput<'_>) -> Result<attestation::AttestationDecision>,
 ) -> Result<()> {
+    apply_startup_attestation_gate_reporting_with_sink_dir(
+        process,
+        containment_job,
+        entry_path,
+        token_arm,
+        wfp_preconfirmed,
+        applied,
+        expected_session_sid,
+        session_id,
+        sink_dir,
+        require_receipts_override,
+        agent,
+        decide,
+    )
+    .map(|_| ())
+}
+
+/// The sink-dir layer of the gate (plan 126.1-76, R6-C-IN-02, plan check
+/// W5): the gate body over an explicit `sink_dir` and decider, returning
+/// [`GateReport::chain_written`], derived HERE from whether
+/// [`emit_enforcement_receipt_bytes`] returned bytes for the `Ran` record.
+/// The production wrapper [`apply_startup_attestation_gate`] returns it
+/// unchanged. Tests drive this layer with a %TEMP% sink, never the wrapper
+/// (which resolves the real sink).
+#[allow(clippy::too_many_arguments)]
+fn apply_startup_attestation_gate_reporting_with_sink_dir(
+    process: HANDLE,
+    containment_job: HANDLE,
+    entry_path: layer_registry::EntryPath,
+    token_arm: Option<WindowsTokenArm>,
+    wfp_preconfirmed: bool,
+    applied: layer_registry::AppliedLayers,
+    expected_session_sid: Option<&str>,
+    session_id: Option<&str>,
+    sink_dir: &Path,
+    require_receipts_override: Option<bool>,
+    agent: Option<&AgentGate<'_>>,
+    decide: impl FnOnce(attestation::AttestationInput<'_>) -> Result<attestation::AttestationDecision>,
+) -> Result<GateReport> {
     let mut applied = applied;
     if agent.is_some() {
         applied.agent_key_injection = Some(true);
@@ -2656,7 +2724,9 @@ fn apply_startup_attestation_gate_with_decider(
                     },
                 )?;
             }
-            Ok(())
+            Ok(GateReport {
+                chain_written: ran_bytes.is_some(),
+            })
         }
         attestation::AttestationDecision::Abort { layer, status } => {
             // D-02: the `Refused` receipt is the highest-value record there
@@ -2799,7 +2869,9 @@ fn apply_startup_attestation_gate_with_decider(
                 &dedup_key,
                 channel,
             );
-            Ok(())
+            Ok(GateReport {
+                chain_written: ran_bytes.is_some(),
+            })
         }
     }
 }
@@ -4612,7 +4684,10 @@ pub(super) fn spawn_windows_child(
     // Phase 126.1 plan 41 (R3-B-WR-03): the sink guard moves to the
     // containment here, before the gate can apply the sink DENY ACE and
     // before resume, with no fallible statement in between. From now on its
-    // revoke waits for the job to empty.
+    // revoke waits for the job to empty: `release_session_guards` drains the
+    // job whenever a record hold, a chain hold or this sink guard is present
+    // (plan 126.1-76, R6-C-IN-01: the sink guard alone drains too, e.g. a
+    // non-agent session whose chain write degraded under D-04).
     if let Some(guard) = sink_sid_guard {
         containment.attach_sink_sid_guard(guard);
     }
@@ -4729,7 +4804,7 @@ fn finish_spawned_child(
 
     // Phase 117 D-21 (CINT-02): startup self-attestation gate — attest the
     // real suspended child's token/job state before it ever resumes.
-    apply_startup_attestation_gate(
+    let gate = apply_startup_attestation_gate(
         p.process.raw(),
         p.containment.job,
         layer_registry::EntryPath::DirectCli,
@@ -4746,8 +4821,9 @@ fn finish_spawned_child(
     // session's own live chain file without FILE_SHARE_DELETE from before
     // resume until the containment releases it, so the child cannot delete or
     // rename it (on a Legacy sink the WRITE_RESTRICTED token's restricted
-    // pass never sees DELETE, plan 47).
-    attach_session_chain_hold(p).map_err(|e| (PostSpawnStage::ChainHold, e))?;
+    // pass never sees DELETE, plan 47). Plan 126.1-76 (R6-C-IN-02): the
+    // gate reports whether it wrote the chain record.
+    attach_session_chain_hold(p, gate.chain_written).map_err(|e| (PostSpawnStage::ChainHold, e))?;
 
     // Phase 126.1 plan 19: hand the gate's record hold on BEFORE resume. An
     // agent session without a hold is refused (fail closed).
@@ -4876,6 +4952,12 @@ fn last_record_session_id(content: &str) -> Option<String> {
 ///
 /// * No session id: the gate wrote no chain record (and already recorded
 ///   why); `Ok(None)` and `open` is not called.
+/// * A non-agent session whose gate wrote no chain record
+///   (`chain_written == false`, a D-04 degrade the gate already reported):
+///   `Ok(None)`, silently, and `open` is not called (plan 126.1-76,
+///   R6-C-IN-02: no second warning for a file that was never written). An
+///   agent session's chain write is mandatory, so its gate never passes
+///   without one; its hold is attempted regardless (fail closed).
 /// * The hold opens: `Ok(Some(hold))`.
 /// * It fails for an agent session: `Err` (the chained record is part of its
 ///   contract, plan 20).
@@ -4884,12 +4966,16 @@ fn last_record_session_id(content: &str) -> Option<String> {
 fn chain_hold_outcome(
     session_id: Option<&str>,
     is_agent: bool,
+    chain_written: bool,
     open: impl FnOnce(&str) -> Result<ChainFileHold>,
     require_receipts_override: Option<bool>,
 ) -> Result<Option<ChainFileHold>> {
     let Some(session_id) = session_id else {
         return Ok(None);
     };
+    if !is_agent && !chain_written {
+        return Ok(None);
+    }
     match open(session_id) {
         Ok(hold) => Ok(Some(hold)),
         Err(e) if is_agent => Err(e),
@@ -4899,10 +4985,12 @@ fn chain_hold_outcome(
 
 /// Attach the session's chain-file hold to the containment, as decided by
 /// [`chain_hold_outcome`] with the real opener and the real policy read.
-fn attach_session_chain_hold(p: &PostSpawn<'_, '_>) -> Result<()> {
+/// `chain_written` is the gate's [`GateReport::chain_written`].
+fn attach_session_chain_hold(p: &PostSpawn<'_, '_>, chain_written: bool) -> Result<()> {
     let held = chain_hold_outcome(
         p.session_id,
         p.config.agent_session.is_some(),
+        chain_written,
         |session_id| {
             crate::receipt_sink::resolve_sink_dir()
                 .and_then(|sink_dir| hold_session_chain_file(&sink_dir, session_id))
@@ -12152,12 +12240,14 @@ mod agent_hold_job_tests {
         assert_eq!(log.last(), Some(&"close"), "close still runs: {log:?}");
     }
 
-    /// Plan 126.1-67: a session with neither a record hold nor a chain hold
-    /// keeps the historical close-only release (no terminate, no query).
+    /// Plan 126.1-76 (R6-C-IN-01): a session that keeps only its sink guard
+    /// (no record hold, no chain hold, e.g. a non-agent session whose chain
+    /// write degraded) drains the job before the guard is dropped; on a
+    /// drain timeout the guard is leaked.
     #[test]
-    fn release_close_only_without_holds() {
+    fn release_drains_when_only_sink_guard() {
         let log: Log = Rc::default();
-        let ops = FakeOps::new(&log, &[0]);
+        let ops = FakeOps::new(&log, &[1, 0]);
         release_session_guards(
             std::ptr::null_mut(),
             None::<DropFlag>,
@@ -12166,8 +12256,35 @@ mod agent_hold_job_tests {
             Duration::from_secs(5),
             &ops,
         );
-        assert_eq!(*log.borrow(), vec!["close", "sink-dropped"]);
+        assert_eq!(
+            *log.borrow(),
+            vec!["terminate", "query", "query", "close", "sink-dropped"]
+        );
 
+        let log: Log = Rc::default();
+        let ops = FakeOps::new(&log, &[1]);
+        release_session_guards(
+            std::ptr::null_mut(),
+            None::<DropFlag>,
+            Some(SinkFlag(Rc::clone(&log))),
+            None::<ChainFlag>,
+            Duration::from_millis(60),
+            &ops,
+        );
+        let log = log.borrow();
+        assert!(
+            !log.contains(&"sink-dropped"),
+            "a job that never empties keeps the sink guard: {log:?}"
+        );
+        assert_eq!(log.first(), Some(&"terminate"), "{log:?}");
+        assert_eq!(log.last(), Some(&"close"), "close still runs: {log:?}");
+    }
+
+    /// Plan 126.1-67, narrowed by plan 126.1-76: a session with no record
+    /// hold, no chain hold and no sink guard keeps the historical close-only
+    /// release (no terminate, no query).
+    #[test]
+    fn release_close_only_without_holds() {
         let log: Log = Rc::default();
         let ops = FakeOps::new(&log, &[0]);
         release_session_guards::<DropFlag, SinkFlag, ChainFlag>(
@@ -12392,17 +12509,16 @@ mod agent_hold_job_tests {
                 .unwrap_or_else(|| panic!("finish_spawned_child does not call {needle}"))
         };
         let gate = pos("apply_startup_attestation_gate(");
-        let hold = pos("attach_session_chain_hold(p)");
+        let hold = pos("attach_session_chain_hold(p, gate.chain_written)");
         let resume = pos("resume_contained_process(");
         assert!(
             gate < hold && hold < resume,
             "order: gate, chain hold, resume"
         );
+        let hold_statement = finish[hold..].split(';').next().unwrap_or_default();
         assert!(
-            finish.contains(
-                "attach_session_chain_hold(p).map_err(|e| (PostSpawnStage::ChainHold, e))?"
-            ),
-            "the chain hold has its own stage"
+            hold_statement.contains("PostSpawnStage::ChainHold"),
+            "the chain hold has its own stage: {hold_statement}"
         );
         let helper = body_of("attach_session_chain_hold");
         assert!(
@@ -12482,7 +12598,7 @@ mod agent_hold_job_tests {
 
         // Agent: refuse.
         let calls = std::cell::Cell::new(0);
-        let agent = chain_hold_outcome(Some("s-1"), true, failing(&calls), Some(false));
+        let agent = chain_hold_outcome(Some("s-1"), true, true, failing(&calls), Some(false));
         assert!(agent.is_err(), "an agent session must refuse a failed hold");
         assert_eq!(calls.get(), 1);
 
@@ -12493,6 +12609,7 @@ mod agent_hold_job_tests {
             degraded = Some(chain_hold_outcome(
                 Some("s-2"),
                 false,
+                true,
                 failing(&calls),
                 Some(false),
             ));
@@ -12516,7 +12633,7 @@ mod agent_hold_job_tests {
 
         // Non-agent, RequireReceipts on: abort with the emitter shape.
         let calls = std::cell::Cell::new(0);
-        match chain_hold_outcome(Some("s-3"), false, failing(&calls), Some(true)) {
+        match chain_hold_outcome(Some("s-3"), false, true, failing(&calls), Some(true)) {
             Err(NonoError::LayerAttestationFailed { layer, reason }) => {
                 assert_eq!(layer, "EnforcementReceiptEmitter");
                 assert!(reason.contains("receipt chain hold failed"), "{reason}");
@@ -12527,7 +12644,7 @@ mod agent_hold_job_tests {
 
         // No session id: no hold, the opener is never called.
         let calls = std::cell::Cell::new(0);
-        let none = chain_hold_outcome(None, true, failing(&calls), Some(true));
+        let none = chain_hold_outcome(None, true, true, failing(&calls), Some(true));
         assert!(matches!(none, Ok(None)), "{none:?}");
         assert_eq!(calls.get(), 0, "no opener call without a session id");
 
@@ -12541,10 +12658,122 @@ mod agent_hold_job_tests {
         let held = chain_hold_outcome(
             Some(sid),
             true,
+            true,
             |s| hold_session_chain_file(sink.path(), s),
             Some(true),
         );
         assert!(matches!(held, Ok(Some(_))), "{held:?}");
+
+        // Plan 126.1-76 (R6-C-IN-02): a non-agent session whose gate wrote
+        // no chain record skips the hold silently (no opener call, no log
+        // line), under both RequireReceipts postures.
+        for require in [Some(false), Some(true)] {
+            let calls = std::cell::Cell::new(0);
+            let mut skipped = None;
+            let logs = crate::test_links::capture_logs(|| {
+                skipped = Some(chain_hold_outcome(
+                    Some("s-unwritten"),
+                    false,
+                    false,
+                    failing(&calls),
+                    require,
+                ));
+            });
+            assert!(
+                matches!(skipped, Some(Ok(None))),
+                "a never-written chain is not held: {skipped:?}"
+            );
+            assert_eq!(calls.get(), 0, "no opener call for a never-written chain");
+            assert!(
+                logs.trim().is_empty(),
+                "no warning for a file that was never written: {logs}"
+            );
+        }
+
+        // The written case keeps its one degrade line (checked above with
+        // `chain_written=true`); the agent arm is unchanged: the hold is
+        // attempted and its failure refuses, whatever `chain_written` says.
+        let calls = std::cell::Cell::new(0);
+        let agent = chain_hold_outcome(Some("s-4"), true, false, failing(&calls), Some(false));
+        assert!(
+            agent.is_err(),
+            "an agent session still refuses a failed hold"
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// Plan 126.1-76 (R6-C-IN-02, plan check W5): `chain_written` is derived
+    /// in the gate's sink-dir layer, driven here with %TEMP% sinks only (the
+    /// production wrapper resolves the real sink and is never called). A
+    /// writable sink gives `true`; the forced writer failure of
+    /// `write_failure_degrades_by_default_and_aborts_under_require_receipts`
+    /// (a FILE where the sink directory must be) gives `false` under the
+    /// D-04 degrade.
+    #[test]
+    fn gate_reports_chain_written() {
+        use super::attestation_gate_tests::{fully_applied_layers, spawn_suspended_cmd};
+        let run = |sink_dir: &Path, session_id: &str| {
+            let child = spawn_suspended_cmd();
+            let job: HANDLE = unsafe {
+                // SAFETY: CreateJobObjectW with null name + null security
+                // attributes is documented to succeed unless out-of-memory.
+                CreateJobObjectW(std::ptr::null(), std::ptr::null())
+            };
+            assert!(!job.is_null(), "CreateJobObjectW failed");
+            let assigned = unsafe {
+                // SAFETY: both handles are owned by this test.
+                AssignProcessToJobObject(job, child.process)
+            };
+            assert_ne!(assigned, 0, "AssignProcessToJobObject failed");
+            let mut report = None;
+            // The Legacy guard runs on a plain %TEMP% sink: under a capture
+            // (plan 74 test hygiene).
+            let logs = crate::test_links::capture_logs(|| {
+                report = Some(apply_startup_attestation_gate_reporting_with_sink_dir(
+                    child.process,
+                    job,
+                    layer_registry::EntryPath::DirectCli,
+                    Some(WindowsTokenArm::Null),
+                    false,
+                    fully_applied_layers(),
+                    None,
+                    Some(session_id),
+                    sink_dir,
+                    Some(false),
+                    None,
+                    attestation::attest_and_decide,
+                ));
+            });
+            unsafe {
+                // SAFETY: `job` is a valid HANDLE this test owns.
+                CloseHandle(job);
+            }
+            (report.unwrap(), logs)
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let writable = tmp.path().join("receipts");
+        let (written, logs) = run(&writable, "126-1-76-chain-written");
+        assert_eq!(
+            written.unwrap(),
+            GateReport {
+                chain_written: true
+            },
+            "{logs}"
+        );
+        assert!(writable.join("126-1-76-chain-written.jsonl").exists());
+
+        let blocking_file = tmp.path().join("blocking-file");
+        std::fs::write(&blocking_file, b"not a directory").expect("write blocking file");
+        let unwritable = blocking_file.join("receipts");
+        let (degraded, logs) = run(&unwritable, "126-1-76-chain-not-written");
+        assert_eq!(
+            degraded.unwrap(),
+            GateReport {
+                chain_written: false
+            },
+            "a D-04 degrade reports no chain record: {logs}"
+        );
     }
 
     /// Plan 126.1-52 addendum: the hold of a session whose chain file was
