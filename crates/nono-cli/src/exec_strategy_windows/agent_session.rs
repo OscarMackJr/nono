@@ -769,18 +769,15 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
             // the writer lock. The end record below is still written.
             let may_emit = !(quiet && how == Acquire::NoWait);
             let receipt = &target.dir.paths().receipt;
-            // Plan 126.1-52 (R4-B-WR-04): the reconcile could not remove a
-            // stale (`Ran`) projection within its bounded retries. Treat it
-            // like an absent receipt for the decision, after one more bounded
-            // removal (the fallback below then writes its projection into the
-            // freed name). Never logs on the quiet path.
+            // Plan 126.1-52 (R4-B-WR-04), plan 126.1-66 (R5-C-WR-01): the
+            // reconcile could not remove a stale projection within its
+            // bounded retries. Treat it like an absent receipt for the
+            // decision, after one more bounded removal of each stale file
+            // (the fallback below then writes its projection into the freed
+            // name). Never logs on the quiet path.
             let stale = may_emit && ctx.projection_stale.load(Ordering::SeqCst);
-            if stale && !super::launch::remove_stale_projection_bounded(receipt) && !quiet {
-                tracing::warn!(
-                    target: "nono_security",
-                    "a stale receipt projection is still present at session end; only a \
-                     projection that hashes to the chain's last record is valid"
-                );
+            if stale {
+                retry_stale_projections(ctx, target, how, quiet);
             }
             if may_emit && (receipt_absent(receipt) || stale) {
                 // Plan 30 (R2-B-IN-06): a Refused record already chained for
@@ -816,6 +813,45 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
         }
     }
     revoked
+}
+
+/// Fixed `nono_security` text when a stale projection is still present after
+/// the guard's retry at session end (no contents, no path, no file name).
+const STALE_AT_FINISH_WARNING: &str = "a stale projection (receipt or agent record) is still \
+     present at session end; only a projection that hashes to the chain's last record is valid";
+
+/// Plan 126.1-66 (R5-C-WR-01, R5-C-IN-02): the guard's retry for a session the
+/// reconcile marked `projection_stale`.
+///
+/// * The agent record is always removed through the bounded removal (any
+///   agent record after a refusal claims the session ran).
+/// * The receipt projection is removed only when it is the stale one: when
+///   the reconcile stored `Refused` bytes it could not put in place, or when
+///   no `Refused` record is chained (every projection is then a `Ran` file).
+///   A chained session with no stored bytes already has its `Refused`
+///   projection, which must not be removed.
+/// * Once the receipt name is free, the stored `Refused` bytes are written
+///   (CREATE_NEW, final DACL) and hash to the chain's last record.
+/// * If a stale file is still present, ONE fixed `nono_security` warning is
+///   emitted on the normal path; the quiet (console handler) path logs
+///   nothing. The panic-hook path never reaches this (`may_emit` is false).
+fn retry_stale_projections(ctx: &RevokeCtx, target: &EndTarget, how: Acquire, quiet: bool) {
+    let paths = target.dir.paths();
+    let stored = acquire(&ctx.refused_projection, how).and_then(|mut cell| cell.take());
+    let receipt_is_stale = stored.is_some() || !ctx.refused_chained.load(Ordering::SeqCst);
+    let agent_gone = super::launch::remove_stale_projection_bounded(&paths.agent);
+    let receipt_gone =
+        !receipt_is_stale || super::launch::remove_stale_projection_bounded(&paths.receipt);
+    if receipt_is_stale && receipt_gone {
+        if let Some(bytes) = stored {
+            if target.dir.write_receipt_json(&bytes).is_err() && !quiet {
+                tracing::warn!("refused receipt projection could not be written at session end");
+            }
+        }
+    }
+    if !(agent_gone && receipt_gone) && !quiet {
+        tracing::warn!(target: "nono_security", "{STALE_AT_FINISH_WARNING}");
+    }
 }
 
 /// Write `<sid>.end.json`. A file of that name that already exists is tamper
@@ -3309,10 +3345,49 @@ mod tests {
         serde_json::to_vec(&refused).unwrap()
     }
 
-    /// The holder outlives the reconcile's window: `projection_stale` is set
-    /// and ONE fixed `nono_security` warning (no contents) is emitted. The
-    /// holder then lets go and the guard removes the projection at finish
-    /// without chaining a second Refused record.
+    /// The fixed finish-time warning lines in `logs`.
+    fn finish_warning_lines(logs: &str) -> Vec<&str> {
+        logs.lines()
+            .filter(|l| l.contains(STALE_AT_FINISH_WARNING))
+            .collect()
+    }
+
+    /// The JSON value of the leaf hash of the file at `path`.
+    fn file_leaf(path: &std::path::Path) -> serde_json::Value {
+        serde_json::to_value(nono::hash_receipt_event(&std::fs::read(path).unwrap())).unwrap()
+    }
+
+    /// Agent-record bytes naming a key id and a proxy port (the contents
+    /// that must never reach a log line).
+    const STALE_AGENT_BYTES: &[u8] =
+        b"{\"key_id\":\"0190f3a0-1b2c-7d4e-8f50-00000000beef\",\"proxy_port\":4242}";
+
+    /// A gate-written agent record for a prepared session (plan 126.1-66).
+    fn write_stale_agent_record(prepared: &PreparedAgentLaunch) {
+        std::fs::write(&prepared.context.paths.agent, STALE_AGENT_BYTES).unwrap();
+    }
+
+    fn assert_no_contents(logs: &str) {
+        for secret in [
+            "4242",
+            "beef",
+            "key_id",
+            "proxy_port",
+            "\"outcome\"",
+            "\"pid\"",
+        ] {
+            assert!(
+                !logs.contains(secret),
+                "no contents in the logs ({secret}): {logs}"
+            );
+        }
+    }
+
+    /// The holder outlives the reconcile's window: `projection_stale` is set,
+    /// the Refused bytes are stored, and ONE fixed `nono_security` warning
+    /// (no contents) is emitted. The holder then lets go and the guard
+    /// replaces the stale projection at finish without chaining a second
+    /// Refused record, and without a finish-time warning.
     #[test]
     fn agent_refusal_projection_held_past_retries_then_guard() {
         let stub = spawn_stub(StubMode::Normal);
@@ -3339,16 +3414,22 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "exactly one warning: {logs}");
         assert!(warnings[0].contains("nono_security"), "{logs}");
-        for secret in ["4242", "\"outcome\"", "\"pid\""] {
-            assert!(
-                !logs.contains(secret),
-                "no contents in the logs ({secret}): {logs}"
-            );
-        }
+        assert_no_contents(&logs);
         holder.release();
 
-        assert!(prepared.guard.finish(0));
-        assert!(!receipt.exists(), "the guard removed the stale projection");
+        let context = prepared.context;
+        let finish_logs = crate::test_links::capture_logs(|| {
+            assert!(prepared.guard.finish(0));
+        });
+        assert_eq!(
+            std::fs::read(&receipt).unwrap(),
+            refused,
+            "the guard replaced the stale projection with the Refused one"
+        );
+        assert!(
+            finish_warning_lines(&finish_logs).is_empty(),
+            "{finish_logs}"
+        );
         assert_eq!(
             steps.after_mint_refusals.load(Ordering::SeqCst),
             0,
@@ -3360,12 +3441,14 @@ mod tests {
             .filter(|r| r["receipt"]["outcome"] == "Refused")
             .count();
         assert_eq!(refused_n, 1, "{records:?}");
-        assert!(prepared.context.paths.end.exists(), ".end.json written");
+        assert!(context.paths.end.exists(), ".end.json written");
     }
 
     /// The holder never lets go: finish still completes and writes
     /// `.end.json`; the projection survives, and the detection rule names it
     /// stale: its hash is an EARLIER chain record's leaf, not the last one's.
+    /// Plan 126.1-66 (R5-C-IN-06): `finish` runs inside `capture_logs`, and
+    /// its warning is exactly ONE fixed `nono_security` line, no contents.
     #[test]
     fn agent_refusal_projection_held_forever() {
         let stub = spawn_stub(StubMode::Normal);
@@ -3383,13 +3466,27 @@ mod tests {
             super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
         });
         assert!(prepared.context.projection_stale(), "{logs}");
-        assert!(prepared.guard.finish(0));
-        assert!(prepared.context.paths.end.exists(), ".end.json written");
+        let context = prepared.context;
+        let finish_logs = crate::test_links::capture_logs(|| {
+            assert!(prepared.guard.finish(0));
+        });
+        let warnings = finish_warning_lines(&finish_logs);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one finish-time warning: {finish_logs}"
+        );
+        assert!(warnings[0].contains("nono_security"), "{finish_logs}");
+        assert_eq!(
+            finish_logs.matches("nono_security").count(),
+            1,
+            "exactly one nono_security line at finish: {finish_logs}"
+        );
+        assert_no_contents(&finish_logs);
+        assert!(context.paths.end.exists(), ".end.json written");
         assert!(receipt.exists(), "held forever: the projection survives");
         assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
-        let leaf =
-            serde_json::to_value(nono::hash_receipt_event(&std::fs::read(&receipt).unwrap()))
-                .unwrap();
+        let leaf = file_leaf(&receipt);
         let records = chain_lines(steps.sink.path(), sid);
         assert_eq!(records.len(), 2, "{records:?}");
         assert_ne!(
@@ -3402,6 +3499,170 @@ mod tests {
             "it is the earlier Ran record"
         );
         holder.release();
+    }
+
+    /// Plan 126.1-66 (R5-C-WR-01): `.agent.json` held past the reconcile, then
+    /// released before finish. `finish` removes it, keeps the (correct)
+    /// Refused receipt projection, writes `.end.json`, chains no second
+    /// Refused record and logs no finish-time warning.
+    #[test]
+    fn guard_removes_stale_agent_json() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let _serial = lock(&STALE_WARNING_SERIAL);
+        let sid = "sess-stale-agent";
+        let prepared =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                .unwrap();
+        let refused = ran_then_refused(&steps, &prepared, sid);
+        write_stale_agent_record(&prepared);
+        let agent = prepared.context.paths.agent.clone();
+        let receipt = prepared.context.paths.receipt.clone();
+        let holder = crate::agent_session_files::scanner_hold(&agent);
+        let logs = crate::test_links::capture_logs(|| {
+            super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
+        });
+        assert!(prepared.context.projection_stale(), "{logs}");
+        assert!(agent.exists(), "still held, so still present");
+        assert!(prepared.context.stored_refused_projection().is_none());
+        assert_no_contents(&logs);
+        holder.release();
+
+        let context = prepared.context;
+        let finish_logs = crate::test_links::capture_logs(|| {
+            assert!(prepared.guard.finish(0));
+        });
+        assert!(
+            !agent.exists(),
+            "the guard did not remove the stale agent record"
+        );
+        assert_eq!(
+            std::fs::read(&receipt).unwrap(),
+            refused,
+            "the Refused projection is kept"
+        );
+        assert!(context.paths.end.exists(), ".end.json written");
+        assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
+        let records = chain_lines(steps.sink.path(), sid);
+        assert_eq!(records.len(), 2, "no second Refused record: {records:?}");
+        assert_eq!(records.last().unwrap()["leaf_hash"], file_leaf(&receipt));
+        assert!(
+            finish_warning_lines(&finish_logs).is_empty(),
+            "{finish_logs}"
+        );
+    }
+
+    /// Plan 126.1-66 (R5-C-IN-02): `.receipt.json` held past the reconcile
+    /// (the Refused bytes are stored), then released before finish. `finish`
+    /// removes the stale `Ran` projection and writes the stored Refused bytes,
+    /// which hash to the chain's last record; no second record is chained.
+    #[test]
+    fn guard_writes_stored_refused_projection() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let _serial = lock(&STALE_WARNING_SERIAL);
+        let sid = "sess-stale-stored";
+        let prepared =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                .unwrap();
+        let refused = ran_then_refused(&steps, &prepared, sid);
+        let receipt = prepared.context.paths.receipt.clone();
+        let holder = crate::agent_session_files::scanner_hold(&receipt);
+        let logs = crate::test_links::capture_logs(|| {
+            super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
+        });
+        assert!(prepared.context.projection_stale(), "{logs}");
+        assert_eq!(
+            prepared.context.stored_refused_projection().as_deref(),
+            Some(refused.as_slice())
+        );
+        holder.release();
+
+        let context = prepared.context;
+        let finish_logs = crate::test_links::capture_logs(|| {
+            assert!(prepared.guard.finish(0));
+        });
+        assert!(
+            receipt.exists(),
+            "the stored Refused projection was not written"
+        );
+        assert_eq!(std::fs::read(&receipt).unwrap(), refused);
+        let records = chain_lines(steps.sink.path(), sid);
+        assert_eq!(records.len(), 2, "no second Refused record: {records:?}");
+        assert_eq!(
+            records.last().unwrap()["leaf_hash"],
+            file_leaf(&receipt),
+            "the projection hashes to the chain's last record"
+        );
+        assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
+        assert!(context.paths.end.exists(), ".end.json written");
+        assert!(
+            finish_warning_lines(&finish_logs).is_empty(),
+            "{finish_logs}"
+        );
+    }
+
+    /// Plan 126.1-66: the quiet paths, now for both files. The console path
+    /// (quiet + wait) runs both removals and the stored write with no log
+    /// line; the panic-hook path (quiet + no-wait) skips them (it never
+    /// sleeps and never writes a projection), and still writes `.end.json`.
+    #[test]
+    fn guard_quiet_paths_unchanged() {
+        let stub = spawn_stub(StubMode::Normal);
+        let _serial = lock(&STALE_WARNING_SERIAL);
+        for (sid, console) in [("sess-stale-console", true), ("sess-stale-panic", false)] {
+            let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+            let allowed = steps.allowed();
+            let prepared =
+                prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                    .unwrap();
+            let refused = ran_then_refused(&steps, &prepared, sid);
+            write_stale_agent_record(&prepared);
+            let agent = prepared.context.paths.agent.clone();
+            let receipt = prepared.context.paths.receipt.clone();
+            let ran_bytes = std::fs::read(&receipt).unwrap();
+            let hold_agent = crate::agent_session_files::scanner_hold(&agent);
+            let hold_receipt = crate::agent_session_files::scanner_hold(&receipt);
+            let logs = crate::test_links::capture_logs(|| {
+                super::super::launch::reconcile_agent_projections(
+                    &prepared.context,
+                    Some(&refused),
+                );
+            });
+            assert!(prepared.context.projection_stale(), "{sid}: {logs}");
+            hold_agent.release();
+            hold_receipt.release();
+
+            let slot = Mutex::new(Some(Arc::clone(&prepared.guard.ctx)));
+            let quiet_logs = crate::test_links::capture_logs(|| {
+                if console {
+                    assert!(ctrl_event_body(CTRL_C_EVENT, &slot, &Win32JobOps));
+                } else {
+                    panic_revoke_with(&slot, &Win32JobOps);
+                }
+            });
+            assert!(quiet_logs.is_empty(), "{sid}: no log line: {quiet_logs}");
+            assert!(prepared.context.paths.end.exists(), "{sid}: .end.json");
+            if console {
+                assert!(!agent.exists(), "{sid}: the agent record was removed");
+                assert_eq!(
+                    std::fs::read(&receipt).unwrap(),
+                    refused,
+                    "{sid}: the stored Refused projection was written"
+                );
+            } else {
+                assert!(agent.exists(), "{sid}: the panic hook skips the retry");
+                assert_eq!(
+                    std::fs::read(&receipt).unwrap(),
+                    ran_bytes,
+                    "{sid}: the panic hook writes no projection"
+                );
+            }
+            assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
+            assert!(prepared.guard.finish(0), "{sid}: revoked once already");
+        }
     }
 
     #[test]
