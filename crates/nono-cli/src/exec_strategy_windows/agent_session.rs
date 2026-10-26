@@ -2069,23 +2069,94 @@ mod tests {
 "
             ))
             .unwrap();
-        let collapsed: String = rest[..end].chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(collapsed.contains("constant_time_eq("), "{collapsed}");
-        for form in [
-            "==",
-            "!=",
-            ".eq(",
-            ".ne(",
-            ".cmp(",
-            ".partial_cmp(",
-            ".all(",
-            ".zip(",
+        let body = &rest[..end];
+        assert!(collapse_ws(body).contains("constant_time_eq("), "{body}");
+        let found = short_circuit_forms(body);
+        assert!(
+            found.is_empty(),
+            "short-circuit compare {found:?} in UserKeyDigest::matches: {body}"
+        );
+
+        // Non-vacuity: the matcher flags every short-circuiting spelling,
+        // the widened ones included (R5-A-IN-03), and not the constant-time call.
+        for probe in [
+            "candidate[..] == self.0[..]",
+            "PartialEq::eq(&d, digest)",
+            "<[u8] as PartialEq>::eq(&d[..], &digest[..])",
+            "d.starts_with(digest)",
+            "d.iter()\n    .position(|b| *b > 0)",
+            "matches!(d, x)",
+            "d.iter().zip(x).all(|(a, b)| a ^ b == 0)",
         ] {
+            let body = format!("{body}\n        {probe}\n");
             assert!(
-                !collapsed.contains(form),
-                "short-circuit compare {form:?} in UserKeyDigest::matches: {collapsed}"
+                !short_circuit_forms(&body).is_empty(),
+                "matcher missed {probe:?}"
             );
         }
+    }
+
+    /// The short-circuiting compare forms the structural guard forbids. The
+    /// proxy's `short_circuit_compare_forms` (credential.rs) forbids the same
+    /// list; `forbidden_forms_equal_across_crates` pins the equality.
+    const SHORT_CIRCUIT_FORMS: &[&str] = &[
+        "==",
+        "!=",
+        ".eq(",
+        ".ne(",
+        ".cmp(",
+        ".partial_cmp(",
+        ".all(",
+        ".zip(",
+        "::eq(",
+        ".starts_with(",
+        ".iter().position(",
+        "matches!(",
+    ];
+
+    fn collapse_ws(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// Forbidden forms found in `body` after every whitespace character is
+    /// removed, so a respelling across spaces or lines is still caught.
+    fn short_circuit_forms(body: &str) -> Vec<&'static str> {
+        let collapsed = collapse_ws(body);
+        SHORT_CIRCUIT_FORMS
+            .iter()
+            .copied()
+            .filter(|f| collapsed.contains(f))
+            .collect()
+    }
+
+    /// R5-A-IN-03: the proxy and CLI constant-time guards forbid the same
+    /// list. The proxy list is read from credential.rs, between its
+    /// `const FORBIDDEN: &[&str] = &[` line and the next `];` line.
+    #[test]
+    fn forbidden_forms_equal_across_crates() {
+        let src = include_str!("../../../nono-proxy/src/credential.rs");
+        let head = "const FORBIDDEN: &[&str] = &[";
+        let start = src.find(head).unwrap() + head.len();
+        let len = src[start..].find("];").unwrap();
+        let proxy: Vec<String> = src[start..start + len]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let item = l.strip_suffix(',').unwrap_or(l);
+                assert!(
+                    item.len() >= 2 && item.starts_with('"') && item.ends_with('"'),
+                    "not one plain string per line: {l:?}"
+                );
+                item[1..item.len() - 1].to_string()
+            })
+            .collect();
+        assert!(proxy.len() >= 12, "non-vacuity: parsed {proxy:?}");
+        let cli: Vec<String> = SHORT_CIRCUIT_FORMS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(proxy, cli, "proxy and CLI forbidden-form lists differ");
     }
 
     fn guard_for(stub: &PopeyeStub) -> AgentKeySession {

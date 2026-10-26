@@ -20,16 +20,9 @@
 //! `config::decode_path_zeroizing`, and borrowed dot-segment resolution. The
 //! `url_path_has_dot_segment` / `url_path_empty_segments` checks borrow only.
 //!
-//! The copies that remain, exactly:
-//! - `KeyMaterial::duplicate_for_route` (`agent_key.rs`): `str::to_owned` into
-//!   a `Zeroizing<String>`. `to_owned` allocates exactly `len`, so this is an
-//!   exact-size zeroizing copy, one per injecting route.
-//! - `parse_mint` (`agent_key.rs`): `serde_json` deserializes the key straight
-//!   into a `Zeroizing<String>`; for a key containing JSON escapes serde_json
-//!   uses an internal scratch buffer that this crate cannot zeroize.
-//! - T-126.1-144: copies inside the `url` crate's parsed URL (url_path /
-//!   query_param modes), hyper and tokio-rustls I/O buffers, and the HTTP
-//!   response body of a mint call. Outside this crate's control.
+//! The complete list of copies that remain lives in
+//! proj/AGENT-KEY-SESSION-CONTRACT.md section 3 (e); this doc does not repeat
+//! it (R5-A-IN-04).
 //!
 //! The capacity tests (`credential_load_zeroize_*`) are the primary guard on
 //! this property; the structural scanner in `reverse.rs` is a secondary one.
@@ -1674,8 +1667,13 @@ mod tests {
     /// `.iter()` and `.zip(` on separate lines) is the same text as the
     /// canonical form. The forms are the property "a compare that can stop
     /// at the first differing byte": `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
-    /// `.partial_cmp(`, and element-wise `.all(` / `.zip(` folds.
+    /// `.partial_cmp(`, element-wise `.all(` / `.zip(` folds, the UFCS
+    /// `PartialEq::eq(` (`::eq(`), `.starts_with(`, `.iter().position(` and
+    /// `matches!(` (R5-A-IN-03).
     fn short_circuit_compare_forms(body: &str) -> Vec<&'static str> {
+        // The CLI's `user_key_digest_matches_constant_time` forbids the same
+        // list; `forbidden_forms_equal_across_crates` (CLI) parses this one
+        // and asserts equality, so keep it one string per line.
         const FORBIDDEN: &[&str] = &[
             "==",
             "!=",
@@ -1685,6 +1683,10 @@ mod tests {
             ".partial_cmp(",
             ".all(",
             ".zip(",
+            "::eq(",
+            ".starts_with(",
+            ".iter().position(",
+            "matches!(",
         ];
         let collapsed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         FORBIDDEN
@@ -1725,6 +1727,13 @@ mod tests {
             "a != b",
             "a.cmp(&b)",
             "a.ne(&b)",
+            "PartialEq::eq(&d, digest)",
+            "<[u8] as PartialEq>::eq(&d[..], &digest[..])",
+            "d.starts_with(digest)",
+            "d.iter().position(|b| b != x)",
+            "d.iter()
+    .position(f)",
+            "matches!(d, x)",
         ];
         for probe in bad {
             assert!(

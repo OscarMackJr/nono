@@ -69,7 +69,11 @@ check_graph_optional() {
     echo "::error::[${package}: ${label}] cargo tree printed no graph for ${package}; the guard went blind"
     exit 1
   fi
-  if grep 'nono-sandbox-proxy' <<<"${graph}" | grep -q 'test-support'; then
+  # One regex over the here-string, no pipe (R5-A-IN-02): under pipefail a
+  # `grep | grep -q` pipeline could fail on SIGPIPE when the first grep's
+  # output is large. `cargo tree` prints `nono-sandbox-proxy feature
+  # "test-support"` on one line.
+  if grep -qE 'nono-sandbox-proxy.*test-support' <<<"${graph}"; then
     echo "::error::[${package}: ${label}] nono-sandbox-proxy test-support is enabled in the release dependency graph"
     exit 1
   fi
