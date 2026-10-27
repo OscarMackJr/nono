@@ -300,6 +300,118 @@ fn segments_for_session(dir: &Path, session_id: &str) -> Result<Vec<SegmentFile>
     Ok(out)
 }
 
+/// The fixed foreign reason for a segment name that is a reparse point (a
+/// junction or a symbolic link): never followed.
+#[cfg(target_os = "windows")]
+const SEGMENT_REPARSE_REASON: &str = "the segment is a reparse point";
+
+/// The fixed foreign reason for a segment name that is a directory.
+#[cfg(target_os = "windows")]
+const SEGMENT_DIRECTORY_REASON: &str = "the segment is a directory, not a regular file";
+
+/// What the no-follow existence probe found at one segment name (plan
+/// 126.1-90, R7-B-WR-01).
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+enum SegmentProbe {
+    /// A regular file: read it through [`read_segment_with_provenance`].
+    Present,
+    /// A reparse point or a directory: present, never followed, never read.
+    Refused(&'static str),
+    /// The probe itself failed (not `NotFound`): present, unreadable.
+    Unprobeable(String),
+}
+
+/// Probe both D-15 segment names of `session_id` under `dir` WITHOUT
+/// following a link (plan 126.1-90, R7-B-WR-01): each name is opened with
+/// [`nono::open_file_no_follow`] (`FILE_READ_ATTRIBUTES` only), `NotFound`
+/// means absent, and a reparse point or a directory is reported as a refused
+/// segment, never followed. `Path::is_file` (which follows links) is not used
+/// on Windows.
+///
+/// # Errors
+///
+/// `Err` when `session_id` is not filename-safe.
+#[cfg(target_os = "windows")]
+fn probe_session_segments(
+    dir: &Path,
+    session_id: &str,
+) -> Result<Vec<(SegmentFile, SegmentProbe)>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let primary_path = validated_primary_path(session_id, dir)?;
+    let broker_path = dir.join(format!("{session_id}.broker.jsonl"));
+    let mut out = Vec::new();
+    for (kind, path) in [
+        (SegmentKind::Primary, primary_path),
+        (SegmentKind::Broker, broker_path),
+    ] {
+        let probe = match nono::open_file_no_follow(
+            &path,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ) {
+            Ok(_) => SegmentProbe::Present,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // `open_file_no_follow`'s two refusal texts (reparse point first:
+            // a directory junction is both).
+            Err(e) if e.to_string().contains("is a reparse point") => {
+                SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
+            }
+            Err(e) if e.to_string().contains("is a directory, not a regular file") => {
+                SegmentProbe::Refused(SEGMENT_DIRECTORY_REASON)
+            }
+            // A planted link inside a hardened sink inherits only the
+            // SYSTEM/Administrators ACEs, so the probe is denied. The
+            // directory entry's own attributes (read by listing the held
+            // sink, never by opening the entry) still name a reparse point.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && entry_is_reparse_point(dir, &path) =>
+            {
+                SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
+            }
+            Err(e) => SegmentProbe::Unprobeable(format!(
+                "receipt: failed to probe segment {}: {e}",
+                path.display()
+            )),
+        };
+        out.push((
+            SegmentFile {
+                session_id: session_id.to_string(),
+                kind,
+                path,
+            },
+            probe,
+        ));
+    }
+    Ok(out)
+}
+
+/// `true` when `dir`'s listing has an entry named exactly as `path`'s file
+/// name (ASCII case-insensitive, as NTFS compares names) whose attributes,
+/// as the listing reports them, carry `FILE_ATTRIBUTE_REPARSE_POINT`. The
+/// entry itself is never opened. Only ever used to choose the reason of a
+/// segment that is already FAILED.
+#[cfg(target_os = "windows")]
+fn entry_is_reparse_point(dir: &Path, path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().eq_ignore_ascii_case(name)
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Segment parsing
 // ---------------------------------------------------------------------------
@@ -963,7 +1075,7 @@ fn read_segment_with_provenance(path: &Path) -> Result<LoadedSegment> {
         .file_attributes();
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(LoadedSegment::Foreign(ForeignSegment {
-            reason: "the segment is a reparse point".to_string(),
+            reason: SEGMENT_REPARSE_REASON.to_string(),
             named_writer: None,
         }));
     }
@@ -1230,30 +1342,51 @@ fn expected_broker_arm(primary_records: &[ReceiptRecord]) -> Option<TokenArm> {
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SinkStatus {
-    /// `receipt_sink::sink_verdict` says Hardened.
+    /// The verify-time sink verdict says Hardened.
     Hardened,
     /// Legacy, with the fixed `LegacyReason` Display text.
     Legacy(String),
     /// The sink could not be held and classified; the read detail, on one
-    /// line.
+    /// line. Verify FAILS on it (plan 126.1-90) and reads no segment.
     Unclassified(String),
+}
+
+/// The sink's status together with the holds it was read through (plan
+/// 126.1-90, R7-B-WR-01): `held` is `Some` exactly when the sink was held
+/// and classified, and the caller keeps it alive across every segment read.
+#[cfg(target_os = "windows")]
+struct HeldSinkStatus {
+    status: SinkStatus,
+    held: Option<crate::receipt_sink::HeldVerdict>,
+}
+
+/// Hold the sink and read its verdict (read-only: nothing is written). The
+/// holds are RETURNED, not dropped, so the segments are read through the
+/// held, verified long-form path.
+#[cfg(target_os = "windows")]
+fn held_sink_status(dir: &Path) -> HeldSinkStatus {
+    use crate::receipt_sink::SinkShape;
+    match crate::receipt_sink::held_sink_verdict_unhinted(dir) {
+        Ok(held) => {
+            let verdict = &held.verdict;
+            let status = match verdict.shape {
+                SinkShape::Hardened => SinkStatus::Hardened,
+                SinkShape::Legacy => SinkStatus::Legacy(verdict.reason.to_string()),
+            };
+            HeldSinkStatus {
+                status,
+                held: Some(held),
+            }
+        }
+        Err(e) => HeldSinkStatus {
+            status: SinkStatus::Unclassified(one_line(&e.to_string())),
+            held: None,
+        },
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl SinkStatus {
-    /// Read the sink's verdict (read-only: the holds are dropped before this
-    /// returns, and nothing is written).
-    fn of(dir: &Path) -> SinkStatus {
-        use crate::receipt_sink::SinkShape;
-        match crate::receipt_sink::held_sink_verdict_unhinted(dir) {
-            Ok(held) => match held.verdict.shape {
-                SinkShape::Hardened => SinkStatus::Hardened,
-                SinkShape::Legacy => SinkStatus::Legacy(held.verdict.reason.to_string()),
-            },
-            Err(e) => SinkStatus::Unclassified(one_line(&e.to_string())),
-        }
-    }
-
     fn is_hardened(&self) -> bool {
         matches!(self, SinkStatus::Hardened)
     }
@@ -1295,6 +1428,22 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
+/// The fixed verdict of every expected segment when the sink could not be
+/// held and classified (plan 126.1-90): no segment is opened.
+#[cfg(target_os = "windows")]
+const SINK_UNCLASSIFIED_SEGMENT_VERDICT: &str =
+    "FAILED (not read: the sink could not be held and classified)";
+
+/// The fixed detail that goes with [`SINK_UNCLASSIFIED_SEGMENT_VERDICT`].
+#[cfg(target_os = "windows")]
+const SINK_UNCLASSIFIED_SEGMENT_DETAIL: &str = "no segment was opened: a path whose sink \
+     verdict could not be read is never read through";
+
+/// The `ActionRequired` `expected` text of a verified session on a sink that
+/// is not Hardened (plan 126.1-90, exit 2).
+#[cfg(target_os = "windows")]
+const VERIFY_EXPECTED_HARDENED_SINK: &str = "a Hardened receipt sink";
+
 /// The whole verify result for one session. `pub(crate)` (fields private)
 /// since plan 126.1-78 Task 3: the end-to-end Low-IL forgery probe in
 /// `exec_strategy_windows/sink_acl_probe_tests.rs` verifies through it.
@@ -1303,12 +1452,25 @@ pub(crate) struct VerifyReport {
     session_id: String,
     segments: Vec<(SegmentKind, SegmentVerdict)>,
     sink: SinkStatus,
+    /// The held sink's owner SID (information only, plan 126.1-90); `None`
+    /// when the sink was not held (or the status was injected by a test).
+    sink_owner_sid: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
 impl VerifyReport {
+    /// Every expected segment verified, AND the sink was held and classified
+    /// (plan 126.1-90: an unclassified sink fails, whatever its segments).
     fn all_ok(&self) -> bool {
-        !self.segments.is_empty() && self.segments.iter().all(|(_, v)| v.is_verified())
+        !matches!(self.sink, SinkStatus::Unclassified(_))
+            && !self.segments.is_empty()
+            && self.segments.iter().all(|(_, v)| v.is_verified())
+    }
+
+    /// The JSON `sink_hardened` value: the sink's verify-time verdict is
+    /// Hardened.
+    fn sink_hardened(&self) -> bool {
+        self.sink.is_hardened()
     }
 
     /// `failed`; else `legacy-sink` when the sink is not Hardened (plan
@@ -1338,18 +1500,65 @@ impl VerifyReport {
     }
 }
 
-/// Check every segment of `session_id` under `dir`, and read the sink's own
-/// verdict ([`SinkStatus::of`], read-only) for the report.
+/// Hold the sink, read its verdict, and check every segment of `session_id`
+/// THROUGH THE HELD SINK (plan 126.1-90, R7-B-WR-01): the holds stay alive
+/// across every read, the segment paths are joined onto the held, verified
+/// long-form path (`held.held.path()`), and each name is probed no-follow.
+/// A sink that cannot be held and classified (a reparse point at any
+/// component, an unreadable descriptor, ...) yields a FAILED report in which
+/// no segment is opened: nothing behind such a path is read.
 ///
 /// # Errors
 ///
 /// `Err` when `session_id` is not filename-safe or no segment exists.
 #[cfg(target_os = "windows")]
 pub(crate) fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
-    build_verify_report_with_sink_status(session_id, dir, SinkStatus::of(dir))
+    let HeldSinkStatus { status, held } = held_sink_status(dir);
+    match held {
+        Some(held) => {
+            let mut report =
+                build_verify_report_with_sink_status(session_id, held.held.path(), status)?;
+            report.sink_owner_sid = held.owner_sid();
+            // `held` (the sink and parent holds) is dropped only here, after
+            // every segment was read.
+            drop(held);
+            Ok(report)
+        }
+        None => unclassified_sink_report(session_id, dir, status),
+    }
 }
 
-/// [`build_verify_report`] with the sink status given.
+/// The report for a sink that could not be held and classified: every
+/// expected segment is FAILED as not read, and nothing under `dir` is opened.
+///
+/// # Errors
+///
+/// `Err` when `session_id` is not filename-safe.
+#[cfg(target_os = "windows")]
+fn unclassified_sink_report(
+    session_id: &str,
+    dir: &Path,
+    sink: SinkStatus,
+) -> Result<VerifyReport> {
+    // Validates the id only (a path join, no I/O).
+    validated_primary_path(session_id, dir)?;
+    Ok(VerifyReport {
+        session_id: session_id.to_string(),
+        segments: vec![(
+            SegmentKind::Primary,
+            SegmentVerdict::failed(
+                SINK_UNCLASSIFIED_SEGMENT_VERDICT,
+                SINK_UNCLASSIFIED_SEGMENT_DETAIL,
+            ),
+        )],
+        sink,
+        sink_owner_sid: None,
+    })
+}
+
+/// The segment checks of [`build_verify_report`] under `dir`, with the sink
+/// status given (the injected-status tests call it directly). Each segment
+/// name is probed no-follow ([`probe_session_segments`]).
 ///
 /// # Errors
 ///
@@ -1360,7 +1569,7 @@ fn build_verify_report_with_sink_status(
     dir: &Path,
     sink: SinkStatus,
 ) -> Result<VerifyReport> {
-    let segments = segments_for_session(dir, session_id)?;
+    let segments = probe_session_segments(dir, session_id)?;
     if segments.is_empty() {
         return Err(NonoError::Snapshot(format!(
             "receipt verify: no receipt segment found for session {session_id} — absence of a \
@@ -1368,14 +1577,22 @@ fn build_verify_report_with_sink_status(
              and {session_id}.broker.jsonl)"
         )));
     }
+    let state_of = |seg: &SegmentFile, probe: &SegmentProbe| match probe {
+        SegmentProbe::Present => load_segment_state(&seg.path, session_id, seg.kind),
+        SegmentProbe::Refused(reason) => SegmentState::Foreign(ForeignSegment {
+            reason: (*reason).to_string(),
+            named_writer: None,
+        }),
+        SegmentProbe::Unprobeable(e) => SegmentState::Unreadable(e.clone()),
+    };
     let primary = segments
         .iter()
-        .find(|s| s.kind == SegmentKind::Primary)
-        .map(|s| load_segment_state(&s.path, session_id, s.kind));
+        .find(|(s, _)| s.kind == SegmentKind::Primary)
+        .map(|(s, probe)| state_of(s, probe));
     let broker = segments
         .iter()
-        .find(|s| s.kind == SegmentKind::Broker)
-        .map(|s| load_segment_state(&s.path, session_id, s.kind));
+        .find(|(s, _)| s.kind == SegmentKind::Broker)
+        .map(|(s, probe)| state_of(s, probe));
 
     let mut out = Vec::new();
     // The broker expectation is decided only from a primary segment that
@@ -1437,6 +1654,7 @@ fn build_verify_report_with_sink_status(
         session_id: session_id.to_string(),
         segments: out,
         sink,
+        sink_owner_sid: None,
     })
 }
 
@@ -1487,8 +1705,12 @@ pub(crate) fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
         "session_id": report.session_id,
         "verified": report.all_ok(),
         "provenance": report.provenance_label(),
+        // Plan 126.1-90: a consumer keys on `sink_hardened` (and the exit
+        // code), never on `verified` alone.
+        "sink_hardened": report.sink_hardened(),
         "sink_shape": report.sink.shape(),
         "sink_reason": report.sink.reason(),
+        "sink_owner_sid": report.sink_owner_sid,
         "claim": "tamper-evident: an edit is detectable (keyless hash chain, D-25) — this \
                   does not prove who wrote it",
         "provenance_note": PROVENANCE_NOTE,
@@ -1545,26 +1767,25 @@ fn verify_report_lines(report: &VerifyReport) -> Vec<String> {
     }
     lines.push(report.sink.line());
     lines.push(String::new());
-    lines.push(match report.provenance_label() {
-        "protected" => "Result: tamper-evident — an edit is detectable (keyless hash chain, D-25; \
-                        this does not prove who wrote it)."
+    lines.push(match (report.provenance_label(), &report.sink) {
+        ("protected", _) => "Result: tamper-evident — an edit is detectable (keyless hash chain, \
+                             D-25; this does not prove who wrote it)."
             .to_string(),
-        "legacy-sink" => match &report.sink {
-            SinkStatus::Unclassified(detail) => format!(
-                "Result: chain intact (keyless hash chain, D-25; this does not prove who wrote \
-                 it); the sink is not Hardened: it could not be classified ({detail}), so \
-                 whether another principal could have replaced or removed segments is unknown."
-            ),
-            sink => format!(
-                "Result: chain intact (keyless hash chain, D-25; this does not prove who wrote \
-                 it); the sink is not Hardened, so {} — a principal it names could have \
-                 replaced or removed segments.",
-                sink.reason()
-            ),
-        },
-        "legacy-unprotected" => format!(
+        // Plan 126.1-90: a verified session on a sink that is not Hardened
+        // exits 2, and the line says so first.
+        ("legacy-sink", sink) => format!(
+            "Result: verified, but the sink is not hardened (exit 2): chain intact (keyless \
+             hash chain, D-25; this does not prove who wrote it); the sink is not Hardened, so \
+             {} — a principal it names could have replaced or removed segments.",
+            sink.reason()
+        ),
+        ("legacy-unprotected", _) => format!(
             "Result: {LEGACY_VERDICT} — an edit is detectable (keyless hash chain, D-25; this \
              does not prove who wrote it)."
+        ),
+        (_, SinkStatus::Unclassified(detail)) => format!(
+            "Result: FAILED — the sink could not be held and classified ({detail}); no segment \
+             was read."
         ),
         _ => "Result: FAILED — a segment failed its chain or provenance check.".to_string(),
     });
@@ -1574,6 +1795,12 @@ fn verify_report_lines(report: &VerifyReport) -> Vec<String> {
 
 /// Windows: provenance, writer consistency and chain for every segment (plan
 /// 126.1-62); see the section comment above.
+///
+/// The exit decision (plan 126.1-90, R7-B-WR-01): `Ok` (exit 0) ONLY when
+/// every expected segment verified AND the sink is Hardened; a verified
+/// session on a Legacy sink is [`NonoError::ActionRequired`] (main.rs exits
+/// 2); anything that did not verify, an unclassified sink included, is a
+/// `Snapshot` error (exit 1). The report is printed first in every case.
 #[cfg(target_os = "windows")]
 fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
     let report = build_verify_report(&args.session_id, dir)?;
@@ -1602,11 +1829,30 @@ fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
             }
         }
     }
-    if !all_ok {
+    verify_exit_decision(&report)
+}
+
+/// The exit decision of [`cmd_verify_in_dir`] (Windows), over the report
+/// alone: see that function's doc.
+///
+/// # Errors
+///
+/// `Snapshot` when the session did not verify; `ActionRequired` when it
+/// verified on a sink that is not Hardened.
+#[cfg(target_os = "windows")]
+fn verify_exit_decision(report: &VerifyReport) -> Result<()> {
+    if !report.all_ok() {
         return Err(NonoError::Snapshot(format!(
             "receipt verification failed for session {}",
-            args.session_id
+            report.session_id
         )));
+    }
+    if !report.sink_hardened() {
+        return Err(NonoError::ActionRequired {
+            expected: VERIFY_EXPECTED_HARDENED_SINK.to_string(),
+            actual: format!("Legacy ({})", report.sink.reason()),
+            resolve_via: crate::receipt_sink::SINK_HINT_POINTER.trim().to_string(),
+        });
     }
     Ok(())
 }
@@ -2143,15 +2389,22 @@ mod tests {
                 "cmd_show_in_dir must read BOTH the primary and broker segments for one \
                  session id without error",
             );
-            cmd_verify_in_dir(
+            let verified = cmd_verify_in_dir(
                 &ReceiptVerifyArgs {
                     session_id: "mixed-cmd-session".to_string(),
                     json,
                     help: None,
                 },
                 dir.path(),
-            )
-            .expect(
+            );
+            // Plan 126.1-90: on Windows a %TEMP% directory is not a Hardened
+            // sink, so a session whose every segment verified exits 2
+            // (`ActionRequired`), never 0. Off Windows (D-18) the chain-only
+            // path is unchanged.
+            #[cfg(target_os = "windows")]
+            assert_legacy_sink_exit(verified);
+            #[cfg(not(target_os = "windows"))]
+            verified.expect(
                 "cmd_verify_in_dir must recompute-and-compare BOTH the primary and broker \
                  segments successfully — proving the shared envelope shape holds for both \
                  real writer implementations",
@@ -2474,6 +2727,25 @@ mod tests {
         }
     }
 
+    /// Plan 126.1-90: `cmd_verify_in_dir` on a session whose every segment
+    /// verified, on a sink that is not Hardened, is `ActionRequired` (main.rs
+    /// exits 2), with the fixed `expected` text and a `Legacy (...)` actual.
+    #[cfg(target_os = "windows")]
+    fn assert_legacy_sink_exit(result: Result<()>) {
+        match result {
+            Err(NonoError::ActionRequired {
+                expected,
+                actual,
+                resolve_via,
+            }) => {
+                assert_eq!(expected, VERIFY_EXPECTED_HARDENED_SINK);
+                assert!(actual.starts_with("Legacy ("), "{actual}");
+                assert_eq!(resolve_via, crate::receipt_sink::SINK_HINT_POINTER.trim());
+            }
+            other => panic!("expected ActionRequired (exit 2), got {other:?}"),
+        }
+    }
+
     /// The report with the sink status GIVEN as Hardened (plan 126.1-78):
     /// for tests of the segment rules, whose %TEMP% directory is not a
     /// Hardened sink. The real verdict is covered by the `verify_reports_sink_*`
@@ -2563,7 +2835,10 @@ mod tests {
         assert!(lines.contains("does not prove who wrote it"), "{lines}");
         assert!(lines.contains(PROVENANCE_NOTE), "{lines}");
         for json in [false, true] {
-            cmd_verify_in_dir(&verify_args("p62-protected", json), dir.path()).unwrap();
+            assert_legacy_sink_exit(cmd_verify_in_dir(
+                &verify_args("p62-protected", json),
+                dir.path(),
+            ));
         }
     }
 
@@ -2600,7 +2875,10 @@ mod tests {
             "{lines:?}"
         );
         for json in [false, true] {
-            cmd_verify_in_dir(&verify_args("p62-legacy", json), dir.path()).unwrap();
+            assert_legacy_sink_exit(cmd_verify_in_dir(
+                &verify_args("p62-legacy", json),
+                dir.path(),
+            ));
         }
 
         // Plan 126.1-78: on a sink that is not Hardened the legacy segment
@@ -2905,7 +3183,10 @@ mod tests {
         let json = verify_report_json(&report);
         assert_eq!(json["provenance"], "legacy-unprotected");
         assert_eq!(json["segments"][0]["owner_sid"], user.as_str());
-        cmd_verify_in_dir(&verify_args("p78-frozen", true), dir.path()).unwrap();
+        assert_legacy_sink_exit(cmd_verify_in_dir(
+            &verify_args("p78-frozen", true),
+            dir.path(),
+        ));
     }
 
     /// The frozen shape does not override the label rule: the same fixture
@@ -3133,7 +3414,10 @@ mod tests {
         let report = build_verify_report("p62-refused-resume", dir.path()).unwrap();
         assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
         assert_eq!(verdict_of(&report, SegmentKind::Broker), "absent");
-        cmd_verify_in_dir(&verify_args("p62-refused-resume", false), dir.path()).unwrap();
+        assert_legacy_sink_exit(cmd_verify_in_dir(
+            &verify_args("p62-refused-resume", false),
+            dir.path(),
+        ));
     }
 
     /// The last (only) primary record is Refused with a broker arm: no broker
@@ -3150,7 +3434,10 @@ mod tests {
 
         let report = build_verify_report("p62-refused-only", dir.path()).unwrap();
         assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
-        cmd_verify_in_dir(&verify_args("p62-refused-only", true), dir.path()).unwrap();
+        assert_legacy_sink_exit(cmd_verify_in_dir(
+            &verify_args("p62-refused-only", true),
+            dir.path(),
+        ));
     }
 
     /// The broker-arm primary plus a genuine broker segment verifies.
@@ -3167,7 +3454,10 @@ mod tests {
         assert_eq!(verdict_of(&report, SegmentKind::Broker), "verified");
         assert_eq!(report.provenance_label(), "protected");
         for json in [false, true] {
-            cmd_verify_in_dir(&verify_args("p62-present", json), dir.path()).unwrap();
+            assert_legacy_sink_exit(cmd_verify_in_dir(
+                &verify_args("p62-present", json),
+                dir.path(),
+            ));
         }
     }
 
@@ -3652,20 +3942,100 @@ mod tests {
             "{lines:?}"
         );
         let result = lines.iter().find(|l| l.starts_with("Result:")).unwrap();
-        assert!(result.starts_with("Result: chain intact"), "{result}");
+        // Plan 126.1-90: the line leads with the exit-2 decision.
+        assert!(
+            result.starts_with("Result: verified, but the sink is not hardened (exit 2)"),
+            "{result}"
+        );
+        assert!(result.contains("chain intact"), "{result}");
         assert!(
             result.contains(&format!("the sink is not Hardened, so {expected_reason}")),
             "{result}"
         );
         assert!(!result.contains("tamper-evident"), "{result}");
         for json in [false, true] {
-            cmd_verify_in_dir(&verify_args("p78-legacy-sink", json), &hardened.sink).unwrap();
+            assert_legacy_sink_exit(cmd_verify_in_dir(
+                &verify_args("p78-legacy-sink", json),
+                &hardened.sink,
+            ));
         }
     }
 
-    /// A sink path that is a junction (refused by the holding open):
-    /// `sink_shape: unclassified`, and the verified session is `legacy-sink`
-    /// (the weaker claim), with the read detail on one line.
+    /// `mklink /J link target` (a directory junction; no privilege needed).
+    #[cfg(target_os = "windows")]
+    fn mklink_junction(link: &Path, target: &Path) {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let status =
+            std::process::Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"))
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+    }
+
+    /// Plan 126.1-90: a report built on a sink that could not be held and
+    /// classified FAILS, and lists only the not-read line: no segment behind
+    /// the path was probed or read.
+    #[cfg(target_os = "windows")]
+    fn assert_unclassified_not_read(report: &VerifyReport) {
+        assert!(
+            matches!(&report.sink, SinkStatus::Unclassified(_)),
+            "{:?}",
+            report.sink
+        );
+        assert!(!report.all_ok(), "{:?}", verify_report_lines(report));
+        assert_eq!(report.provenance_label(), "failed");
+        assert_eq!(
+            report.segments.len(),
+            1,
+            "{:?}",
+            verify_report_lines(report)
+        );
+        assert_eq!(
+            verdict_of(report, SegmentKind::Primary),
+            SINK_UNCLASSIFIED_SEGMENT_VERDICT
+        );
+        assert_eq!(verdict_of(report, SegmentKind::Broker), "absent");
+        let json = verify_report_json(report);
+        assert_eq!(json["verified"], false);
+        assert_eq!(json["provenance"], "failed");
+        assert_eq!(json["sink_shape"], "unclassified");
+        assert_eq!(json["sink_hardened"], false);
+        assert!(json["sink_owner_sid"].is_null(), "{json}");
+        let lines = verify_report_lines(report);
+        for line in &lines {
+            assert!(!line.contains("protected segment"), "{line}");
+        }
+        let result = lines.iter().find(|l| l.starts_with("Result:")).unwrap();
+        assert!(
+            result.starts_with("Result: FAILED — the sink could not be held and classified"),
+            "{result}"
+        );
+    }
+
+    /// `cmd_verify_in_dir` failed (exit 1), and NOT through `ActionRequired`
+    /// (exit 2).
+    #[cfg(target_os = "windows")]
+    fn assert_verify_failed_exit_one(result: Result<()>) {
+        match result {
+            Err(NonoError::ActionRequired { .. }) => {
+                panic!("a session that did not verify must exit 1, not 2")
+            }
+            Err(_) => {}
+            Ok(()) => panic!("a session that did not verify must not exit 0"),
+        }
+    }
+
+    /// Plan 126.1-90 (R7-B-WR-01; rewritten, same name): a sink path that is
+    /// a junction (refused by the holding open) is `sink_shape:
+    /// unclassified`, and verify now FAILS (it used to report the verified
+    /// session as `legacy-sink`, exit 0). The junction's target holds a
+    /// session that would verify if read (positive control), and the report
+    /// lists it as not read. The `all_ok` rule itself is also checked over an
+    /// injected Unclassified status whose segments all verified.
     #[cfg(target_os = "windows")]
     #[test]
     fn verify_sink_unclassified() {
@@ -3673,31 +4043,21 @@ mod tests {
         let real = root.path().join("real");
         let link = root.path().join("link");
         std::fs::create_dir(&real).unwrap();
-        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let status =
-            std::process::Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"))
-                .args(["/d", "/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(&real)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap();
-        assert!(status.success(), "mklink /J must succeed");
+        mklink_junction(&link, &real);
         genuine_broker_arm_primary(&real, "p78-junction");
         write_genuine_broker(&real, "p78-junction");
 
+        // Positive control: read through the real path, the session verifies.
+        let control = on_hardened_sink("p78-junction", &real);
+        assert!(control.all_ok(), "{:?}", verify_report_lines(&control));
+
         let report = build_verify_report("p78-junction", &link).unwrap();
+        let verified =
+            [false, true].map(|json| cmd_verify_in_dir(&verify_args("p78-junction", json), &link));
         std::fs::remove_dir(&link).unwrap();
-        assert!(
-            matches!(&report.sink, SinkStatus::Unclassified(_)),
-            "{:?}",
-            report.sink
-        );
-        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
-        assert_eq!(report.provenance_label(), "legacy-sink");
+
+        assert_unclassified_not_read(&report);
         let json = verify_report_json(&report);
-        assert_eq!(json["sink_shape"], "unclassified");
-        assert_eq!(json["provenance"], "legacy-sink");
         let reason = json["sink_reason"].as_str().unwrap();
         assert!(!reason.is_empty() && !reason.contains('\n'), "{reason}");
         assert!(reason.contains("reparse point"), "{reason}");
@@ -3705,8 +4065,181 @@ mod tests {
         let sink_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("sink:")).collect();
         assert_eq!(sink_lines.len(), 1, "{lines:?}");
         assert_eq!(*sink_lines[0], format!("sink: unclassified ({reason})"));
-        for line in &lines {
-            assert!(!line.contains("protected segment"), "{line}");
+        for result in verified {
+            assert_verify_failed_exit_one(result);
+        }
+
+        // The rule, not just this path: an Unclassified status fails even
+        // when every segment it is given verified.
+        let injected = build_verify_report_with_sink_status(
+            "p78-junction",
+            &real,
+            SinkStatus::Unclassified("an injected read failure".to_string()),
+        )
+        .unwrap();
+        assert_eq!(injected.segments.len(), 2);
+        assert!(injected.segments.iter().all(|(_, v)| v.is_verified()));
+        assert!(!injected.all_ok(), "an unclassified sink must fail verify");
+        assert_eq!(injected.provenance_label(), "failed");
+        assert_eq!(verify_report_json(&injected)["verified"], false);
+        assert_verify_failed_exit_one(verify_exit_decision(&injected));
+    }
+
+    /// Plan 126.1-90: the sink path's PARENT is a junction (sink =
+    /// `<tmp>\j\receipts`, `j` a junction to a directory holding a valid
+    /// `receipts\<sid>.jsonl`): Unclassified, FAILED, and the segment behind
+    /// the junction is not read (it would verify if it were: control).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_intermediate_junction_unclassified() {
+        let root = tempdir().unwrap();
+        let real_parent = root.path().join("realparent");
+        let real_sink = real_parent.join("receipts");
+        std::fs::create_dir_all(&real_sink).unwrap();
+        let primary = chain_of(vec![sample_receipt("p90-mid", SessionOutcome::Ran)]);
+        write_session_fixture(&real_sink.join("p90-mid.jsonl"), &primary);
+        let control = on_hardened_sink("p90-mid", &real_sink);
+        assert!(control.all_ok(), "{:?}", verify_report_lines(&control));
+
+        let j = root.path().join("j");
+        mklink_junction(&j, &real_parent);
+        let sink = j.join("receipts");
+        assert!(
+            sink.join("p90-mid.jsonl").is_file(),
+            "precondition: the segment is reachable by FOLLOWING the junction"
+        );
+
+        let report = build_verify_report("p90-mid", &sink).unwrap();
+        let verified = cmd_verify_in_dir(&verify_args("p90-mid", true), &sink);
+        std::fs::remove_dir(&j).unwrap();
+
+        assert_unclassified_not_read(&report);
+        assert_verify_failed_exit_one(verified);
+    }
+
+    /// Plan 126.1-90 (R7-B-WR-01): a session whose every segment verified on
+    /// a Legacy sink (a %TEMP% directory: its DACL is not the hardened shape)
+    /// is `verified: true` with `sink_hardened: false` and `legacy-sink`, and
+    /// `cmd_verify_in_dir` returns `ActionRequired` (exit 2), never `Ok`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_legacy_sink_exit_two() {
+        let dir = tempdir().unwrap();
+        let primary = chain_of(vec![sample_receipt("p90-legacy", SessionOutcome::Ran)]);
+        write_session_fixture(&dir.path().join("p90-legacy.jsonl"), &primary);
+
+        let report = build_verify_report("p90-legacy", dir.path()).unwrap();
+        assert!(
+            matches!(&report.sink, SinkStatus::Legacy(_)),
+            "{:?}",
+            report.sink
+        );
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        let json = verify_report_json(&report);
+        assert_eq!(json["verified"], true);
+        assert_eq!(json["sink_hardened"], false);
+        assert_eq!(json["provenance"], "legacy-sink");
+        assert_eq!(json["sink_shape"], "Legacy");
+        assert!(json["sink_owner_sid"].is_string(), "{json}");
+        assert_legacy_sink_exit(verify_exit_decision(&report));
+        for json in [false, true] {
+            assert_legacy_sink_exit(cmd_verify_in_dir(
+                &verify_args("p90-legacy", json),
+                dir.path(),
+            ));
+        }
+    }
+
+    /// The owner SID of `path`, read by path (tests only).
+    #[cfg(target_os = "windows")]
+    fn owner_sid_of(path: &Path) -> String {
+        let sddl = nono::owner_dacl_sddl(path).unwrap();
+        let (owner, _) = crate::receipt_sink::split_owner_dacl(&sddl).unwrap();
+        crate::receipt_sink::alias_to_sid(owner).to_string()
+    }
+
+    /// Plan 126.1-90: a Hardened scratch sink (trusted-chain seam) gives
+    /// `Ok(())` (exit 0), `verified: true`, `sink_hardened: true`, and
+    /// `sink_owner_sid` is the scratch sink's owner.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_hardened_exit_zero() {
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _seam =
+            crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        let primary = chain_of(vec![sample_receipt("p90-hard", SessionOutcome::Ran)]);
+        write_session_fixture(&hardened.sink.join("p90-hard.jsonl"), &primary);
+
+        let report = build_verify_report("p90-hard", &hardened.sink).unwrap();
+        assert_eq!(report.sink, SinkStatus::Hardened);
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        let json = verify_report_json(&report);
+        assert_eq!(json["verified"], true);
+        assert_eq!(json["sink_hardened"], true);
+        assert_eq!(json["provenance"], "protected");
+        assert_eq!(
+            json["sink_owner_sid"],
+            owner_sid_of(&hardened.sink).as_str()
+        );
+        verify_exit_decision(&report).unwrap();
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p90-hard", json), &hardened.sink).unwrap();
+        }
+    }
+
+    /// Plan 126.1-90: a link at a segment NAME inside a Hardened scratch sink
+    /// is FAILED (reparse point), never followed, though its target holds a
+    /// session that would verify if read (control). A directory junction is
+    /// always made; a file symbolic link only when this host lets the test
+    /// create one (else `symlink_privilege=false` is printed and only the
+    /// junction rows are asserted).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn segments_probe_no_follow() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("nono").join("receipts");
+        std::fs::create_dir_all(&sink).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        for id in ["p90-probe-j", "p90-probe-s"] {
+            let records = chain_of(vec![sample_receipt(id, SessionOutcome::Ran)]);
+            write_session_fixture(&outside.join(format!("{id}.jsonl")), &records);
+            let control = on_hardened_sink(id, &outside);
+            assert!(control.all_ok(), "{:?}", verify_report_lines(&control));
+        }
+        // The links are made before the sink is hardened (Users may not set
+        // a reparse point inside it).
+        mklink_junction(&sink.join("p90-probe-j.jsonl"), &outside);
+        let symlink_privilege = std::os::windows::fs::symlink_file(
+            outside.join("p90-probe-s.jsonl"),
+            sink.join("p90-probe-s.jsonl"),
+        )
+        .is_ok();
+        println!("symlink_privilege={symlink_privilege}");
+        let hardened = HardenedScratchSink::new(root.path());
+        let _seam =
+            crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+
+        let mut ids = vec!["p90-probe-j"];
+        if symlink_privilege {
+            ids.push("p90-probe-s");
+        }
+        for id in ids {
+            let report = build_verify_report(id, &hardened.sink).unwrap();
+            assert_eq!(report.sink, SinkStatus::Hardened, "{id}");
+            assert_eq!(
+                verdict_of(&report, SegmentKind::Primary),
+                format!("FAILED (foreign: {SEGMENT_REPARSE_REASON})"),
+                "{id}: {:?}",
+                verify_report_lines(&report)
+            );
+            assert!(!report.all_ok(), "{id}");
+            assert_eq!(verify_report_json(&report)["verified"], false, "{id}");
+            assert_verify_failed_exit_one(cmd_verify_in_dir(
+                &verify_args(id, true),
+                &hardened.sink,
+            ));
         }
     }
 

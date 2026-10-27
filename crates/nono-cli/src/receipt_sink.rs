@@ -980,6 +980,24 @@ pub(crate) struct HeldVerdict {
     pub(crate) held: HeldSink,
 }
 
+// The verify-side accessors (plan 126.1-90). `nono receipt verify`
+// (`receipt_commands.rs`, the `nono` binary) is their only caller; this file
+// is also `#[path]`-included by `nono-agentd`, which has no verify command, so
+// that binary alone would see them as unused. The allow is scoped to this one
+// impl block (rustc treats an allowed item as live, so the private helpers it
+// calls are not masked), and the methods are exercised by the `nono` binary
+// and by the tests of both modules.
+#[allow(dead_code)]
+impl HeldVerdict {
+    /// The held sink's owner SID, read from the SDDL the verdict was read
+    /// from (an alias is expanded to its full SID). `None` when the SDDL has
+    /// no owner part. Information only (plan 126.1-90): `nono receipt verify`
+    /// reports it as `sink_owner_sid`.
+    pub(crate) fn owner_sid(&self) -> Option<String> {
+        split_owner_dacl(&self.sddl).map(|(owner, _)| alias_to_sid(owner).to_string())
+    }
+}
+
 /// [`sink_verdict`], returning the holding handles (sink and parent) and the
 /// sink's SDDL, with the label reader injected so the fail-closed label rule
 /// is testable (a readable DACL and an unreadable label need the same
