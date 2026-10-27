@@ -7774,20 +7774,39 @@ mod broker {
         /// write's return value is bound to `segment_hold` before the child's
         /// `WaitForSingleObject(`, and the only `drop(segment_hold)` comes
         /// after `GetExitCodeProcess(`. The Refused writes are not bound.
+        /// Plan 126.1-76: the `Ran` write moved into
+        /// `broker_record_and_resume`, which returns its hold; `run` binds
+        /// that return to `segment_hold`.
         #[test]
         fn run_keeps_hold_until_wait() {
             let src = include_str!("main.rs");
+            let helper_start = src
+                .find("fn broker_record_and_resume(")
+                .expect("the decision-to-records step exists");
+            let helper_end = helper_start + src[helper_start..].find("\n    \x7d\n").unwrap();
+            let helper = &src[helper_start..helper_end];
+            let ran = "let hold = record(nono::SessionOutcome::Ran);";
+            assert_eq!(helper.matches(ran).count(), 1, "one Ran write: {helper}");
+            assert!(helper.contains("Ok(hold)"), "the Ran hold is returned");
+            assert_eq!(
+                helper
+                    .matches("drop(record(nono::SessionOutcome::Refused))")
+                    .count(),
+                2,
+                "the Refused writes are not bound: {helper}"
+            );
+
             let start = src.find("pub fn run(args: BrokerArgs)").unwrap();
             let end = start + src[start..].find("mod parse_args_tests").unwrap();
             let body = &src[start..end];
 
-            let bind = "let segment_hold = record_broker_receipt(";
+            let bind = "let segment_hold = broker_record_and_resume(";
             assert_eq!(body.matches(bind).count(), 1, "one hold binding in run");
             let bind_at = body.find(bind).unwrap();
-            let call = &body[bind_at..bind_at + body[bind_at..].find(");").unwrap()];
+            let call = &body[bind_at..bind_at + body[bind_at..].find(")?;").unwrap()];
             assert!(
-                call.contains("nono::SessionOutcome::Ran"),
-                "the hold is bound at the Ran write: {call}"
+                call.contains("record_broker_receipt("),
+                "the hold comes from the real record write: {call}"
             );
             let wait_at = body
                 .find("WaitForSingleObject(child_process.raw(), INFINITE)")
