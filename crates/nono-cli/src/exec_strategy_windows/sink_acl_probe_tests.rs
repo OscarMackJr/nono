@@ -2030,8 +2030,12 @@ mod probe {
             expect
         }
 
+        /// Owner+DACL SDDL and the mandatory label (rid, mask, flags) of a
+        /// directory; `None` where a read failed.
+        type Descriptor = (Option<String>, Option<Option<(u32, u32, u8)>>);
+
         /// Owner+DACL SDDL and the mandatory label of `dir`, read only.
-        fn descriptor(dir: &Path) -> (Option<String>, Option<Option<(u32, u32, u8)>>) {
+        fn descriptor(dir: &Path) -> Descriptor {
             (
                 nono::owner_dacl_sddl(dir).ok(),
                 nono::read_mandatory_label_ace(dir).ok(),
