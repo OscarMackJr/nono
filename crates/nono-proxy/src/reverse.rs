@@ -13213,8 +13213,27 @@ pub(crate) mod reverse_close_tests {
             client_write: &'static str,
         },
         /// Held by an `AuditOnDrop` closure that is built, and closed, before
-        /// the `relay` anchor, and whose call passes the guard's status.
-        DropGuard { relay: &'static str },
+        /// the site's FIRST `upstream_write` anchor (R7-A-WR-01: the head
+        /// carries the credential and can reach the upstream before the write
+        /// await completes), and the write before the `relay` anchor. When the
+        /// write goes through `write_upstream_or_deny(` it must be handed the
+        /// guard. With `status`, the call passes the guard's status.
+        DropGuard {
+            upstream_write: &'static str,
+            relay: &'static str,
+            status: bool,
+        },
+        /// The capture relay (R7-A-WR-01): it takes the caller's guard
+        /// (`guard_param` in its signature), so the exchange is covered during
+        /// its buffered `read`. Every `log_denied(` and the record call are
+        /// each preceded by their own `guard.disarm();`, the record call
+        /// follows the `read` and precedes the client `release`, and no
+        /// record is emitted before the `read` except through the guard.
+        GuardHandoff {
+            guard_param: &'static str,
+            read: &'static str,
+            release: &'static str,
+        },
     }
 
     /// The record calls the class covers (word-bounded, with or without the
@@ -13234,13 +13253,20 @@ pub(crate) mod reverse_close_tests {
     /// Every production exchange-record site, classified: (file, fn, call,
     /// class). A site found and not listed fails, and so does a row whose
     /// site is gone.
+    ///
+    /// R7-A-WR-01: 8 rows, one more than plan 80's 7. `handle_reverse_proxy`'s
+    /// guard closure gained the capture-route record (`log_allowed(`, no
+    /// `capture_context`), the record of a capture exchange cancelled before
+    /// the capture relay's own full record.
     const EXCHANGE_RECORD_SITES: [(&str, &str, &str, RecordClass); 8] = [
         (
             "reverse.rs",
             "handle_reverse_proxy",
             "log_reverse_proxy(",
             RecordClass::DropGuard {
+                upstream_write: "write_upstream_or_deny(",
                 relay: "relay_response_streaming(",
+                status: true,
             },
         ),
         (
@@ -13248,7 +13274,9 @@ pub(crate) mod reverse_close_tests {
             "handle_reverse_proxy",
             "log_allowed(",
             RecordClass::DropGuard {
+                upstream_write: "write_upstream_or_deny(",
                 relay: "relay_response_with_capture(",
+                status: false,
             },
         ),
         (
@@ -13256,7 +13284,9 @@ pub(crate) mod reverse_close_tests {
             "handle_spiffe_route",
             "log_l7_request(",
             RecordClass::DropGuard {
+                upstream_write: "write_upstream_or_deny(",
                 relay: "relay_response_streaming(",
+                status: true,
             },
         ),
         (
@@ -13264,16 +13294,19 @@ pub(crate) mod reverse_close_tests {
             "handle_spiffe_assertion_credential",
             "log_l7_request(",
             RecordClass::DropGuard {
+                upstream_write: "write_upstream_or_deny(",
                 relay: "relay_response_streaming(",
+                status: true,
             },
         ),
         (
             "reverse.rs",
             "relay_response_with_capture",
             "log_allowed(",
-            RecordClass::RecordFirst {
-                contact: "rewrite_response_fields(",
-                client_write: "stream.write_all(response.as_bytes())",
+            RecordClass::GuardHandoff {
+                guard_param: "guard: &mut AuditOnDrop<F>",
+                read: "read_capped_response(",
+                release: "stream.write_all(response.as_bytes())",
             },
         ),
         (
@@ -13281,7 +13314,9 @@ pub(crate) mod reverse_close_tests {
             "handle_forward_http",
             "log_l7_request(",
             RecordClass::DropGuard {
+                upstream_write: "write_upstream_request(&mut upstream",
                 relay: "upstream.read(&mut response_buf)",
+                status: true,
             },
         ),
         (
@@ -13416,7 +13451,11 @@ pub(crate) mod reverse_close_tests {
                     ));
                 }
             }
-            RecordClass::DropGuard { relay } => {
+            RecordClass::DropGuard {
+                upstream_write,
+                relay,
+                status,
+            } => {
                 let g = body
                     .find("AuditOnDrop::new(|status_code| \x7b")
                     .ok_or("no AuditOnDrop guard")?;
@@ -13424,16 +13463,69 @@ pub(crate) mod reverse_close_tests {
                     .find("\n    \x7d);")
                     .map(|e| e + g)
                     .ok_or("the guard closure never closes")?;
+                let w = body
+                    .find(upstream_write)
+                    .ok_or_else(|| format!("upstream-write anchor `{upstream_write}` missing"))?;
                 let r = body
                     .find(relay)
                     .ok_or_else(|| format!("relay anchor `{relay}` missing"))?;
-                if !(g < at && at < end && end < r) {
+                if !(g < at && at < end && end < w && w < r) {
                     return Err(format!(
-                        "{call} at {at} is not inside the guard closure ({g}..{end}) built before the relay ({r})"
+                        "{call} at {at} is not inside a guard closure ({g}..{end}) built before \
+                         the first upstream write `{upstream_write}` ({w}) and the relay ({r})"
                     ));
                 }
-                if !body[at..end].contains("status_code") {
+                if upstream_write == "write_upstream_or_deny(" {
+                    let args_end = body[w..]
+                        .find("\n    .await")
+                        .map(|e| e + w)
+                        .ok_or("the upstream write call never closes")?;
+                    if !body[w..args_end].contains("&mut audit_guard,") {
+                        return Err(format!(
+                            "the first upstream write `{upstream_write}` is not handed the guard"
+                        ));
+                    }
+                }
+                if status && !body[at..end].contains("status_code") {
                     return Err(format!("{call} does not record the guard's status"));
+                }
+            }
+            RecordClass::GuardHandoff {
+                guard_param,
+                read,
+                release,
+            } => {
+                let sig_end = body
+                    .find(") -> ")
+                    .ok_or("the relay signature never closes")?;
+                if !body[..sig_end].contains(guard_param) {
+                    return Err(format!("the relay signature does not take `{guard_param}`"));
+                }
+                let rd = body
+                    .find(read)
+                    .ok_or_else(|| format!("read anchor `{read}` missing"))?;
+                let rel = body
+                    .find(release)
+                    .ok_or_else(|| format!("release anchor `{release}` missing"))?;
+                if !(rd < at && at < rel) {
+                    return Err(format!(
+                        "{call} at {at} is not between the read `{read}` ({rd}) and the release ({rel})"
+                    ));
+                }
+                // Each record (every denial, then the full record) has its
+                // own disarm after the previous record.
+                let mut records = call_offsets(body, "log_denied(");
+                records.push(at);
+                records.sort_unstable();
+                let mut prev = sig_end;
+                for o in records {
+                    let disarmed = body[prev..o].contains("guard.disarm();");
+                    if !disarmed {
+                        return Err(format!(
+                            "the record at {o} is not preceded by its own `guard.disarm();`"
+                        ));
+                    }
+                    prev = o;
                 }
             }
         }
@@ -13455,11 +13547,23 @@ pub(crate) mod reverse_close_tests {
 
     /// R6-A-WR-01 discovery: every production `log_allowed` /
     /// `log_reverse_proxy` / `log_l7_request` call in reverse.rs, server.rs,
-    /// connect.rs and external.rs is classified (record first, or held by a
-    /// drop guard), and each classified site obeys its class rule. A new
-    /// site fails until classified. In-memory probes show that the rule
-    /// catches a record moved after the client write's await, a record
-    /// moved out of its guard to after the relay, and an unclassified site.
+    /// connect.rs and external.rs is classified (record first, held by a
+    /// drop guard, or held by the caller's guard handed to the capture
+    /// relay), and each classified site obeys its class rule. A new site
+    /// fails until classified.
+    ///
+    /// R7-A-WR-01: a drop-guard site's guard must be built and closed before
+    /// the site's FIRST upstream request write (`write_upstream_or_deny(`
+    /// in the three reverse relays, `write_upstream_request(&mut upstream`
+    /// in the forward one), not merely before the relay or the client write,
+    /// and the reverse write must be handed that guard. The capture relay is
+    /// anchored on its buffered `read_capped_response(`: it takes the guard,
+    /// and every denial and its full record disarm it first. CONNECT and
+    /// external are RecordFirst sites with no upstream request write before
+    /// their record. In-memory probes show that the rule catches a record
+    /// moved after the client write's await, a record moved out of its
+    /// guard to after the relay, and an unclassified site; the
+    /// `classifier_*` tests probe the upstream-write anchor.
     #[test]
     fn every_exchange_record_is_classified() {
         let mut found = 0usize;
@@ -13513,6 +13617,7 @@ pub(crate) mod reverse_close_tests {
         let eol = w + without[w..].find('\n').unwrap();
         let moved = format!("{}\n    {stmt}{}", &without[..eol], &without[eol..]);
         let class = EXCHANGE_RECORD_SITES[6].3;
+        assert!(matches!(class, RecordClass::RecordFirst { .. }));
         assert!(check_record_site(&body, "log_allowed(", class).is_ok());
         assert!(
             check_record_site(&moved, "log_allowed(", class).is_err(),
@@ -13544,6 +13649,141 @@ pub(crate) mod reverse_close_tests {
             hits,
             vec!["connect.rs: fn probe_new_exchange: log_allowed(".to_string()],
             "probe: an unclassified site must be reported"
+        );
+    }
+
+    /// The class of the table row for (`file`, `fn`, `call`).
+    fn record_class(file: &str, func: &str, call: &str) -> RecordClass {
+        EXCHANGE_RECORD_SITES
+            .iter()
+            .find(|(f, n, c, _)| *f == file && *n == func && *c == call)
+            .map(|row| row.3)
+            .unwrap_or_else(|| panic!("no row for {file}: fn {func}: {call}"))
+    }
+
+    /// `body` with `handle_reverse_proxy`'s guard statement (from the
+    /// `capture_route` binding through the closure's close) moved to right
+    /// after the upstream write's `let .. else` (the round-7 ordering).
+    fn move_reverse_guard_after_write(body: &str) -> String {
+        let gs = body
+            .find("    let capture_route = route.capture.is_some();")
+            .expect("guard statement start");
+        let ge =
+            gs + body[gs..].find("\n    \x7d);\n").expect("guard close") + "\n    \x7d);\n".len();
+        let guard = &body[gs..ge];
+        let without = format!("{}{}", &body[..gs], &body[ge..]);
+        let w = without.find("write_upstream_or_deny(").expect("write");
+        let after =
+            w + without[w..].find("\n    \x7d;\n").expect("let-else close") + "\n    \x7d;\n".len();
+        format!("{}{guard}{}", &without[..after], &without[after..])
+    }
+
+    /// The round-7 drop-guard rule, kept ONLY as the counter-proof for
+    /// `classifier_red_on_round7_ordering`: guard < call < close < relay,
+    /// with no upstream-write anchor.
+    fn round7_drop_guard_rule(
+        body: &str,
+        call: &str,
+        relay: &str,
+    ) -> std::result::Result<(), String> {
+        let calls = call_offsets(body, call);
+        let [at] = calls[..] else {
+            return Err(format!("{call} appears {} times, not once", calls.len()));
+        };
+        let g = body
+            .find("AuditOnDrop::new(|status_code| \x7b")
+            .ok_or("no AuditOnDrop guard")?;
+        let end = body[g..]
+            .find("\n    \x7d);")
+            .map(|e| e + g)
+            .ok_or("the guard closure never closes")?;
+        let r = body.find(relay).ok_or("relay anchor missing")?;
+        if !(g < at && at < end && end < r) {
+            return Err(format!("{call} is not in a guard built before the relay"));
+        }
+        if !body[at..end].contains("status_code") {
+            return Err(format!("{call} does not record the guard's status"));
+        }
+        Ok(())
+    }
+
+    /// R7-A-WR-01: every drop-guard site passes the re-ruled class (guard
+    /// before the first upstream write) on the production tree, and each
+    /// site's upstream-write anchor is present (non-vacuity).
+    #[test]
+    fn classifier_guard_before_upstream_write() {
+        let mut checked = 0usize;
+        for (file, func, call, class) in EXCHANGE_RECORD_SITES {
+            let RecordClass::DropGuard { upstream_write, .. } = class else {
+                continue;
+            };
+            let code = record_code(&production_text_of(file));
+            let body = record_fn_body(&code, func);
+            assert!(
+                body.contains(upstream_write),
+                "{file}: fn {func}: anchor {upstream_write} missing"
+            );
+            if let Err(e) = check_record_site(&body, call, class) {
+                panic!("{file}: fn {func}: {e}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 5, "the five drop-guard rows");
+    }
+
+    /// R7-A-WR-01: the round-7 ordering (the guard built after the
+    /// credential-bearing upstream write returns) is REJECTED by the re-ruled
+    /// class, naming the upstream-write anchor, while the round-7 rule
+    /// ACCEPTED it: the old rule certified the cancellation window.
+    #[test]
+    fn classifier_red_on_round7_ordering() {
+        let code = record_code(&production_text_of("reverse.rs"));
+        let body = record_fn_body(&code, "handle_reverse_proxy");
+        let moved = move_reverse_guard_after_write(&body);
+        assert_ne!(moved, body, "non-vacuity: the probe moved the guard");
+        let gm = moved.find("AuditOnDrop::new(|status_code|").unwrap();
+        assert!(
+            moved.find("write_upstream_or_deny(").unwrap() < gm,
+            "non-vacuity: the moved guard follows the write"
+        );
+        let class = record_class("reverse.rs", "handle_reverse_proxy", "log_reverse_proxy(");
+        assert!(check_record_site(&body, "log_reverse_proxy(", class).is_ok());
+        let err = check_record_site(&moved, "log_reverse_proxy(", class)
+            .map(|()| "handle_reverse_proxy: the round-7 ordering was accepted".to_string())
+            .expect_err("the re-ruled class must reject the round-7 ordering");
+        assert!(err.contains("write_upstream_or_deny("), "{err}");
+        let err = format!("reverse.rs: fn handle_reverse_proxy: {err}");
+        assert!(err.contains("handle_reverse_proxy"), "{err}");
+        assert!(
+            round7_drop_guard_rule(&moved, "log_reverse_proxy(", "relay_response_streaming(")
+                .is_ok(),
+            "counter-proof: the round-7 rule accepted the moved guard"
+        );
+    }
+
+    /// R7-A-WR-01: a capture relay that no longer takes the guard (the full
+    /// record emitted after `read_capped_response(` with no guard in scope
+    /// during the read) is REJECTED, and so is one that keeps the guard but
+    /// emits its record without disarming it.
+    #[test]
+    fn classifier_capture_guard_before_read() {
+        let code = record_code(&production_text_of("reverse.rs"));
+        let body = record_fn_body(&code, "relay_response_with_capture");
+        let class = record_class("reverse.rs", "relay_response_with_capture", "log_allowed(");
+        assert!(check_record_site(&body, "log_allowed(", class).is_ok());
+        let unguarded = body
+            .replacen("    guard: &mut AuditOnDrop<F>,\n", "", 1)
+            .replace("guard.disarm();", "");
+        assert_ne!(unguarded, body, "non-vacuity: the probe removed the guard");
+        let err = check_record_site(&unguarded, "log_allowed(", class)
+            .expect_err("a capture relay without the guard must be rejected");
+        assert!(err.contains("guard"), "{err}");
+        let at = body.find("audit::log_allowed(").unwrap();
+        let d = body[..at].rfind("guard.disarm();").unwrap();
+        let undisarmed = format!("{}{}", &body[..d], &body[d + "guard.disarm();".len()..]);
+        assert!(
+            check_record_site(&undisarmed, "log_allowed(", class).is_err(),
+            "a full record emitted without disarming must be rejected"
         );
     }
 
