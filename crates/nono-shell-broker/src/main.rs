@@ -6869,10 +6869,9 @@ mod broker {
 
         /// `sample_receipt()` with `session_id` set to `id`.
         fn receipt_of(id: &str) -> nono::EnforcementReceipt {
-            nono::EnforcementReceipt {
-                session_id: id.to_string(),
-                ..sample_receipt()
-            }
+            let mut receipt = sample_receipt();
+            receipt.session_id = id.to_string();
+            receipt
         }
 
         /// A protected segment `<id>.broker.jsonl` in `sink` holding one
