@@ -605,7 +605,10 @@ function Format-ElevatedLiteral {
 #   4. UNLINKS every nested reparse point first, with a walk that never descends into one (the
 #      attributes of each entry are read with File.GetAttributes, which does not follow a link;
 #      a reparse directory is removed with Directory.Delete(<link>, $false), which is
-#      RemoveDirectory on the link itself; a reparse file with File.Delete);
+#      RemoveDirectory on the link itself; a reparse file with File.Delete). Each directory the
+#      walk is about to enumerate, the root included, is re-checked and refused ('stop: <dir>
+#      became a reparse point') if it is now a link, so a root swapped after step 2 is refused
+#      before the walk could unlink anything inside the swapped-in target;
 #   5. deletes with [System.IO.Directory]::Delete(<path>, $true);
 #   6. throws when the path still exists afterwards.
 # Why step 4 (plan 126.1-93 measurement, 2026-10-27, both shells): Directory.Delete(<path>, $true)
@@ -622,10 +625,13 @@ function Format-ElevatedLiteral {
 # Errors stay visible: the line has no try/catch and no SilentlyContinue, so a throw (a ReadOnly
 # attribute, which Directory.Delete does not clear; a sharing violation; access denied) lands in
 # the block transcript as an error record, and the next phase reports the path as residue.
-# Residual window: between Get-Item and Directory.Delete a same-user process could swap the root
-# for a junction. That is safe because Directory.Delete(<reparse root>, $true) removes the link
+# Residual window: between a directory's reparse check and its enumeration (or between the last
+# check and Directory.Delete) a same-user process could swap it for a junction. A swapped ROOT
+# is safe at the final step because Directory.Delete(<reparse root>, $true) removes the link
 # itself and does not recurse through it (self-test row D2-nocheck records the observed
-# behaviour on each shell).
+# behaviour on each shell). A directory swapped inside that per-directory window would have its
+# swapped-in target's entries enumerated: the walk only UNLINKS reparse entries there (it deletes
+# no regular file), which is the same per-directory path race .NET's own recursive delete has.
 function Format-LinkSafeDelete {
     param($Validated)
     $lit = Format-ElevatedLiteral $Validated
@@ -636,7 +642,7 @@ function Format-LinkSafeDelete {
         "if (-not `$i.PSIsContainer) { throw ('stop: ' + `$p + ' is not a directory') }",
         '$uatS = New-Object System.Collections.Generic.Stack[string]',
         '$uatS.Push($p)',
-        'while ($uatS.Count -gt 0) { $uatD = $uatS.Pop(); foreach ($uatE in [System.IO.Directory]::GetFileSystemEntries($uatD)) { $uatA = [System.IO.File]::GetAttributes($uatE); if (($uatA -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { if (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.Directory]::Delete($uatE, $false) } else { [System.IO.File]::Delete($uatE) } } elseif (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { $uatS.Push($uatE) } } }',
+        'while ($uatS.Count -gt 0) { $uatD = $uatS.Pop(); if (([System.IO.File]::GetAttributes($uatD) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw (''stop: '' + $uatD + '' became a reparse point'') }; foreach ($uatE in [System.IO.Directory]::GetFileSystemEntries($uatD)) { $uatA = [System.IO.File]::GetAttributes($uatE); if (($uatA -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { if (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.Directory]::Delete($uatE, $false) } else { [System.IO.File]::Delete($uatE) } } elseif (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { $uatS.Push($uatE) } } }',
         '[System.IO.Directory]::Delete($p, $true)',
         "if (Test-Path -LiteralPath `$p) { throw ('stop: ' + `$p + ' still exists') }"
     )
