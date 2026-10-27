@@ -21,11 +21,12 @@
 #   - Test-UatSymlinkFixture accepts a valid fixture and refuses each of its rules;
 #   - the block writer leaves no block file after a failed run.
 # -ParseCheck parses the library, this script, req-end-25 and the two retired stubs with this
-# PowerShell's own parser, and asserts the copies of the old helpers are gone.
+# PowerShell's own parser, and asserts the copies of the old helpers are gone. -Extra <paths>
+# (plan 87) parses more scripts the same way (errors=0, LF only).
 #
 # Exit codes: 0 = RESULT: PASS (all checks), 1 = a row FAILED, 2 = refused (elevated shell).
 
-param([switch]$ParseCheck)
+param([switch]$ParseCheck, [string[]]$Extra = @())
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\uat-126.1-common.ps1')
@@ -60,6 +61,17 @@ if ($ParseCheck) {
         'req-end-25' = Join-Path $PSScriptRoot 'uat-126.1-req-end-25.ps1'
         'r5 (stub)'  = Join-Path $PSScriptRoot 'uat-126.1-r5-sink.ps1'
         'r6 (stub)'  = Join-Path $PSScriptRoot 'uat-126.1-r6-sink.ps1'
+    }
+    # -Extra (plan 126.1-87): more scripts to parse, each by path (relative to the repo root or
+    # absolute). A missing file is a FAIL row, never a skip.
+    foreach ($x in $Extra) {
+        $xp = $x
+        if (-not [System.IO.Path]::IsPathRooted($xp)) { $xp = Join-Path (Split-Path -Parent $PSScriptRoot) $xp }
+        if (-not (Test-Path -LiteralPath $xp -PathType Leaf)) {
+            Row ("parse extra {0}" -f $x) $false 'file not found'
+            continue
+        }
+        $files[('extra ' + (Split-Path -Leaf $xp))] = $xp
     }
     $asts = @{}
     foreach ($k in $files.Keys) {

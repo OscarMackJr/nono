@@ -426,10 +426,11 @@ function Get-UatTempRoot {
 }
 
 # The leaf names the probe tests leave behind (tempfile adds 6 alphanumerics), the req-end-25
-# scratch root, the round-7 scratch roots, and tempfile's default name. Derived from the
+# scratch root, the round-7 scratch roots (plan 87 added `fresh`, the UAT row (e) root), and
+# tempfile's default name. Derived from the
 # `.prefix("...")` calls in sink_acl_probe_tests.rs, receipt_sink.rs, receipt_commands.rs and
 # the broker's main.rs (plan 126.1-86 SUMMARY lists them).
-$script:UatResidueLeafPattern = '^(nono-(sink-probe|chainhold-probe|chainhold-launch|chainhold-latency|unguarded-probe|broker-hold-probe|legacy-guard-probe|unguarded-lowil|unguarded-ac|p78-e2e-low|p78-e2e-ctl)-[A-Za-z0-9]{6}|nono-r5-live-[0-9]{1,10}|nono-r7-(uat|hint|foreign|symlink|live)(-[A-Za-z0-9]{1,16})?|\.tmp(fresh)?[A-Za-z0-9]{6})$'
+$script:UatResidueLeafPattern = '^(nono-(sink-probe|chainhold-probe|chainhold-launch|chainhold-latency|unguarded-probe|broker-hold-probe|legacy-guard-probe|unguarded-lowil|unguarded-ac|p78-e2e-low|p78-e2e-ctl)-[A-Za-z0-9]{6}|nono-r5-live-[0-9]{1,10}|nono-r7-(uat|hint|foreign|fresh|symlink|live)(-[A-Za-z0-9]{1,16})?|\.tmp(fresh)?[A-Za-z0-9]{6})$'
 
 # Validate a path for elevated text (R6-C-WR-06). Rules, in order:
 #   - no `'`, `;`, backtick, `$`, CR or LF;
