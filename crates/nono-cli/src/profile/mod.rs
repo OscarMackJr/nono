@@ -4028,6 +4028,17 @@ fn check_self_contained(
         // destructured below (R5-C-WR-02).
         custom_credentials,
     } = network;
+    // R6-C-WR-02 stop rule: every struct- or enum-typed field reachable from a
+    // `CustomCredentialDef` is destructured below with no `..` rest pattern
+    // and no wildcard match arm, so adding a field anywhere under a route
+    // fails to compile (E0027) until it is classified here. The walk stops
+    // at a LEAF: a scalar, a `String`, a collection (`Option`, `Vec`,
+    // `HashMap`) of those, or a unit-only enum (no variant carries data).
+    // An enum whose variants carry fields is matched variant by variant.
+    use nono_proxy::config::{
+        AwsAuthConfig, CaptureConfig, CaptureResponseField, ClientAssertionConfig, SpiffeAuthConfig,
+    };
+    use nono_proxy::rate_limit::RouteRateLimitConfig;
     for def in custom_credentials.values() {
         // R5-C-WR-02: exhaustive, so a new route field fails to compile here
         // until it is classified. No field names a program: a credential
@@ -4041,9 +4052,8 @@ fn check_self_contained(
             upstream: _,
             // (d) a credential reference; see above.
             credential_key: _,
-            // (d) OAuth2 client_credentials settings; its secret is a
-            // credential reference, see above.
-            auth: _,
+            // (d) OAuth2 client_credentials settings; destructured below.
+            auth,
             // (d) where and how the proxy injects the credential: header,
             // URL path or query parameter names and formats.
             inject_mode: _,
@@ -4054,23 +4064,110 @@ fn check_self_contained(
             query_param_name: _,
             // (d) the phantom-token variable name given to the child.
             env_var: _,
-            // (d) method+path filtering rules; they only narrow the route.
-            endpoint_rules: _,
+            // (d) method+path filtering rules; destructured below.
+            endpoint_rules,
             // (d) a CA certificate file the proxy trusts for this upstream;
             // read as data, never run. Its string is scanned by the template
             // rule like every other string (class (c)).
             tls_ca: _,
-            // (d) AWS SigV4 profile/region/service names; the proxy answers
-            // such a route 501 and loads no credential for it.
-            aws_auth: _,
-            // (d) SPIFFE Workload API settings: a socket path and audience
-            // the proxy connects to, never a program.
-            spiffe: _,
-            // (d) response-direction token rewrite settings.
-            capture: _,
-            // (d) per-route rate-limit bounds, validated at load.
-            rate_limit: _,
+            // (d) AWS SigV4 settings; destructured below.
+            aws_auth,
+            // (d) SPIFFE Workload API settings; destructured below.
+            spiffe,
+            // (d) response-direction token rewrite settings; destructured
+            // below.
+            capture,
+            // (d) per-route rate-limit bounds; destructured below.
+            rate_limit,
         } = def;
+        let client_assertion = match auth {
+            Some(OAuth2Config {
+                // (d) the token endpoint URL the proxy POSTs to; data, never
+                // run.
+                token_url: _,
+                // (d) the OAuth2 client id string sent in the token request.
+                client_id: _,
+                // (d) a credential reference resolved by `load_secret`; see
+                // above.
+                client_secret: _,
+                // (d) the requested scope string.
+                scope: _,
+                // (d) the client-assertion source; matched below.
+                client_assertion,
+                // (d) extra form parameter names and values for the token
+                // request; strings sent upstream, never run.
+                extra_params: _,
+            }) => client_assertion.as_ref(),
+            None => None,
+        };
+        // Every variant, no wildcard arm: a new variant fails to compile.
+        match client_assertion {
+            Some(ClientAssertionConfig::SpiffeJwt {
+                // (d) a Workload API socket path the proxy connects to as a
+                // client; a socket, never a program.
+                workload_api_socket: _,
+                // (d) JWT-SVID audience strings.
+                audience: _,
+                // (d) an SVID selection hint string.
+                svid_hint: _,
+            }) => {}
+            None => {}
+        }
+        for EndpointRule {
+            // (d) an HTTP method name the rule matches.
+            method: _,
+            // (d) a URL path glob the rule matches; it only narrows the route.
+            path: _,
+        } in endpoint_rules
+        {}
+        if let Some(AwsAuthConfig {
+            // (d) AWS profile, region and service names; the proxy answers
+            // such a route 501 and loads no credential for it.
+            profile: _,
+            region: _,
+            service: _,
+        }) = aws_auth
+        {}
+        if let Some(spiffe) = spiffe {
+            match spiffe {
+                SpiffeAuthConfig::Jwt {
+                    // (d) a Workload API socket path the proxy connects to as
+                    // a client; a socket, never a program.
+                    workload_api_socket: _,
+                    // (d) JWT-SVID audience strings.
+                    audience: _,
+                    // (d) the header name the SVID is injected into.
+                    inject_header: _,
+                    // (d) a format string for the injected value.
+                    credential_format: _,
+                    // (d) an SVID selection hint string.
+                    svid_hint: _,
+                } => {}
+            }
+        }
+        if let Some(CaptureConfig {
+            // (d) response-body fields to rewrite; destructured below.
+            response_fields,
+            // (d) request-body field names carrying a nonce; strings.
+            request_nonce_fields: _,
+            // (d) a response size bound.
+            max_response_bytes: _,
+        }) = capture
+        {
+            for CaptureResponseField {
+                // (d) a JSON path string into the response body.
+                path: _,
+                // (d) a unit-only enum (opaque or JWT): a leaf.
+                kind: _,
+            } in response_fields
+            {}
+        }
+        if let Some(RouteRateLimitConfig {
+            // (d) per-route rate-limit bounds, validated at load.
+            requests_per_minute: _,
+            burst: _,
+        }) = rate_limit
+        {}
     }
     let DiagnosticsConfig {
         // (d) names of diagnostics to hide from post-run output.

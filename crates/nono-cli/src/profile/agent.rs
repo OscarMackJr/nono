@@ -2054,24 +2054,84 @@ mod tests {
             "HooksConfig",
             "FilesystemConfig",
             "PolicyPatchConfig",
+            // R6-C-WR-02: the leaves under CustomCredentialDef.
+            "OAuth2Config",
+            "ClientAssertionConfig::SpiffeJwt",
+            "EndpointRule",
+            "AwsAuthConfig",
+            "SpiffeAuthConfig::Jwt",
+            "CaptureConfig",
+            "CaptureResponseField",
+            "RouteRateLimitConfig",
         ];
+        let mut walked = Vec::new();
         for name in structs {
-            let open = format!("let {name} {{");
-            let at = body
-                .find(&open)
-                .unwrap_or_else(|| panic!("{name} is not destructured in check_self_contained"));
-            let rest = &body[at..];
-            let end = rest
-                .find("\x7d = ")
-                .unwrap_or_else(|| panic!("end of the {name} destructure not found"));
-            let pattern = &rest[..end];
-            let code: String = pattern
-                .lines()
-                .map(|l| l.split("//").next().unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(!code.contains(".."), "{name} uses a `..` rest pattern");
+            let patterns = self_contained_patterns(body, name);
+            assert!(
+                !patterns.is_empty(),
+                "{name} is not destructured in check_self_contained"
+            );
+            for pattern in patterns {
+                assert!(!pattern.contains(".."), "{name} uses a `..` rest pattern");
+            }
+            walked.push(name);
         }
+        assert_eq!(walked.len(), structs.len(), "not every type was walked");
+        // An enum with fields is matched variant by variant, never by `_`.
+        let code = crate::cfg_test_regions::scan_production(body).code();
+        for enum_name in ["SpiffeAuthConfig", "ClientAssertionConfig"] {
+            assert!(
+                code.contains(&format!("{enum_name}::")),
+                "{enum_name} is not matched by variant"
+            );
+        }
+    }
+
+    /// The pattern texts (comments stripped, from the opening `{` to its
+    /// matching close) of every destructure of `name` in `body`: a pattern
+    /// opens as `let <name> {`, `Some(<name> {`, `for <name> {`, or, for a
+    /// `Type::Variant` name, `<name> {` anywhere.
+    fn self_contained_patterns(body: &str, name: &str) -> Vec<String> {
+        let code = crate::cfg_test_regions::scan_production(body).code();
+        let open = format!("{name} {{");
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find(&open) {
+            let at = from + rel;
+            let before = &code[..at];
+            let opener_ok = name.contains("::")
+                || before.ends_with("let ")
+                || before.ends_with("Some(")
+                || before.ends_with("for ");
+            // Reject a longer identifier ending in `name` (`FooEndpointRule`).
+            let ident_ok = !before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':');
+            let brace = at + open.len() - 1;
+            from = brace + 1;
+            if !opener_ok || !ident_ok {
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut end = None;
+            for (i, c) in code[brace..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '\x7d' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(brace + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let end = end.unwrap_or_else(|| panic!("end of the {name} destructure not found"));
+            out.push(code[brace..=end].to_string());
+        }
+        out
     }
 
     #[test]
