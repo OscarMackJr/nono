@@ -4032,11 +4032,14 @@ fn check_self_contained(
     // `CustomCredentialDef` is destructured below with no `..` rest pattern
     // and no wildcard match arm, so adding a field anywhere under a route
     // fails to compile (E0027) until it is classified here. The walk stops
-    // at a LEAF: a scalar, a `String`, a collection (`Option`, `Vec`,
-    // `HashMap`) of those, or a unit-only enum (no variant carries data).
-    // An enum whose variants carry fields is matched variant by variant.
+    // at a LEAF: a scalar, a `String`, or a collection (`Option`, `Vec`,
+    // `HashMap`) of those. An enum is NEVER a leaf, not even a unit-only one
+    // (R7-C-IN-06): every enum reachable from a route is matched variant by
+    // variant with no wildcard arm, so a new variant, data-carrying or not,
+    // fails to compile (E0004) until it is classified here.
     use nono_proxy::config::{
-        AwsAuthConfig, CaptureConfig, CaptureResponseField, ClientAssertionConfig, SpiffeAuthConfig,
+        AwsAuthConfig, CaptureConfig, CaptureResponseField, CaptureResponseFieldKind,
+        ClientAssertionConfig, SpiffeAuthConfig,
     };
     use nono_proxy::rate_limit::RouteRateLimitConfig;
     for def in custom_credentials.values() {
@@ -4055,8 +4058,9 @@ fn check_self_contained(
             // (d) OAuth2 client_credentials settings; destructured below.
             auth,
             // (d) where and how the proxy injects the credential: header,
-            // URL path or query parameter names and formats.
-            inject_mode: _,
+            // URL path or query parameter names and formats. `inject_mode`
+            // is an enum, matched variant by variant below.
+            inject_mode,
             inject_header: _,
             credential_format: _,
             path_pattern: _,
@@ -4080,6 +4084,24 @@ fn check_self_contained(
             // (d) per-route rate-limit bounds; destructured below.
             rate_limit,
         } = def;
+        // R7-C-IN-06: every variant, no wildcard arm, so a new injection mode
+        // fails to compile (E0004) until it is classified here.
+        if let Some(inject_mode) = inject_mode {
+            match inject_mode {
+                // (d) carries no data: a leaf. Header name and format are the
+                // sibling string fields above.
+                InjectMode::Header => {}
+                // (d) carries no data: a leaf. Pattern and replacement are the
+                // sibling string fields above.
+                InjectMode::UrlPath => {}
+                // (d) carries no data: a leaf. The parameter name is the
+                // sibling string field above.
+                InjectMode::QueryParam => {}
+                // (d) carries no data: a leaf. The credential string is split
+                // into user and password at injection time.
+                InjectMode::BasicAuth => {}
+            }
+        }
         let client_assertion = match auth {
             Some(OAuth2Config {
                 // (d) the token endpoint URL the proxy POSTs to; data, never
@@ -4157,10 +4179,21 @@ fn check_self_contained(
             for CaptureResponseField {
                 // (d) a JSON path string into the response body.
                 path: _,
-                // (d) a unit-only enum (opaque or JWT): a leaf.
-                kind: _,
+                // (d) an enum, matched variant by variant below.
+                kind,
             } in response_fields
-            {}
+            {
+                // R7-C-IN-06: every variant, no wildcard arm, so a new kind
+                // fails to compile (E0004) until it is classified here.
+                match kind {
+                    // (d) carries no data: a leaf. The value is minted as an
+                    // atomic phantom.
+                    CaptureResponseFieldKind::Opaque => {}
+                    // (d) carries no data: a leaf. The value is minted with
+                    // JWT structure-aware handling.
+                    CaptureResponseFieldKind::Jwt => {}
+                }
+            }
         }
         if let Some(RouteRateLimitConfig {
             // (d) per-route rate-limit bounds, validated at load.

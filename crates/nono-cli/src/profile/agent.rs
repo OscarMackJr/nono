@@ -2079,10 +2079,30 @@ mod tests {
         assert_eq!(walked.len(), structs.len(), "not every type was walked");
         // An enum with fields is matched variant by variant, never by `_`.
         let code = crate::cfg_test_regions::scan_production(body).code();
-        for enum_name in ["SpiffeAuthConfig", "ClientAssertionConfig"] {
+        for enum_name in [
+            "SpiffeAuthConfig",
+            "ClientAssertionConfig",
+            "InjectMode",
+            "CaptureResponseFieldKind",
+        ] {
             assert!(
                 code.contains(&format!("{enum_name}::")),
                 "{enum_name} is not matched by variant"
+            );
+        }
+        // R7-C-IN-06: an enum is never a leaf, so no enum-typed field under a
+        // route is bound with `_`.
+        let compact: String = code.split_whitespace().collect();
+        for field in ["inject_mode", "kind"] {
+            let bound_wild = compact.match_indices(&format!("{field}:_")).any(|(at, _)| {
+                !compact[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            });
+            assert!(
+                !bound_wild,
+                "{field} is bound with `_`; an enum is never a leaf (R7-C-IN-06)"
             );
         }
     }
@@ -2447,28 +2467,263 @@ mod tests {
 
     use crate::profile::SINK_ENV_NAMES;
 
-    /// R6-C-IN-03: every `env::var(` / `env::var_os(` call in `code`, with
-    /// any argument. `Ok` holds the names; a call whose argument is not a
-    /// string literal is an `Err` naming its line, because its name cannot
-    /// be derived.
-    fn env_reads_strict(code: &str) -> std::result::Result<BTreeSet<String>, String> {
-        let mut out = BTreeSet::new();
-        for needle in ["env::var(", "env::var_os("] {
-            let mut rest = code;
-            while let Some(at) = rest.find(needle) {
-                let line_start = rest[..at].rfind('\n').map_or(0, |i| i + 1);
-                let line_end = rest[at..].find('\n').map_or(rest.len(), |i| at + i);
-                let line = rest[line_start..line_end].trim().to_string();
-                let after = rest[at + needle.len()..].trim_start();
-                let Some(lit) = after.strip_prefix('"') else {
-                    return Err(format!("non-literal env read: {line}"));
+    /// `env_imports`'s result: imported bare name -> real reader, and the
+    /// byte ranges of the `use` statements.
+    type EnvImports = (
+        std::collections::BTreeMap<String, String>,
+        Vec<(usize, usize)>,
+    );
+
+    /// The bare names a file imports from `std::env`, mapped to the real
+    /// function each one calls (`alias -> var`). Collected from every `use`
+    /// statement, joined across lines up to its `;`, with nested groups
+    /// (`use std::{env::{var, var_os as v}, fs};`), `*` and `as` aliases
+    /// expanded. Only the four process-environment readers are kept. An
+    /// alias of the module itself (`use std::env as e;`) is an `Err`,
+    /// because `e::var(` would then escape the qualified needle. The second
+    /// value is the byte ranges of the `use` statements, which the read scan
+    /// skips.
+    fn env_imports(code: &str) -> std::result::Result<EnvImports, String> {
+        const READERS: [&str; 4] = ["var", "var_os", "vars", "vars_os"];
+        fn expand(tree: &str) -> Vec<String> {
+            let Some(open) = tree.find('{') else {
+                return vec![tree.to_string()];
+            };
+            let prefix = &tree[..open];
+            let mut depth = 0usize;
+            let mut close = tree.len();
+            for (i, c) in tree[open..].char_indices() {
+                match c {
+                    '{' => depth = depth.saturating_add(1),
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = open + i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let inner = &tree[(open + 1).min(close)..close];
+            let mut items = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '{' => depth = depth.saturating_add(1),
+                    '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        items.push(&inner[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            items.push(&inner[start..]);
+            let mut out = Vec::new();
+            for item in items.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+                for flat in expand(item) {
+                    out.push(format!("{prefix}{flat}"));
+                }
+            }
+            out
+        }
+        let mut map = std::collections::BTreeMap::new();
+        let mut ranges = Vec::new();
+        let bytes = code.as_bytes();
+        let mut from = 0usize;
+        while let Some(rel) = code[from..].find("use ") {
+            let at = from + rel;
+            from = at + 4;
+            let bounded = at == 0 || {
+                let p = bytes[at - 1];
+                !(p.is_ascii_alphanumeric() || p == b'_')
+            };
+            if !bounded {
+                continue;
+            }
+            let Some(end_rel) = code[at..].find(';') else {
+                continue;
+            };
+            let end = at + end_rel;
+            let text = code[at + 4..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut tree = text
+                .replace(" ::", "::")
+                .replace(":: ", "::")
+                .replace("{ ", "{")
+                .replace(" }", "}")
+                .replace(" ,", ",")
+                .replace(", ", ",");
+            if let Some(stripped) = tree.strip_prefix("::") {
+                tree = stripped.to_string();
+            }
+            if !tree.starts_with("std::") {
+                continue;
+            }
+            ranges.push((at, end));
+            let line = code[at..=end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for flat in expand(&tree) {
+                let (path, alias) = match flat.split_once(" as ") {
+                    Some((p, a)) => (p.trim().to_string(), Some(a.trim().to_string())),
+                    None => (flat.trim().to_string(), None),
                 };
-                let name: String = lit.chars().take_while(|c| *c != '"').collect();
-                out.insert(name);
-                rest = &rest[at + needle.len()..];
+                if (path == "std::env" || path == "std::env::self") && alias.is_some() {
+                    return Err(format!("aliased std::env module import: {line}"));
+                }
+                let Some(name) = path.strip_prefix("std::env::") else {
+                    continue;
+                };
+                if name == "*" {
+                    for r in READERS {
+                        map.insert(r.to_string(), r.to_string());
+                    }
+                } else if READERS.contains(&name) {
+                    map.insert(alias.unwrap_or_else(|| name.to_string()), name.to_string());
+                }
             }
         }
+        Ok((map, ranges))
+    }
+
+    /// R6-C-IN-03 / R7-C-IN-04: every process-environment read in `code`, in
+    /// every spelling: a qualified `env::var(` / `env::var_os(` (any path
+    /// ending in `env::`), and a bare `var(` / `var_os(` (or an `as` alias)
+    /// when the file imports it from `std::env` (see `env_imports`). A bare
+    /// name is word-bounded: the char before it is not an identifier char,
+    /// `:` or `.`, so a method `.var(`, or a local `fn var` in a file that
+    /// imports nothing, is not a hit. `Ok` holds the names. An `Err` names
+    /// the line for: a call whose argument is not a string literal; a reader
+    /// named but not called (`.map(env::var)`); and any `vars(` /
+    /// `vars_os(`, qualified or imported, because their names cannot be
+    /// derived.
+    fn env_reads_strict(code: &str) -> std::result::Result<BTreeSet<String>, String> {
+        let (imports, use_ranges) = env_imports(code)?;
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let line_of = |at: usize| {
+            let start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+            let end = code[at..].find('\n').map_or(code.len(), |i| at + i);
+            code[start..end].trim().to_string()
+        };
+        let mut out = BTreeSet::new();
+        let mut prev: Option<char> = None;
+        let mut iter = code.char_indices().peekable();
+        while let Some((at, c)) = iter.next() {
+            let starts_ident = is_ident(c) && !prev.is_some_and(is_ident);
+            prev = Some(c);
+            if !starts_ident {
+                continue;
+            }
+            let mut end = at + c.len_utf8();
+            while let Some(&(i, n)) = iter.peek() {
+                if !is_ident(n) {
+                    break;
+                }
+                end = i + n.len_utf8();
+                prev = Some(n);
+                iter.next();
+            }
+            if use_ranges.iter().any(|(s, e)| *s <= at && at <= *e) {
+                continue;
+            }
+            let ident = &code[at..end];
+            let before = &code[..at];
+            let qualified = before
+                .strip_suffix("env::")
+                .is_some_and(|b| !b.chars().next_back().is_some_and(is_ident));
+            let real = if qualified {
+                ident
+            } else {
+                let bare = !before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| is_ident(p) || p == ':' || p == '.');
+                match imports.get(ident) {
+                    Some(real) if bare => real.as_str(),
+                    _ => continue,
+                }
+            };
+            match real {
+                "vars" | "vars_os" => {
+                    return Err(format!(
+                        "env::{real} reads every variable, so its names cannot be derived: {}",
+                        line_of(at)
+                    ));
+                }
+                "var" | "var_os" => {}
+                _ => continue,
+            }
+            let after = code[end..].trim_start();
+            let Some(args) = after.strip_prefix('(') else {
+                return Err(format!("env read not called directly: {}", line_of(at)));
+            };
+            let Some(lit) = args.trim_start().strip_prefix('"') else {
+                return Err(format!("non-literal env read: {}", line_of(at)));
+            };
+            let name: String = lit.chars().take_while(|c| *c != '"').collect();
+            out.insert(name);
+        }
         Ok(out)
+    }
+
+    /// R7-C-IN-04: a bare read is a hit when the file imports it from
+    /// `std::env`, in a single-line, multi-line, nested, aliased or glob
+    /// `use`, and only then.
+    #[test]
+    fn env_reads_strict_bare_imported() {
+        let names = env_reads_strict("use std::env::var_os;\nlet v = var_os(\"PUBLIC\");\n")
+            .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert_eq!(names, BTreeSet::from(["PUBLIC".to_string()]));
+        let names =
+            env_reads_strict("use std::env::{\n    var,\n    var_os,\n};\nlet v = var(\"A\");\n")
+                .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert_eq!(names, BTreeSet::from(["A".to_string()]));
+        let names = env_reads_strict("use std::env::*;\nlet v = var_os(\"B\");\n")
+            .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert_eq!(names, BTreeSet::from(["B".to_string()]));
+        let names =
+            env_reads_strict("use std::{env::{var_os as get_env}, fs};\nlet v = get_env(\"C\");\n")
+                .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert_eq!(names, BTreeSet::from(["C".to_string()]));
+        let err = env_reads_strict("use std::env::var;\nlet v = var(name);\n")
+            .expect_err("a non-literal bare read must be refused");
+        assert!(err.contains("var(name)"), "{err}");
+        // No import: a local `fn var` is not a read, nor is a method `.var(`.
+        let names = env_reads_strict("fn var(x: &str) {}\nlet v = var(\"D\");\nx.var_os(\"E\");\n")
+            .unwrap_or_else(|e| panic!("local fn refused: {e}"));
+        assert!(names.is_empty(), "{names:?}");
+        let names = env_reads_strict("use std::env::var;\nx.var(\"F\");\n")
+            .unwrap_or_else(|e| panic!("method refused: {e}"));
+        assert!(names.is_empty(), "{names:?}");
+        let err = env_reads_strict("use std::env as e;\nlet v = e::var(\"G\");\n")
+            .expect_err("an aliased env module must be refused");
+        assert!(err.contains("aliased"), "{err}");
+    }
+
+    /// R7-C-IN-04: `vars()` / `vars_os()` in any spelling is refused with
+    /// the line named, and so is a reader passed by reference.
+    #[test]
+    fn env_reads_strict_refuses_vars() {
+        for code in [
+            "let all = std::env::vars();\n",
+            "let all = env::vars_os();\n",
+            "use std::env::vars;\nlet all = vars();\n",
+            "use std::env::*;\nlet all = vars_os().count();\n",
+        ] {
+            let err = env_reads_strict(code).expect_err(code);
+            let line = code.lines().last().map(str::trim).unwrap_or_default();
+            assert!(err.contains(line), "{code}: {err}");
+            assert!(err.contains("cannot be derived"), "{code}: {err}");
+        }
+        let err = env_reads_strict("let v = names.map(std::env::var);\n")
+            .expect_err("a reader passed by reference must be refused");
+        assert!(err.contains("not called directly"), "{err}");
     }
 
     /// The strict matcher refuses a non-literal argument and collects a
