@@ -1797,40 +1797,17 @@ async fn handle_forward_http(
         .await;
     };
 
-    // R4-A-WR-01: an upstream write I/O error is handled like its timeout.
-    // The head may already have reached the origin, so both are audited as an
-    // `UpstreamConnectFailed` denial with fixed text and answered 502. The
-    // early upstream response of a failed write is not read (T-126.1-222).
-    let outcome = match tokio::time::timeout_at(
-        relay_deadline,
-        write_upstream_request(&mut upstream, &request_bytes),
-    )
-    .await
-    {
-        Ok(Ok(())) => reverse::WriteOutcome::Written,
-        Ok(Err(e)) => {
-            debug!("forward-http upstream request write failed: {:?}", e.kind());
-            reverse::WriteOutcome::Failed
-        }
-        Err(_) => {
-            debug!("forward-http response deadline reached while writing to upstream");
-            reverse::WriteOutcome::TimedOut
-        }
-    };
-    if let Some(reason) = outcome.denial_reason() {
-        drop(upstream);
-        return deny_forward_upstream(stream, state.audit_log.as_ref(), &host, port, reason).await;
-    }
-
     // The forward path is transparent pass-through: no managed credential is
     // ever consulted or injected, so the audit record positively asserts
     // managed_credential_active = false (not merely omitted) — this is the
     // T-109-12 mitigation the plan's threat model requires.
-    // R6-A-WR-01: the request already reached the origin, so the record is
-    // held by a drop guard built before the relay: a relay cancelled at a
-    // client write (proxy shutdown against a stalled client) still records
-    // the exchange once, with the status seen so far (502 before the first
-    // chunk).
+    // R6-A-WR-01 / R7-A-WR-01: the record is held by a drop guard built
+    // BEFORE the upstream write: a handler cancelled (proxy shutdown) at any
+    // await from the first request byte toward the origin onward (the write,
+    // an upstream read, a client write) still records the exchange once,
+    // with the status seen so far (502 before the first chunk). A failed or
+    // timed-out write disarms it before its denial. The deadline refusal
+    // above runs before the guard exists and before any byte is written.
     let mut audit_guard = reverse::AuditOnDrop::new(|status_code| {
         audit::log_l7_request(
             state.audit_log.as_ref(),
@@ -1855,6 +1832,32 @@ async fn handle_forward_http(
             },
         );
     });
+
+    // R4-A-WR-01: an upstream write I/O error is handled like its timeout.
+    // The head may already have reached the origin, so both are audited as an
+    // `UpstreamConnectFailed` denial with fixed text and answered 502. The
+    // early upstream response of a failed write is not read (T-126.1-222).
+    let outcome = match tokio::time::timeout_at(
+        relay_deadline,
+        write_upstream_request(&mut upstream, &request_bytes),
+    )
+    .await
+    {
+        Ok(Ok(())) => reverse::WriteOutcome::Written,
+        Ok(Err(e)) => {
+            debug!("forward-http upstream request write failed: {:?}", e.kind());
+            reverse::WriteOutcome::Failed
+        }
+        Err(_) => {
+            debug!("forward-http response deadline reached while writing to upstream");
+            reverse::WriteOutcome::TimedOut
+        }
+    };
+    if let Some(reason) = outcome.denial_reason() {
+        drop(upstream);
+        audit_guard.disarm();
+        return deny_forward_upstream(stream, state.audit_log.as_ref(), &host, port, reason).await;
+    }
 
     // Stream the response back to the client without buffering, tracking the
     // upstream status code for the audit record (mirrors the reverse-proxy
@@ -6938,6 +6941,89 @@ mod tests {
         );
         assert_eq!(ev.status, Some(200), "the status seen at the first chunk");
         assert_eq!(ev.target, "127.0.0.1");
+        assert_eq!(ev.managed_credential_active, Some(false));
+        drop(client);
+        origin_task.abort();
+    }
+
+    /// R7-A-WR-01: an origin that accepts and never reads (tiny receive
+    /// buffer) and a 16 MiB request body, so `handle_forward_http` blocks in
+    /// its upstream write; proxy shutdown then cancels the connection task
+    /// there, 300 ms after the proxy has taken the whole body. The guard is
+    /// built before the write, so exactly one record remains: an allow with
+    /// the unseen status (502).
+    #[tokio::test]
+    async fn cancel_during_upstream_write_forward() {
+        use tokio::io::AsyncWriteExt;
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let origin = socket.listen(8).unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let origin_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = origin.accept().await {
+                let _ = accepted_tx.send(());
+                // Hold the socket open and never read from it.
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                drop(sock);
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
+        );
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let body_len = MAX_FORWARD_BODY;
+        let head = format!(
+            "POST http://127.0.0.1:{origin_port}/w HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let body = vec![b'a'; 64 * 1024];
+        let mut sent = 0usize;
+        let sending = async {
+            while sent < body_len {
+                client.write_all(&body).await?;
+                sent += body.len();
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), sending)
+            .await
+            .expect("client body must be accepted by the proxy")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), accepted_rx)
+            .await
+            .expect("non-vacuity: the proxy contacted the origin")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            handle.drain_audit_events().is_empty(),
+            "non-vacuity: the handler is still blocked in the write (no record yet)"
+        );
+        assert!(weak.upgrade().is_some(), "non-vacuity: the handler is live");
+        handle.shutdown();
+        assert!(
+            slots_released(&weak).await,
+            "the cancelled connection must release its slot"
+        );
+        let events = handle.drain_audit_events();
+        let mine: Vec<_> = events.iter().filter(|e| e.target == "127.0.0.1").collect();
+        assert_eq!(mine.len(), 1, "exactly one record: {events:?}");
+        let ev = mine[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        assert_eq!(
+            ev.status,
+            Some(reverse::STREAMING_STATUS_UNSEEN),
+            "the unseen status: {ev:?}"
+        );
         assert_eq!(ev.managed_credential_active, Some(false));
         drop(client);
         origin_task.abort();

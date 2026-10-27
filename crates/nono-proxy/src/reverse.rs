@@ -191,11 +191,19 @@ async fn send_upstream_request<W: tokio::io::AsyncWrite + Unpin>(
 /// with fixed reason text, and `None` is returned: the caller returns. The
 /// early upstream response of a failed write is deliberately not read or
 /// relayed (T-126.1-222).
-async fn write_upstream_or_deny<W: tokio::io::AsyncWrite + Unpin>(
+///
+/// R7-A-WR-01: the caller's exchange guard is built BEFORE this call and
+/// passed in, so a cancellation at any await of the write (head, body
+/// chunks, flush) records the exchange once through the guard's `Drop`. On
+/// a Failed or TimedOut write the guard is disarmed before the denial, so
+/// the denial is the only record.
+#[allow(clippy::too_many_arguments)]
+async fn write_upstream_or_deny<W: tokio::io::AsyncWrite + Unpin, F: FnOnce(u16)>(
     mut upstream: W,
     head: &[u8],
     body: &[u8],
     bounds: &ExchangeBounds,
+    guard: &mut AuditOnDrop<F>,
     stream: &mut TcpStream,
     audit_log: Option<&audit::SharedAuditLog>,
     service: &str,
@@ -205,6 +213,7 @@ async fn write_upstream_or_deny<W: tokio::io::AsyncWrite + Unpin>(
         None => Ok(Some(upstream)),
         Some(reason) => {
             drop(upstream);
+            guard.disarm();
             deny_upstream_write(stream, audit_log, service, reason).await?;
             Ok(None)
         }
@@ -858,11 +867,54 @@ pub(crate) async fn handle_reverse_proxy(
     let session_remaining = session_deadline
         .map(|deadline| Duration::from_secs(ctx.credential_store.seconds_until(deadline)));
     let exchange = ctx.bounds.start_exchange(session_remaining)?;
+
+    // A-WR-07: an agent-session route records no path (the path and query
+    // are agent traffic content). Other routes keep the redacted path.
+    let audit_path = if ctx.route_store.is_session_route(&service) {
+        None
+    } else {
+        Some(path_target(&upstream_path, phantom).to_string())
+    };
+    // R6-A-WR-01 / R7-A-WR-01: the record is held by a drop guard built
+    // BEFORE the first upstream write, so a handler cancelled (proxy
+    // shutdown) at any await from the credential-bearing head write onward
+    // still records the exchange once, with the status seen so far
+    // (`STREAMING_STATUS_UNSEEN` before the first chunk). A capture route's
+    // guard records the capture relay's own record shape with no
+    // `capture_context` (nothing has been rewritten yet); the capture relay
+    // disarms it before it emits the full record or a denial. A failed or
+    // timed-out write disarms it before its denial.
+    let capture_route = route.capture.is_some();
+    let mut audit_guard = AuditOnDrop::new(|status_code| {
+        if capture_route {
+            audit::log_allowed(
+                ctx.audit_log,
+                audit::ProxyMode::Reverse,
+                &audit::EventContext {
+                    route_id: Some(&service),
+                    capture_context: None,
+                    ..Default::default()
+                },
+                &service,
+                0,
+                "",
+            );
+        } else {
+            audit::log_reverse_proxy(
+                ctx.audit_log,
+                &service,
+                &method,
+                audit_path.as_deref(),
+                status_code,
+            );
+        }
+    });
     let Some(mut tls_stream) = write_upstream_or_deny(
         tls_stream,
         request.as_bytes(),
         &body,
         &exchange,
+        &mut audit_guard,
         stream,
         ctx.audit_log,
         &service,
@@ -889,29 +941,10 @@ pub(crate) async fn handle_reverse_proxy(
             &service,
             ctx.audit_log,
             exchange,
+            &mut audit_guard,
         )
         .await;
     }
-
-    // A-WR-07: an agent-session route records no path (the path and query
-    // are agent traffic content). Other routes keep the redacted path.
-    let audit_path = if ctx.route_store.is_session_route(&service) {
-        None
-    } else {
-        Some(path_target(&upstream_path, phantom).to_string())
-    };
-    // R6-A-WR-01: the record is held by a drop guard built before the relay,
-    // so a relay cancelled at a client write (shutdown) still records the
-    // exchange once, with the status seen so far.
-    let mut audit_guard = AuditOnDrop::new(|status_code| {
-        audit::log_reverse_proxy(
-            ctx.audit_log,
-            &service,
-            &method,
-            audit_path.as_deref(),
-            status_code,
-        );
-    });
 
     // Stream the response back to the client without buffering.
     // This handles SSE (text/event-stream), chunked transfer, and regular responses.
@@ -1215,11 +1248,48 @@ async fn handle_spiffe_route(
     })?;
 
     let exchange = ctx.bounds.start_exchange(None)?;
+    // SC2/D-08: log_l7_request (NOT log_reverse_proxy — the ctx-less function
+    // kept untouched per Landmine L3), carrying structured spiffe_context.
+    // The raw token never appears in this record (T-113-16) — only identity
+    // metadata (`spiffe_audit_context()` reads workload_spiffe_id/trust_domain,
+    // never the token field).
+    // A-WR-07: an agent-session route never reaches this handler (session
+    // routes are synthesised with `spiffe: None`), so the path kept in this
+    // record is never agent traffic.
+    // R6-A-WR-01 / R7-A-WR-01: held by a drop guard built BEFORE the first
+    // upstream write, so a handler cancelled at any await from the
+    // credential-bearing head write onward (the write, a capture read, a
+    // client write) still records the exchange once. A failed or timed-out
+    // write, and the capture relay, disarm it before their own record.
+    let mut audit_guard = AuditOnDrop::new(|status_code| {
+        audit::log_l7_request(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            &audit::EventContext {
+                route_id: Some(service),
+                auth_mechanism: Some(managed_auth.audit_mechanism()),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+                managed_credential_active: Some(true),
+                injection_mode: managed_auth.audit_injection_mode(),
+                spiffe_context: Some(material.spiffe_audit_context()),
+                ..Default::default()
+            },
+            &audit::L7RequestInfo {
+                host: &upstream_host,
+                port: upstream_port,
+                method: &method,
+                path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
+                status: status_code,
+            },
+        );
+    });
+
     let Some(mut tls_stream) = write_upstream_or_deny(
         tls_stream,
         request.as_bytes(),
         &body,
         &exchange,
+        &mut audit_guard,
         stream,
         ctx.audit_log,
         service,
@@ -1245,44 +1315,12 @@ async fn handle_spiffe_route(
         service,
         ctx.audit_log,
         exchange,
+        &mut audit_guard,
     )
     .await
     {
         return result;
     }
-
-    // SC2/D-08: log_l7_request (NOT log_reverse_proxy — the ctx-less function
-    // kept untouched per Landmine L3), carrying structured spiffe_context.
-    // The raw token never appears in this record (T-113-16) — only identity
-    // metadata (`spiffe_audit_context()` reads workload_spiffe_id/trust_domain,
-    // never the token field).
-    // A-WR-07: an agent-session route never reaches this handler (session
-    // routes are synthesised with `spiffe: None`), so the path kept in this
-    // record is never agent traffic.
-    // R6-A-WR-01: held by a drop guard built before the relay, so a relay
-    // cancelled at a client write still records the exchange once.
-    let mut audit_guard = AuditOnDrop::new(|status_code| {
-        audit::log_l7_request(
-            ctx.audit_log,
-            audit::ProxyMode::Reverse,
-            &audit::EventContext {
-                route_id: Some(service),
-                auth_mechanism: Some(managed_auth.audit_mechanism()),
-                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
-                managed_credential_active: Some(true),
-                injection_mode: managed_auth.audit_injection_mode(),
-                spiffe_context: Some(material.spiffe_audit_context()),
-                ..Default::default()
-            },
-            &audit::L7RequestInfo {
-                host: &upstream_host,
-                port: upstream_port,
-                method: &method,
-                path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
-                status: status_code,
-            },
-        );
-    });
 
     // Stream the response back to the client without buffering, under the
     // same idle and overall bounds as every other reverse route.
@@ -1557,38 +1595,6 @@ async fn handle_spiffe_assertion_credential(
     })?;
 
     let exchange = ctx.bounds.start_exchange(None)?;
-    let Some(mut tls_stream) = write_upstream_or_deny(
-        tls_stream,
-        request.as_bytes(),
-        &body,
-        &exchange,
-        stream,
-        ctx.audit_log,
-        service,
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-
-    // Unconditional `return` on `Some` so a capture-declared route can
-    // never fall through into the unbuffered streaming loop below (D-06 for
-    // every other route). `route_capture` is resolved above, before the
-    // request build — see its comment.
-    if let Some(result) = relay_capture_if_declared(
-        &mut tls_stream,
-        stream,
-        route_capture,
-        ctx.capture_store,
-        service,
-        ctx.audit_log,
-        exchange,
-    )
-    .await
-    {
-        return result;
-    }
-
     // The assertion-cache path has no ManagedUpstreamAuth/UpstreamAuthMaterial
     // chain (Plan 113-03) — build the SpiffeAuditContext inline rather than
     // via UpstreamAuthMaterial::spiffe_audit_context(), which is specific to
@@ -1599,8 +1605,9 @@ async fn handle_spiffe_assertion_credential(
     let workload_spiffe_id = spiffe_assertion.cache.workload_spiffe_id.clone();
     let trust_domain = crate::auth::extract_trust_domain(&workload_spiffe_id);
 
-    // R6-A-WR-01: held by a drop guard built before the relay, so a relay
-    // cancelled at a client write still records the exchange once.
+    // R6-A-WR-01 / R7-A-WR-01: held by a drop guard built BEFORE the first
+    // upstream write (see `handle_spiffe_route`); a failed or timed-out
+    // write, and the capture relay, disarm it before their own record.
     let mut audit_guard = AuditOnDrop::new(|status_code| {
         audit::log_l7_request(
             ctx.audit_log,
@@ -1630,6 +1637,40 @@ async fn handle_spiffe_assertion_credential(
             },
         );
     });
+
+    let Some(mut tls_stream) = write_upstream_or_deny(
+        tls_stream,
+        request.as_bytes(),
+        &body,
+        &exchange,
+        &mut audit_guard,
+        stream,
+        ctx.audit_log,
+        service,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    // Unconditional `return` on `Some` so a capture-declared route can
+    // never fall through into the unbuffered streaming loop below (D-06 for
+    // every other route). `route_capture` is resolved above, before the
+    // request build — see its comment.
+    if let Some(result) = relay_capture_if_declared(
+        &mut tls_stream,
+        stream,
+        route_capture,
+        ctx.capture_store,
+        service,
+        ctx.audit_log,
+        exchange,
+        &mut audit_guard,
+    )
+    .await
+    {
+        return result;
+    }
 
     relay_response_streaming(&mut tls_stream, stream, exchange, &mut audit_guard.status).await;
     drop(audit_guard);
@@ -2694,11 +2735,17 @@ pub(crate) const STREAMING_STATUS_UNSEEN: u16 = 502;
 /// guard is dropped. A streaming relay records "the upstream was contacted"
 /// together with the status seen, and its client writes are awaits that a
 /// client stall raced against proxy shutdown can cancel (the connection
-/// task's `select!` drops the handler future at its current await). Built
-/// right after the upstream contact, before the relay, with the site's own
-/// audit call in `record`; `Drop` is the single emit point, so a completed
-/// relay, every early return and a cancellation each emit exactly once, with
-/// the status seen so far (`STREAMING_STATUS_UNSEEN` before the first chunk).
+/// task's `select!` drops the handler future at its current await).
+///
+/// R7-A-WR-01: built BEFORE the site's first upstream request write (the
+/// head carries the injected credential and can reach the upstream before
+/// any write await completes), with the site's own audit call in `record`;
+/// `Drop` is the single emit point, so a completed relay, every early return
+/// and a cancellation at any await from the write onward each emit exactly
+/// once, with the status seen so far (`STREAMING_STATUS_UNSEEN` before the
+/// first chunk). A site that emits its own record for the exchange (a write
+/// or capture denial, the capture relay's full record) calls
+/// [`AuditOnDrop::disarm`] immediately before it.
 pub(crate) struct AuditOnDrop<F: FnOnce(u16)> {
     /// The status to record; the relay writes it at the first chunk.
     pub(crate) status: u16,
@@ -2711,6 +2758,14 @@ impl<F: FnOnce(u16)> AuditOnDrop<F> {
             status: STREAMING_STATUS_UNSEEN,
             record: Some(record),
         }
+    }
+
+    /// R7-A-WR-01: drop the record without emitting it. This is the only way
+    /// to suppress the guard's record, and a site calls it only immediately
+    /// before it emits its own record for the exchange (a denial, or the
+    /// capture relay's full record), so every exchange records exactly once.
+    pub(crate) fn disarm(&mut self) {
+        self.record = None;
     }
 }
 
@@ -3186,7 +3241,8 @@ fn note_client_write_arm(_arm: ClientWriteArm) {}
 /// `read_capped_response` is (see its doc comment) — the real call site's
 /// `tokio_rustls::client::TlsStream<TcpStream>` satisfies the bound
 /// unchanged.
-pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_response_with_capture<R: AsyncRead + Unpin, F: FnOnce(u16)>(
     tls_stream: &mut R,
     stream: &mut TcpStream,
     capture: &crate::config::CaptureConfig,
@@ -3194,6 +3250,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     route_id: &str,
     audit_log: Option<&audit::SharedAuditLog>,
     bounds: ExchangeBounds,
+    guard: &mut AuditOnDrop<F>,
 ) -> Result<()> {
     let cap = capture
         .max_response_bytes
@@ -3214,7 +3271,14 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     // call site below; response-derived bytes go nowhere at all.
     //
     // Do NOT relax this to `String` or `impl Into<String>`.
-    let deny = move |reason: &'static str| async move {
+    //
+    // R7-A-WR-01: `deny` takes the caller's exchange guard and disarms it
+    // BEFORE its `log_denied`, so a deny records exactly one event (the
+    // denial). A cancellation before any deny or the step-10 record (for
+    // example during the buffered read) leaves the guard armed, and its
+    // `Drop` records the exchange once.
+    let deny = move |guard: &mut AuditOnDrop<F>, reason: &'static str| {
+        guard.disarm();
         warn!(
             "OAuth capture: denying response for route '{}': {}",
             route_id, reason
@@ -3251,8 +3315,10 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             // built from fixed text plus an `io::Error`/cap value — never
             // from response bytes.
             debug!("OAuth capture: buffered read failed for route '{route_id}': {e}");
-            deny("upstream response could not be buffered within the OAuth capture cap or timeout")
-                .await;
+            deny(
+                guard,
+                "upstream response could not be buffered within the OAuth capture cap or timeout",
+            );
             send_error(stream, 502, "Bad Gateway").await?;
             return Ok(());
         }
@@ -3260,7 +3326,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
 
     // Step 2: header/body split. No complete header block -> deny.
     let Some(marker_pos) = find_header_end(&raw) else {
-        deny("no complete header block in buffered response").await;
+        deny(guard, "no complete header block in buffered response");
         send_error(stream, 502, "Bad Gateway").await?;
         return Ok(());
     };
@@ -3287,10 +3353,10 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             "OAuth capture: Content-Encoding present on route '{route_id}' (status {status_code})"
         );
         deny(
+            guard,
             "Content-Encoding present on capture-declared route; a compressed body cannot be \
              field-rewritten reliably",
-        )
-        .await;
+        );
         send_error(stream, 502, "Bad Gateway").await?;
         return Ok(());
     }
@@ -3306,7 +3372,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
                 // it returns carries offsets/lengths only, never response
                 // bytes (see its SECRET-HYGIENE INVARIANT).
                 debug!("OAuth capture: chunked decode failed for route '{route_id}': {e}");
-                deny("chunked response body could not be decoded").await;
+                deny(guard, "chunked response body could not be decoded");
                 send_error(stream, 502, "Bad Gateway").await?;
                 return Ok(());
             }
@@ -3335,7 +3401,10 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
         match crate::capture::parse_json_zeroizing(body_bytes) {
             Ok(guard) => guard,
             Err(()) => {
-                deny("response body on a capture-declared route is not parseable JSON").await;
+                deny(
+                    guard,
+                    "response body on a capture-declared route is not parseable JSON",
+                );
                 send_error(stream, 502, "Bad Gateway").await?;
                 return Ok(());
             }
@@ -3357,7 +3426,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             // Safe to log: `rewrite_response_fields` only errors on RNG
             // failure or phantom construction — never on body content.
             debug!("OAuth capture: field rewrite failed for route '{route_id}': {e}");
-            deny("configured capture field rewrite failed").await;
+            deny(guard, "configured capture field rewrite failed");
             send_error(stream, 502, "Bad Gateway").await?;
             return Ok(());
         }
@@ -3374,10 +3443,10 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
         // and a depth only.
         debug!("OAuth capture: fail-closed backstop tripped for route '{route_id}': {e}");
         deny(
+            guard,
             "an unconfigured token-shaped field survived rewrite on a capture-declared route; \
              declare it in this route's capture.response_fields",
-        )
-        .await;
+        );
         send_error(stream, 502, "Bad Gateway").await?;
         return Ok(());
     }
@@ -3390,7 +3459,7 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             // Safe to log: a serialization failure on an already-parsed,
             // already-rewritten `Value` carries no response bytes.
             debug!("OAuth capture: re-serialization failed for route '{route_id}': {e}");
-            deny("failed to re-serialize the rewritten response body").await;
+            deny(guard, "failed to re-serialize the rewritten response body");
             send_error(stream, 502, "Bad Gateway").await?;
             return Ok(());
         }
@@ -3432,6 +3501,11 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
     // this future at the write by proxy shutdown) leaves exactly one
     // `log_allowed` with the `capture_context`. The match below only notes
     // the arm (tests) and debug-logs it; every arm returns `Ok(())`.
+    //
+    // R7-A-WR-01: the guard held this exchange's record since before the
+    // upstream write; it is disarmed here, immediately before the full
+    // record replaces it, so the exchange records once.
+    guard.disarm();
     audit::log_allowed(
         audit_log,
         audit::ProxyMode::Reverse,
@@ -3493,7 +3567,8 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
 /// independently, directly testable (see
 /// `capture_rewrites_via_spiffe_route_site` and
 /// `capture_rewrites_via_spiffe_assertion_site`).
-async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
+#[allow(clippy::too_many_arguments)]
+async fn relay_capture_if_declared<R: AsyncRead + Unpin, F: FnOnce(u16)>(
     tls_stream: &mut R,
     stream: &mut TcpStream,
     capture: Option<&crate::config::CaptureConfig>,
@@ -3501,6 +3576,7 @@ async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
     route_id: &str,
     audit_log: Option<&audit::SharedAuditLog>,
     bounds: ExchangeBounds,
+    guard: &mut AuditOnDrop<F>,
 ) -> Option<Result<()>> {
     let capture = capture?;
     Some(
@@ -3512,6 +3588,7 @@ async fn relay_capture_if_declared<R: AsyncRead + Unpin>(
             route_id,
             audit_log,
             bounds,
+            guard,
         )
         .await,
     )
@@ -3892,6 +3969,30 @@ mod capture_relay_tests {
     /// written to the client-facing side. Shuts down the server-side
     /// stream's write half after the relay function returns so the
     /// client's `read_to_end` observes EOF instead of hanging.
+    /// R7-A-WR-01: the exchange guard a capture caller builds before its
+    /// upstream write, recording the production capture-guard shape (an
+    /// allow with the route id and no `capture_context`) into `audit_log`.
+    /// The relay disarms it on every deny and before its full record.
+    pub(super) fn test_capture_guard<'a>(
+        audit_log: Option<&'a audit::SharedAuditLog>,
+        route_id: &'a str,
+    ) -> AuditOnDrop<impl FnOnce(u16) + 'a> {
+        AuditOnDrop::new(move |_status_code| {
+            audit::log_allowed(
+                audit_log,
+                audit::ProxyMode::Reverse,
+                &audit::EventContext {
+                    route_id: Some(route_id),
+                    capture_context: None,
+                    ..Default::default()
+                },
+                route_id,
+                0,
+                "",
+            );
+        })
+    }
+
     async fn run_relay_with_capture(
         upstream_response_bytes: &'static [u8],
         capture: &crate::config::CaptureConfig,
@@ -3935,6 +4036,7 @@ mod capture_relay_tests {
                 route_id,
                 audit_log,
                 test_bounds(),
+                &mut test_capture_guard(audit_log, route_id),
             )
             .await;
             // Close the write half so the client's read_to_end below sees
@@ -4225,6 +4327,7 @@ mod capture_relay_tests {
                 "testroute",
                 Some(&audit_log),
                 test_bounds(),
+                &mut test_capture_guard(Some(&audit_log), "testroute"),
             ),
         )
         .await
@@ -4294,6 +4397,7 @@ mod capture_relay_tests {
                 "testroute",
                 Some(&audit_log),
                 bounds,
+                &mut test_capture_guard(Some(&audit_log), "testroute"),
             ),
         )
         .await
@@ -4351,15 +4455,22 @@ mod capture_relay_tests {
         let before = client_write_arms();
         let finished = tokio::select! {
             biased;
-            r = relay_response_with_capture(
-                &mut upstream_server,
-                &mut server_stream,
-                &capture,
-                &store,
-                "testroute",
-                Some(&audit_log),
-                test_bounds(),
-            ) => Some(r),
+            // The guard lives in the relay future, as it does in the
+            // production handler, so the cancel drops both together.
+            r = async {
+                let mut guard = test_capture_guard(Some(&audit_log), "testroute");
+                relay_response_with_capture(
+                    &mut upstream_server,
+                    &mut server_stream,
+                    &capture,
+                    &store,
+                    "testroute",
+                    Some(&audit_log),
+                    test_bounds(),
+                    &mut guard,
+                )
+                .await
+            } => Some(r),
             _ = shutdown_rx => None,
         };
         let after = client_write_arms();
@@ -4406,6 +4517,7 @@ mod capture_relay_tests {
                 "testroute",
                 Some(&audit_log),
                 test_bounds(),
+                &mut test_capture_guard(Some(&audit_log), "testroute"),
             )
             .await;
             let _ = server_stream.shutdown().await;
@@ -4711,6 +4823,7 @@ mod capture_relay_tests {
                     "testroute",
                     None,
                     test_bounds(),
+                    &mut test_capture_guard(None, "testroute"),
                 )
                 .await;
                 let _ = server_stream.shutdown().await;
@@ -4989,6 +5102,7 @@ mod capture_relay_tests {
                 route_id,
                 None,
                 test_bounds(),
+                &mut test_capture_guard(None, route_id),
             )
             .await;
             let _ = server_stream.shutdown().await;
@@ -11452,6 +11566,12 @@ pub(crate) mod reverse_close_tests {
         /// Read the request head, then reset the TCP connection (zero linger
         /// and drop) while the proxy is still writing the body.
         ResetAfterHead,
+        /// Read the whole request (a bodyless GET is its head), then never
+        /// answer and hold the socket open.
+        Silent,
+        /// Answer 200 with a 320 KiB JSON-typed body, past the default
+        /// capture cap (256 KiB), then hold the socket open.
+        Oversize,
     }
 
     struct Up {
@@ -11551,7 +11671,19 @@ pub(crate) mod reverse_close_tests {
                             let _ = tls.write_all(b"HTTP/1.1 200 OK\r\n").await;
                             let _ = tls.flush().await;
                         }
-                        Shape::NoHandshake | Shape::NeverRead | Shape::ResetAfterHead => {}
+                        Shape::Oversize => {
+                            let len = 320 * 1024;
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n"
+                            );
+                            let _ = tls.write_all(head.as_bytes()).await;
+                            let _ = tls.write_all(&vec![b' '; len]).await;
+                            let _ = tls.flush().await;
+                        }
+                        Shape::NoHandshake
+                        | Shape::NeverRead
+                        | Shape::ResetAfterHead
+                        | Shape::Silent => {}
                     }
                     // Hold the socket open: this is the keep-alive shape.
                     std::future::pending::<()>().await;
@@ -12044,6 +12176,129 @@ pub(crate) mod reverse_close_tests {
         );
         assert_eq!(out.audit.len(), 1, "exactly one record: {:?}", out.audit);
         assert_eq!(out.audit[0].status, Some(200));
+    }
+
+    /// Bounds far from firing within a 300 ms cancel window.
+    fn far_bounds() -> ReverseBounds {
+        ReverseBounds {
+            connect: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+            response_deadline: Duration::from_secs(60),
+        }
+    }
+
+    /// R7-A-WR-01: an upstream that completes the TLS handshake and never
+    /// reads, a 16 MiB request body, and the handler cancelled after 300 ms
+    /// (the `select!` shape of proxy shutdown) while it is blocked in the
+    /// credential-bearing upstream write. The exchange is recorded exactly
+    /// once, by the guard built before the write: an allow with the unseen
+    /// status (502).
+    #[tokio::test]
+    async fn cancel_during_upstream_write() {
+        let body = vec![b'a'; MAX_REQUEST_BODY];
+        let out = run_with(
+            Shape::NeverRead,
+            false,
+            far_bounds(),
+            &body,
+            Some(Duration::from_millis(300)),
+        )
+        .await;
+        assert!(
+            out.cancelled,
+            "non-vacuity: the handler must still be blocked in the write when the cancel fires"
+        );
+        assert_eq!(out.audit.len(), 1, "exactly one record: {:?}", out.audit);
+        let ev = &out.audit[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        assert_eq!(ev.route_id.as_deref(), Some("svc"));
+        assert_eq!(ev.status, Some(STREAMING_STATUS_UNSEEN), "{ev:?}");
+    }
+
+    /// R7-A-WR-01: a capture route whose upstream reads the whole request and
+    /// never answers, cancelled after 300 ms inside the buffered capture
+    /// read. Exactly one record: the capture guard's allow with the route id
+    /// and no `capture_context` (nothing was rewritten).
+    #[tokio::test]
+    async fn capture_cancel_during_upstream_read() {
+        let out = run_with(
+            Shape::Silent,
+            true,
+            far_bounds(),
+            &[],
+            Some(Duration::from_millis(300)),
+        )
+        .await;
+        assert!(
+            out.cancelled,
+            "non-vacuity: the capture read must still be pending when the cancel fires"
+        );
+        assert_eq!(
+            out.heads.len(),
+            1,
+            "non-vacuity: the request reached the upstream"
+        );
+        assert_eq!(out.audit.len(), 1, "exactly one record: {:?}", out.audit);
+        let ev = &out.audit[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        assert_eq!(ev.route_id.as_deref(), Some("svc"));
+        assert!(ev.capture_context.is_none(), "{ev:?}");
+    }
+
+    /// R7-A-WR-01: a write that fails after the head reached the upstream
+    /// records exactly one event, the `UpstreamConnectFailed` denial: the
+    /// guard built before the write is disarmed before the denial, so no
+    /// allowed record joins it.
+    #[tokio::test]
+    async fn failed_write_records_once() {
+        let body = vec![b'a'; 10 * 1024 * 1024];
+        let out = run(
+            Shape::ResetAfterHead,
+            false,
+            quick(5_000, 5_000, 10_000),
+            &body,
+        )
+        .await;
+        assert_eq!(out.heads.len(), 1, "non-vacuity: the head reached upstream");
+        assert!(
+            out.audit
+                .iter()
+                .all(|e| !matches!(e.decision, nono::undo::NetworkAuditDecision::Allow)),
+            "no allowed record may join the denial: {:?}",
+            out.audit
+        );
+        assert_single_write_denial(&out, UPSTREAM_WRITE_FAILED_REASON);
+    }
+
+    /// R7-A-WR-01: a capture deny (the response exceeds the capture cap)
+    /// records exactly one event, the denial: the relay disarms the capture
+    /// guard before its `log_denied`.
+    #[tokio::test]
+    async fn capture_deny_records_once() {
+        let out = run(Shape::Oversize, true, quick(5_000, 5_000, 10_000), &[]).await;
+        assert_eq!(
+            out.heads.len(),
+            1,
+            "non-vacuity: the request reached upstream"
+        );
+        assert!(
+            out.response.starts_with("HTTP/1.1 502"),
+            "{:?}",
+            out.response
+        );
+        assert_eq!(out.audit.len(), 1, "exactly one event: {:?}", out.audit);
+        assert_eq!(
+            out.audit[0].denial_category,
+            Some(nono::undo::NetworkAuditDenialCategory::CaptureBufferOrRewriteFailed),
+            "{:?}",
+            out.audit[0]
+        );
     }
 
     /// Production source of reverse.rs (see [`production_text_of`]).
@@ -12681,7 +12936,7 @@ pub(crate) mod reverse_close_tests {
         for symbol in [
             "pub(crate) async fn handle_reverse_proxy(",
             "pub fn find_header_end(",
-            "pub async fn relay_response_with_capture<",
+            "pub(crate) async fn relay_response_with_capture<",
             "fn transform_query_param(",
         ] {
             assert!(
@@ -12979,13 +13234,21 @@ pub(crate) mod reverse_close_tests {
     /// Every production exchange-record site, classified: (file, fn, call,
     /// class). A site found and not listed fails, and so does a row whose
     /// site is gone.
-    const EXCHANGE_RECORD_SITES: [(&str, &str, &str, RecordClass); 7] = [
+    const EXCHANGE_RECORD_SITES: [(&str, &str, &str, RecordClass); 8] = [
         (
             "reverse.rs",
             "handle_reverse_proxy",
             "log_reverse_proxy(",
             RecordClass::DropGuard {
                 relay: "relay_response_streaming(",
+            },
+        ),
+        (
+            "reverse.rs",
+            "handle_reverse_proxy",
+            "log_allowed(",
+            RecordClass::DropGuard {
+                relay: "relay_response_with_capture(",
             },
         ),
         (
@@ -13249,7 +13512,7 @@ pub(crate) mod reverse_close_tests {
         let w = without.find("send_response(stream, 200,").unwrap();
         let eol = w + without[w..].find('\n').unwrap();
         let moved = format!("{}\n    {stmt}{}", &without[..eol], &without[eol..]);
-        let class = EXCHANGE_RECORD_SITES[5].3;
+        let class = EXCHANGE_RECORD_SITES[6].3;
         assert!(check_record_site(&body, "log_allowed(", class).is_ok());
         assert!(
             check_record_site(&moved, "log_allowed(", class).is_err(),
