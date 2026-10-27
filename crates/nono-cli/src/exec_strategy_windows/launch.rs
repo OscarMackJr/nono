@@ -12786,7 +12786,11 @@ mod agent_hold_job_tests {
         };
 
         let tmp = tempfile::tempdir().expect("tempdir");
+        // Created here with the DACL it inherits from %TEMP%, so the tempdir
+        // can remove it afterwards (a sink the guard creates is capped and
+        // its chain file cannot be deleted non-elevated).
         let writable = tmp.path().join("receipts");
+        std::fs::create_dir(&writable).expect("create the scratch sink");
         let (written, logs) = run(&writable, "126-1-76-chain-written");
         assert_eq!(
             written.unwrap(),
