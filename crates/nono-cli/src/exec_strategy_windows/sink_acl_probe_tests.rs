@@ -1765,6 +1765,302 @@ mod probe {
         ));
     }
 
+    /// How an environment read in this file is validated before first use.
+    #[derive(Clone, Copy, Debug)]
+    enum Validator {
+        /// The enclosing fn calls `r6_sink_decision(` on the value.
+        Decision,
+        /// The enclosing fn calls this named fn on the value; the named fn
+        /// must itself reach `r6_sink_decision(`.
+        Named(&'static str),
+        /// A non-path flag: never a filesystem root.
+        Switch,
+    }
+
+    /// Every `NONO_*` environment variable this file reads, with its
+    /// validator. A read not listed here fails `env_roots_routed_through_decision`.
+    const ENV_ROOTS: &[(&str, Validator, &str)] = &[
+        (
+            "NONO_R5_SINK_ROOT",
+            Validator::Decision,
+            "round-5 root: r5_root_from_env, chain files are written under it",
+        ),
+        (
+            "NONO_R6_SINK",
+            Validator::Decision,
+            "round-6 sink: r6_sink_from_env",
+        ),
+        (
+            "NONO_R7_SYMLINK_ROOT",
+            Validator::Named("r7_symlink_root_decision"),
+            "round-7 symlink fixture root: a direct child of %TEMP%",
+        ),
+        (
+            "NONO_R7_SINK",
+            Validator::Named("r7_fresh_decision"),
+            "round-7 fresh-host sink read raw in r7_fresh_host_programdata",
+        ),
+        (
+            "NONO_R7_EXPECT",
+            Validator::Switch,
+            "expected outcome word, not a path",
+        ),
+        (
+            "NONO_R7_ALLOW_TEMP",
+            Validator::Switch,
+            "`1` test switch, not a path",
+        ),
+    ];
+
+    /// Fns that read an environment variable by a NON-literal name, and the
+    /// validator they apply to the value.
+    const DYNAMIC_ENV_READERS: &[(&str, Validator, &str)] = &[(
+        "env_sink",
+        Validator::Named("r7_sink_decision"),
+        "callers pass NONO_R7_SINK; the value goes through r7_sink_decision",
+    )];
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// Byte offsets of `needle` in `hay` not preceded by an identifier byte.
+    fn find_bounded(hay: &str, needle: &str) -> Vec<usize> {
+        hay.match_indices(needle)
+            .map(|(i, _)| i)
+            .filter(|&i| i == 0 || !is_ident_byte(hay.as_bytes()[i - 1]))
+            .collect()
+    }
+
+    /// `(name, start)` of every `fn <name>(` / `fn <name><` header.
+    fn fn_headers(src: &str) -> Vec<(String, usize)> {
+        let header = concat!("fn", " ");
+        let mut out = Vec::new();
+        for at in find_bounded(src, header) {
+            let rest = &src[at + header.len()..];
+            let name: String = rest
+                .bytes()
+                .take_while(|&b| is_ident_byte(b))
+                .map(char::from)
+                .collect();
+            let next = rest.as_bytes().get(name.len()).copied();
+            if !name.is_empty() && matches!(next, Some(b'(') | Some(b'<')) {
+                out.push((name, at));
+            }
+        }
+        out
+    }
+
+    /// The body text of `name` (its header to the next header), if present.
+    fn fn_body<'a>(src: &'a str, headers: &[(String, usize)], name: &str) -> Option<&'a str> {
+        let i = headers.iter().position(|(n, _)| n == name)?;
+        let end = headers.get(i + 1).map_or(src.len(), |(_, s)| *s);
+        Some(&src[headers[i].1..end])
+    }
+
+    /// `name`'s body calls `r6_sink_decision(`, directly or through other
+    /// fns of this file (depth-limited).
+    fn routes_to_decision(src: &str, headers: &[(String, usize)], name: &str, depth: u32) -> bool {
+        let Some(body) = fn_body(src, headers, name) else {
+            return false;
+        };
+        let decision = concat!("r6_sink_decision", "(");
+        if !find_bounded(body, decision).is_empty() {
+            return true;
+        }
+        depth > 0
+            && headers.iter().any(|(other, _)| {
+                other != name
+                    && !find_bounded(body, &format!("{other}(")).is_empty()
+                    && routes_to_decision(src, headers, other, depth - 1)
+            })
+    }
+
+    /// The scan behind `env_roots_routed_through_decision`: the number of
+    /// literal `NONO_*` reads found, and one error line per violation.
+    fn scan_env_roots(raw_src: &str) -> (usize, Vec<String>) {
+        // Whole-line `//` comments are blanked (offsets are not needed
+        // across them, only the fn structure).
+        let src: String = raw_src
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let headers = fn_headers(&src);
+        let mut errors = Vec::new();
+        let mut count = 0usize;
+        let mut reads: Vec<usize> = Vec::new();
+        for pat in [concat!("var", "_os("), concat!("env::", "var(")] {
+            reads.extend(src.match_indices(pat).map(|(i, m)| i + m.len()));
+        }
+        reads.sort_unstable();
+        for after_paren in reads {
+            let Some((fn_name, fn_start)) = headers.iter().rev().find(|(_, s)| *s < after_paren)
+            else {
+                errors.push(format!(
+                    "an env read at byte {after_paren} is outside any fn"
+                ));
+                continue;
+            };
+            let fn_end = headers
+                .iter()
+                .find(|(_, s)| *s > *fn_start)
+                .map_or(src.len(), |(_, s)| *s);
+            let body = &src[*fn_start..fn_end];
+            let at = after_paren - fn_start;
+            let arg = body[at..].trim_start();
+            let validator = if let Some(lit) = arg.strip_prefix('"') {
+                let var = &lit[..lit.find('"').unwrap_or(0)];
+                if !var.starts_with("NONO_") {
+                    continue;
+                }
+                count += 1;
+                match ENV_ROOTS.iter().find(|(v, _, _)| *v == var) {
+                    Some((_, validator, _)) => *validator,
+                    None => {
+                        errors.push(format!(
+                            "fn {fn_name} reads {var}, which is not in ENV_ROOTS"
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                match DYNAMIC_ENV_READERS.iter().find(|(f, _, _)| f == fn_name) {
+                    Some((_, validator, _)) => *validator,
+                    None => {
+                        errors.push(format!(
+                            "fn {fn_name} reads an env var by a non-literal name and is not in \
+                             DYNAMIC_ENV_READERS"
+                        ));
+                        continue;
+                    }
+                }
+            };
+            let check = match validator {
+                Validator::Switch => continue,
+                Validator::Decision => concat!("r6_sink_decision", "(").to_string(),
+                Validator::Named(f) => format!("{f}("),
+            };
+            // The binding the value lands in: the nearest `let` of the same
+            // statement.
+            let stmt_start = body[..at].rfind(';').map_or(0, |i| i + 1);
+            let binding = find_bounded(&body[stmt_start..at], "let ")
+                .last()
+                .map(|&i| {
+                    let rest = &body[stmt_start + i + 4..];
+                    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                    rest.bytes()
+                        .take_while(|&b| is_ident_byte(b))
+                        .map(char::from)
+                        .collect::<String>()
+                })
+                .filter(|b| !b.is_empty());
+            let tail = &body[at..];
+            let first_use = binding.as_ref().and_then(|b| {
+                [
+                    format!("{b}.join("),
+                    format!("chain_file(&{b}"),
+                    format!("create_dir(&{b}"),
+                    format!("create_dir_all(&{b}"),
+                ]
+                .iter()
+                .filter_map(|u| find_bounded(tail, u).first().copied())
+                .min()
+            });
+            match find_bounded(tail, &check).first() {
+                Some(&v) if first_use.is_none_or(|u| v < u) => {}
+                Some(_) => errors.push(format!(
+                    "fn {fn_name} uses the value before its validator {check}"
+                )),
+                None => errors.push(format!(
+                    "fn {fn_name} reads an env root without calling {check}"
+                )),
+            }
+        }
+        (count, errors)
+    }
+
+    /// Plan 126.1-92 (R7-C-WR-03, class coverage). RULE: a test helper that
+    /// turns an environment variable into a filesystem root must pass it
+    /// through the real-nono decision (`r6_sink_decision`, directly or
+    /// through a listed validator that reaches it) before first use. This
+    /// scans this file's own text: every `NONO_*` env read must be listed in
+    /// `ENV_ROOTS` and its enclosing fn must call the listed validator
+    /// before the first `.join(` / `chain_file(` / `create_dir` on the value;
+    /// a non-literal read must come from a fn in `DYNAMIC_ENV_READERS`.
+    #[test]
+    fn env_roots_routed_through_decision() {
+        let src = include_str!("sink_acl_probe_tests.rs");
+        let (count, errors) = scan_env_roots(src);
+        println!("env_roots_routed_through_decision reads={count}");
+        assert!(
+            count >= 4,
+            "anti-vacuity: only {count} NONO_ env reads found"
+        );
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+
+        // Every table row is still read, and every named validator exists
+        // and reaches the decision.
+        let headers = fn_headers(src);
+        for (var, validator, _) in ENV_ROOTS {
+            assert!(
+                src.contains(&format!("\"{var}\"")),
+                "stale ENV_ROOTS row {var}"
+            );
+            if let Validator::Named(f) = validator {
+                assert!(
+                    routes_to_decision(src, &headers, f, 3),
+                    "{f} does not exist or does not reach r6_sink_decision"
+                );
+            }
+        }
+        for (f, validator, _) in DYNAMIC_ENV_READERS {
+            assert!(fn_body(src, &headers, f).is_some(), "no fn {f}");
+            if let Validator::Named(v) = validator {
+                assert!(routes_to_decision(src, &headers, v, 3), "{v}");
+            }
+        }
+
+        // In-memory probe 1: the round-7 raw read in the live-root helper.
+        let raw_read = concat!(
+            "PathBuf::from(std::env::var",
+            "_os(\"NONO_R5_SINK_ROOT\").unwrap())"
+        );
+        let header = concat!("fn", " sink_acl_probe_live_root(");
+        let start = src.find(header).unwrap();
+        let call = start + src[start..].find("r5_root_from_env()").unwrap();
+        let mut reverted = src.to_string();
+        reverted.replace_range(call..call + "r5_root_from_env()".len(), raw_read);
+        let (_, errors) = scan_env_roots(&reverted);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("sink_acl_probe_live_root")),
+            "the raw read was not rejected: {errors:?}"
+        );
+
+        // In-memory probe 2: an unlisted read.
+        let unlisted = format!(
+            "{src}\n{}\n",
+            concat!(
+                "fn",
+                " probe_unlisted() { let r = std::env::var",
+                "_os(\"NONO_R9_X\"); }"
+            )
+        );
+        let (_, errors) = scan_env_roots(&unlisted);
+        assert!(
+            errors.iter().any(|e| e.contains("NONO_R9_X")),
+            "the unlisted read was not rejected: {errors:?}"
+        );
+    }
+
     /// The 8.3 short spelling of the existing path `p` (GetShortPathNameW),
     /// or `None` when the volume has no short name for any component.
     fn short_spelling(p: &Path) -> Option<PathBuf> {
