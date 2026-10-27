@@ -4308,12 +4308,7 @@ mod tests {
         let control_events = events.load(Ordering::SeqCst) - quiet_events;
         // Release the writer first so a failing run does not leak blocked threads.
         drop(held);
-        for (sid, ret) in &returned {
-            assert!(
-                *ret == Ok(true),
-                "{sid}: the quiet body did not return: {ret:?}"
-            );
-        }
+        // The count first: a body that logs is also a body that blocked.
         assert_eq!(
             quiet_events, 0,
             "events reached the global subscriber from the quiet paths"
@@ -4322,6 +4317,12 @@ mod tests {
             control_events >= 1,
             "the global subscriber is not live: the control event was not counted"
         );
+        for (sid, ret) in &returned {
+            assert!(
+                *ret == Ok(true),
+                "{sid}: the quiet body did not return: {ret:?}"
+            );
+        }
 
         for (sid, console, steps, prepared, refused, ran_bytes) in cases {
             let agent = prepared.context.paths.agent.clone();
