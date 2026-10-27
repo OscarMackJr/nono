@@ -925,6 +925,7 @@ mod probe {
             kept.display(),
             kept.display()
         );
+        println!("residue_path='{}'", kept.display());
         assert!(
             failures.is_empty(),
             "hardened rows not all denied: {failures:#?}"
@@ -1042,6 +1043,7 @@ mod probe {
                 path.display(),
                 path.display()
             );
+            println!("residue_path='{}'", path.display());
         }
         assert!(
             foreign_delete_succeeded,
@@ -1136,6 +1138,7 @@ mod probe {
                 path.display(),
                 path.display()
             );
+            println!("residue_path='{}'", path.display());
         }
     }
 
@@ -1475,8 +1478,9 @@ mod probe {
         assert_eq!(read(&dir), before, "the read-only probe changed the sink");
     }
 
-    /// Operator-only (plan 126.1-53 UAT, `scripts/uat-126.1-r5-sink.ps1 -Phase
-    /// prepare`): seed a PRE-UPGRADE record set in the legacy scratch sink
+    /// Operator-only (plan 126.1-53 UAT; that harness, `uat-126.1-r5-sink.ps1`,
+    /// is retired by plan 126.1-86 and the round-7 UAT runs through
+    /// `scripts/uat-126.1-r7-sink.ps1`): seed a PRE-UPGRADE record set in the legacy scratch sink
     /// `NONO_R5_SINK_ROOT\receipts`, so the verify phase can show that the
     /// elevated setup block freezes existing records (content and effective
     /// ACL unchanged, nothing moved or deleted):
@@ -1493,7 +1497,7 @@ mod probe {
     /// by component), a sink that is not Legacy, and an existing seed.
     #[test]
     #[ignore = "operator: seeds NONO_R5_SINK_ROOT\\receipts for the plan 126.1-53 UAT; run \
-                NON-elevated, through scripts/uat-126.1-r5-sink.ps1 -Phase prepare"]
+                NON-elevated, through scripts/uat-126.1-r7-sink.ps1"]
     fn sink_acl_seed_legacy() {
         use sha2::{Digest, Sha256};
 
@@ -1586,11 +1590,76 @@ mod probe {
         PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
     }
 
+    /// The nearest-existing-ancestor form of `p` (the `same_form` pattern of
+    /// `profile::agent_acl`), without the `\\?\` prefix: `p` canonicalized
+    /// when it exists, otherwise its nearest existing ancestor canonicalized
+    /// with the missing tail re-joined, otherwise `p` as written. So an 8.3
+    /// or junction spelling of a path that does not exist YET resolves
+    /// through the ancestor that does (plan 126.1-86, R6-C-WR-05).
+    fn nearest_existing_form(p: &Path) -> PathBuf {
+        if let Ok(canonical) = std::fs::canonicalize(p) {
+            return plain(&canonical);
+        }
+        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+        let mut current = p;
+        while let Some(parent) = current.parent() {
+            let Some(name) = current.file_name() else {
+                break;
+            };
+            tail.push(name);
+            if let Ok(canonical) = std::fs::canonicalize(parent) {
+                let mut out = plain(&canonical);
+                for name in tail.iter().rev() {
+                    out.push(name);
+                }
+                return out;
+            }
+            current = parent;
+        }
+        p.to_path_buf()
+    }
+
+    /// The decision of [`r6_sink_from_env`], free of the environment: `Ok`
+    /// with the sink, or `Err` naming why it is refused. Refuses a relative
+    /// path, any `..` component, and a path under `real_nono` as written or
+    /// in its nearest-existing-ancestor form (component compare, case
+    /// folded), so neither a short name nor a junction above a sink that
+    /// does not exist yet can aim the helpers at the real nono.
+    fn r6_sink_decision(sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
+        if !sink.is_absolute() {
+            return Err(format!(
+                "NONO_R6_SINK must be absolute: {}",
+                sink.display()
+            ));
+        }
+        if sink
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "refusing {}: a '..' component is never accepted",
+                sink.display()
+            ));
+        }
+        let resolved = nearest_existing_form(sink);
+        let refused = under_by_component_ci(sink, real_nono)
+            || under_by_component_ci(&resolved, real_nono)
+            || under_by_component_ci(&resolved, &nearest_existing_form(real_nono));
+        if refused {
+            return Err(format!(
+                "refusing {} (resolved {}): it is under the real {} (the UAT only reads there)",
+                sink.display(),
+                resolved.display(),
+                real_nono.display()
+            ));
+        }
+        Ok(sink.to_path_buf())
+    }
+
     /// The round-6 UAT sink (plan 126.1-70) from `NONO_R6_SINK`: the sink
-    /// directory itself, absolute. Refuses an elevated token and any path
-    /// under `<ProgramData>\nono`, as written and, when it exists, as
-    /// canonicalized (component compare, case folded), so these helpers
-    /// never touch the real sink or its parent.
+    /// directory itself, absolute. Refuses an elevated token and whatever
+    /// [`r6_sink_decision`] refuses, so these helpers never touch the real
+    /// sink or its parent.
     fn r6_sink_from_env() -> PathBuf {
         assert!(
             !super::super::is_admin_process(),
@@ -1598,26 +1667,78 @@ mod probe {
         );
         let sink =
             PathBuf::from(std::env::var_os("NONO_R6_SINK").expect("NONO_R6_SINK must be set"));
-        assert!(
-            sink.is_absolute(),
-            "NONO_R6_SINK must be absolute: {}",
-            sink.display()
-        );
         let real_nono = nono::known_folder_program_data().unwrap().join("nono");
-        let mut refused = under_by_component_ci(&sink, &real_nono);
-        if let (Ok(cs), Ok(cn)) = (
-            std::fs::canonicalize(&sink),
-            std::fs::canonicalize(&real_nono),
-        ) {
-            refused |= under_by_component_ci(&plain(&cs), &plain(&cn));
+        match r6_sink_decision(&sink, &real_nono) {
+            Ok(sink) => sink,
+            Err(why) => panic!("{why}"),
         }
-        assert!(
-            !refused,
-            "refusing {}: it is under the real {} (the UAT only reads there)",
-            sink.display(),
-            real_nono.display()
+    }
+
+    /// The 8.3 short spelling of the existing path `p` (GetShortPathNameW),
+    /// or `None` when the volume has no short name for any component.
+    fn short_spelling(p: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide` is a nul-terminated UTF-16 buffer and `buf` is a
+        // writable buffer of exactly 1024 u16s, the length passed.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let written = usize::try_from(written).unwrap();
+        if written == 0 || written >= buf.len() {
+            return None;
+        }
+        buf.truncate(written);
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf));
+        (short.as_os_str() != p.as_os_str()).then_some(short)
+    }
+
+    /// Plan 126.1-86 (R6-C-WR-05): the r6 sink guard resolves a sink that
+    /// does not exist yet through its nearest existing ancestor. The real
+    /// ProgramData's 8.3 spelling plus `nono\<unborn>` is not under the real
+    /// nono as written, and is refused once its existing ancestor resolves;
+    /// `..` is refused; a plain `%TEMP%` path is accepted. No env is read or
+    /// set (the decision is a pure function), nothing is created.
+    #[test]
+    fn r6_sink_from_env_refuses_unborn_short_name() {
+        let program_data = nono::known_folder_program_data().unwrap();
+        let real_nono = program_data.join("nono");
+        let temp = nono::long_path_name(&std::env::temp_dir()).unwrap();
+
+        let dotdot = temp.join("nono-r7-a").join("..").join("nono-r7-b");
+        let err = r6_sink_decision(&dotdot, &real_nono).unwrap_err();
+        assert!(err.contains("'..'"), "{err}");
+        let through_dotdot = real_nono.join("..").join("nono").join("x");
+        assert!(r6_sink_decision(&through_dotdot, &real_nono).is_err());
+        assert!(r6_sink_decision(Path::new(r"nono\receipts"), &real_nono).is_err());
+
+        let plain_temp = temp.join("nono-r7-unborn-ok").join("receipts");
+        assert!(!plain_temp.exists(), "precondition: {}", plain_temp.display());
+        assert_eq!(
+            r6_sink_decision(&plain_temp, &real_nono).as_deref(),
+            Ok(plain_temp.as_path())
         );
-        sink
+        assert!(!plain_temp.exists(), "the decision created nothing");
+
+        match short_spelling(&program_data) {
+            Some(short) => {
+                let unborn = short.join("nono").join("nono-r7-unborn-x");
+                assert!(!unborn.exists(), "precondition: {}", unborn.display());
+                assert!(
+                    !under_by_component_ci(&unborn, &real_nono),
+                    "precondition: as written, {} is not under {}",
+                    unborn.display(),
+                    real_nono.display()
+                );
+                let err = r6_sink_decision(&unborn, &real_nono).unwrap_err();
+                assert!(err.contains("under the real"), "{err}");
+                println!("r6_sink_from_env_refuses_unborn_short_name: {err}");
+            }
+            None => println!(
+                "r6_sink_from_env_refuses_unborn_short_name: 8.3 arm SKIPPED (no 8.3 name for {})",
+                program_data.display()
+            ),
+        }
     }
 
     /// Plan 126.1-70: the scope rule of the round-6 helpers.
@@ -1652,8 +1773,9 @@ mod probe {
         );
     }
 
-    /// Operator (plan 126.1-70, `scripts/uat-126.1-r6-sink.ps1 -Phase
-    /// prepare`): the code's own setup block for `NONO_R6_SINK`, one
+    /// Operator (plan 126.1-70; its harness, `uat-126.1-r6-sink.ps1`, is
+    /// retired by plan 126.1-86 and the round-7 UAT runs through
+    /// `scripts/uat-126.1-r7-sink.ps1`): the code's own setup block for `NONO_R6_SINK`, one
     /// `PASTE| <command>` line per command, which the script prints as
     /// ELEVATED BLOCK R6-A. Reads and writes nothing.
     #[test]

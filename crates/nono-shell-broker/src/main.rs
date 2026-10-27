@@ -7577,6 +7577,7 @@ mod broker {
                     path.display(),
                     path.display()
                 );
+                println!("residue_path='{}'", path.display());
             }
 
             // 8. The asserted results. The `old_low` row keeps plan 61's
