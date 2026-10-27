@@ -679,6 +679,20 @@ fn classify_sink_sddl(
     labels: &[nono::MandatoryLabelAce],
     current_user_sid: &str,
 ) -> SinkVerdict {
+    classify_sink_sddl_for(sddl, labels, Some(current_user_sid))
+}
+
+/// [`classify_sink_sddl`] with the owner rule's reference SID optional (plan
+/// 126.1-90, R7-B-WR-02). `Some(sid)`: a capped sink owned by `sid` passes the
+/// owner rule (the writer path, relative to the current user). `None`: NO
+/// account passes it, so every capped sink whose owner is not trusted is
+/// [`LegacyReason::ForeignOwner`] (the account-independent verify verdict,
+/// [`verify_verdict_of`]). No magic SID stands in for "nobody".
+fn classify_sink_sddl_for(
+    sddl: &str,
+    labels: &[nono::MandatoryLabelAce],
+    reference_sid: Option<&str>,
+) -> SinkVerdict {
     let Some((owner, dacl)) = split_owner_dacl(sddl) else {
         return SinkVerdict::legacy(LegacyReason::Descriptor);
     };
@@ -716,7 +730,7 @@ fn classify_sink_sddl(
         if !owner_capped {
             return SinkVerdict::legacy(LegacyReason::Descriptor);
         }
-        if alias_to_sid(owner) != current_user_sid {
+        if Some(alias_to_sid(owner)) != reference_sid {
             return SinkVerdict::legacy(LegacyReason::ForeignOwner);
         }
     }
@@ -977,6 +991,19 @@ pub(crate) struct HeldVerdict {
     /// so this is computed for every verdict, Legacy leaf or not, and also
     /// under the test-only trusted-chain seam.
     broad_ancestor: Option<PathBuf>,
+    /// The first walked ancestor, top-down, that fails
+    /// [`classify_ancestor_sddl`] (`None` under the test-only trusted-chain
+    /// seam), computed for EVERY verdict, whatever the leaf (plan 126.1-90):
+    /// the verify verdict ([`HeldVerdict::verify_verdict`]) re-applies it
+    /// without a second walk. The writer `verdict` composes it exactly as
+    /// before (only over a Hardened leaf).
+    ancestor: Option<PathBuf>,
+    /// The test-only ForeignOwner seam's outcome for this sink (always
+    /// `false` in a non-test build), kept for the verify verdict.
+    forced_foreign_owner: bool,
+    /// The test-only verify-owner seam's outcome for this sink (always
+    /// `false` in a non-test build; plan 126.1-90).
+    owner_trusted_by_seam: bool,
     pub(crate) held: HeldSink,
 }
 
@@ -995,6 +1022,183 @@ impl HeldVerdict {
     /// reports it as `sink_owner_sid`.
     pub(crate) fn owner_sid(&self) -> Option<String> {
         split_owner_dacl(&self.sddl).map(|(owner, _)| alias_to_sid(owner).to_string())
+    }
+
+    /// The ACCOUNT-INDEPENDENT verify-time verdict of the held sink (plan
+    /// 126.1-90, R7-B-WR-02): [`verify_verdict_of`] over the stored SDDL,
+    /// labels and Ancestor outcome. Nothing is re-read or re-walked. Unlike
+    /// [`HeldVerdict::verdict`] (relative to the current user, plan 54
+    /// premise 3), this is the same for every account that runs verify, the
+    /// sink's owner included.
+    pub(crate) fn verify_verdict(&self) -> SinkVerdict {
+        verify_verdict_of(
+            &self.sddl,
+            &self.labels,
+            self.ancestor.as_deref(),
+            self.forced_foreign_owner,
+            self.owner_trusted_by_seam,
+        )
+    }
+}
+
+// Verify-only, as the `impl HeldVerdict` block above (plan 126.1-90).
+#[allow(dead_code)]
+impl SinkVerdict {
+    /// The `nono receipt verify` exit code (plan 126.1-90): 0 ONLY when every
+    /// expected segment verified AND the verify-time sink verdict is
+    /// Hardened; 2 when every segment verified on a sink that is not; 1 when
+    /// a segment did not verify (an unclassified sink is always 1, decided
+    /// by the caller, which has no verdict for it).
+    pub(crate) fn verify_exit_code(all_verified: bool, sink_hardened: bool) -> u8 {
+        match (all_verified, sink_hardened) {
+            (true, true) => 0,
+            (true, false) => 2,
+            (false, _) => 1,
+        }
+    }
+}
+
+/// The account-independent verify-time sink verdict (plan 126.1-90,
+/// R7-B-WR-02; the orchestrator's more restrictive option after plan check
+/// 1), as a pure function over a held descriptor, so the production method
+/// and the synthetic-descriptor test share one path:
+///
+/// 1. the leaf rule with NO reference SID ([`classify_sink_sddl_for`] with
+///    `None`): any OWNER-RIGHTS-capped sink whose owner is not SYSTEM,
+///    Administrators or TrustedInstaller is `ForeignOwner`, for every
+///    verifier, the creator included. The writer SID is NOT a safe
+///    reference: owner == writer is exactly the ForeignOwner case (a user B
+///    who owns a capped sink and holds a pre-cap WRITE_DAC handle, plan 54
+///    premise 3, can replace V's segment with a chain-valid one of B's, which
+///    a writer-relative rule would call Hardened);
+/// 2. the stored Ancestor outcome: over a Hardened or `ForeignOwner` leaf, a
+///    failing ancestor gives `UntrustedAncestor` (both are Legacy; the
+///    ancestor finding names a path, and the owner finding is now the
+///    default for every user-owned sink). A `Descriptor` or `Label` leaf
+///    keeps its reason;
+/// 3. the test-only ForeignOwner seam, last, as in the writer verdict.
+///
+/// `owner_trusted_by_seam` is the test-only verify-owner seam (constant
+/// `false` in a non-test build): it lets a Hardened-path test treat its own
+/// scratch sink's owner as trusted.
+fn verify_verdict_of(
+    sddl: &str,
+    labels: &[nono::MandatoryLabelAce],
+    ancestor: Option<&Path>,
+    forced_foreign: bool,
+    owner_trusted_by_seam: bool,
+) -> SinkVerdict {
+    let mut verdict = classify_sink_sddl_for(sddl, labels, None);
+    if owner_trusted_by_seam && verdict.reason == LegacyReason::ForeignOwner {
+        let owner = split_owner_dacl(sddl).map(|(owner, _)| alias_to_sid(owner));
+        verdict = classify_sink_sddl_for(sddl, labels, owner);
+    }
+    if matches!(
+        verdict.reason,
+        LegacyReason::None | LegacyReason::ForeignOwner
+    ) {
+        if let Some(ancestor) = ancestor {
+            verdict = SinkVerdict::legacy(LegacyReason::UntrustedAncestor(ancestor.to_path_buf()));
+        }
+    }
+    if forced_foreign {
+        verdict = SinkVerdict::legacy(LegacyReason::ForeignOwner);
+    }
+    verdict
+}
+
+/// The SID the writer-relative sink rule compares a capped sink's owner with:
+/// the current user's, or, in a test build only, the SID a
+/// [`verifier_sid_seam::As`] injects on this thread (plan 126.1-90). The
+/// verify verdict ([`verify_verdict_of`]) never reads it.
+fn classification_user_sid() -> Result<String> {
+    #[cfg(test)]
+    if let Some(sid) = verifier_sid_seam::injected() {
+        return Ok(sid);
+    }
+    current_user_sid_string()
+}
+
+/// TEST-ONLY verifier-SID seam (plan 126.1-90): while a
+/// [`verifier_sid_seam::As`] lives, every verdict read ON THIS THREAD
+/// classifies the writer-relative rule as if the current user were the
+/// injected SID, so a test can show the verify verdict is the same for two
+/// accounts (and that the writer verdict is not). It has no effect on the
+/// verify verdict. Compiled only under `cfg(test)`.
+#[cfg(test)]
+pub(crate) mod verifier_sid_seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SID: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// The injected SID, if any.
+    pub(crate) fn injected() -> Option<String> {
+        SID.with(|s| s.borrow().clone())
+    }
+
+    /// RAII: the SID is injected while this lives.
+    pub(crate) struct As;
+
+    impl As {
+        /// Inject `sid` on this thread.
+        pub(crate) fn sid(sid: &str) -> Self {
+            SID.with(|s| *s.borrow_mut() = Some(sid.to_string()));
+            Self
+        }
+    }
+
+    impl Drop for As {
+        fn drop(&mut self) {
+            SID.with(|s| *s.borrow_mut() = None);
+        }
+    }
+}
+
+/// TEST-ONLY verify-owner seam (plan 126.1-90): while a
+/// [`verify_trusted_owner_seam::Trust`] for a scratch root lives, the VERIFY
+/// verdict of a sink under that root ON THIS THREAD treats the sink's owner
+/// as trusted, so a test of a Hardened-path verify property can run on a
+/// scratch sink the test user owns. It never changes the writer verdict, it
+/// has no feature flag or environment switch, and the non-test build has the
+/// constant `false` in its place.
+#[cfg(test)]
+pub(crate) mod verify_trusted_owner_seam {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// True when `dir` (the long-form sink path) lies under the trusted
+    /// root, by component.
+    pub(crate) fn trusts(dir: &Path) -> bool {
+        ROOT.with(|r| {
+            r.borrow()
+                .as_deref()
+                .is_some_and(|root| dir.starts_with(root))
+        })
+    }
+
+    /// RAII: the root is trusted while this lives.
+    pub(crate) struct Trust;
+
+    impl Trust {
+        /// Trust sinks under `root` (kept in long form, as the verdict reads
+        /// the sink path).
+        pub(crate) fn root(root: &Path) -> Self {
+            let root = nono::long_path_name(root).unwrap_or_else(|_| root.to_path_buf());
+            ROOT.with(|r| *r.borrow_mut() = Some(root));
+            Self
+        }
+    }
+
+    impl Drop for Trust {
+        fn drop(&mut self) {
+            ROOT.with(|r| *r.borrow_mut() = None);
+        }
     }
 }
 
@@ -1021,19 +1225,27 @@ fn sink_verdict_with(
     let sink = open_directory_holding(dir)?;
     let sddl = owner_dacl_sddl_of_file(&sink, dir)?;
     let labels = read_labels(&sink, dir)?;
-    let current_user = current_user_sid_string()?;
+    let current_user = classification_user_sid()?;
     let leaf = classify_sink_sddl(&sddl, &labels, &current_user);
 
     let walked = walk_ancestors_no_follow(dir)?;
     check_sink_final_path(&sink, dir, &walked)?;
     let parent = hold_walked_parent(&walked)?;
 
-    let mut verdict = leaf;
-    if verdict.shape == SinkShape::Hardened && !chain_trusted_by_seam {
-        if let Some((ancestor, _)) = walked
+    // The Ancestor rule's outcome, computed whatever the leaf (plan
+    // 126.1-90: the verify verdict needs it for a ForeignOwner leaf too).
+    let ancestor = if chain_trusted_by_seam {
+        None
+    } else {
+        walked
             .iter()
             .find(|(_, ancestor_sddl)| classify_ancestor_sddl(ancestor_sddl).is_err())
-        {
+            .map(|(ancestor, _)| ancestor.clone())
+    };
+    // The writer verdict composes it as before: only over a Hardened leaf.
+    let mut verdict = leaf;
+    if verdict.shape == SinkShape::Hardened {
+        if let Some(ancestor) = &ancestor {
             verdict = SinkVerdict::legacy(LegacyReason::UntrustedAncestor(ancestor.clone()));
         }
     }
@@ -1047,6 +1259,12 @@ fn sink_verdict_with(
     if forced_foreign_owner {
         verdict = SinkVerdict::legacy(LegacyReason::ForeignOwner);
     }
+    // TEST-ONLY verify-owner seam (plan 126.1-90): read by the verify verdict
+    // only. No such seam exists in a non-test build.
+    #[cfg(test)]
+    let owner_trusted_by_seam = verify_trusted_owner_seam::trusts(dir);
+    #[cfg(not(test))]
+    let owner_trusted_by_seam = false;
     // The broad-grant rule over every walked ancestor (plan 126.1-73): not
     // skipped by the trusted-chain seam, which covers the Ancestor rule only.
     let broad_ancestor = walked
@@ -1058,6 +1276,9 @@ fn sink_verdict_with(
         sddl,
         labels,
         broad_ancestor,
+        ancestor,
+        forced_foreign_owner,
+        owner_trusted_by_seam,
         held: HeldSink {
             path: long,
             sink,
@@ -5086,6 +5307,149 @@ mod tests {
             .join(RECEIPT_SINK_DIRNAME);
         create_missing_sink(&sink).unwrap();
         (scratch, sink)
+    }
+
+    /// Plan 126.1-90: the writer path keeps its current-user verdict. On a
+    /// writer-created capped sink under a trusted chain, `held_sink_verdict`
+    /// is Hardened for its creator and `Legacy(ForeignOwner)` when the seam
+    /// forces it, while the verify verdict of the same held sink is
+    /// `Legacy(ForeignOwner)` either way (account-independent).
+    #[test]
+    fn writer_path_unchanged() {
+        let (scratch, sink) = capped_scratch_sink();
+        let _seam = test_sink_root::Override::with_trusted_chain(long_form(scratch.path()));
+        let held = held_sink_verdict(&sink).unwrap();
+        assert_eq!(held.verdict, SinkVerdict::HARDENED, "creator: Hardened");
+        assert_eq!(
+            held.verify_verdict(),
+            SinkVerdict::legacy(LegacyReason::ForeignOwner),
+            "verify: ForeignOwner for the creator too"
+        );
+        drop(held);
+        let force = foreign_owner_seam::Force::sink(&sink);
+        let held = held_sink_verdict(&sink).unwrap();
+        assert_eq!(
+            held.verdict,
+            SinkVerdict::legacy(LegacyReason::ForeignOwner),
+            "the seam forces ForeignOwner"
+        );
+        assert_eq!(
+            held.verify_verdict(),
+            SinkVerdict::legacy(LegacyReason::ForeignOwner)
+        );
+        drop(held);
+        drop(force);
+    }
+
+    /// Plan 126.1-90 test b (R7-B-WR-02): a pure classification over a
+    /// synthetic held descriptor owned by Administrators (`BA`), in the real
+    /// sink's Hardened leaf shape, with reference None. A non-elevated test
+    /// cannot create an Administrators-owned directory, so the descriptor is
+    /// synthetic. Fixture: plan 126.1-89 recorded the real sink's descriptor
+    /// only as a hash, so this is the real `C:\ProgramData\nono\receipts` as
+    /// read read-only with `icacls` on 2026-10-27 (`BUILTIN\Users:(RX,WD,AD)`
+    /// = `0x1200af`, Administrators and SYSTEM `(OI)(CI)(F)`, Medium `NW`
+    /// label), with the owner the setup block's `takeown /A` sets. Under both
+    /// injected verifier SIDs it is Hardened and the exit-0 decision; the same
+    /// leaf owned by a user and capped by OWNER RIGHTS is ForeignOwner and
+    /// exit 2 under both.
+    #[test]
+    fn verify_admin_owned_sink_hardened_for_every_verifier() {
+        const REAL_SINK_LEAF_SDDL: &str =
+            "O:BAD:PAI(A;;0x1200af;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)";
+        let labels = [nono::MandatoryLabelAce {
+            rid: MEDIUM_INTEGRITY_RID,
+            mask: SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            flags: 0,
+        }];
+        let w = current_user_sid_string().unwrap();
+        let user_owned = format!(
+            "O:{w}D:PAI(A;;0x1200af;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200a9;;;OW)"
+        );
+        for verifier in [w.as_str(), FAKE_USER] {
+            let _as = verifier_sid_seam::As::sid(verifier);
+            let verdict = verify_verdict_of(REAL_SINK_LEAF_SDDL, &labels, None, false, false);
+            assert_eq!(verdict, SinkVerdict::HARDENED, "as {verifier}");
+            assert_eq!(
+                SinkVerdict::verify_exit_code(true, verdict.shape == SinkShape::Hardened),
+                0,
+                "as {verifier}"
+            );
+            let verdict = verify_verdict_of(&user_owned, &labels, None, false, false);
+            assert_eq!(
+                verdict,
+                SinkVerdict::legacy(LegacyReason::ForeignOwner),
+                "as {verifier}"
+            );
+            assert_eq!(
+                SinkVerdict::verify_exit_code(true, verdict.shape == SinkShape::Hardened),
+                2,
+                "as {verifier}"
+            );
+        }
+        // The writer rule over the user-owned leaf is the one that varies.
+        assert_eq!(
+            classify_sink_sddl(&user_owned, &labels, &w),
+            SinkVerdict::HARDENED
+        );
+    }
+
+    /// Plan 126.1-90: the verify-owner seam changes only the VERIFY verdict
+    /// (Hardened instead of ForeignOwner), never the writer verdict, under
+    /// either injected account.
+    #[test]
+    fn verify_owner_seam_scoped_to_verify() {
+        let (scratch, sink) = capped_scratch_sink();
+        let _seam = test_sink_root::Override::with_trusted_chain(long_form(scratch.path()));
+        let w = current_user_sid_string().unwrap();
+        for (verifier, writer) in [
+            (w.as_str(), SinkVerdict::HARDENED),
+            (FAKE_USER, SinkVerdict::legacy(LegacyReason::ForeignOwner)),
+        ] {
+            let _as = verifier_sid_seam::As::sid(verifier);
+            let held = held_sink_verdict(&sink).unwrap();
+            assert_eq!(held.verdict, writer, "as {verifier}");
+            assert_eq!(
+                held.verify_verdict(),
+                SinkVerdict::legacy(LegacyReason::ForeignOwner),
+                "as {verifier}"
+            );
+            drop(held);
+            let _owner = verify_trusted_owner_seam::Trust::root(scratch.path());
+            let held = held_sink_verdict(&sink).unwrap();
+            assert_eq!(held.verdict, writer, "as {verifier}, seam");
+            assert_eq!(
+                held.verify_verdict(),
+                SinkVerdict::HARDENED,
+                "as {verifier}, seam"
+            );
+        }
+    }
+
+    /// Plan 126.1-90 operator row (ignored; read-only): the real
+    /// `C:\ProgramData\nono\receipts` verify verdict is Hardened under both
+    /// injected verifier SIDs. Opens the sink and its ancestors read-only;
+    /// writes nothing.
+    #[test]
+    #[ignore = "operator row: reads the real receipt sink (read-only)"]
+    fn verify_real_sink_hardened_readonly() {
+        let _serial = test_sink_root::serial();
+        let sink = resolve_sink_dir().unwrap();
+        let w = current_user_sid_string().unwrap();
+        for verifier in [w.as_str(), FAKE_USER] {
+            let _as = verifier_sid_seam::As::sid(verifier);
+            let held = held_sink_verdict_unhinted(&sink).unwrap();
+            println!(
+                "verify_real_sink as={verifier} verify_verdict={:?} writer_verdict={:?}",
+                held.verify_verdict(),
+                held.verdict
+            );
+            assert_eq!(
+                held.verify_verdict(),
+                SinkVerdict::HARDENED,
+                "as {verifier}"
+            );
+        }
     }
 
     /// Plan 126.1-75 (R6-B-WR-01): on a `Legacy(ForeignOwner)` sink (forced

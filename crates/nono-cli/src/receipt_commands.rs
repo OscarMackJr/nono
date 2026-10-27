@@ -1368,7 +1368,9 @@ fn held_sink_status(dir: &Path) -> HeldSinkStatus {
     use crate::receipt_sink::SinkShape;
     match crate::receipt_sink::held_sink_verdict_unhinted(dir) {
         Ok(held) => {
-            let verdict = &held.verdict;
+            // Plan 126.1-90 (R7-B-WR-02): the account-independent verify
+            // verdict, never the writer verdict relative to the current user.
+            let verdict = held.verify_verdict();
             let status = match verdict.shape {
                 SinkShape::Hardened => SinkStatus::Hardened,
                 SinkShape::Legacy => SinkStatus::Legacy(verdict.reason.to_string()),
@@ -1452,8 +1454,9 @@ pub(crate) struct VerifyReport {
     session_id: String,
     segments: Vec<(SegmentKind, SegmentVerdict)>,
     sink: SinkStatus,
-    /// The held sink's owner SID (information only, plan 126.1-90); `None`
-    /// when the sink was not held (or the status was injected by a test).
+    /// The held sink's owner SID (information only, plan 126.1-90: it does
+    /// not affect the verdict, which is account-independent); `None` when the
+    /// sink was not held (or the status was injected by a test).
     sink_owner_sid: Option<String>,
 }
 
@@ -1471,6 +1474,30 @@ impl VerifyReport {
     /// Hardened.
     fn sink_hardened(&self) -> bool {
         self.sink.is_hardened()
+    }
+
+    /// The JSON `session_writer_sid` value (plan 126.1-90, information
+    /// only): the primary segment's protected writer or legacy owner, else
+    /// the broker segment's, else `None`. It never affects the verdict: the
+    /// writer is NOT a safe reference for the sink rule, because a sink
+    /// owner who is also the writer is exactly the ForeignOwner case (user B
+    /// owning a capped sink, with a pre-cap WRITE_DAC handle, can replace V's
+    /// segment with a chain-valid one of B's).
+    fn session_writer_sid(&self) -> Option<&str> {
+        let of_kind = |kind: SegmentKind| {
+            self.segments.iter().find_map(|(k, v)| match v {
+                SegmentVerdict::Verified {
+                    provenance: Provenance::Protected { writer },
+                    ..
+                } if *k == kind => Some(writer.as_str()),
+                SegmentVerdict::Verified {
+                    provenance: Provenance::Legacy { owner },
+                    ..
+                } if *k == kind => Some(owner.as_str()),
+                _ => None,
+            })
+        };
+        of_kind(SegmentKind::Primary).or_else(|| of_kind(SegmentKind::Broker))
     }
 
     /// `failed`; else `legacy-sink` when the sink is not Hardened (plan
@@ -1710,7 +1737,10 @@ pub(crate) fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
         "sink_hardened": report.sink_hardened(),
         "sink_shape": report.sink.shape(),
         "sink_reason": report.sink.reason(),
+        // Information only (plan 126.1-90): neither SID affects the verdict
+        // (see `VerifyReport::session_writer_sid`).
         "sink_owner_sid": report.sink_owner_sid,
+        "session_writer_sid": report.session_writer_sid(),
         "claim": "tamper-evident: an edit is detectable (keyless hash chain, D-25) — this \
                   does not prove who wrote it",
         "provenance_note": PROVENANCE_NOTE,
@@ -1841,20 +1871,21 @@ fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
 /// verified on a sink that is not Hardened.
 #[cfg(target_os = "windows")]
 fn verify_exit_decision(report: &VerifyReport) -> Result<()> {
-    if !report.all_ok() {
-        return Err(NonoError::Snapshot(format!(
-            "receipt verification failed for session {}",
-            report.session_id
-        )));
-    }
-    if !report.sink_hardened() {
-        return Err(NonoError::ActionRequired {
+    match crate::receipt_sink::SinkVerdict::verify_exit_code(
+        report.all_ok(),
+        report.sink_hardened(),
+    ) {
+        0 => Ok(()),
+        2 => Err(NonoError::ActionRequired {
             expected: VERIFY_EXPECTED_HARDENED_SINK.to_string(),
             actual: format!("Legacy ({})", report.sink.reason()),
             resolve_via: crate::receipt_sink::SINK_HINT_POINTER.trim().to_string(),
-        });
+        }),
+        _ => Err(NonoError::Snapshot(format!(
+            "receipt verification failed for session {}",
+            report.session_id
+        ))),
     }
-    Ok(())
 }
 
 /// Strictly read `path`'s records and recompute-and-compare its whole
@@ -3860,6 +3891,10 @@ mod tests {
         let hardened = HardenedScratchSink::new(root.path());
         let _seam =
             crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        // Plan 126.1-90: the verify verdict is account-independent, so this
+        // test-user-owned scratch sink is Legacy(ForeignOwner) for verify;
+        // this Hardened-path test treats its owner as trusted (test-only).
+        let _owner = crate::receipt_sink::verify_trusted_owner_seam::Trust::root(root.path());
         genuine_broker_arm_primary(&hardened.sink, "p78-hard");
         write_genuine_broker(&hardened.sink, "p78-hard");
 
@@ -4168,6 +4203,10 @@ mod tests {
         let hardened = HardenedScratchSink::new(root.path());
         let _seam =
             crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        // Plan 126.1-90: the verify verdict is account-independent, so this
+        // test-user-owned scratch sink is Legacy(ForeignOwner) for verify;
+        // this Hardened-path test treats its owner as trusted (test-only).
+        let _owner = crate::receipt_sink::verify_trusted_owner_seam::Trust::root(root.path());
         let primary = chain_of(vec![sample_receipt("p90-hard", SessionOutcome::Ran)]);
         write_session_fixture(&hardened.sink.join("p90-hard.jsonl"), &primary);
 
@@ -4220,6 +4259,10 @@ mod tests {
         let hardened = HardenedScratchSink::new(root.path());
         let _seam =
             crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        // Plan 126.1-90: the verify verdict is account-independent, so this
+        // test-user-owned scratch sink is Legacy(ForeignOwner) for verify;
+        // this Hardened-path test treats its owner as trusted (test-only).
+        let _owner = crate::receipt_sink::verify_trusted_owner_seam::Trust::root(root.path());
 
         let mut ids = vec!["p90-probe-j"];
         if symlink_privilege {
@@ -4240,6 +4283,106 @@ mod tests {
                 &verify_args(id, true),
                 &hardened.sink,
             ));
+        }
+    }
+
+    /// A second account's SID for the verifier-SID seam (plan 126.1-90).
+    #[cfg(target_os = "windows")]
+    const OTHER_VERIFIER: &str = "S-1-5-21-1-2-3-1090";
+
+    /// One verify run under an injected verifier SID: the JSON, and the
+    /// exit decision.
+    #[cfg(target_os = "windows")]
+    fn verify_as(verifier: &str, session_id: &str, sink: &Path) -> (serde_json::Value, Result<()>) {
+        let _as = crate::receipt_sink::verifier_sid_seam::As::sid(verifier);
+        let report = build_verify_report(session_id, sink).unwrap();
+        (verify_report_json(&report), verify_exit_decision(&report))
+    }
+
+    /// Plan 126.1-90 test a (R7-B-WR-02, the attack shape): a capped scratch
+    /// sink OWNED BY the test user W, under a trusted chain (the trusted-chain
+    /// seam passes the Ancestor rule, so only the owner rule decides), holding
+    /// a chain-valid protected session written by W. Today's writer verdict
+    /// for W is Hardened, the window being closed. Built once as W and once
+    /// as another account V (verifier-SID seam), verify gives the SAME
+    /// answer: Legacy(ForeignOwner), `legacy-sink`, `sink_hardened: false`,
+    /// exit 2, with W as both `sink_owner_sid` and `session_writer_sid`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_user_owned_sink_is_legacy_for_every_verifier() {
+        use crate::receipt_sink::{held_sink_verdict_unhinted, LegacyReason, SinkShape};
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _seam =
+            crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        let w = nono::current_user_sid_string().unwrap();
+        let primary = chain_of(vec![sample_receipt("p90-owner", SessionOutcome::Ran)]);
+        write_session_fixture(&hardened.sink.join("p90-owner.jsonl"), &primary);
+        assert_eq!(
+            owner_sid_of(&hardened.sink),
+            w,
+            "precondition: W owns the sink"
+        );
+
+        for (verifier, writer_verdict) in [
+            (w.as_str(), (SinkShape::Hardened, LegacyReason::None)),
+            (
+                OTHER_VERIFIER,
+                (SinkShape::Legacy, LegacyReason::ForeignOwner),
+            ),
+        ] {
+            // Non-vacuity: the seam really changes the account the
+            // writer-relative rule sees.
+            {
+                let _as = crate::receipt_sink::verifier_sid_seam::As::sid(verifier);
+                let held = held_sink_verdict_unhinted(&hardened.sink).unwrap();
+                assert_eq!(
+                    (held.verdict.shape, held.verdict.reason.clone()),
+                    writer_verdict,
+                    "writer verdict as {verifier}"
+                );
+            }
+            let (json, exit) = verify_as(verifier, "p90-owner", &hardened.sink);
+            assert_eq!(json["sink_shape"], "Legacy", "as {verifier}: {json}");
+            assert_eq!(
+                json["sink_reason"],
+                LegacyReason::ForeignOwner.to_string().as_str(),
+                "as {verifier}"
+            );
+            assert_eq!(json["provenance"], "legacy-sink", "as {verifier}");
+            assert_eq!(json["sink_hardened"], false, "as {verifier}");
+            assert_eq!(json["verified"], true, "as {verifier}");
+            assert_eq!(json["sink_owner_sid"], w.as_str(), "as {verifier}");
+            assert_eq!(json["session_writer_sid"], w.as_str(), "as {verifier}");
+            assert_legacy_sink_exit(exit);
+        }
+    }
+
+    /// Plan 126.1-90 test a, untrusted-chain variant: the same user-owned
+    /// capped sink WITHOUT the trusted-chain seam is Legacy(UntrustedAncestor)
+    /// under both injected verifiers, exit 2: the stored Ancestor outcome is
+    /// still applied over the account-independent owner rule.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_user_owned_sink_untrusted_chain() {
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _serial = crate::receipt_sink::test_sink_root::serial();
+        let w = nono::current_user_sid_string().unwrap();
+        let primary = chain_of(vec![sample_receipt("p90-chain", SessionOutcome::Ran)]);
+        write_session_fixture(&hardened.sink.join("p90-chain.jsonl"), &primary);
+
+        for verifier in [w.as_str(), OTHER_VERIFIER] {
+            let (json, exit) = verify_as(verifier, "p90-chain", &hardened.sink);
+            assert_eq!(json["sink_shape"], "Legacy", "as {verifier}: {json}");
+            let reason = json["sink_reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("its ancestor "),
+                "as {verifier}: {reason}"
+            );
+            assert_eq!(json["provenance"], "legacy-sink", "as {verifier}");
+            assert_eq!(json["sink_hardened"], false, "as {verifier}");
+            assert_legacy_sink_exit(exit);
         }
     }
 
