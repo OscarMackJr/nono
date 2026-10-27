@@ -332,9 +332,7 @@
 //! from confined-process input (D-19).
 
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
-use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -353,7 +351,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
     FILE_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_READ_EA, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_EA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
@@ -2992,17 +2991,30 @@ pub(crate) fn session_file_path(session_id: &str, sink_dir: &Path) -> Result<Pat
     Ok(sink_dir.join(format!("{session_id}.jsonl")))
 }
 
+/// The share mode of every chain-file open (plan 126.1-77): READ and WRITE,
+/// never DELETE, so a supervisor's chain hold (which shares READ and WRITE
+/// only) and the writer's own opens coexist.
+const CHAIN_FILE_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
 /// Open an existing segment for READ, verify its owner and exact protected
 /// DACL through THAT handle, then read it through the same handle (no
 /// check-then-reopen window). `Ok(None)` when it does not exist.
 ///
+/// Plan 126.1-77 (R6-B-WR-02): the open is [`nono::open_file_no_follow`], so
+/// a file symlink, a junction or a directory at `<sid>.jsonl` is opened as
+/// itself and refused through the handle, never followed to another segment.
+/// A hard link is not a reparse point and is not refused here: creating one
+/// to a protected chain file needs FILE_WRITE_ATTRIBUTES on the target, which
+/// the protected DACL grants no non-trusted principal (the user holds
+/// [`CHAIN_FILE_USER_RIGHTS`], 0x0012008D).
+///
 /// # Errors
 ///
-/// `Err` when the segment exists but cannot be opened or read, or its
-/// owner/DACL is not the [`chain_file_entries`] shape (a planted or inherited
-/// file is refused before its tail is read).
+/// `Err` when the segment exists but is a link or a directory, cannot be
+/// opened or read, or its owner/DACL is not the [`chain_file_entries`] shape
+/// (a planted or inherited file is refused before its tail is read).
 fn read_existing_segment(file_path: &Path, user_sid: &str) -> Result<Option<String>> {
-    let mut file = match OpenOptions::new().read(true).open(file_path) {
+    let mut file = match nono::open_file_no_follow(file_path, FILE_GENERIC_READ, CHAIN_FILE_SHARE) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -3033,10 +3045,16 @@ fn read_existing_segment(file_path: &Path, user_sid: &str) -> Result<Option<Stri
 /// The `(head, next sequence)` to resume from, given a segment's contents
 /// (Phase 118 review CR-02).
 ///
+/// Plan 126.1-77 (R6-B-WR-02): the segment is bound to its session. The last
+/// record's `receipt.session_id` must be `session_id`, so a segment of
+/// another session (renamed, or reached by a link) is never resumed and
+/// appended to. An empty file is genesis.
+///
 /// # Errors
 ///
-/// `Err` if the last non-blank line cannot be parsed.
-fn resume_point(existing: &str, file_path: &Path) -> Result<([u8; 32], u64)> {
+/// `Err` if the last non-blank line cannot be parsed or does not name
+/// `session_id`. The error never echoes the file's contents.
+fn resume_point(existing: &str, file_path: &Path, session_id: &str) -> Result<([u8; 32], u64)> {
     match existing.lines().rev().find(|l| !l.trim().is_empty()) {
         Some(last_line) => {
             let last: ReceiptRecord = serde_json::from_str(last_line).map_err(|e| {
@@ -3046,6 +3064,13 @@ fn resume_point(existing: &str, file_path: &Path) -> Result<([u8; 32], u64)> {
                     file_path.display()
                 ))
             })?;
+            if last.receipt.session_id != session_id {
+                return Err(NonoError::Snapshot(format!(
+                    "receipt_sink: refusing to resume {}: its last record does not name this \
+                     session",
+                    file_path.display()
+                )));
+            }
             Ok((*last.chain_head.as_bytes(), last.sequence.saturating_add(1)))
         }
         // File exists but is empty (or all-blank lines): genesis.
@@ -3125,7 +3150,9 @@ impl ReceiptWriter {
         let user_sid = current_user_sid_string()?;
 
         let (head, sequence) = match read_existing_segment(&file_path, &user_sid)? {
-            Some(existing) => resume_point(&existing, &file_path)?,
+            Some(existing) => resume_point(&existing, &file_path, &session_id)?,
+            // CREATE_NEW: fails on any existing name, a link included, and
+            // the race branch then reads it through the no-follow open.
             None => match create_file_with_protected_dacl(
                 &file_path,
                 &chain_file_entries(&user_sid),
@@ -3139,7 +3166,7 @@ impl ReceiptWriter {
                     if hresult == ERROR_FILE_EXISTS || hresult == ERROR_ALREADY_EXISTS =>
                 {
                     match read_existing_segment(&file_path, &user_sid)? {
-                        Some(existing) => resume_point(&existing, &file_path)?,
+                        Some(existing) => resume_point(&existing, &file_path, &session_id)?,
                         None => {
                             return Err(NonoError::Snapshot(format!(
                                 "receipt_sink: sink file {} vanished while being created",
@@ -3207,17 +3234,20 @@ impl ReceiptWriter {
 
         // Append only: the segment already exists ([`Self::new`] created it
         // with its protected DACL), and the handle never holds
-        // FILE_WRITE_DATA, so no byte already on disk can be rewritten.
-        let mut file = OpenOptions::new()
-            .append(true)
-            .access_mode(CHAIN_FILE_APPEND_ACCESS)
-            .open(&self.file_path)
-            .map_err(|e| {
-                NonoError::Snapshot(format!(
-                    "receipt_sink: failed to open sink file {} for append: {e}",
-                    self.file_path.display()
-                ))
-            })?;
+        // FILE_WRITE_DATA, so no byte already on disk can be rewritten. A
+        // handle whose only data right is FILE_APPEND_DATA writes at
+        // end-of-file. Plan 126.1-77 (R6-B-WR-02): the open is no-follow, so
+        // a link at the name is refused, never appended through
+        // ([`nono::open_file_no_follow`] adds only FILE_READ_ATTRIBUTES, which
+        // the protected DACL grants the writing user).
+        let mut file =
+            nono::open_file_no_follow(&self.file_path, CHAIN_FILE_APPEND_ACCESS, CHAIN_FILE_SHARE)
+                .map_err(|e| {
+                    NonoError::Snapshot(format!(
+                        "receipt_sink: failed to open sink file {} for append: {e}",
+                        self.file_path.display()
+                    ))
+                })?;
         file.write_all(&line)
             .and_then(|()| file.flush())
             .map_err(|e| {
@@ -3233,6 +3263,25 @@ impl ReceiptWriter {
         state.head = *chain_head.as_bytes();
         state.sequence = state.sequence.saturating_add(1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ReceiptWriter {
+    /// Plan 126.1-77: a writer at genesis whose `file_path` is `file_path`
+    /// (for example a link), holding `sink_dir`. A protected segment cannot
+    /// be deleted by its user, so a link cannot be swapped in after
+    /// [`Self::new`]; this builds the post-swap state directly.
+    fn at_path_for_test(sink_dir: &Path, file_path: PathBuf) -> Result<Self> {
+        let held = held_sink_verdict(sink_dir)?.held;
+        Ok(Self {
+            inner: Mutex::new(ReceiptChainState {
+                head: [0u8; 32],
+                sequence: 0,
+            }),
+            file_path,
+            _held: held,
+        })
     }
 }
 
@@ -3992,6 +4041,162 @@ mod tests {
             err.to_string().contains("could not be parsed"),
             "the parse refusal, not the shape refusal: {err}"
         );
+    }
+
+    // ── Plan 126.1-77 (R6-B-WR-02): no-follow chain-file opens ──
+
+    /// A protected segment `<id>.jsonl` in `sink` holding one record of
+    /// session `id`; returns its path.
+    fn protected_segment(sink: &Path, id: &str) -> PathBuf {
+        let writer = ReceiptWriter::new(id.to_string(), sink).unwrap();
+        writer
+            .write_receipt(&sample_receipt(id, SessionOutcome::Ran))
+            .unwrap();
+        writer.file_path.clone()
+    }
+
+    /// A file symlink `link` -> `target`, or `None` when this host cannot
+    /// create one non-elevated (ERROR_PRIVILEGE_NOT_HELD, 1314; the
+    /// unprivileged branch is covered by UAT block R7-S). Any other error
+    /// fails the test.
+    fn try_symlink_file(target: &Path, link: &Path) -> Option<()> {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => {
+                eprintln!("symlink_privilege=true");
+                Some(())
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("symlink_privilege=false");
+                None
+            }
+            Err(e) => panic!("symlink_file failed unexpectedly: {e}"),
+        }
+    }
+
+    /// A junction named `<sid>.jsonl` is opened as itself and refused; the
+    /// directory it points at is not written.
+    #[test]
+    fn resume_refuses_junction_segment() {
+        let sink = tempdir().unwrap();
+        let sink_path = long_form(sink.path());
+        let target = sink_path.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = sink_path.join("resume-junction-1.jsonl");
+        mklink_junction(&link, &target);
+
+        let err = ReceiptWriter::new("resume-junction-1".to_string(), &sink_path).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("reparse point"), "{text}");
+        assert!(text.contains("resume-junction-1.jsonl"), "{text}");
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "nothing written through the junction"
+        );
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// The real R6-B-WR-02 vector: a file symlink `<sid>.jsonl` to another
+    /// protected segment of the same user. std follows it (positive
+    /// control); the writer refuses it and the target is not appended to.
+    #[test]
+    fn resume_refuses_symlink_segment() {
+        let sink = tempdir().unwrap();
+        let sink_path = long_form(sink.path());
+        let victim = protected_segment(&sink_path, "resume-victim-1");
+        let before = std::fs::read(&victim).unwrap();
+        let link = sink_path.join("resume-symlink-1.jsonl");
+        if try_symlink_file(&victim, &link).is_none() {
+            return;
+        }
+        assert_eq!(
+            std::fs::read(&link).unwrap(),
+            before,
+            "positive control: std follows the link"
+        );
+
+        let err = ReceiptWriter::new("resume-symlink-1".to_string(), &sink_path).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("reparse point"), "{text}");
+        assert!(
+            !text.contains("resume-victim-1\""),
+            "contents echoed: {text}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            before,
+            "the link's target is unchanged"
+        );
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    /// A protected segment `<A>.jsonl` whose last record names session B is
+    /// never resumed by A's writer; the error does not echo B.
+    #[test]
+    fn resume_refuses_other_session_tail() {
+        let sink = tempdir().unwrap();
+        let a = "resume-tail-a";
+        let writer = ReceiptWriter::new(a.to_string(), sink.path()).unwrap();
+        writer
+            .write_receipt(&sample_receipt("resume-tail-b-9", SessionOutcome::Ran))
+            .unwrap();
+        let path = writer.file_path.clone();
+        drop(writer);
+        let before = std::fs::read(&path).unwrap();
+
+        let err = ReceiptWriter::new(a.to_string(), sink.path()).unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{text}");
+        assert!(text.contains("does not name this session"), "{text}");
+        assert!(!text.contains("resume-tail-b-9"), "contents echoed: {text}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing appended");
+
+        // Control: a segment whose tail names its own session resumes.
+        let own = protected_segment(sink.path(), "resume-tail-own");
+        let resumed = ReceiptWriter::new("resume-tail-own".to_string(), sink.path()).unwrap();
+        assert_eq!(resumed.inner.lock().unwrap().sequence, 1);
+        assert_eq!(resumed.file_path, own);
+    }
+
+    /// The append open is no-follow too: a writer whose `file_path` is a
+    /// junction (and, when this host can create one, a file symlink to a
+    /// protected segment) refuses to append and writes nothing.
+    #[test]
+    fn append_refuses_link() {
+        let sink = tempdir().unwrap();
+        let sink_path = long_form(sink.path());
+        let target = sink_path.join("append-elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let junction = sink_path.join("append-junction.jsonl");
+        mklink_junction(&junction, &target);
+        let writer = ReceiptWriter::at_path_for_test(&sink_path, junction.clone()).unwrap();
+        let err = writer
+            .write_receipt(&sample_receipt("append-junction", SessionOutcome::Ran))
+            .unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        assert_eq!(
+            writer.inner.lock().unwrap().sequence,
+            0,
+            "state not advanced"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        drop(writer);
+        std::fs::remove_dir(&junction).unwrap();
+
+        let victim = protected_segment(&sink_path, "append-victim");
+        let before = std::fs::read(&victim).unwrap();
+        let link = sink_path.join("append-symlink.jsonl");
+        if try_symlink_file(&victim, &link).is_none() {
+            return;
+        }
+        let writer = ReceiptWriter::at_path_for_test(&sink_path, link.clone()).unwrap();
+        let err = writer
+            .write_receipt(&sample_receipt("append-symlink", SessionOutcome::Ran))
+            .unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), before, "target unchanged");
+        drop(writer);
+        std::fs::remove_file(&link).unwrap();
     }
 
     // ── Phase 126.1 plan 45: hardened sink shape, protected chain files ──
@@ -5429,7 +5634,7 @@ mod tests {
             assert!(dacl.contains(&ace), "{ace} missing: {sddl}");
         }
         // Append only on disk: a FILE_WRITE_DATA open is denied.
-        let write = OpenOptions::new().write(true).open(&path);
+        let write = std::fs::OpenOptions::new().write(true).open(&path);
         assert_eq!(write.map(|_| ()).unwrap_err().raw_os_error(), Some(5));
     }
 

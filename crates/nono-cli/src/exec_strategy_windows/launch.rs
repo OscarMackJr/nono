@@ -4867,13 +4867,16 @@ pub(crate) struct ChainFileHold {
 /// for DELETE (delete, rename) fails with a sharing violation. The handle
 /// itself has read access: an open with no data access takes no part in
 /// share-mode checks.
+///
+/// Plan 126.1-77 (R6-B-WR-02): the open is [`nono::open_file_no_follow`], so
+/// a file symlink, a junction or a directory at `<sid>.jsonl` is opened as
+/// itself and refused through the handle; the hold never binds the target of
+/// a link. A `NotFound` stays `NotFound`.
 pub(super) fn open_chain_file_hold(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(path)
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    nono::open_file_no_follow(path, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)
 }
 
 /// Hold `<sink_dir>\<session_id>.jsonl` (plan 126.1-52 addendum).
@@ -12614,6 +12617,107 @@ mod agent_hold_job_tests {
             !text.contains("chain-hold-other-9"),
             "contents echoed: {text}"
         );
+    }
+
+    /// Plan 126.1-77 (R6-B-WR-02): the chain hold is no-follow. A junction
+    /// named `<sid>.jsonl` is refused as a reparse point. When this host can
+    /// create a file symlink, a link `<sid>.jsonl` to another protected
+    /// segment whose tail DOES name `sid` (so the shape and tail checks would
+    /// both pass on the target) is refused too.
+    #[test]
+    fn chain_hold_refuses_junction() {
+        let sink = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(sink.path()).unwrap();
+        let sink_path = PathBuf::from(canonical.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let sid = "chain-hold-link-1";
+        let target = sink_path.join("hold-elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = sink_path.join(format!("{sid}.jsonl"));
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+        let err = hold_session_chain_file(&sink_path, sid).unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        std::fs::remove_dir(&link).unwrap();
+
+        // The file-symlink vector: the target names `sid` in its tail.
+        let other = "chain-hold-link-target";
+        let writer =
+            crate::receipt_sink::ReceiptWriter::new(other.to_string(), &sink_path).unwrap();
+        writer
+            .write_receipt(&build_unspawned_refusal_receipt(sid))
+            .unwrap();
+        drop(writer);
+        let victim = sink_path.join(format!("{other}.jsonl"));
+        match std::os::windows::fs::symlink_file(&victim, &link) {
+            Ok(()) => {
+                eprintln!("symlink_privilege=true");
+                let err = hold_session_chain_file(&sink_path, sid).unwrap_err();
+                assert!(err.to_string().contains("reparse point"), "{err}");
+                std::fs::remove_file(&link).unwrap();
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => eprintln!("symlink_privilege=false"),
+            Err(e) => panic!("symlink_file failed unexpectedly: {e}"),
+        }
+    }
+
+    /// Plan 126.1-77 (R6-B-WR-02, structural; secondary to the behaviour
+    /// tests above): no chain-file open in receipt_sink.rs or the chain hold
+    /// follows a link.
+    #[test]
+    fn chain_file_opens_are_no_follow() {
+        // Every `OpenOptions::new()` left in receipt_sink.rs production code
+        // must be listed here with the reason it is not a chain-file open.
+        // There are none: the resume read and the append both go through
+        // `nono::open_file_no_follow`, and the create is CREATE_NEW
+        // (`create_file_with_protected_dacl`), which fails on any existing
+        // name, a link included.
+        const ALLOWED_OPEN_OPTIONS: usize = 0;
+        let sink = crate::cfg_test_regions::production_code(
+            include_str!("../receipt_sink.rs"),
+            "receipt_sink.rs",
+        );
+        assert!(
+            sink.contains("pub(crate) fn sddl_rights_to_mask("),
+            "vacuous scan: a late receipt_sink.rs production symbol is missing"
+        );
+        assert_eq!(
+            sink.matches("OpenOptions::new()").count(),
+            ALLOWED_OPEN_OPTIONS,
+            "a chain-file open in receipt_sink.rs is not no-follow"
+        );
+        let body = |src: &str, header: &str| -> String {
+            let start = src
+                .find(header)
+                .unwrap_or_else(|| panic!("vacuous scan: {header} not found"));
+            // To the next top-level close: the function's own end, or (for a
+            // method) the end of its impl, which still contains it.
+            let rest = &src[start..];
+            rest[..rest.find("\n\x7d\n").unwrap_or(rest.len())].to_string()
+        };
+        for header in [
+            "fn read_existing_segment(",
+            "pub fn write_receipt(&self, receipt: &EnforcementReceipt)",
+        ] {
+            let b = body(&sink, header);
+            assert!(b.contains("nono::open_file_no_follow("), "{header}: {b}");
+        }
+
+        let launch =
+            crate::cfg_test_regions::production_code(include_str!("launch.rs"), "launch.rs");
+        assert!(
+            launch.contains("pub(crate) fn is_windows_detached_launch("),
+            "vacuous scan: a late launch.rs production symbol is missing"
+        );
+        let hold = body(&launch, "pub(super) fn open_chain_file_hold(");
+        assert!(hold.contains("nono::open_file_no_follow("), "{hold}");
+        assert!(!hold.contains("OpenOptions"), "{hold}");
+        assert!(!hold.contains("FILE_SHARE_DELETE"), "{hold}");
     }
 
     /// Plan 126.1-67 (R5-C-IN-03, R5-C-IN-04): the attach decision, driven

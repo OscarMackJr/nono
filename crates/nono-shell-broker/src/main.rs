@@ -39,7 +39,6 @@ mod broker {
     use std::path::PathBuf;
 
     use nono::{NonoError, OwnedHandle, Result as NonoResult};
-    use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_ALREADY_EXISTS, ERROR_ENVVAR_NOT_FOUND, ERROR_FILE_EXISTS, HANDLE,
     };
@@ -790,6 +789,12 @@ mod broker {
     const MIRROR_CHAIN_FILE_OWNER_RIGHTS: u32 = 0x0012_0089;
     /// Mirror of `CHAIN_FILE_APPEND_ACCESS`.
     const MIRROR_CHAIN_FILE_APPEND_ACCESS: u32 = 0x0010_0004;
+    /// Mirror of `CHAIN_FILE_SHARE` (plan 126.1-77): FILE_SHARE_READ |
+    /// FILE_SHARE_WRITE, never FILE_SHARE_DELETE.
+    const MIRROR_CHAIN_FILE_SHARE: u32 = 0x0000_0003;
+    /// FILE_GENERIC_READ: the access of every chain-file read and hold.
+    const MIRROR_CHAIN_FILE_READ_ACCESS: u32 =
+        windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
     /// Mirror of `MEDIUM_INTEGRITY_RID`.
     const MIRROR_MEDIUM_INTEGRITY_RID: u32 = 0x2000;
     const MIRROR_SYSTEM_SID: &str = "S-1-5-18";
@@ -1655,12 +1660,23 @@ mod broker {
     /// protected DACL through THAT handle, then read it through the same
     /// handle (no check-then-reopen window). `Ok(None)` when it does not
     /// exist.
+    ///
+    /// Plan 126.1-77 (R6-B-WR-02, mirror of `read_existing_segment`): the
+    /// open is [`nono::open_file_no_follow`], so a file symlink, a junction
+    /// or a directory at `<sid>.broker.jsonl` is refused through the handle,
+    /// never followed to another segment. A hard link is not a reparse point;
+    /// creating one to a protected chain file needs FILE_WRITE_ATTRIBUTES on
+    /// the target, which the protected DACL grants no non-trusted principal.
     fn broker_read_existing_segment(
         file_path: &std::path::Path,
         user_sid: &str,
     ) -> NonoResult<Option<String>> {
         use std::io::Read as _;
-        let mut file = match std::fs::OpenOptions::new().read(true).open(file_path) {
+        let mut file = match nono::open_file_no_follow(
+            file_path,
+            MIRROR_CHAIN_FILE_READ_ACCESS,
+            MIRROR_CHAIN_FILE_SHARE,
+        ) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -1692,9 +1708,15 @@ mod broker {
 
     /// The `(head, next sequence)` to resume from (Phase 118 review CR-02).
     /// Fails CLOSED if the tail record cannot be parsed.
+    ///
+    /// Plan 126.1-77 (mirror of `resume_point`): the last record's
+    /// `receipt.session_id` must be `session_id` (the writer's session id as
+    /// given, before any filename fallback), so a segment of another session
+    /// is never resumed. The error never echoes the file's contents.
     fn broker_resume_point(
         existing: &str,
         file_path: &std::path::Path,
+        session_id: &str,
     ) -> NonoResult<([u8; 32], u64)> {
         match existing.lines().rev().find(|l| !l.trim().is_empty()) {
             Some(last_line) => {
@@ -1706,6 +1728,13 @@ mod broker {
                             file_path.display()
                         ))
                     })?;
+                if last.receipt.session_id != session_id {
+                    return Err(NonoError::Snapshot(format!(
+                        "broker receipt sink: refusing to resume {}: its last record does not \
+                         name this session",
+                        file_path.display()
+                    )));
+                }
                 Ok((*last.chain_head.as_bytes(), last.sequence.saturating_add(1)))
             }
             None => Ok(([0u8; 32], 0)),
@@ -2830,10 +2859,30 @@ mod broker {
     /// `chain_head` off the tail line, and ignoring the (larger) `receipt`
     /// field it does not declare is exactly what an ignore-unknown-fields
     /// deserialize is for.
+    ///
+    /// Plan 126.1-77: it also carries the receipt's `session_id` (and only
+    /// that), so resume and the segment hold are bound to the session.
     #[derive(serde::Deserialize)]
     struct BrokerReceiptRecordTail {
         sequence: u64,
         chain_head: nono::undo::ContentHash,
+        receipt: BrokerReceiptTailSession,
+    }
+
+    /// The one receipt field the tail is checked against.
+    #[derive(serde::Deserialize)]
+    struct BrokerReceiptTailSession {
+        session_id: String,
+    }
+
+    /// `receipt.session_id` of the last non-blank line of a segment; `None`
+    /// when there is no such line or it does not parse as a record (a torn
+    /// tail).
+    fn broker_last_record_session_id(content: &str) -> Option<String> {
+        let last = content.lines().rev().find(|l| !l.trim().is_empty())?;
+        serde_json::from_str::<BrokerReceiptRecordTail>(last)
+            .ok()
+            .map(|tail| tail.receipt.session_id)
     }
 
     /// Hand-rolled, single-writer, KEYLESS (D-25: no `key` field) chain
@@ -2913,7 +2962,7 @@ mod broker {
             // read from, and any other shape is refused, never resumed.
             let user_sid = nono::current_user_sid_string()?;
             let (head, sequence) = match broker_read_existing_segment(&file_path, &user_sid)? {
-                Some(existing) => broker_resume_point(&existing, &file_path)?,
+                Some(existing) => broker_resume_point(&existing, &file_path, session_id)?,
                 None => match nono::create_file_with_protected_dacl(
                     &file_path,
                     &broker_chain_file_entries(&user_sid),
@@ -2924,7 +2973,9 @@ mod broker {
                         if hresult == ERROR_FILE_EXISTS || hresult == ERROR_ALREADY_EXISTS =>
                     {
                         match broker_read_existing_segment(&file_path, &user_sid)? {
-                            Some(existing) => broker_resume_point(&existing, &file_path)?,
+                            Some(existing) => {
+                                broker_resume_point(&existing, &file_path, session_id)?
+                            }
                             None => {
                                 return Err(NonoError::Snapshot(format!(
                                     "broker receipt sink: sink file {} vanished while being \
@@ -2985,17 +3036,21 @@ mod broker {
             line.push(b'\n');
 
             // Append only, never `create`: `new` created the segment with its
-            // protected DACL, and the handle never holds FILE_WRITE_DATA.
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .access_mode(MIRROR_CHAIN_FILE_APPEND_ACCESS)
-                .open(&self.file_path)
-                .map_err(|e| {
-                    NonoError::Snapshot(format!(
-                        "broker receipt sink: failed to open sink file {} for append: {e}",
-                        self.file_path.display()
-                    ))
-                })?;
+            // protected DACL, and the handle never holds FILE_WRITE_DATA; a
+            // handle whose only data right is FILE_APPEND_DATA writes at
+            // end-of-file. Plan 126.1-77 (R6-B-WR-02): the open is no-follow,
+            // so a link at the name is refused, never appended through.
+            let mut file = nono::open_file_no_follow(
+                &self.file_path,
+                MIRROR_CHAIN_FILE_APPEND_ACCESS,
+                MIRROR_CHAIN_FILE_SHARE,
+            )
+            .map_err(|e| {
+                NonoError::Snapshot(format!(
+                    "broker receipt sink: failed to open sink file {} for append: {e}",
+                    self.file_path.display()
+                ))
+            })?;
             file.write_all(&line)
                 .and_then(|()| file.flush())
                 .map_err(|e| {
@@ -3032,24 +3087,35 @@ mod broker {
     /// (delete, rename) fails with a sharing violation. The handle itself has
     /// read access: an open with no data access takes no part in share-mode
     /// checks.
+    ///
+    /// Plan 126.1-77 (R6-B-WR-02): the open is [`nono::open_file_no_follow`],
+    /// so a link or a directory at the name is refused through the handle and
+    /// the hold never binds the target of a link.
     fn broker_open_segment_hold(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(path)
+        nono::open_file_no_follow(path, MIRROR_CHAIN_FILE_READ_ACCESS, MIRROR_CHAIN_FILE_SHARE)
     }
 
     /// Hold `file_path` and check, through the held handle, that it is the
     /// protected chain-file shape the writer creates. A substitute (any other
     /// owner or DACL) is not held.
     ///
+    /// Plan 126.1-77 (mirror of the CLI's `hold_session_chain_file`): the
+    /// segment's last record, read through the held handle, must name
+    /// `session_id`; a torn tail or another session's tail is not held. The
+    /// error never echoes the file's contents.
+    ///
     /// # Errors
     ///
-    /// `Err` when the file cannot be opened, its descriptor cannot be read
-    /// through the handle, or it is not the protected chain-file shape.
-    fn broker_hold_segment(file_path: &std::path::Path) -> NonoResult<BrokerSegmentHold> {
-        let file = broker_open_segment_hold(file_path).map_err(|e| {
+    /// `Err` when the file cannot be opened (a link or a directory included),
+    /// its descriptor or contents cannot be read through the handle, it is
+    /// not the protected chain-file shape, or its last record does not name
+    /// `session_id`.
+    fn broker_hold_segment(
+        file_path: &std::path::Path,
+        session_id: &str,
+    ) -> NonoResult<BrokerSegmentHold> {
+        use std::io::Read as _;
+        let mut file = broker_open_segment_hold(file_path).map_err(|e| {
             NonoError::Snapshot(format!(
                 "broker receipt sink: cannot hold the live segment {}: {e}",
                 file_path.display()
@@ -3064,14 +3130,31 @@ mod broker {
                 file_path.display()
             ))
         })?;
+        let mut content = String::new();
+        file.read_to_string(&mut content).map_err(|_| {
+            NonoError::Snapshot(format!(
+                "broker receipt sink: cannot read the held live segment {}",
+                file_path.display()
+            ))
+        })?;
+        if broker_last_record_session_id(&content).as_deref() != Some(session_id) {
+            return Err(NonoError::Snapshot(format!(
+                "broker receipt sink: refusing to hold {}: its last record does not name this \
+                 session",
+                file_path.display()
+            )));
+        }
         Ok(BrokerSegmentHold { _file: file })
     }
 
     /// [`broker_hold_segment`] with D-04's visible degrade: a hold failure is
     /// one `tracing::warn!` (the error is its last field) and `None`; it
     /// never changes the session outcome.
-    fn broker_hold_segment_or_warn(file_path: &std::path::Path) -> Option<BrokerSegmentHold> {
-        match broker_hold_segment(file_path) {
+    fn broker_hold_segment_or_warn(
+        file_path: &std::path::Path,
+        session_id: &str,
+    ) -> Option<BrokerSegmentHold> {
+        match broker_hold_segment(file_path, session_id) {
             Ok(hold) => Some(hold),
             Err(e) => {
                 tracing::warn!(
@@ -3165,7 +3248,7 @@ mod broker {
         }
         match BrokerReceiptWriter::new(session_id, sink_dir) {
             Ok(mut writer) => match writer.write_receipt(receipt) {
-                Ok(()) => broker_hold_segment_or_warn(&writer.file_path),
+                Ok(()) => broker_hold_segment_or_warn(&writer.file_path, session_id),
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
@@ -5201,12 +5284,16 @@ mod broker {
 
             let mut writer_1 = BrokerReceiptWriter::new(session_id, sink_dir.path())
                 .expect("writer 1 must construct");
-            writer_1.write_receipt(&sample_receipt()).expect("write 1");
+            // Plan 126.1-77: resume is bound to the session, so the records
+            // name the writer's session.
+            let mut receipt_a = sample_receipt();
+            receipt_a.session_id = session_id.to_string();
+            writer_1.write_receipt(&receipt_a).expect("write 1");
             drop(writer_1);
 
             let mut writer_2 = BrokerReceiptWriter::new(session_id, sink_dir.path())
                 .expect("writer 2 must construct");
-            let mut receipt_b = sample_receipt();
+            let mut receipt_b = receipt_a.clone();
             receipt_b.outcome = nono::SessionOutcome::Refused;
             writer_2.write_receipt(&receipt_b).expect("write 2");
 
@@ -6560,7 +6647,7 @@ mod broker {
             let id = "segment-hold";
             let segment = sink.join(format!("{id}.broker.jsonl"));
 
-            let hold = broker_emit_receipt_into(&sink, id, &sample_receipt(), None);
+            let hold = broker_emit_receipt_into(&sink, id, &receipt_of(id), None);
             assert!(
                 hold.is_some(),
                 "a successful write returns the segment hold"
@@ -6580,7 +6667,7 @@ mod broker {
             );
 
             // The writer's resume read and append still work while held.
-            let second = broker_emit_receipt_into(&sink, id, &sample_receipt(), None);
+            let second = broker_emit_receipt_into(&sink, id, &receipt_of(id), None);
             assert!(second.is_some(), "a second write is held too");
             let contents = std::fs::read_to_string(&segment).unwrap();
             let lines: Vec<&str> = contents.lines().collect();
@@ -6602,7 +6689,7 @@ mod broker {
             let path = long_form(scratch.path()).join("substitute.broker.jsonl");
             std::fs::write(&path, b"{}\n").unwrap();
 
-            let err = broker_hold_segment(&path).unwrap_err();
+            let err = broker_hold_segment(&path, "substitute").unwrap_err();
             assert!(
                 err.to_string()
                     .contains("is not the protected chain-file shape"),
@@ -6610,7 +6697,7 @@ mod broker {
             );
             let logs = capture_logs(|| {
                 assert!(
-                    broker_hold_segment_or_warn(&path).is_none(),
+                    broker_hold_segment_or_warn(&path, "substitute").is_none(),
                     "a substitute is not held"
                 );
             });
@@ -6622,6 +6709,217 @@ mod broker {
             );
             // Not held: the substitute deletes.
             std::fs::remove_file(&path).unwrap();
+        }
+
+        // ── Plan 126.1-77 (R6-B-WR-02): no-follow, session-bound segments ──
+
+        /// `sample_receipt()` with `session_id` set to `id`.
+        fn receipt_of(id: &str) -> nono::EnforcementReceipt {
+            nono::EnforcementReceipt {
+                session_id: id.to_string(),
+                ..sample_receipt()
+            }
+        }
+
+        /// A protected segment `<id>.broker.jsonl` in `sink` holding one
+        /// record of session `id`; returns its path.
+        fn protected_broker_segment(sink: &std::path::Path, id: &str) -> PathBuf {
+            let mut writer = BrokerReceiptWriter::new(id, sink).unwrap();
+            writer.write_receipt(&receipt_of(id)).unwrap();
+            writer.file_path.clone()
+        }
+
+        /// A file symlink, or `None` when this host cannot create one
+        /// non-elevated (1314; covered by UAT block R7-S). Any other error
+        /// fails the test.
+        fn try_symlink_file(target: &std::path::Path, link: &std::path::Path) -> Option<()> {
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => {
+                    eprintln!("symlink_privilege=true");
+                    Some(())
+                }
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    eprintln!("symlink_privilege=false");
+                    None
+                }
+                Err(e) => panic!("symlink_file failed unexpectedly: {e}"),
+            }
+        }
+
+        /// A junction named `<sid>.broker.jsonl` is refused as a reparse
+        /// point by the writer; the directory it points at is not written.
+        #[test]
+        fn broker_resume_refuses_junction_segment() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let target = sink.join("elsewhere");
+            std::fs::create_dir(&target).unwrap();
+            let link = sink.join("broker-junction-1.broker.jsonl");
+            mklink_junction(&link, &target);
+
+            let err = BrokerReceiptWriter::new("broker-junction-1", &sink).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        /// The real R6-B-WR-02 vector, live and non-elevated when this host
+        /// allows it: a planted `<sid>.broker.jsonl` FILE symlink to another
+        /// protected segment of the same user. std follows it (positive
+        /// control); the writer refuses it, the append open refuses it, the
+        /// segment hold refuses it, and the target is unchanged.
+        #[test]
+        fn broker_resume_refuses_symlink_segment() {
+            let scratch = tempfile::tempdir().unwrap();
+            // Pre-created with its inherited DACL (the guard runs below).
+            let sink = long_form(scratch.path()).join("receipts");
+            std::fs::create_dir(&sink).unwrap();
+            let victim = protected_broker_segment(&sink, "broker-victim-1");
+            let before = std::fs::read(&victim).unwrap();
+            let id = "broker-symlink-1";
+            let link = sink.join(format!("{id}.broker.jsonl"));
+            if try_symlink_file(&victim, &link).is_none() {
+                return;
+            }
+            assert_eq!(
+                std::fs::read(&link).unwrap(),
+                before,
+                "std follows the link"
+            );
+
+            let err = BrokerReceiptWriter::new(id, &sink).unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "writer: {err}");
+            let err = broker_hold_segment(&link, "broker-victim-1").unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "hold: {err}");
+            // The whole emit flow: no record, no hold.
+            let logs = capture_logs(|| {
+                assert!(broker_emit_receipt_into(&sink, id, &receipt_of(id), None).is_none());
+            });
+            assert!(logs.contains("reparse point"), "{logs}");
+            assert_eq!(std::fs::read(&victim).unwrap(), before, "target unchanged");
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        /// A protected `<A>.broker.jsonl` whose last record names session B
+        /// is never resumed by A's writer; the error does not echo B.
+        #[test]
+        fn broker_resume_refuses_other_session_tail() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let a = "broker-tail-a";
+            let mut writer = BrokerReceiptWriter::new(a, &sink).unwrap();
+            writer
+                .write_receipt(&receipt_of("broker-tail-b-9"))
+                .unwrap();
+            let path = writer.file_path.clone();
+            drop(writer);
+            let before = std::fs::read(&path).unwrap();
+
+            let err = BrokerReceiptWriter::new(a, &sink).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("does not name this session"), "{text}");
+            assert!(!text.contains("broker-tail-b-9"), "contents echoed: {text}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "nothing appended");
+
+            // Control: its own session's segment resumes.
+            protected_broker_segment(&sink, "broker-tail-own");
+            let resumed = BrokerReceiptWriter::new("broker-tail-own", &sink).unwrap();
+            assert_eq!(resumed.sequence, 1);
+        }
+
+        /// The segment hold checks the tail: another session's tail, and a
+        /// torn tail, are not held; the error does not echo contents. The
+        /// own-session tail holds (control).
+        #[test]
+        fn broker_hold_refuses_other_session_tail() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let path = protected_broker_segment(&sink, "broker-hold-b-9");
+
+            let err = broker_hold_segment(&path, "broker-hold-a").unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("does not name this session"), "{text}");
+            assert!(
+                !text.contains("broker-hold-b-9\""),
+                "contents echoed: {text}"
+            );
+
+            let hold = broker_hold_segment(&path, "broker-hold-b-9").unwrap();
+            drop(hold);
+
+            // A torn tail (a partial line appended through the writer's own
+            // append right) fails closed.
+            let torn = protected_broker_segment(&sink, "broker-hold-torn");
+            {
+                use std::io::Write as _;
+                let mut f = nono::open_file_no_follow(
+                    &torn,
+                    MIRROR_CHAIN_FILE_APPEND_ACCESS,
+                    MIRROR_CHAIN_FILE_SHARE,
+                )
+                .unwrap();
+                f.write_all(b"{\"sequence\":1,\"rec").unwrap();
+            }
+            let err = broker_hold_segment(&torn, "broker-hold-torn").unwrap_err();
+            assert!(
+                err.to_string().contains("does not name this session"),
+                "{err}"
+            );
+        }
+
+        /// A junction at the segment path is refused by the hold as a reparse
+        /// point.
+        #[test]
+        fn broker_hold_refuses_junction() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let target = sink.join("hold-elsewhere");
+            std::fs::create_dir(&target).unwrap();
+            let link = sink.join("broker-hold-junction.broker.jsonl");
+            mklink_junction(&link, &target);
+            let err = broker_hold_segment(&link, "broker-hold-junction").unwrap_err();
+            assert!(err.to_string().contains("reparse point"), "{err}");
+            std::fs::remove_dir(&link).unwrap();
+        }
+
+        /// Plan 126.1-77 (structural, secondary to the behaviour tests): the
+        /// broker's resume read, append and hold each open through
+        /// `nono::open_file_no_follow`, and the broker's production code has
+        /// no `OpenOptions::new()` (the allow-list is empty: every file open
+        /// the broker makes is a chain-file open).
+        #[test]
+        fn broker_chain_file_opens_are_no_follow() {
+            const ALLOWED_OPEN_OPTIONS: usize = 0;
+            let src = include_str!("main.rs");
+            let production = &src[..src.find("    mod parse_args_tests").unwrap()];
+            assert!(
+                production.contains("pub fn run(args: BrokerArgs)"),
+                "vacuous scan: a late production symbol is missing"
+            );
+            let open_options = format!("{}::new()", "OpenOptions");
+            assert_eq!(
+                production.matches(open_options.as_str()).count(),
+                ALLOWED_OPEN_OPTIONS,
+                "a broker file open is not no-follow"
+            );
+            for (header, end) in [
+                ("fn broker_read_existing_segment(", "\n    \x7d\n"),
+                ("fn broker_open_segment_hold(", "\n    \x7d\n"),
+                (
+                    "fn write_receipt(&mut self, receipt: &nono::EnforcementReceipt)",
+                    "\n        \x7d\n",
+                ),
+            ] {
+                let start = production
+                    .find(header)
+                    .unwrap_or_else(|| panic!("vacuous scan: {header} not found"));
+                let rest = &production[start..];
+                let body = &rest[..rest.find(end).unwrap()];
+                assert!(
+                    body.contains("nono::open_file_no_follow("),
+                    "{header}: {body}"
+                );
+            }
         }
 
         /// A fake suspended child that records what the broker did to it.
@@ -7139,13 +7437,13 @@ mod broker {
 
             // 3. The own segment through the real write flow, hold kept.
             // The write flow runs the guard again.
-            let hold = broker_emit_receipt_into(&sink, "probe-own", &sample_receipt(), None);
+            let hold = broker_emit_receipt_into(&sink, "probe-own", &receipt_of("probe-own"), None);
             let segment_held = hold.is_some();
             let own = sink.join("probe-own.broker.jsonl");
             // 4. An unheld segment in the same sink, same writer, same DACL.
             let foreign = sink.join("probe-foreign.broker.jsonl");
             BrokerReceiptWriter::new("probe-foreign", &sink)
-                .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                .and_then(|mut w| w.write_receipt(&receipt_of("probe-foreign")))
                 .unwrap();
             let own_bytes = std::fs::read(&own).unwrap();
 
@@ -7261,7 +7559,7 @@ mod broker {
                 // One unheld segment in the protected chain-file shape.
                 let seg = sink.join("probe-unheld.broker.jsonl");
                 BrokerReceiptWriter::new("probe-unheld", &sink)
-                    .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                    .and_then(|mut w| w.write_receipt(&receipt_of("probe-unheld")))
                     .unwrap();
                 let seg_bytes = std::fs::read(&seg).unwrap();
                 let seg_t = probe_path_text(&seg);
@@ -7502,7 +7800,7 @@ mod broker {
                 );
                 if chain {
                     BrokerReceiptWriter::new("probe-chain", &sink)
-                        .and_then(|mut w| w.write_receipt(&sample_receipt()))
+                        .and_then(|mut w| w.write_receipt(&receipt_of("probe-chain")))
                         .unwrap();
                 }
                 (parent, sink.clone(), sink.join("probe-chain.broker.jsonl"))
@@ -7835,7 +8133,7 @@ mod broker {
             let id = "mirror-protected";
             let mut writer = BrokerReceiptWriter::new(id, sink.path()).unwrap();
             for _ in 0..3 {
-                writer.write_receipt(&sample_receipt()).unwrap();
+                writer.write_receipt(&receipt_of(id)).unwrap();
             }
             let path = sink.path().join(format!("{id}.broker.jsonl"));
             assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
@@ -7860,7 +8158,7 @@ mod broker {
             // A second writer resumes the chain through the shape check.
             let mut again = BrokerReceiptWriter::new(id, sink.path()).unwrap();
             assert_eq!(again.sequence, 3);
-            again.write_receipt(&sample_receipt()).unwrap();
+            again.write_receipt(&receipt_of(id)).unwrap();
         }
 
         #[test]
