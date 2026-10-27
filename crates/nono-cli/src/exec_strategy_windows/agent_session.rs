@@ -46,12 +46,48 @@
 //! about 5 s after a `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT` or
 //! `CTRL_SHUTDOWN_EVENT` handler starts, so those events use
 //! [`CLOSE_EVENT_DRAIN_BOUND`] (0.5 s) and cap the revoke timeout at
-//! [`CLOSE_EVENT_REVOKE_CAP`] (3 s): 0.5 + 3 + 0.5 s (join margin) + 0.4 s
-//! (the stale-projection retry, plan 126.1-66) = 4.4 s stays under 5 s with
-//! a stated slack of at least 0.5 s, checked at compile time
-//! ([`CLOSE_PATH_BOUNDED_WAITS_MILLIS`], plan 126.1-67). `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` keep the 2 s + 4 s bounds
-//! (the process is not ended by the OS there). The refusal emitter the
-//! console path runs also logs under the no-op dispatcher.
+//! [`CLOSE_EVENT_REVOKE_CAP`] (3 s). Every wait on the close path is bounded,
+//! in both orders in which the handler and another trigger can take
+//! `run_lock` (plan 126.1-84, R6-C-WR-01):
+//!
+//! - the handler records the event time (`RevokeCtx::close_event_at`, first
+//!   set wins) before it drains, and takes `run_lock` by polling
+//!   ([`CLOSE_HANDLER_LOCK_POLL`]) up to [`CLOSE_HANDLER_LOCK_DEADLINE`]
+//!   (4.5 s after the event), never by a plain `lock`. At that deadline it
+//!   returns without revoking: whoever holds `run_lock` set `done` first and
+//!   is already revoking;
+//! - every revoke-worker wait (the main thread's Normal one included) runs in
+//!   [`REVOKE_WAIT_SLICE`] slices and, once `close_event_at` is set, ends by
+//!   `close_event_at` + [`CLOSE_EVENT_REVOKE_CAP`] + [`REVOKE_JOIN_MARGIN`];
+//! - the stale-projection retry takes no further pause once `close_event_at`
+//!   is set.
+//!
+//! HANDLER-FIRST: 0.5 + 3 + 0.5 + 0 = 4.0 s ([`CLOSE_HANDLER_FIRST_MILLIS`]).
+//! MAIN-FIRST: 3 + 0.5 + 0.05 (one retry pause) + 0.01 (one lock poll) =
+//! 3.56 s ([`CLOSE_MAIN_FIRST_MILLIS`]). Each stays under the OS's 5 s with a
+//! stated slack of 0.5 s ([`CLOSE_PATH_MIN_SLACK_MILLIS`]), checked at compile
+//! time. The slack is for the only unbounded steps, the refusal emitter's
+//! file I/O and the `.end.json` write.
+//!
+//! The remaining plain `lock` waits on the close path are brief by
+//! construction, because no holder sleeps, does I/O or waits on another lock
+//! while holding them:
+//!
+//! - the registration slot (`lock(registered)`): every holder only clones,
+//!   stores or takes the `Arc`. `register` and `AgentKeySession::drop` move
+//!   the previous value out and drop it after the lock is released;
+//! - `ctx.target` and `ctx.refusal_emitter`: outside the revoke body their
+//!   only holder is `attach_session`, which stores a value and drops the old
+//!   one after releasing. The revoke body holds them across the emitter's and
+//!   `.end.json`'s I/O, but only under `run_lock`, which the handler already
+//!   holds when it takes them, so that holder cannot be running concurrently;
+//! - `ctx.refused_projection`: its holders store, clone or take a byte vector.
+//!
+//! `CTRL_C_EVENT` and `CTRL_BREAK_EVENT` keep the 2 s + 4 s bounds and the
+//! plain `run_lock` wait (the process is not ended by the OS there), and
+//! finish without a close event keeps the 4 s Normal revoke timeout. The
+//! refusal emitter the console path runs also logs under the no-op
+//! dispatcher.
 //!
 //! Job drain (plan 29, R2-B-CR-02): the console handler and the panic hook
 //! first terminate the session's job through a duplicated job handle owned
@@ -74,7 +110,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, TryLockError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nono::{
     AgentId, KeyId, NonoError, PurposeId, Result, ServiceId, SessionEndRecord,
@@ -86,9 +122,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::launch::{
-    drain_job, JobOps, Win32JobOps, STALE_PROJECTION_ATTEMPTS, STALE_PROJECTION_RETRY_GAP,
-};
+use super::launch::{drain_job, JobOps, Win32JobOps, STALE_PROJECTION_RETRY_GAP};
 use super::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -131,41 +165,65 @@ pub(crate) const REVOKE_JOIN_MARGIN: Duration = Duration::from_millis(500);
 /// The OS's deadline for a console close handler.
 const OS_CLOSE_DEADLINE_MILLIS: u128 = 5_000;
 
-/// Projections the guard's stale retry may remove on the console path
-/// (`.agent.json` and `.receipt.json`, plan 126.1-66).
-const STALE_RETRY_FILES: u128 = 2;
-
-/// Plan 126.1-67 (orchestrator addendum to plan 66): the longest the guard's
-/// stale-projection retry sleeps on the console path, each file through
-/// `remove_stale_projection_bounded` (ATTEMPTS - 1 gaps):
-/// 2 x 4 x 50 ms = 400 ms.
-const CLOSE_PATH_STALE_RETRY_MILLIS: u128 = STALE_RETRY_FILES
-    * (STALE_PROJECTION_ATTEMPTS as u128 - 1)
-    * STALE_PROJECTION_RETRY_GAP.as_millis();
-
-/// Every bounded wait on the console close handler's thread: the job drain,
-/// the revoke worker (cap plus join margin) and the stale-projection retry.
-/// 500 + 3000 + 500 + 400 = 4400 ms.
-///
-/// `ProcessContainment`'s own drain (`release_session_guards`, bounded by
-/// `JOB_DRAIN_BOUND`) is NOT on this clock: it runs on the supervisor's
-/// main thread when `execute_direct` returns, never on the handler thread,
-/// and never under `run_lock`. Only agent sessions install this teardown
-/// handler. If the OS ends the process first, every held handle (records,
-/// chain file, job) closes with it (fail secure).
-const CLOSE_PATH_BOUNDED_WAITS_MILLIS: u128 = CLOSE_EVENT_DRAIN_BOUND.as_millis()
-    + CLOSE_EVENT_REVOKE_CAP.as_millis()
-    + REVOKE_JOIN_MARGIN.as_millis()
-    + CLOSE_PATH_STALE_RETRY_MILLIS;
-
-/// The slack the close path must leave under the OS deadline for its
-/// unbounded-but-short work (the refusal emitter's file I/O, `.end.json`,
-/// thread start). With the waits above the real slack is 600 ms.
+/// The slack the close path must leave under the OS deadline for its only
+/// unbounded steps: the refusal emitter's file I/O and the `.end.json` write
+/// (plus thread start). See [`CLOSE_HANDLER_FIRST_MILLIS`].
 const CLOSE_PATH_MIN_SLACK_MILLIS: u128 = 500;
 
+/// Plan 126.1-84 (R6-C-WR-01): how long a close-event handler polls for
+/// `run_lock`, measured from the event (`RevokeCtx::close_event_at`): the OS
+/// deadline less the slack (4.5 s). At this deadline the handler returns
+/// without revoking: the lock's holder has already set `done` and is
+/// revoking under the close-shortened bounds counted in
+/// [`CLOSE_MAIN_FIRST_MILLIS`].
+const CLOSE_HANDLER_LOCK_DEADLINE: Duration =
+    Duration::from_millis((OS_CLOSE_DEADLINE_MILLIS - CLOSE_PATH_MIN_SLACK_MILLIS) as u64);
+
+/// The close handler's `run_lock` polling period.
+const CLOSE_HANDLER_LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The slice of every revoke-worker wait: between two slices the wait
+/// re-reads `close_event_at` and lowers its deadline once it is set.
+const REVOKE_WAIT_SLICE: Duration = Duration::from_millis(50);
+
+/// Plan 126.1-84 (R6-C-WR-01): every wait on the console close path, counted
+/// for both orders in which the handler and another trigger (the main
+/// thread's `finish` / `Drop`, a Ctrl+C handler, the panic hook) can take
+/// `run_lock`. Both are measured from the close event.
+///
+/// HANDLER-FIRST (the handler takes `run_lock` on its first poll):
+/// job drain [`CLOSE_EVENT_DRAIN_BOUND`] (500) + revoke cap
+/// [`CLOSE_EVENT_REVOKE_CAP`] (3000) + [`REVOKE_JOIN_MARGIN`] (500) + 0 for
+/// the stale-projection retry (it takes no pause once `close_event_at` is
+/// set) = 4000 ms. A late caller waiting on `run_lock` meanwhile (the main
+/// thread) is not on the handler's clock.
+const CLOSE_HANDLER_FIRST_MILLIS: u128 = CLOSE_EVENT_DRAIN_BOUND.as_millis()
+    + CLOSE_EVENT_REVOKE_CAP.as_millis()
+    + REVOKE_JOIN_MARGIN.as_millis();
+
+/// MAIN-FIRST (another trigger holds `run_lock` when the handler polls): the
+/// holder's revoke-worker wait re-reads `close_event_at` every
+/// [`REVOKE_WAIT_SLICE`] and ends by `close_event_at` + revoke cap (3000) +
+/// join margin (500); its stale retry spends at most the one
+/// [`STALE_PROJECTION_RETRY_GAP`] (50) already in progress when the event
+/// lands; the handler sees the release within one
+/// [`CLOSE_HANDLER_LOCK_POLL`] (10) and returns at once, because the holder
+/// set `done` first (`revoke_once_serialized`). 3560 ms. The slice is not
+/// added: the deadline it re-reads lies 3.5 s after the event, so the slice
+/// in progress when the event lands always ends before it.
+const CLOSE_MAIN_FIRST_MILLIS: u128 = CLOSE_EVENT_REVOKE_CAP.as_millis()
+    + REVOKE_JOIN_MARGIN.as_millis()
+    + STALE_PROJECTION_RETRY_GAP.as_millis()
+    + CLOSE_HANDLER_LOCK_POLL.as_millis();
+
 const _: () = assert!(
-    CLOSE_PATH_BOUNDED_WAITS_MILLIS + CLOSE_PATH_MIN_SLACK_MILLIS < OS_CLOSE_DEADLINE_MILLIS,
-    "drain + revoke + join margin + stale retry + slack must fit the OS close deadline"
+    CLOSE_HANDLER_FIRST_MILLIS + CLOSE_PATH_MIN_SLACK_MILLIS < OS_CLOSE_DEADLINE_MILLIS,
+    "HANDLER-FIRST: drain + close revoke cap + join margin + slack must fit the OS close deadline"
+);
+
+const _: () = assert!(
+    CLOSE_MAIN_FIRST_MILLIS + CLOSE_PATH_MIN_SLACK_MILLIS < OS_CLOSE_DEADLINE_MILLIS,
+    "MAIN-FIRST: close revoke cap + join margin + one retry gap + lock poll + slack must fit the OS close deadline"
 );
 
 /// How long a teardown path may wait: the job drain and the revoke timeout cap.
@@ -173,18 +231,24 @@ const _: () = assert!(
 struct TeardownBudget {
     drain: Duration,
     revoke_cap: Duration,
+    /// The OS ends the process about 5 s after the handler starts (close,
+    /// logoff, shutdown): the handler records `close_event_at` and takes
+    /// `run_lock` with a bound.
+    os_deadline: bool,
 }
 
 /// The bounds of the panic hook and of `CTRL_C` / `CTRL_BREAK`.
 const FULL_BUDGET: TeardownBudget = TeardownBudget {
     drain: TEARDOWN_DRAIN_BOUND,
     revoke_cap: FULL_REVOKE_CAP,
+    os_deadline: false,
 };
 
 /// The bounds of the console close / logoff / shutdown events.
 const CLOSE_BUDGET: TeardownBudget = TeardownBudget {
     drain: CLOSE_EVENT_DRAIN_BOUND,
     revoke_cap: CLOSE_EVENT_REVOKE_CAP,
+    os_deadline: true,
 };
 
 /// The budget for a console control event; `None` for events that do not
@@ -248,14 +312,34 @@ fn silenced<T>(f: impl FnOnce() -> T) -> T {
     tracing::dispatcher::with_default(&tracing::dispatcher::Dispatch::none(), f)
 }
 
-/// Run `f` on a plain (non-scoped) thread and wait at most `bound` for its
-/// result through a channel. `None` when the worker did not answer in time,
-/// panicked, or could not be started; a timed-out worker is abandoned (the
-/// process is about to abort or exit), never joined.
+/// The deadline of a revoke-worker wait: `normal`, lowered to
+/// `close_event_at` + [`CLOSE_EVENT_REVOKE_CAP`] + [`REVOKE_JOIN_MARGIN`]
+/// once a console close event has been recorded (plan 126.1-84). Never
+/// raised.
+fn revoke_deadline(normal: Instant, close_event_at: &OnceLock<Instant>) -> Instant {
+    let close = close_event_at.get().map(|at| {
+        at.checked_add(CLOSE_EVENT_REVOKE_CAP.saturating_add(REVOKE_JOIN_MARGIN))
+            .unwrap_or(*at)
+    });
+    match close {
+        Some(close) => normal.min(close),
+        None => normal,
+    }
+}
+
+/// Run `f` on a plain (non-scoped) thread and wait for its result through a
+/// channel, at most `bound` from now, or less once `close_event_at` is set
+/// ([`revoke_deadline`], re-read every [`REVOKE_WAIT_SLICE`]). `None` when the
+/// worker did not answer in time, panicked, or could not be started; a
+/// timed-out worker is abandoned (the process is about to abort or exit),
+/// never joined.
 fn run_off_runtime_bounded<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
     bound: Duration,
+    close_event_at: &OnceLock<Instant>,
 ) -> Option<T> {
+    let start = Instant::now();
+    let normal = start.checked_add(bound).unwrap_or(start);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("nono-agent-revoke".to_string())
@@ -263,17 +347,38 @@ fn run_off_runtime_bounded<T: Send + 'static>(
             let _ = tx.send(f());
         })
         .ok()?;
-    rx.recv_timeout(bound).ok()
+    loop {
+        let deadline = revoke_deadline(normal, close_event_at);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return rx.try_recv().ok();
+        }
+        match rx.recv_timeout(left.min(REVOKE_WAIT_SLICE)) {
+            Ok(value) => return Some(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 
 /// Revoke on a quiet teardown path: the worker thread runs under a no-op
-/// dispatcher and the wait for it is bounded by `wait` (plan 126.1-42). A
-/// stuck or failed worker reads as "not revoked".
-fn revoke_quiet_bounded(revoke: impl FnOnce() -> bool + Send + 'static, wait: Duration) -> bool {
-    run_off_runtime_bounded(move || silenced(revoke), wait).unwrap_or(false)
+/// dispatcher and the wait for it is bounded by `wait` (plan 126.1-42), and
+/// shortened once a close event is recorded (plan 126.1-84). A stuck or
+/// failed worker reads as "not revoked".
+fn revoke_quiet_bounded(
+    revoke: impl FnOnce() -> bool + Send + 'static,
+    wait: Duration,
+    close_event_at: &OnceLock<Instant>,
+) -> bool {
+    run_off_runtime_bounded(move || silenced(revoke), wait, close_event_at).unwrap_or(false)
 }
 
-fn revoke_blocking_quiet(client: &Arc<AgentKeyClient>, key_id: &str, cap: Duration) -> bool {
+fn revoke_blocking_quiet(
+    client: &Arc<AgentKeyClient>,
+    key_id: &str,
+    cap: Duration,
+    close_event_at: &OnceLock<Instant>,
+) -> bool {
     let wait = client
         .revoke_timeout()
         .min(cap)
@@ -283,7 +388,29 @@ fn revoke_blocking_quiet(client: &Arc<AgentKeyClient>, key_id: &str, cap: Durati
     revoke_quiet_bounded(
         move || client.revoke_blocking_quiet(&key_id, cap).is_ok(),
         wait,
+        close_event_at,
     )
+}
+
+/// The guard's Normal revoke (`finish`, `Drop`; plan 126.1-84, R6-C-WR-01):
+/// the client's own revoke timeout plus [`REVOKE_JOIN_MARGIN`] outside a
+/// close event (unchanged, so a slow popeye does not lose an ordinary
+/// teardown's revoke), lowered once `close_event_at` is set. An abandoned
+/// worker reads as "not revoked", as on the quiet path.
+fn revoke_blocking_bounded(
+    client: &Arc<AgentKeyClient>,
+    key_id: &str,
+    close_event_at: &OnceLock<Instant>,
+) -> bool {
+    let wait = client.revoke_timeout().saturating_add(REVOKE_JOIN_MARGIN);
+    let client = Arc::clone(client);
+    let key_id = key_id.to_owned();
+    run_off_runtime_bounded(
+        move || client.revoke_blocking(&key_id).is_ok(),
+        wait,
+        close_event_at,
+    )
+    .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +732,12 @@ struct RevokeCtx {
     refused_projection: Arc<Mutex<Option<Vec<u8>>>>,
     /// Serialises concurrent triggers so a late caller observes the outcome.
     run_lock: Mutex<()>,
+    /// Plan 126.1-84 (R6-C-WR-01): when a console close / logoff / shutdown
+    /// event reached the handler (first set wins). Once set, every
+    /// revoke-worker wait ends by this + [`CLOSE_EVENT_REVOKE_CAP`] +
+    /// [`REVOKE_JOIN_MARGIN`], and the stale-projection retry takes no
+    /// further pause.
+    close_event_at: OnceLock<Instant>,
     /// Set by the first trigger; later triggers never revoke again.
     done: AtomicBool,
     revoked: AtomicBool,
@@ -775,8 +908,10 @@ fn revoke_once_serialized(ctx: &RevokeCtx, how: Acquire, verbosity: Verbosity) -
     }
     let key_id = ctx.key_id.to_string();
     let revoked = match verbosity {
-        Verbosity::Normal => revoke_blocking(&ctx.client, &key_id),
-        Verbosity::Quiet { revoke_cap } => revoke_blocking_quiet(&ctx.client, &key_id, revoke_cap),
+        Verbosity::Normal => revoke_blocking_bounded(&ctx.client, &key_id, &ctx.close_event_at),
+        Verbosity::Quiet { revoke_cap } => {
+            revoke_blocking_quiet(&ctx.client, &key_id, revoke_cap, &ctx.close_event_at)
+        }
     };
     ctx.revoked.store(revoked, Ordering::SeqCst);
     if !quiet {
@@ -872,9 +1007,12 @@ fn retry_stale_projections(ctx: &RevokeCtx, target: &EndTarget, how: Acquire, qu
     let paths = target.dir.paths();
     let stored = acquire(&ctx.refused_projection, how).and_then(|mut cell| cell.take());
     let receipt_is_stale = stored.is_some() || !ctx.refused_chained.load(Ordering::SeqCst);
-    let agent_gone = super::launch::remove_stale_projection_bounded(&paths.agent);
-    let receipt_gone =
-        !receipt_is_stale || super::launch::remove_stale_projection_bounded(&paths.receipt);
+    // Plan 126.1-84 (R6-C-WR-01): no further pause once a close event runs
+    // against the OS deadline, re-read before every pause.
+    let abort_sleeps = || ctx.close_event_at.get().is_some();
+    let agent_gone = super::launch::remove_stale_projection_bounded(&paths.agent, &abort_sleeps);
+    let receipt_gone = !receipt_is_stale
+        || super::launch::remove_stale_projection_bounded(&paths.receipt, &abort_sleeps);
     if receipt_is_stale && receipt_gone {
         if let Some(bytes) = stored {
             if target.dir.write_receipt_json(&bytes).is_err() && !quiet {
@@ -983,11 +1121,15 @@ impl AgentKeySession {
             projection_stale: Arc::new(AtomicBool::new(false)),
             refused_projection: Arc::new(Mutex::new(None)),
             run_lock: Mutex::new(()),
+            close_event_at: OnceLock::new(),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
             job: AtomicUsize::new(0),
         });
-        *lock(slot()) = Some(Arc::clone(&ctx));
+        // The previous value (if any) is dropped after the slot lock is
+        // released: slot holders never run a destructor under it.
+        let previous = lock(slot()).replace(Arc::clone(&ctx));
+        drop(previous);
         Self {
             ctx,
             finished: false,
@@ -1029,11 +1171,14 @@ impl AgentKeySession {
         dir: SessionDir,
         emitter: RefusalEmitter,
     ) {
-        *lock(&self.ctx.refusal_emitter) = Some(emitter);
-        *lock(&self.ctx.target) = Some(EndTarget {
+        // Old values are dropped after each lock is released (plan 126.1-84:
+        // these locks are brief by construction).
+        let old_emitter = lock(&self.ctx.refusal_emitter).replace(emitter);
+        let old_target = lock(&self.ctx.target).replace(EndTarget {
             session_id: session_id.to_string(),
             dir,
         });
+        drop((old_emitter, old_target));
     }
 
     /// Revoke now (idempotent) and write the end record. Returns whether the
@@ -1159,10 +1304,15 @@ impl Drop for AgentKeySession {
         if !self.finished {
             run_revoke_once(&self.ctx);
         }
-        let mut guard = lock(slot());
-        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.ctx)) {
-            *guard = None;
-        }
+        let previous = {
+            let mut guard = lock(slot());
+            if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.ctx)) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        drop(previous);
     }
 }
 
@@ -1188,19 +1338,54 @@ fn ctrl_event_body(
     };
     silenced(|| {
         let ctx = lock(registered).clone();
-        if let Some(ctx) = ctx {
-            drain_registered_job(&ctx, ops, budget.drain);
-            let _serial = lock(&ctx.run_lock);
-            revoke_once_serialized(
-                &ctx,
-                Acquire::Wait,
-                Verbosity::Quiet {
-                    revoke_cap: budget.revoke_cap,
-                },
-            );
-        }
+        let Some(ctx) = ctx else {
+            return;
+        };
+        // Plan 126.1-84 (R6-C-WR-01): record the event BEFORE draining, so
+        // a trigger already revoking under `run_lock` shortens its waits.
+        let close_at = budget
+            .os_deadline
+            .then(|| *ctx.close_event_at.get_or_init(Instant::now));
+        drain_registered_job(&ctx, ops, budget.drain);
+        let serial = match close_at {
+            Some(at) => lock_until(
+                &ctx.run_lock,
+                at.checked_add(CLOSE_HANDLER_LOCK_DEADLINE).unwrap_or(at),
+            ),
+            // Ctrl+C / Ctrl+Break: no OS deadline, plain wait.
+            None => Some(lock(&ctx.run_lock)),
+        };
+        // Still held at the deadline: the holder set `done` first and is
+        // revoking under the close-shortened bounds; returning lets the
+        // default handler end the process, as the OS would.
+        let Some(_serial) = serial else {
+            return;
+        };
+        revoke_once_serialized(
+            &ctx,
+            Acquire::Wait,
+            Verbosity::Quiet {
+                revoke_cap: budget.revoke_cap,
+            },
+        );
     });
     true
+}
+
+/// Acquire `m` by polling every [`CLOSE_HANDLER_LOCK_POLL`] until
+/// `deadline` (plan 126.1-84). `None` when it is still held then. A poisoned
+/// lock is still taken.
+fn lock_until<T>(m: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        if let Some(guard) = try_lock_now(m) {
+            return Some(guard);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(left.min(CLOSE_HANDLER_LOCK_POLL));
+    }
 }
 
 /// Revokes on console termination events, then returns FALSE so the default
@@ -2890,15 +3075,17 @@ mod tests {
                     true
                 },
                 Duration::from_millis(300),
+                &OnceLock::new(),
             );
             let elapsed = start.elapsed();
-            let ok = revoke_quiet_bounded(|| true, Duration::from_secs(2));
+            let ok = revoke_quiet_bounded(|| true, Duration::from_secs(2), &OnceLock::new());
             let panicked = revoke_quiet_bounded(
                 || -> bool {
                     // A panicking worker reads as not revoked, at once.
                     std::panic::resume_unwind(Box::new("revoke worker panic"))
                 },
                 Duration::from_secs(2),
+                &OnceLock::new(),
             );
             let _ = done_tx.send((stuck, elapsed, ok, panicked));
         });
@@ -2975,6 +3162,191 @@ mod tests {
         );
         assert_eq!(stub.revoke_calls(), 1);
         assert!(end_key_revoked(&dir));
+    }
+
+    // -- Plan 126.1-84 (R6-C-WR-01): every close-path wait bounded ----------
+
+    /// Another trigger (the main thread's `finish`) holds `run_lock` far past
+    /// the close budget. The close handler records the event, polls for the
+    /// lock and returns by `CLOSE_HANDLER_LOCK_DEADLINE` without revoking.
+    #[test]
+    fn close_handler_bounded_when_main_holds_lock() {
+        let stub = spawn_stub(StubMode::Normal);
+        let guard = guard_for(&stub);
+        let ctx = Arc::clone(&guard.ctx);
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder_ctx = Arc::clone(&ctx);
+        let holder = std::thread::spawn(move || {
+            let _serial = lock(&holder_ctx.run_lock);
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+        locked_rx.recv().unwrap();
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&ctx))));
+        let (tx, rx) = mpsc::channel();
+        let worker_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let handled = ctrl_event_body(CTRL_CLOSE_EVENT, &worker_slot, &Win32JobOps);
+            let _ = tx.send((handled, start.elapsed()));
+        });
+        let got = rx.recv_timeout(CLOSE_HANDLER_LOCK_DEADLINE + Duration::from_millis(500));
+        // Release the holder first so a failing run does not leak it.
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let (handled, elapsed) =
+            got.expect("the close handler did not return within its run_lock deadline");
+        assert!(handled);
+        assert!(
+            elapsed >= CLOSE_HANDLER_LOCK_DEADLINE - Duration::from_millis(100),
+            "the handler gave up before its deadline: {elapsed:?}"
+        );
+        assert!(
+            ctx.close_event_at.get().is_some(),
+            "the close event was not recorded"
+        );
+        assert_eq!(
+            stub.revoke_calls(),
+            0,
+            "the handler revoked without the lock"
+        );
+        let _ = guard.finish(0);
+    }
+
+    fn client_with_revoke_timeout(stub: &PopeyeStub, revoke: Duration) -> Arc<AgentKeyClient> {
+        Arc::new(
+            AgentKeyClient::new(
+                stub.base_url.clone(),
+                Zeroizing::new(SENTINEL_USER_KEY.to_string()),
+            )
+            .unwrap()
+            .with_extra_root(stub.cert_der.clone())
+            .with_timeouts(Duration::from_millis(1500), revoke),
+        )
+    }
+
+    /// The main thread's Normal revoke waits the full normal bound without a
+    /// close event, and ends by `close_event_at` + cap + join margin once one
+    /// is recorded mid-wait (popeye never answers; the client's own revoke
+    /// timeout is 10 s).
+    #[test]
+    fn main_revoke_shortened_after_close() {
+        // No event: a worker that never answers is waited for the full bound.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let start = Instant::now();
+        let outcome = run_off_runtime_bounded(
+            move || {
+                let _ = release_rx.recv();
+                true
+            },
+            Duration::from_millis(400),
+            &OnceLock::new(),
+        );
+        let elapsed = start.elapsed();
+        drop(release_tx);
+        assert_eq!(outcome, None);
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "the normal bound was cut short: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400) + REVOKE_WAIT_SLICE + Duration::from_millis(300),
+            "{elapsed:?}"
+        );
+
+        // A close event recorded 200 ms into the wait. It is backdated by the
+        // cap, so only the join margin is left to wait.
+        let stub = spawn_stub(StubMode::Timeout);
+        let sink = tempfile::tempdir().unwrap();
+        let sid = "sess-close-main-1";
+        let dir = SessionDir::create_in(sink.path(), sid).unwrap();
+        let guard = AgentKeySession::register(
+            client_with_revoke_timeout(&stub, Duration::from_secs(10)),
+            KeyId::parse(KID).unwrap(),
+        );
+        guard.attach_session(sid, dir.clone(), noop_emitter());
+        let setter_ctx = Arc::clone(&guard.ctx);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let at = Instant::now().checked_sub(CLOSE_EVENT_REVOKE_CAP).unwrap();
+            setter_ctx.close_event_at.set(at).unwrap();
+            at
+        });
+        let start = Instant::now();
+        let revoked = run_revoke_once(&guard.ctx);
+        let returned = Instant::now();
+        let event_at = setter.join().unwrap();
+        assert!(!revoked, "an abandoned revoke is not a revoked key");
+        assert!(
+            returned.duration_since(start) < Duration::from_secs(3),
+            "the Normal revoke kept its 10.5 s bound after the close event: {:?}",
+            returned.duration_since(start)
+        );
+        let since_event = returned.duration_since(event_at);
+        assert!(
+            since_event
+                <= CLOSE_EVENT_REVOKE_CAP
+                    + REVOKE_JOIN_MARGIN
+                    + REVOKE_WAIT_SLICE
+                    + Duration::from_millis(200),
+            "{since_event:?}"
+        );
+        assert_eq!(read_end(&dir)["key_revoked"], false);
+        assert!(!guard.finish(0), "later triggers observe the outcome");
+    }
+
+    /// Once a close event is recorded the stale-projection retry takes no
+    /// pause: over two held files it attempts each removal once and returns
+    /// well inside one retry gap. Without the event it keeps its 5 attempts
+    /// and 4 pauses per file (non-vacuity).
+    #[test]
+    fn stale_retry_no_sleep_after_close() {
+        use super::super::launch::stale_removal_test_hook::take_failed_attempts;
+        use super::super::launch::{STALE_PROJECTION_ATTEMPTS, STALE_PROJECTION_RETRY_GAP};
+        let stub = spawn_stub(StubMode::Normal);
+        let sink = tempfile::tempdir().unwrap();
+        for (sid, close) in [("sess-nosleep-close", true), ("sess-nosleep-none", false)] {
+            let dir = SessionDir::create_in(sink.path(), sid).unwrap();
+            std::fs::write(&dir.paths().agent, STALE_AGENT_BYTES).unwrap();
+            dir.write_receipt_json(b"{\"ran\":true}").unwrap();
+            let hold_agent = crate::agent_session_files::scanner_hold(&dir.paths().agent);
+            let hold_receipt = crate::agent_session_files::scanner_hold(&dir.paths().receipt);
+            let guard = guard_for(&stub);
+            if close {
+                guard.ctx.close_event_at.set(Instant::now()).unwrap();
+            }
+            let target = EndTarget {
+                session_id: sid.to_string(),
+                dir: dir.clone(),
+            };
+            let _ = take_failed_attempts();
+            let start = Instant::now();
+            retry_stale_projections(&guard.ctx, &target, Acquire::Wait, true);
+            let elapsed = start.elapsed();
+            let attempts = take_failed_attempts();
+            assert!(dir.paths().agent.exists(), "{sid}: held, so still present");
+            assert!(
+                dir.paths().receipt.exists(),
+                "{sid}: held, so still present"
+            );
+            hold_agent.release();
+            hold_receipt.release();
+            if close {
+                assert_eq!(attempts, 2, "{sid}: one attempt per file");
+                assert!(
+                    elapsed < STALE_PROJECTION_RETRY_GAP,
+                    "{sid}: the retry paused after the close event: {elapsed:?}"
+                );
+            } else {
+                assert_eq!(attempts, 2 * STALE_PROJECTION_ATTEMPTS, "{sid}");
+                assert!(
+                    elapsed >= STALE_PROJECTION_RETRY_GAP * 2 * (STALE_PROJECTION_ATTEMPTS - 1),
+                    "{sid}: {elapsed:?}"
+                );
+            }
+            let _ = guard.finish(0);
+        }
     }
 
     #[test]

@@ -3103,9 +3103,21 @@ const STALE_PROJECTION_WARNING: &str = "a stale projection (receipt or agent rec
 /// Never logs, so it is safe on the guard's quiet console path; never reads
 /// the file, so it can never leak its contents. This is the only way either
 /// projection is removed after a refusal.
-pub(super) fn remove_stale_projection_bounded(path: &Path) -> bool {
+///
+/// Plan 126.1-84 (R6-C-WR-01): `abort_sleeps` is read before every pause.
+/// Once it returns `true` (a console close event is running against the OS
+/// deadline) no further pause is taken and the removal gives up after the
+/// attempt already made, so each file is attempted at least once and at most
+/// one pause already in progress is spent. The reconcile passes `|| false`.
+pub(super) fn remove_stale_projection_bounded(
+    path: &Path,
+    abort_sleeps: &dyn Fn() -> bool,
+) -> bool {
     for attempt in 0..STALE_PROJECTION_ATTEMPTS {
         if attempt > 0 {
+            if abort_sleeps() {
+                return false;
+            }
             std::thread::sleep(STALE_PROJECTION_RETRY_GAP);
         }
         match std::fs::remove_file(path) {
@@ -3132,6 +3144,7 @@ pub(super) mod stale_removal_test_hook {
 
     thread_local! {
         static FIRST_FAILURE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static FAILED_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// Serialises every test that reaches a stale-projection `nono_security`
@@ -3155,7 +3168,14 @@ pub(super) mod stale_removal_test_hook {
         Installed(())
     }
 
+    /// Plan 126.1-84: failed removal attempts on this thread since the last
+    /// [`take_failed_attempts`] (the close-event tests count them).
+    pub(crate) fn take_failed_attempts() -> u32 {
+        FAILED_ATTEMPTS.with(|c| c.replace(0))
+    }
+
     pub(super) fn after_failed_attempt(attempt: u32) {
+        FAILED_ATTEMPTS.with(|c| c.set(c.get().saturating_add(1)));
         if attempt != 0 {
             return;
         }
@@ -3191,7 +3211,7 @@ pub(super) fn reconcile_agent_projections(
 ) {
     // The removals and the rename-replace below need the records unheld.
     ctx.release_record_hold();
-    let agent_ok = remove_stale_projection_bounded(&ctx.dir.paths().agent);
+    let agent_ok = remove_stale_projection_bounded(&ctx.dir.paths().agent, &|| false);
     let receipt = &ctx.dir.paths().receipt;
     // `refused_pending`: Refused bytes exist but no Refused projection is in
     // place yet (the guard must write them at finish).
@@ -3206,7 +3226,7 @@ pub(super) fn reconcile_agent_projections(
                      projection instead",
                     e.kind().as_str()
                 );
-                if remove_stale_projection_bounded(receipt) {
+                if remove_stale_projection_bounded(receipt, &|| false) {
                     // R5-C-IN-02: the name is free; the Refused projection
                     // states what happened.
                     match ctx.dir.write_receipt_json(bytes) {
@@ -3231,7 +3251,7 @@ pub(super) fn reconcile_agent_projections(
             // fallback re-emits a Refused record and projection if the sink
             // recovers). An already-absent file is fine.
             tracing::warn!("no refused receipt bytes available for the projection");
-            (remove_stale_projection_bounded(receipt), false)
+            (remove_stale_projection_bounded(receipt, &|| false), false)
         }
     };
     if refused_pending {
