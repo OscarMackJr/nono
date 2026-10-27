@@ -627,7 +627,10 @@ pub(crate) fn split_owner_dacl(sddl: &str) -> Option<(&str, &str)> {
 /// `true` when the DACL control flags are exactly a combination of `P`,
 /// `AI` and `AR` and include `P`. `NO_ACCESS_CONTROL` (a NULL DACL, which
 /// grants everyone everything) or any unknown token is `false`.
-fn dacl_flags_protected(flags: &str) -> bool {
+///
+/// `pub(crate)` since plan 126.1-78: `nono receipt verify` uses it for the
+/// frozen-legacy segment shape (`receipt_commands.rs`).
+pub(crate) fn dacl_flags_protected(flags: &str) -> bool {
     let mut rest = flags;
     let mut protected = false;
     while !rest.is_empty() {

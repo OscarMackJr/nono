@@ -693,7 +693,9 @@ fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
 //   Administrators and OWNER RIGHTS;
 // - legacy: a segment written before plan 126.1-45, with an unprotected,
 //   wholly inherited DACL and a non-trusted owner; its provenance is limited
-//   to that owner;
+//   to that owner. A legacy segment FROZEN by the operator's 2026-10-26
+//   migration (inherited ACEs copied to explicit, DACL protected) is legacy
+//   too, by the exact rule in `is_frozen_legacy_shape`;
 // - anything else is foreign, and its records are not read.
 //
 // Across a session the broker segment's writer must equal the primary's, and
@@ -762,6 +764,79 @@ fn ace_flags_inherited(flags: &str) -> bool {
     flags.as_bytes().chunks(2).any(|pair| pair == b"ID")
 }
 
+/// The read/execute mask (`0x1200a9`) a pre-plan-45 segment inherited for
+/// BUILTIN\Users from `C:\ProgramData`.
+#[cfg(target_os = "windows")]
+const FROZEN_LEGACY_USERS_RIGHTS: u32 = 0x0012_00A9;
+
+/// Full control (`FA`), as `sddl_rights_to_mask` reads it.
+#[cfg(target_os = "windows")]
+const FROZEN_LEGACY_FULL_CONTROL: u32 = 0x001F_01FF;
+
+/// `true` for the FROZEN legacy shape (plan 126.1-78 addendum).
+///
+/// The operator's 2026-10-26 sink migration ran `icacls <record>
+/// /inheritance:d` on every pre-plan-45 segment. That copied the segment's
+/// inherited ACEs to explicit ones and protected the DACL, so the plan-62
+/// legacy rule (unprotected, wholly inherited) no longer matches. Measured
+/// read-only on the real sink: all 418 such files read
+/// `O:<user>D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;<user>)`,
+/// with the owner equal to the full-control user and no mandatory label.
+///
+/// The rule is exact and narrow:
+/// - the DACL is protected ([`crate::receipt_sink::dacl_flags_protected`]);
+/// - the owner is not SYSTEM, Administrators or a well-known group;
+/// - exactly four allow ACEs, none inherited and none with inheritance flags;
+/// - the ACE set is SYSTEM full, Administrators full, the OWNER full and
+///   BUILTIN\Users read/execute (`0x1200a9`), each exactly once.
+///
+/// Anything else (an extra principal, Users with any other mask, a fifth
+/// ACE, an inherited ACE, a deny ACE, an owner other than the full-control
+/// account) is not frozen-legacy. The mandatory-label rule runs before this
+/// in [`read_segment_with_provenance`], so a Low-labelled file never gets
+/// here. A frozen segment gets the SAME verdict as an unfrozen legacy one:
+/// owner-only provenance, never `protected`.
+#[cfg(target_os = "windows")]
+fn is_frozen_legacy_shape(
+    owner_sid: &str,
+    flags: &str,
+    aces: &[crate::receipt_sink::SddlAce<'_>],
+) -> bool {
+    use crate::receipt_sink::{alias_to_sid, dacl_flags_protected, sddl_rights_to_mask};
+    if !dacl_flags_protected(flags) {
+        return false;
+    }
+    let not_an_owner = ["SY", "BA", "BU", "OW", "WD", "AU", "IU", "CO"];
+    if not_an_owner
+        .iter()
+        .any(|alias| alias_to_sid(alias) == owner_sid)
+    {
+        return false;
+    }
+    let mut want: Vec<(&str, u32)> = vec![
+        (alias_to_sid("SY"), FROZEN_LEGACY_FULL_CONTROL),
+        (alias_to_sid("BA"), FROZEN_LEGACY_FULL_CONTROL),
+        (alias_to_sid("BU"), FROZEN_LEGACY_USERS_RIGHTS),
+        (owner_sid, FROZEN_LEGACY_FULL_CONTROL),
+    ];
+    if aces.len() != want.len() {
+        return false;
+    }
+    for ace in aces {
+        if ace.ace_type != "A" || !ace.flags.is_empty() {
+            return false;
+        }
+        let key = (alias_to_sid(ace.trustee), sddl_rights_to_mask(ace.rights));
+        match want.iter().position(|w| *w == key) {
+            Some(i) => {
+                want.swap_remove(i);
+            }
+            None => return false,
+        }
+    }
+    want.is_empty()
+}
+
 /// Classify a segment's owner+DACL SDDL (see this section's comment).
 ///
 /// # Errors
@@ -799,6 +874,16 @@ fn classify_segment_sddl(sddl: &str) -> std::result::Result<Provenance, ForeignS
                 "an unprotected DACL with an explicit (non-inherited) ACE is not a legacy segment",
             ));
         }
+        return Ok(Provenance::Legacy {
+            owner: owner_sid.to_string(),
+        });
+    }
+
+    // Plan 126.1-78 addendum: a pre-plan-45 segment frozen in place by the
+    // operator's 2026-10-26 sink migration is still legacy (owner-only
+    // provenance), never protected.
+    let owner_sid = alias_to_sid(owner);
+    if is_frozen_legacy_shape(owner_sid, flags, &aces) {
         return Ok(Provenance::Legacy {
             owner: owner_sid.to_string(),
         });
@@ -2605,6 +2690,271 @@ mod tests {
         let lines = verify_report_lines(&report).join("\n");
         assert!(lines.contains(FOREIGN_USER), "{lines}");
         cmd_verify_in_dir(&verify_args("p62-foreign", false), dir.path()).unwrap_err();
+    }
+
+    // -----------------------------------------------------------------
+    // Plan 126.1-78 addendum: the frozen legacy shape.
+    // -----------------------------------------------------------------
+
+    /// The real frozen shape, as measured read-only on the operator's sink
+    /// (owner and full-control user are the same account).
+    #[cfg(target_os = "windows")]
+    fn frozen_sddl(owner: &str, flags: &str, aces: &str) -> String {
+        format!("O:{owner}D:{flags}{aces}")
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn classify_frozen_legacy_table() {
+        let u = FOREIGN_USER;
+        let other = "S-1-5-21-1-2-3-1002";
+        let exact = format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;{u})");
+        // (name, sddl, expected Legacy owner or None for foreign)
+        let rows: Vec<(&str, String, Option<&str>)> = vec![
+            (
+                "exact frozen shape (PAI)",
+                frozen_sddl(u, "PAI", &exact),
+                Some(u),
+            ),
+            (
+                "exact frozen shape (P)",
+                frozen_sddl(u, "P", &exact),
+                Some(u),
+            ),
+            (
+                "exact frozen shape, ACEs reordered",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;;FA;;;{u})(A;;0x1200a9;;;BU)(A;;FA;;;BA)(A;;FA;;;SY)"),
+                ),
+                Some(u),
+            ),
+            (
+                "extra principal",
+                frozen_sddl(u, "PAI", &format!("{exact}(A;;FR;;;{other})")),
+                None,
+            ),
+            (
+                "extra Everyone read",
+                frozen_sddl(u, "PAI", &format!("{exact}(A;;FR;;;WD)")),
+                None,
+            ),
+            (
+                "Users with write rights",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1201bf;;;BU)(A;;FA;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "Users with full control",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)(A;;FA;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "Users ACE missing",
+                frozen_sddl(u, "PAI", &format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{u})")),
+                None,
+            ),
+            (
+                "protected but one ACE still inherited",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "an ACE with inheritance flags",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;OICI;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "a deny ACE in place of an allow",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;;FA;;;SY)(A;;FA;;;BA)(D;;0x1200a9;;;BU)(A;;FA;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "owner is not the full-control account",
+                frozen_sddl(other, "PAI", &exact),
+                None,
+            ),
+            ("owner is SYSTEM", frozen_sddl("SY", "PAI", &exact), None),
+            (
+                "owner is Administrators",
+                frozen_sddl("BA", "PAI", &exact),
+                None,
+            ),
+            (
+                "owner is Users (would grant Users full control)",
+                frozen_sddl(
+                    "BU",
+                    "PAI",
+                    "(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;BU)",
+                ),
+                None,
+            ),
+            (
+                "the owner's ACE is not full control",
+                frozen_sddl(
+                    u,
+                    "PAI",
+                    &format!("(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;0x12019f;;;{u})"),
+                ),
+                None,
+            ),
+            (
+                "a duplicated ACE",
+                frozen_sddl(u, "PAI", &format!("{exact}(A;;FA;;;SY)")),
+                None,
+            ),
+        ];
+        for (name, sddl, want) in rows {
+            let got = classify_segment_sddl(&sddl);
+            match (want, got) {
+                (Some(owner), Ok(Provenance::Legacy { owner: o })) => {
+                    assert_eq!(o, owner, "{name}: {sddl}")
+                }
+                (None, Err(_)) => {}
+                (want, got) => panic!("{name}: {sddl}: want {want:?}, got {got:?}"),
+            }
+        }
+        // Unfrozen legacy (plan 62) is unchanged: wholly inherited, unprotected.
+        assert_eq!(
+            classify_segment_sddl(&frozen_sddl(
+                u,
+                "AI",
+                &format!("(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)(A;ID;FA;;;{u})")
+            ))
+            .unwrap(),
+            Provenance::Legacy {
+                owner: u.to_string()
+            }
+        );
+    }
+
+    /// The frozen ACE set as a protected-DACL fixture owned by the current
+    /// user (the creator), the shape `icacls /inheritance:d` left on the
+    /// operator's real sink.
+    #[cfg(target_os = "windows")]
+    fn frozen_entries(user: &str) -> Vec<nono::ProtectedAce> {
+        let ace = |sid: &str, mask: u32| nono::ProtectedAce {
+            sid: sid.to_string(),
+            mask,
+            inherit: false,
+        };
+        vec![
+            ace(
+                crate::receipt_sink::alias_to_sid("SY"),
+                FROZEN_LEGACY_FULL_CONTROL,
+            ),
+            ace(
+                crate::receipt_sink::alias_to_sid("BA"),
+                FROZEN_LEGACY_FULL_CONTROL,
+            ),
+            ace(
+                crate::receipt_sink::alias_to_sid("BU"),
+                FROZEN_LEGACY_USERS_RIGHTS,
+            ),
+            ace(user, FROZEN_LEGACY_FULL_CONTROL),
+        ]
+    }
+
+    /// A frozen pre-plan-45 segment verifies as LEGACY with owner-only
+    /// provenance (`legacy-unprotected` on a Hardened sink), never protected.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_frozen_legacy_segment() {
+        let dir = tempdir().unwrap();
+        let user = nono::current_user_sid_string().unwrap();
+        let path = dir.path().join("p78-frozen.jsonl");
+        let records = chain_of(vec![sample_receipt("p78-frozen", SessionOutcome::Ran)]);
+        write_protected_fixture_entries(
+            &path,
+            records_text(&records).as_bytes(),
+            &frozen_entries(&user),
+        );
+        let file = std::fs::File::open(&path).unwrap();
+        let sddl = nono::owner_dacl_sddl_of_file(&file, &path).unwrap();
+        drop(file);
+        assert!(sddl.contains("D:P"), "{sddl}");
+        assert!(!sddl.contains(";ID;"), "{sddl}");
+
+        let report = on_hardened_sink("p78-frozen", dir.path());
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), LEGACY_VERDICT);
+        assert_eq!(report.provenance_label(), "legacy-unprotected");
+        let json = verify_report_json(&report);
+        assert_eq!(json["provenance"], "legacy-unprotected");
+        assert_eq!(json["segments"][0]["owner_sid"], user.as_str());
+        cmd_verify_in_dir(&verify_args("p78-frozen", true), dir.path()).unwrap();
+    }
+
+    /// The frozen shape does not override the label rule: the same fixture
+    /// created in a Low-labelled directory is foreign (below Medium).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_frozen_legacy_low_label_foreign() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("low");
+        std::fs::create_dir(&sink).unwrap();
+        set_inheritable_low_label(&sink);
+        let user = nono::current_user_sid_string().unwrap();
+        let path = sink.join("p78-frozen-low.jsonl");
+        let records = chain_of(vec![sample_receipt("p78-frozen-low", SessionOutcome::Ran)]);
+        write_protected_fixture_entries(
+            &path,
+            records_text(&records).as_bytes(),
+            &frozen_entries(&user),
+        );
+        assert_eq!(label_rids(&path), vec![0x1000]);
+        let report = on_hardened_sink("p78-frozen-low", &sink);
+        assert_low_label_foreign(&verdict_of(&report, SegmentKind::Primary));
+        assert!(!report.all_ok());
+    }
+
+    /// The mixed-provenance rule is unchanged: a frozen-legacy primary with
+    /// a protected broker segment fails.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_frozen_legacy_mixed_provenance_fails() {
+        let dir = tempdir().unwrap();
+        let user = nono::current_user_sid_string().unwrap();
+        let records = chain_of(vec![receipt_with(
+            "p78-frozen-mix",
+            SessionOutcome::Ran,
+            Some(TokenArm::BrokerLaunch),
+            EntryPath::DirectCli,
+        )]);
+        write_protected_fixture_entries(
+            &dir.path().join("p78-frozen-mix.jsonl"),
+            records_text(&records).as_bytes(),
+            &frozen_entries(&user),
+        );
+        write_genuine_broker(dir.path(), "p78-frozen-mix");
+        let report = on_hardened_sink("p78-frozen-mix", dir.path());
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), LEGACY_VERDICT);
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Broker),
+            "FAILED (mixed provenance)"
+        );
+        assert!(!report.all_ok());
     }
 
     // -----------------------------------------------------------------
