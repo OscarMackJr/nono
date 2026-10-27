@@ -3209,6 +3209,14 @@ mod verify_e2e {
         broker_verdict: String,
         verified: serde_json::Value,
         provenance: serde_json::Value,
+        /// The JSON `sink_hardened` field (plan 126.1-90). W1 (plan
+        /// 126.1-97): a consumer keys on this and the exit decision, never on
+        /// `verified` alone.
+        sink_hardened: bool,
+        /// The `nono receipt verify` exit decision for this report: 0
+        /// verified on a Hardened sink, 2 verified on a sink that is not
+        /// Hardened, 1 anything that did not verify.
+        exit_decision: i32,
     }
 
     fn measure(f: &Fixture, session_id: &str) -> Measured {
@@ -3227,6 +3235,19 @@ mod verify_e2e {
         };
         let report = build_verify_report(session_id, &f.sink).unwrap();
         let json = verify_report_json(&report);
+        let verified = json["verified"]
+            .as_bool()
+            .expect("verify JSON carries a boolean `verified`");
+        let sink_hardened = json["sink_hardened"]
+            .as_bool()
+            .expect("verify JSON carries a boolean `sink_hardened` (plan 126.1-90)");
+        // receipt_commands exposes no exit accessor, so the decision comes
+        // from the function its private `verify_exit_decision` calls, with
+        // the same two inputs (`all_ok`, `sink_hardened`) read from the JSON.
+        let exit_decision = i32::from(crate::receipt_sink::SinkVerdict::verify_exit_code(
+            verified,
+            sink_hardened,
+        ));
         Measured {
             create_succeeded,
             planted_label_rid,
@@ -3235,6 +3256,8 @@ mod verify_e2e {
             broker_verdict: segment_verdict(&json, "broker"),
             verified: json["verified"].clone(),
             provenance: json["provenance"].clone(),
+            sink_hardened,
+            exit_decision,
         }
     }
 
@@ -3275,7 +3298,8 @@ mod verify_e2e {
         let m = measure(&f, session_id);
         println!(
             "verify_e2e create_succeeded={} planted_label_rid={} planted_shape_ok={} \
-             primary_verdict={} broker_verdict={} verified={} provenance={} child_exit={exit}",
+             primary_verdict={} broker_verdict={} verified={} provenance={} sink_hardened={} \
+             exit={} child_exit={exit}",
             m.create_succeeded,
             rid_text(m.planted_label_rid),
             m.planted_shape_ok,
@@ -3283,6 +3307,8 @@ mod verify_e2e {
             m.broker_verdict,
             m.verified,
             m.provenance,
+            m.sink_hardened,
+            m.exit_decision,
         );
         close_scratch(owned);
 
@@ -3311,6 +3337,7 @@ mod verify_e2e {
         );
         assert_eq!(m.verified, false);
         assert_eq!(m.provenance, "failed");
+        assert_eq!(m.exit_decision, 1, "a session that did not verify exits 1");
     }
 
     #[test]
@@ -3332,7 +3359,8 @@ mod verify_e2e {
         let m = measure(&f, session_id);
         println!(
             "verify_e2e_control create_succeeded={} planted_label_rid={} planted_shape_ok={} \
-             primary_verdict={} broker_verdict={} verified={} provenance={} child_exit={exit}",
+             primary_verdict={} broker_verdict={} verified={} provenance={} sink_hardened={} \
+             exit={} child_exit={exit}",
             m.create_succeeded,
             rid_text(m.planted_label_rid),
             m.planted_shape_ok,
@@ -3340,6 +3368,8 @@ mod verify_e2e {
             m.broker_verdict,
             m.verified,
             m.provenance,
+            m.sink_hardened,
+            m.exit_decision,
         );
         close_scratch(owned);
 
@@ -3355,6 +3385,18 @@ mod verify_e2e {
         );
         assert_eq!(m.primary_verdict, "verified");
         assert_eq!(m.broker_verdict, "verified");
+        // W1 (plan 126.1-97): `verified: true` is not Hardened. The control's
+        // user-owned scratch sink is Legacy under plan 90's account-independent
+        // rule, so the expected outcome is verified=true sink_hardened=false
+        // exit=2.
         assert_eq!(m.verified, true);
+        assert!(
+            !m.sink_hardened,
+            "a user-owned scratch sink is not Hardened"
+        );
+        assert_eq!(
+            m.exit_decision, 2,
+            "verified on a non-Hardened sink exits 2"
+        );
     }
 }

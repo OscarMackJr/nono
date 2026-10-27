@@ -3674,6 +3674,17 @@ pub struct AuditCleanupArgs {
 // `AuditCommands` already follows): the underlying receipt data is simply
 // empty/absent on non-Windows.
 
+/// The `nono receipt verify` exit codes (plan 126.1-97, W1), shown by both
+/// `-h` and `--help`. The decision itself is `SinkVerdict::verify_exit_code`
+/// (plan 126.1-90).
+const RECEIPT_VERIFY_AFTER_HELP: &str = "\x1b[1mEXIT CODES\x1b[0m
+  0  verified on a Hardened receipt sink
+  1  verification failed, or the receipt sink could not be classified
+  2  the chain verified, but the receipt sink is not Hardened
+
+  2 is also clap's usage-error code, so automation must key on the JSON
+  `sink_hardened` field (--json), not on the exit code alone.";
+
 /// Arguments for `nono receipt` (D-10).
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
@@ -3703,6 +3714,10 @@ pub enum ReceiptCommands {
     /// party could have produced the receipt (D-25's keyless chain makes no
     /// authorship claim; the sink's ACL, not the hash, is what bounds who
     /// could write it).
+    ///
+    /// A verified chain is not by itself a trustworthy one: the result is
+    /// trustworthy only on a Hardened sink. See EXIT CODES below.
+    #[command(after_help = RECEIPT_VERIFY_AFTER_HELP)]
     Verify(ReceiptVerifyArgs),
 }
 
@@ -3735,6 +3750,13 @@ pub struct ReceiptShowArgs {
 
 /// Arguments for `nono receipt verify <session-id>` (D-10/D-25). Deliberately
 /// has NO `public_key_file` field — see this section's module-level doc.
+///
+/// Exit codes (plan 126.1-97, shown by `--help` via
+/// `RECEIPT_VERIFY_AFTER_HELP`): 0 = verified on a Hardened sink; 1 =
+/// verification failed or the sink could not be classified; 2 = the chain
+/// verified but the sink is not Hardened. 2 is also clap's usage-error code,
+/// so automation must key on the JSON `sink_hardened` field, not on the exit
+/// code alone.
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
 pub struct ReceiptVerifyArgs {
@@ -4897,6 +4919,42 @@ mod tests {
         assert!(!help.contains("--upstream-bypass"));
         assert!(!help.contains("--proxy-port"));
         assert!(!help.contains("--allow-net"));
+    }
+
+    /// Plan 126.1-97 (W1): `nono receipt verify` help, short and long,
+    /// states the three exit codes and that automation keys on
+    /// `sink_hardened`, because 2 is also clap's usage-error code.
+    #[test]
+    fn verify_help_documents_exit_codes() {
+        for long in [false, true] {
+            let mut cmd = Cli::command();
+            let verify = cmd
+                .find_subcommand_mut("receipt")
+                .expect("receipt subcommand should exist")
+                .find_subcommand_mut("verify")
+                .expect("receipt verify subcommand should exist");
+            let mut buf = Vec::new();
+            if long {
+                verify.write_long_help(&mut buf)
+            } else {
+                verify.write_help(&mut buf)
+            }
+            .expect("failed to write receipt verify help");
+            let help = String::from_utf8(buf).expect("help is not utf-8");
+            for line in [
+                "EXIT CODES",
+                "0  verified on a Hardened receipt sink",
+                "1  verification failed, or the receipt sink could not be classified",
+                "2  the chain verified, but the receipt sink is not Hardened",
+                "2 is also clap's usage-error code",
+                "`sink_hardened` field",
+            ] {
+                assert!(
+                    help.contains(line),
+                    "receipt verify help (long={long}) lacks {line:?}:\n{help}"
+                );
+            }
+        }
     }
 
     #[test]
