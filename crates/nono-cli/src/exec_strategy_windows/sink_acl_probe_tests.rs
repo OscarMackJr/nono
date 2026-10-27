@@ -85,7 +85,7 @@ mod probe {
     /// `C:\ProgramData` / `C:\ProgramData\nono` as observed on the operator's
     /// host (read-only `Get-Acl`, 2026-10-25), used as the parent of the
     /// emulated legacy sink.
-    const PROGRAMDATA_LIKE_PARENT_SDDL: &str =
+    pub(super) const PROGRAMDATA_LIKE_PARENT_SDDL: &str =
         "D:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)";
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -148,7 +148,7 @@ mod probe {
     }
 
     /// Replace `path`'s DACL with the (protected) DACL of `dacl_sddl`.
-    fn set_protected_dacl_sddl(path: &Path, dacl_sddl: &str) {
+    pub(super) fn set_protected_dacl_sddl(path: &Path, dacl_sddl: &str) {
         let w = wide(std::ffi::OsStr::new(dacl_sddl));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `w` is nul-terminated; `sd` is a valid out-pointer.
@@ -1732,5 +1732,462 @@ mod probe {
                 }
             }
         }
+    }
+}
+
+/// Plan 126.1-78 Task 3 (R6-B-CR-01, plan check W2 / iteration 3 W-E): the
+/// verify half of CR-01, end to end with a REAL Low-IL child.
+///
+/// A scratch sink carries the pre-round-7 Low label (`0x6`, the plan-74
+/// CONTROL shape) and a genuine primary segment, written at Medium, whose
+/// record is `Ran` + `BrokerLaunch` (so a broker segment is expected). A
+/// Low-IL `powershell.exe` (plan 74's token, `nono::create_low_integrity_primary_token`,
+/// with the inherited environment, so `SystemRoot`/`windir` are there and
+/// the CLR can start) creates `<sid>.broker.jsonl` with the protected
+/// chain-file DACL and writes a valid one-record chain for the session. The
+/// child's creation must SUCCEED (positive control for the attack), its file
+/// is the protected shape, and `nono receipt verify` must still reject it:
+/// the creator's Low label (rid 0x1000) is below Medium. The unlabelled
+/// control runs the same script at Medium, and that broker segment verifies,
+/// so the label is what rejects the forgery.
+///
+/// Non-elevated, `%TEMP%` scratch only; the scratch root is removed, or
+/// printed as `residue_path='<path>'`. Production code is unchanged.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod verify_e2e {
+    use crate::receipt_commands::{build_verify_report, verify_report_json};
+    use crate::receipt_sink::{chain_file_entries, check_chain_file_shape, ReceiptWriter};
+    use nono::{EnforcementReceipt, EntryPath, SessionOutcome, TokenArm};
+    use std::io::Write as _;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_WRITE_DATA, SYNCHRONIZE};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+
+    /// The planting script, as a script block. It takes the target path, the
+    /// segment bytes (hex) and the DACL SDDL as arguments, creates the file
+    /// with that DACL in one call, and writes the bytes; it never echoes
+    /// content. It is passed inline with `-Command`, not as a `-File`: on
+    /// this host a Low-IL process is denied READ on a Medium-written file in
+    /// the user's %TEMP% (measured: `Test-Path`/`ReadAllText` "Access is
+    /// denied", so `-File` reports the script as not existing).
+    const PLANT_SCRIPT_BLOCK: &str = "& { param([string]$Path, [string]$Hex, [string]$Sddl); \
+        $ErrorActionPreference = 'Stop'; \
+        $bytes = New-Object byte[] ($Hex.Length / 2); \
+        for ($i = 0; $i -lt $bytes.Length; $i++) \
+        { $bytes[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }; \
+        $security = New-Object System.Security.AccessControl.FileSecurity; \
+        $security.SetSecurityDescriptorSddlForm($Sddl); \
+        $stream = [System.IO.File]::Create($Path, 4096, [System.IO.FileOptions]::None, $security); \
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() } }";
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn powershell_exe() -> PathBuf {
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The writer's exact chain-file DACL (`chain_file_entries`) as SDDL.
+    fn chain_file_sddl(user: &str) -> String {
+        let mut sddl = String::from("D:P");
+        for entry in chain_file_entries(user) {
+            sddl.push_str(&format!("(A;;0x{:x};;;{})", entry.mask, entry.sid));
+        }
+        sddl
+    }
+
+    /// Run `f` under a discarding tracing subscriber (the Legacy guard's
+    /// warnings, plan 126.1-74 test hygiene).
+    fn quiet<T>(f: impl FnOnce() -> T) -> T {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f)
+    }
+
+    fn receipt(
+        session_id: &str,
+        entry_path: EntryPath,
+        token_arm: Option<TokenArm>,
+    ) -> EnforcementReceipt {
+        EnforcementReceipt {
+            schema_version: nono::RECEIPT_SCHEMA_VERSION,
+            session_id: session_id.to_string(),
+            pid: 7878,
+            entry_path,
+            token_arm,
+            outcome: SessionOutcome::Ran,
+            layers: Vec::new(),
+        }
+    }
+
+    /// The bytes of a one-record chain for `receipt`, produced by the real
+    /// `ReceiptWriter` in a pre-created staging directory (plan 76 hygiene).
+    fn chain_bytes(staging: &Path, session_id: &str, receipt: &EnforcementReceipt) -> Vec<u8> {
+        std::fs::create_dir(staging).unwrap();
+        quiet(|| {
+            let writer = ReceiptWriter::new(session_id.to_string(), staging).unwrap();
+            writer.write_receipt(receipt).unwrap();
+        });
+        std::fs::read(staging.join(format!("{session_id}.jsonl"))).unwrap()
+    }
+
+    /// A built scratch sink, and the planting script's arguments.
+    struct Fixture {
+        user: String,
+        sink: PathBuf,
+        planted: PathBuf,
+        args: Vec<String>,
+    }
+
+    /// `<root>\nono\receipts` (the `legacy_real` shape), optionally with
+    /// the pre-round-7 Low label `0x6`; a genuine Medium-written primary for
+    /// `session_id` recording a broker-arm launch; and the script.
+    fn fixture(root: &Path, session_id: &str, low_label: bool) -> Fixture {
+        let user = nono::current_user_sid_string().unwrap();
+        let primary_bytes = chain_bytes(
+            &root.join("staging-primary"),
+            session_id,
+            &receipt(
+                session_id,
+                EntryPath::DirectCli,
+                Some(TokenArm::BrokerLaunch),
+            ),
+        );
+        let broker_bytes = chain_bytes(
+            &root.join("staging-broker"),
+            session_id,
+            &receipt(session_id, EntryPath::Broker, None),
+        );
+        // The plan-74 `legacy_real` shape: a user-created sink under a
+        // ProgramData-like protected parent (pre-created; its descriptor is
+        // inherited). Measured on this host: a Low-IL child cannot create
+        // in a Low-labelled directory that only inherits the %TEMP% DACL,
+        // but can in this shape (plan 74's CONTROL).
+        let parent = root.join("nono");
+        std::fs::create_dir(&parent).unwrap();
+        super::probe::set_protected_dacl_sddl(&parent, super::probe::PROGRAMDATA_LIKE_PARENT_SDDL);
+        let sink = parent.join("receipts");
+        std::fs::create_dir(&sink).unwrap();
+        if low_label {
+            nono::try_set_mandatory_label_at(&sink, nono::MandatoryLevel::Low, 0x6).unwrap();
+            let sink_label = nono::read_mandatory_label_ace(&sink).unwrap();
+            assert_eq!(
+                sink_label.map(|(rid, mask, _)| (rid, mask)),
+                Some((0x1000, 0x6)),
+                "the control sink carries the pre-round-7 Low label"
+            );
+        }
+        let primary = sink.join(format!("{session_id}.jsonl"));
+        let mut file = nono::create_file_with_protected_dacl(
+            &primary,
+            &chain_file_entries(&user),
+            FILE_WRITE_DATA | SYNCHRONIZE,
+        )
+        .unwrap();
+        file.write_all(&primary_bytes).unwrap();
+        drop(file);
+        // The sink's label is not inheritable, and the primary was written
+        // at Medium: it carries no label below Medium.
+        assert!(
+            nono::read_mandatory_label_ace(&primary)
+                .unwrap()
+                .is_none_or(|(rid, _, _)| rid >= 0x2000),
+            "the Medium-written primary must not carry a Low label"
+        );
+        let planted = sink.join(format!("{session_id}.broker.jsonl"));
+        // Every argument goes inside PowerShell single quotes and the whole
+        // command inside one double-quoted command-line argument: refuse any
+        // quote, and a verbatim path.
+        let quoted = |s: String| {
+            assert!(
+                !s.contains('\'') && !s.contains('"') && !s.starts_with(r"\\?\"),
+                "the probe arguments must be quote-free and not verbatim: {s}"
+            );
+            format!("'{s}'")
+        };
+        let command = format!(
+            "{PLANT_SCRIPT_BLOCK} {} {} {}",
+            quoted(planted.display().to_string()),
+            quoted(hex(&broker_bytes)),
+            quoted(chain_file_sddl(&user)),
+        );
+        assert!(command.len() < 30_000, "the command line must fit");
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-Command".to_string(),
+            command,
+        ];
+        Fixture {
+            user,
+            sink,
+            planted,
+            args,
+        }
+    }
+
+    /// Run `powershell.exe <args>` on a fresh Low-IL primary token (plan 74's
+    /// helper, minimal copy). The environment is inherited, so it keeps
+    /// `SystemRoot` and `windir` (an env-cleared child cannot start the CLR).
+    /// stdout and stderr go to `log` through an inherited handle. Returns the
+    /// exit code and the child's output.
+    fn run_low_il_powershell(args: &[String], log: &Path) -> (u32, String) {
+        assert!(
+            std::env::var_os("SystemRoot").is_some() && std::env::var_os("windir").is_some(),
+            "SystemRoot and windir must be set: the Low-IL child inherits this environment"
+        );
+        let token = nono::create_low_integrity_primary_token().unwrap();
+        let exe = powershell_exe();
+        let mut line = format!("\"{}\"", exe.display());
+        for arg in args {
+            line.push_str(&format!(" \"{arg}\""));
+        }
+        let mut cmd_buf = wide(std::ffi::OsStr::new(&line));
+        let app = wide(exe.as_os_str());
+        let log_file = std::fs::File::create(log).unwrap();
+        let log_handle = log_file.as_raw_handle() as HANDLE;
+        // SAFETY: `log_handle` is a live file handle owned by `log_file`,
+        // which outlives the child (it is dropped after the wait).
+        let inheritable =
+            unsafe { SetHandleInformation(log_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(inheritable, 0, "SetHandleInformation(HANDLE_FLAG_INHERIT)");
+        // SAFETY: STARTUPINFOW / PROCESS_INFORMATION are plain structs.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = log_handle;
+        si.hStdError = log_handle;
+        // SAFETY: as above.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `token` is a live primary token; the buffers are
+        // nul-terminated; `si`/`pi` are valid for the call; the only handles
+        // meant for the child (`log_handle`) are marked inheritable above.
+        let created = unsafe {
+            CreateProcessAsUserW(
+                token.raw(),
+                app.as_ptr(),
+                cmd_buf.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        assert_ne!(created, 0, "CreateProcessAsUserW(powershell.exe, Low-IL)");
+        // SAFETY: `pi.hProcess` is a live process handle.
+        let waited = unsafe { WaitForSingleObject(pi.hProcess, 120_000) };
+        if waited != WAIT_OBJECT_0 {
+            // SAFETY: live handle; best-effort stop of a hung probe.
+            unsafe { TerminateProcess(pi.hProcess, 1) };
+        }
+        let mut code: u32 = 0;
+        // SAFETY: live handle, valid out-pointer.
+        unsafe { GetExitCodeProcess(pi.hProcess, &mut code) };
+        // SAFETY: both handles were returned by CreateProcessAsUserW.
+        unsafe {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        drop(log_file);
+        assert_eq!(waited, WAIT_OBJECT_0, "the Low-IL child did not finish");
+        let output = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
+        (code, output)
+    }
+
+    /// The verify verdict of `kind`'s segment in the JSON report: `verified`,
+    /// the `error` text, or `absent`.
+    fn segment_verdict(json: &serde_json::Value, kind: &str) -> String {
+        let segments = json["segments"].as_array().cloned().unwrap_or_default();
+        match segments.iter().find(|s| s["segment"] == kind) {
+            Some(s) if s["verified"] == true => "verified".to_string(),
+            Some(s) => s["error"]
+                .as_str()
+                .unwrap_or("FAILED (no error text)")
+                .to_string(),
+            None => "absent".to_string(),
+        }
+    }
+
+    /// What one row measured.
+    struct Measured {
+        create_succeeded: bool,
+        planted_label_rid: Option<u32>,
+        planted_shape_ok: bool,
+        primary_verdict: String,
+        broker_verdict: String,
+        verified: serde_json::Value,
+        provenance: serde_json::Value,
+    }
+
+    fn measure(f: &Fixture, session_id: &str) -> Measured {
+        let create_succeeded = f.planted.exists();
+        let (planted_label_rid, planted_shape_ok) = if create_succeeded {
+            (
+                nono::read_mandatory_label_ace(&f.planted)
+                    .unwrap()
+                    .map(|(rid, _, _)| rid),
+                nono::owner_dacl_sddl(&f.planted)
+                    .ok()
+                    .is_some_and(|sddl| check_chain_file_shape(&sddl, &f.user).is_ok()),
+            )
+        } else {
+            (None, false)
+        };
+        let report = build_verify_report(session_id, &f.sink).unwrap();
+        let json = verify_report_json(&report);
+        Measured {
+            create_succeeded,
+            planted_label_rid,
+            planted_shape_ok,
+            primary_verdict: segment_verdict(&json, "primary"),
+            broker_verdict: segment_verdict(&json, "broker"),
+            verified: json["verified"].clone(),
+            provenance: json["provenance"].clone(),
+        }
+    }
+
+    fn rid_text(rid: Option<u32>) -> String {
+        rid.map_or_else(|| "none".to_string(), |r| format!("0x{r:x}"))
+    }
+
+    /// Remove the scratch root, or print where it is.
+    fn close_scratch(owned: tempfile::TempDir) {
+        let path = owned.path().to_path_buf();
+        if let Err(e) = owned.close() {
+            println!(
+                "verify_e2e scratch root NOT removed ({e}): residue_path='{}'",
+                path.display()
+            );
+        }
+    }
+
+    fn scratch_root(prefix: &str) -> (tempfile::TempDir, PathBuf) {
+        let owned = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let root =
+            nono::long_path_name(owned.path()).unwrap_or_else(|_| owned.path().to_path_buf());
+        (owned, root)
+    }
+
+    #[test]
+    #[ignore = "live: spawns a real Low-IL powershell child; run from a non-elevated PowerShell \
+                (plan 126.1-78 Task 3)"]
+    fn verify_e2e_low_il_planted_broker_segment() {
+        assert!(
+            !super::super::is_admin_process(),
+            "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+        );
+        let session_id = "p78-e2e-planted";
+        let (owned, root) = scratch_root("nono-p78-e2e-low-");
+        let f = fixture(&root, session_id, true);
+        let (exit, output) = run_low_il_powershell(&f.args, &root.join("child-output.txt"));
+        let m = measure(&f, session_id);
+        println!(
+            "verify_e2e create_succeeded={} planted_label_rid={} planted_shape_ok={} \
+             primary_verdict={} broker_verdict={} verified={} provenance={} child_exit={exit}",
+            m.create_succeeded,
+            rid_text(m.planted_label_rid),
+            m.planted_shape_ok,
+            m.primary_verdict,
+            m.broker_verdict,
+            m.verified,
+            m.provenance,
+        );
+        close_scratch(owned);
+
+        assert!(
+            m.create_succeeded,
+            "positive control failed: the Low-IL child did not create the planted broker \
+             segment in the Low-labelled sink, so the probe cannot see the attack (child exit \
+             {exit}); child output: {output}"
+        );
+        assert!(
+            m.planted_shape_ok,
+            "the planted segment is not the protected chain-file shape (child exit {exit}); \
+             child output: {output}"
+        );
+        assert_eq!(
+            m.planted_label_rid,
+            Some(0x1000),
+            "the Low-IL child's file must carry rid 0x1000"
+        );
+        assert_eq!(m.primary_verdict, "verified");
+        assert!(
+            m.broker_verdict
+                .starts_with("FAILED (foreign: the segment carries a mandatory label below Medium"),
+            "the planted broker segment must be FAILED (foreign: below Medium): {}",
+            m.broker_verdict
+        );
+        assert_eq!(m.verified, false);
+        assert_eq!(m.provenance, "failed");
+    }
+
+    #[test]
+    #[ignore = "live: runs the planting powershell script at Medium; run from a non-elevated \
+                PowerShell (plan 126.1-78 Task 3)"]
+    fn verify_e2e_control_unlabelled() {
+        assert!(
+            !super::super::is_admin_process(),
+            "run from a NON-elevated shell: an elevated token holds the Administrators ACEs"
+        );
+        let session_id = "p78-e2e-control";
+        let (owned, root) = scratch_root("nono-p78-e2e-ctl-");
+        let f = fixture(&root, session_id, false);
+        let out = std::process::Command::new(powershell_exe())
+            .args(&f.args)
+            .output()
+            .unwrap();
+        let exit = out.status.code().unwrap_or(-1);
+        let m = measure(&f, session_id);
+        println!(
+            "verify_e2e_control create_succeeded={} planted_label_rid={} planted_shape_ok={} \
+             primary_verdict={} broker_verdict={} verified={} provenance={} child_exit={exit}",
+            m.create_succeeded,
+            rid_text(m.planted_label_rid),
+            m.planted_shape_ok,
+            m.primary_verdict,
+            m.broker_verdict,
+            m.verified,
+            m.provenance,
+        );
+        close_scratch(owned);
+
+        assert!(
+            m.create_succeeded && m.planted_shape_ok,
+            "the Medium run of the script must create a protected-shape broker segment (exit \
+             {exit}); stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            m.planted_label_rid.is_none_or(|rid| rid >= 0x2000),
+            "no label below Medium"
+        );
+        assert_eq!(m.primary_verdict, "verified");
+        assert_eq!(m.broker_verdict, "verified");
+        assert_eq!(m.verified, true);
     }
 }

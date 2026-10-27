@@ -1295,9 +1295,11 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
-/// The whole verify result for one session.
+/// The whole verify result for one session. `pub(crate)` (fields private)
+/// since plan 126.1-78 Task 3: the end-to-end Low-IL forgery probe in
+/// `exec_strategy_windows/sink_acl_probe_tests.rs` verifies through it.
 #[cfg(target_os = "windows")]
-struct VerifyReport {
+pub(crate) struct VerifyReport {
     session_id: String,
     segments: Vec<(SegmentKind, SegmentVerdict)>,
     sink: SinkStatus,
@@ -1343,7 +1345,7 @@ impl VerifyReport {
 ///
 /// `Err` when `session_id` is not filename-safe or no segment exists.
 #[cfg(target_os = "windows")]
-fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
+pub(crate) fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
     build_verify_report_with_sink_status(session_id, dir, SinkStatus::of(dir))
 }
 
@@ -1439,7 +1441,7 @@ fn build_verify_report_with_sink_status(
 }
 
 #[cfg(target_os = "windows")]
-fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
+pub(crate) fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
     // Plan 126.1-78: on a sink that is not Hardened every verified segment's
     // provenance is `legacy-sink`, whatever the file's own shape.
     let segment_provenance = |own: &'static str| {
