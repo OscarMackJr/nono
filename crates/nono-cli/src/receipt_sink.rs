@@ -1345,13 +1345,25 @@ pub(crate) fn render_command_block(commands: &[String]) -> String {
 }
 
 /// The elevated commands that bring a NON-system directory `a` (already
-/// rendered by [`command_path_text`]) to the shape the Ancestor rule accepts:
-/// owned by Administrators, inheritance removed, SYSTEM/Administrators full,
-/// Users read plus [`ANCESTOR_USERS_CREATE_ICACLS`]. The one text for the
-/// agent-profile ancestor remedy and the sink's parent lines.
+/// rendered by [`command_path_text`]) to the shape the Ancestor rule accepts,
+/// from any starting state: owned by Administrators, inheritance removed,
+/// SYSTEM/Administrators full, Users read plus
+/// [`ANCESTOR_USERS_CREATE_ICACLS`]. The one text for the agent-profile
+/// ancestor remedy and the sink's parent lines.
+///
+/// `/reset` runs before `/inheritance:r /grant:r` (plan 126.1-79,
+/// R6-B-WR-04): `/inheritance:r` drops only INHERITED ACEs and `/grant:r`
+/// replaces only the named SIDs' grants, so without it an explicit ACE for
+/// any other principal (a foreign user, Everyone, CREATOR OWNER) survives.
+/// `/reset` without `/T` rewrites only `a`'s own ACL; it does not walk the
+/// subtree. Its inheritable ACEs still propagate to the children of `a` that
+/// inherit (Windows auto-inheritance), exactly as the next line's do. In the
+/// sink setup block the records are frozen before these lines run and the
+/// sink is then set `/inheritance:r`, so no record's access changes.
 pub(crate) fn ancestor_commands(a: &str) -> Vec<String> {
     vec![
         format!("takeown /F '{a}' /A"),
+        format!("icacls '{a}' /reset"),
         format!(
             "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
              \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
@@ -1386,11 +1398,13 @@ pub(crate) struct SinkSetupBlock {
     /// Prose, printed before the header; never a command.
     pub(crate) notes: Vec<String>,
     /// Refuse a link at the parent and at the sink, create the sink, FREEZE
-    /// its existing direct children (link children skipped), list the
-    /// skipped link children.
+    /// its existing direct children (reparse-point children skipped;
+    /// hard-linked records are frozen), list the skipped reparse points.
     pub(crate) preflight: Vec<String>,
-    /// Harden the sink's parent ([`ancestor_commands`]); empty when the
-    /// parent is a system directory ([`is_system_directory`]).
+    /// Harden the sink's parent ([`ancestor_commands`]: take ownership,
+    /// `/reset`, the protected grants, the Users create grant), clearing
+    /// any explicit ACE on it; empty when the parent is a system directory
+    /// ([`is_system_directory`]).
     pub(crate) parent: Vec<String>,
     /// The four sink commands: take ownership, reset, the protected
     /// three-ACE DACL, replace any Low label with Medium.
@@ -1415,11 +1429,16 @@ impl SinkSetupBlock {
 ///
 /// 1. stop when the parent or the sink is a link (`throw`);
 /// 2. create the sink;
-/// 3. FREEZE each existing direct child that is not a link (inherited ACEs
-///    copied to explicit), then list the skipped link children. Running the
-///    freeze FIRST means no later command changes an existing record's
-///    effective access, and no record is moved, rewritten or deleted;
-/// 4. harden the parent ([`ancestor_commands`]) unless it is a system
+/// 3. FREEZE each existing direct child that is not a reparse point
+///    (inherited ACEs copied to explicit), then list the skipped reparse
+///    points. The filter is the ReparsePoint ATTRIBUTE, the same test as
+///    the link checks, so a hard-linked record (PowerShell's
+///    `LinkType = HardLink`) is frozen like any other (plan 126.1-79,
+///    R6-B-IN-05). Running the freeze FIRST means no later command changes
+///    an existing record's effective access, and no record is moved,
+///    rewritten or deleted;
+/// 4. harden the parent ([`ancestor_commands`], `/reset` included, so an
+///    explicit foreign ACE on it is removed) unless it is a system
 ///    directory;
 /// 5. take ownership of the sink for Administrators, reset, set the
 ///    three-ACE protected DACL, and replace any Low label with Medium.
@@ -1443,7 +1462,8 @@ pub(crate) fn sink_setup_block(sink: &Path) -> Result<SinkSetupBlock> {
             .to_string(),
         "Existing records are frozen first (their inherited access is copied to explicit \
          access), so no record is moved, rewritten or deleted and none changes effective \
-         access; link children are skipped and listed, never frozen."
+         access; hard-linked records are frozen too, and only reparse-point children \
+         (junctions, symbolic links) are skipped and listed, never frozen."
             .to_string(),
         "These commands cannot revoke a handle another user opened on the sink or a record \
          before they ran; end those sessions before relying on the hardened shape."
@@ -1471,8 +1491,8 @@ pub(crate) fn sink_setup_block(sink: &Path) -> Result<SinkSetupBlock> {
         [
             "Get-ChildItem -LiteralPath '",
             p,
-            "' -Force | Where-Object { -not $_.LinkType \x7d | ForEach-Object { icacls \
-             $_.FullName /inheritance:d /Q \x7d",
+            "' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') \x7d | \
+             ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
         ]
         .concat(),
     );
@@ -1480,8 +1500,8 @@ pub(crate) fn sink_setup_block(sink: &Path) -> Result<SinkSetupBlock> {
         [
             "Get-ChildItem -LiteralPath '",
             p,
-            "' -Force | Where-Object { $_.LinkType \x7d | ForEach-Object { 'skipped link (not \
-             frozen): ' + $_.FullName \x7d",
+            "' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' \x7d | ForEach-Object \
+             { 'skipped link (not frozen): ' + $_.FullName \x7d",
         ]
         .concat(),
     );
@@ -6898,7 +6918,16 @@ mod tests {
     #[test]
     fn sink_setup_block_matches_file() {
         let want: Vec<&str> = SINK_SETUP_BLOCK_FILE.lines().collect();
-        assert_eq!(want.len(), 12, "blind: the file holds the 12-line block");
+        assert_eq!(want.len(), 13, "blind: the file holds the 13-line block");
+        // Plan 126.1-79: the parent `/reset` sits between the parent
+        // `takeown` and the parent `/inheritance:r /grant:r`.
+        assert_eq!(want[5], r"takeown /F 'C:\ProgramData\nono' /A");
+        assert_eq!(want[6], r"icacls 'C:\ProgramData\nono' /reset");
+        assert!(
+            want[7].starts_with(r"icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "),
+            "{}",
+            want[7]
+        );
         for sink in [
             r"C:\ProgramData\nono\receipts",
             r"\\?\C:\ProgramData\nono\receipts",
@@ -6923,7 +6952,7 @@ mod tests {
         let commands = sink_setup_commands(sink).unwrap();
         let parent = r"'C:\ProgramData\nono'";
         let p = r"'C:\ProgramData\nono\receipts'";
-        let link_filter = "Where-Object { -not $_.LinkType \x7d";
+        let link_filter = "Where-Object { -not ($_.Attributes -match 'ReparsePoint') \x7d";
         type Matcher<'a> = Box<dyn Fn(&str) -> bool + 'a>;
         let steps: Vec<(&str, Matcher<'_>)> = vec![
             (
@@ -6960,7 +6989,7 @@ mod tests {
                 "skipped-link listing",
                 Box::new(|c: &str| {
                     c.starts_with(&format!("Get-ChildItem -LiteralPath {p} "))
-                        && c.contains("Where-Object { $_.LinkType \x7d")
+                        && c.contains("Where-Object { $_.Attributes -match 'ReparsePoint' \x7d")
                         && c.contains("skipped link")
                         && !c.contains("icacls")
                 }),
@@ -6968,6 +6997,10 @@ mod tests {
             (
                 "parent takeown",
                 Box::new(|c: &str| c == format!("takeown /F {parent} /A")),
+            ),
+            (
+                "parent reset",
+                Box::new(|c: &str| c == format!("icacls {parent} /reset")),
             ),
             (
                 "parent icacls",
@@ -7053,7 +7086,69 @@ mod tests {
         // A non-system parent has no such note.
         let normal = sink_setup_block(Path::new(r"C:\ProgramData\nono\receipts")).unwrap();
         assert!(!normal.notes.iter().any(|n| n.contains("system directory")));
-        assert_eq!(normal.parent.len(), 3);
+        assert_eq!(normal.parent.len(), 4);
+    }
+
+    /// Plan 126.1-79 (R6-B-WR-04): the parent and ancestor lines run
+    /// `/reset` second, after `takeown` and before `/inheritance:r
+    /// /grant:r`, so an explicit ACE for any other principal is removed.
+    #[test]
+    fn ancestor_commands_reset_second() {
+        let a = r"C:\ProgramData\nono";
+        let commands = ancestor_commands(a);
+        assert_eq!(commands.len(), 4, "{commands:#?}");
+        assert_eq!(commands[0], format!("takeown /F '{a}' /A"));
+        assert_eq!(commands[1], format!("icacls '{a}' /reset"));
+        assert!(
+            commands[2].starts_with(&format!("icacls '{a}' /inheritance:r /grant:r ")),
+            "{commands:#?}"
+        );
+        assert_eq!(
+            commands[3],
+            format!("icacls '{a}' /grant \"*S-1-5-32-545:{ANCESTOR_USERS_CREATE_ICACLS}\"")
+        );
+        // The block's parent lines are exactly these.
+        let block = sink_setup_block(Path::new(r"C:\ProgramData\nono\receipts")).unwrap();
+        assert_eq!(block.parent, commands);
+    }
+
+    /// Plan 126.1-79 (R6-B-IN-05): the freeze and the listing filter on the
+    /// ReparsePoint ATTRIBUTE (the link checks' test), never on `LinkType`,
+    /// which PowerShell 5.1 also sets to `HardLink` for a hard-linked record.
+    #[test]
+    fn freeze_filter_by_attribute() {
+        let block = sink_setup_block(Path::new(r"C:\ProgramData\nono\receipts")).unwrap();
+        let freeze: Vec<&String> = block
+            .preflight
+            .iter()
+            .filter(|c| c.contains("/inheritance:d"))
+            .collect();
+        let listing: Vec<&String> = block
+            .preflight
+            .iter()
+            .filter(|c| c.contains("skipped link (not frozen)"))
+            .collect();
+        assert_eq!((freeze.len(), listing.len()), (1, 1), "{block:#?}");
+        assert!(
+            freeze[0].contains("Where-Object { -not ($_.Attributes -match 'ReparsePoint') \x7d"),
+            "{}",
+            freeze[0]
+        );
+        assert!(
+            listing[0].contains("Where-Object { $_.Attributes -match 'ReparsePoint' \x7d"),
+            "{}",
+            listing[0]
+        );
+        for c in block.commands() {
+            assert!(!c.contains("LinkType"), "LinkType filter: {c}");
+        }
+        assert!(
+            block
+                .notes
+                .iter()
+                .any(|n| n.contains("hard-linked records are frozen too")),
+            "{block:#?}"
+        );
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! `%ProgramData%\nono\profiles`, locked down by an elevated operator:
 //!
 //! ```text
+//! icacls C:\ProgramData\nono\profiles /reset
 //! icacls C:\ProgramData\nono\profiles /inheritance:r /grant:r
 //!     "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 //! ```
@@ -205,7 +206,10 @@ pub(crate) fn render_refusal(reason_line: &str, notes: &[String], commands: &[St
 
 /// The remedy for the profile directory (or a file in it): create it, give it
 /// to Administrators, then lock it down to the shape the ProfileObject rule
-/// accepts.
+/// accepts. `/reset` runs before `/inheritance:r /grant:r`, as in
+/// [`crate::receipt_sink::ancestor_commands`], so an explicit ACE for any
+/// other principal on the directory is removed (plan 126.1-79, the
+/// R6-B-WR-04 class); without `/T` it rewrites only the directory's own ACL.
 fn setup_hint(dir: &Path) -> Remedy {
     let note = "The profile directory must be owned by Administrators and locked down so that \
                 only SYSTEM and Administrators can write to it."
@@ -216,6 +220,7 @@ fn setup_hint(dir: &Path) -> Remedy {
             commands: vec![
                 format!("New-Item -ItemType Directory -Force -Path '{d}' | Out-Null"),
                 format!("takeown /F '{d}' /A"),
+                format!("icacls '{d}' /reset"),
                 format!(
                     "icacls '{d}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
                      \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
@@ -279,6 +284,10 @@ fn sink_is_under(sink: &Path, ancestor: &Path) -> bool {
 ///   ancestor commands, then the sink's parent and sink lines. The freeze
 ///   runs before any re-ACL above the records, so no record's effective
 ///   access changes.
+///
+/// The ancestor commands ([`crate::receipt_sink::ancestor_commands`]) run
+/// `/reset` before `/inheritance:r /grant:r`, so an explicit ACE for any
+/// other principal on the ancestor is removed (plan 126.1-79, R6-B-WR-04).
 ///
 /// The sink keeps only `receipt_sink::HARDENED_SINK_USERS_RIGHTS` for Users,
 /// with no inheritance flag and no right that re-ACLs, re-owns or deletes.
@@ -1126,7 +1135,7 @@ mod tests {
             !outside.commands.iter().any(|c| c.starts_with("New-Item")),
             "{outside:#?}"
         );
-        assert_eq!(outside.commands.len(), 3, "{outside:#?}");
+        assert_eq!(outside.commands.len(), 4, "{outside:#?}");
 
         let none = ancestor_setup_hint(&t.ancestor, None);
         assert_eq!(none.commands, outside.commands);
@@ -1339,10 +1348,41 @@ mod tests {
     #[test]
     fn agent_acl_remedy_block_lines() {
         let t = tree();
+        // Plan 126.1-79: the ancestor lines gain `/reset`, so the parent form
+        // is the 13-line sink block and the higher-ancestor form 17 (two uses
+        // of `ancestor_commands`); the system-directory and profile-object
+        // forms are unchanged. The profile-object remedy gains the same
+        // `/reset` (the same class: it also used `/inheritance:r /grant:r`
+        // alone), 3 -> 4.
+        let want = [
+            ("profile object", 4usize),
+            ("ancestor with sink", 13),
+            ("higher ancestor with sink", 17),
+            ("ancestor without sink", 4),
+            ("system directory", 1),
+            ("agent sink refusal", 13),
+        ];
+        let mut seen = 0usize;
         for (label, text) in remedy_texts(&t) {
             let commands = block_commands(label, &text);
             println!("{label}: {} command lines", commands.len());
+            let expected = want
+                .iter()
+                .find(|(l, _)| *l == label)
+                .unwrap_or_else(|| panic!("no expected count for {label}"))
+                .1;
+            assert_eq!(commands.len(), expected, "{label}: {commands:#?}");
+            assert_eq!(
+                commands.iter().filter(|c| c.ends_with("' /reset")).count(),
+                commands
+                    .iter()
+                    .filter(|c| c.starts_with("takeown "))
+                    .count(),
+                "{label}: every takeown is followed by a /reset: {commands:#?}"
+            );
+            seen += 1;
         }
+        assert_eq!(seen, want.len(), "blind: every remedy form counted");
     }
 
     /// R4-B-WR-02: every remedy block parses in Windows PowerShell with no

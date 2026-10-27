@@ -1,16 +1,17 @@
 @@ CreateFailed C:\ProgramData\nono\receipts
 the receipt sink C:\ProgramData\nono\receipts could not be created in the hardened shape. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -21,16 +22,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ DescriptorUnreadable C:\ProgramData\nono\receipts
 the receipt sink C:\ProgramData\nono\receipts could not be read: it could not be held, or its security descriptor or label could not be read, so it cannot be classified. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -41,16 +43,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ LegacyGuardFailed C:\ProgramData\nono\receipts
 the receipt sink C:\ProgramData\nono\receipts is not in the hardened shape, and this account cannot guard it. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -61,16 +64,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ BroadGrant C:\ProgramData\nono\receipts
 any local user can re-ACL or delete records on this sink; nono does not write there. The receipt sink C:\ProgramData\nono\receipts grants Everyone, Authenticated Users, Users or Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to write receipts into it. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -81,16 +85,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ BroadGrant C:\ProgramData\nono\receipts | C:\ProgramData\nono
 any local user can re-ACL or delete records on this sink; nono does not write there. An ancestor of the receipt sink C:\ProgramData\nono\receipts, C:\ProgramData\nono, grants Everyone, Authenticated Users, Users or Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to write receipts into the sink. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -102,16 +107,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 any local user can re-ACL or delete records on this sink; nono does not write there. An ancestor of the receipt sink C:\ProgramData\nono\receipts, C:\ProgramData, grants Everyone, Authenticated Users, Users or Interactive a right to re-ACL, re-own, rename or delete it (a broad grant); refusing to write receipts into the sink. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 C:\ProgramData is above the sink's parent; the commands below do not change it: restore its stock ACL first.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -122,15 +128,15 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ LegacyGuardFailed C:\receipts
 the receipt sink C:\receipts is not in the hardened shape, and this account cannot guard it. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 The sink's parent C:\ is a system directory (a volume root or a direct child of one); nono prints no ownership or ACL change for it.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\receipts' /A
 icacls 'C:\receipts' /reset
 icacls 'C:\receipts' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(RD,X,RA,REA,RC,S,WD,AD)"
@@ -139,16 +145,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ LegacyUnguarded C:\ProgramData\nono\receipts | ForeignOwner
 the receipt sink C:\ProgramData\nono\receipts is not in the hardened shape (it is capped by OWNER RIGHTS but owned by a user other than the current user); receipts are still written to it, but whoever owns the sink or controls an ancestor of it can rename or delete them. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A
@@ -159,16 +166,17 @@ End of the elevated commands; nothing on or after this line is a command. Re-run
 @@ LegacyUnguarded C:\ProgramData\nono\receipts | UntrustedAncestor C:\ProgramData\nono
 the receipt sink C:\ProgramData\nono\receipts is not in the hardened shape (its ancestor C:\ProgramData\nono is not owned by SYSTEM, Administrators or TrustedInstaller, or lets another principal re-ACL, re-own, rename or delete it); receipts are still written to it, but whoever owns the sink or controls an ancestor of it can rename or delete them. See proj/AGENT-KEY-SESSION-CONTRACT.md section 6.4 'Receipt sink'. An administrator can bring it to the hardened shape, without moving, rewriting or deleting any existing record, by running the commands below in an elevated PowerShell.
 If a line stops with an error, run none of the remaining lines; inspect the path it names first.
-Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; link children are skipped and listed, never frozen.
+Existing records are frozen first (their inherited access is copied to explicit access), so no record is moved, rewritten or deleted and none changes effective access; hard-linked records are frozen too, and only reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.
 These commands cannot revoke a handle another user opened on the sink or a record before they ran; end those sessions before relying on the hardened shape.
 A sink an administrator did not create may instead be replaced by a fresh one: rename it (the old one keeps its records under the new name) and let nono create the new sink hardened. That is the operator's choice; the commands below harden it in place.
 Run from an ELEVATED PowerShell, one line at a time:
 Get-Item -LiteralPath 'C:\ProgramData\nono' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 Get-Item -LiteralPath 'C:\ProgramData\nono\receipts' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { throw ('stop: ' + $_.FullName + ' is a link or reparse point; run none of the remaining lines') }
 New-Item -ItemType Directory -Force -Path 'C:\ProgramData\nono\receipts' | Out-Null
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not $_.LinkType } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
-Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.LinkType } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') } | ForEach-Object { icacls $_.FullName /inheritance:d /Q }
+Get-ChildItem -LiteralPath 'C:\ProgramData\nono\receipts' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' } | ForEach-Object { 'skipped link (not frozen): ' + $_.FullName }
 takeown /F 'C:\ProgramData\nono' /A
+icacls 'C:\ProgramData\nono' /reset
 icacls 'C:\ProgramData\nono' /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
 icacls 'C:\ProgramData\nono' /grant "*S-1-5-32-545:(CI)(WD,AD)"
 takeown /F 'C:\ProgramData\nono\receipts' /A

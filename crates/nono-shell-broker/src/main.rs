@@ -1977,10 +1977,12 @@ mod broker {
         block
     }
 
-    /// Mirror of `ancestor_commands`.
+    /// Mirror of `ancestor_commands`: `/reset` second, so an explicit ACE
+    /// for any other principal is removed (plan 126.1-79, R6-B-WR-04).
     fn mirror_ancestor_commands(a: &str) -> Vec<String> {
         vec![
             format!("takeown /F '{a}' /A"),
+            format!("icacls '{a}' /reset"),
             format!(
                 "icacls '{a}' /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \
                  \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
@@ -2044,7 +2046,8 @@ mod broker {
                 .to_string(),
             "Existing records are frozen first (their inherited access is copied to explicit \
              access), so no record is moved, rewritten or deleted and none changes effective \
-             access; link children are skipped and listed, never frozen."
+             access; hard-linked records are frozen too, and only reparse-point children \
+             (junctions, symbolic links) are skipped and listed, never frozen."
                 .to_string(),
             "These commands cannot revoke a handle another user opened on the sink or a record \
              before they ran; end those sessions before relying on the hardened shape."
@@ -2073,8 +2076,8 @@ mod broker {
             [
                 "Get-ChildItem -LiteralPath '",
                 p,
-                "' -Force | Where-Object { -not $_.LinkType \x7d | ForEach-Object { icacls \
-                 $_.FullName /inheritance:d /Q \x7d",
+                "' -Force | Where-Object { -not ($_.Attributes -match 'ReparsePoint') \x7d | \
+                 ForEach-Object { icacls $_.FullName /inheritance:d /Q \x7d",
             ]
             .concat(),
         );
@@ -2082,8 +2085,8 @@ mod broker {
             [
                 "Get-ChildItem -LiteralPath '",
                 p,
-                "' -Force | Where-Object { $_.LinkType \x7d | ForEach-Object { 'skipped link \
-                 (not frozen): ' + $_.FullName \x7d",
+                "' -Force | Where-Object { $_.Attributes -match 'ReparsePoint' \x7d | \
+                 ForEach-Object { 'skipped link (not frozen): ' + $_.FullName \x7d",
             ]
             .concat(),
         );
@@ -6410,7 +6413,7 @@ mod broker {
 
         // ── Phase 126.1 plan 60: the CLI's remedy (plan 58), mirrored ──
 
-        /// The CLI's committed 12-line block for `C:\ProgramData\nono\receipts`.
+        /// The CLI's committed 13-line block for `C:\ProgramData\nono\receipts`.
         const SINK_SETUP_BLOCK_FILE: &str = include_str!("../../nono-cli/src/sink_setup_block.txt");
 
         /// The CLI's committed full hint texts (`sink_hint_texts_match_file`
@@ -6512,7 +6515,11 @@ mod broker {
         #[test]
         fn broker_setup_block_matches_cli() {
             let want: Vec<&str> = SINK_SETUP_BLOCK_FILE.lines().collect();
-            assert_eq!(want.len(), 12, "blind: the file holds the 12-line block");
+            assert_eq!(want.len(), 13, "blind: the file holds the 13-line block");
+            assert!(
+                want.contains(&r"icacls 'C:\ProgramData\nono' /reset"),
+                "the parent /reset line: {want:?}"
+            );
             for sink in [
                 r"C:\ProgramData\nono\receipts",
                 r"\\?\C:\ProgramData\nono\receipts",
