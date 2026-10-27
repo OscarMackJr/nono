@@ -252,3 +252,71 @@ fn fixture_only() {}
 fn production_b() {}
 --- present: fn production_b(
 --- absent: fixture_only, inside_fixture_module
+
+=== case closer_with_suffix_statement
+fn checks(x: bool) {
+    #[cfg(test)]
+    HOOK.with(|h| {
+        h.fire();
+    });
+    deny_if_untrusted();      // production
+    if x {
+        prod_branch();        // production
+    }
+    prod_tail();
+}
+--- present: fn checks(, deny_if_untrusted(, prod_branch(, prod_tail(
+--- absent: h.fire(
+
+=== case closer_with_suffix_let
+fn lets(x: bool) {
+    #[cfg(test)]
+    let probe = Probe {
+        x: 1,
+    };
+    deny_after_let();
+    if x {
+        let_branch();
+    }
+}
+--- present: fn lets(, deny_after_let(, let_branch(
+--- absent: x: 1
+
+=== case closer_with_suffix_match_arm
+fn arms(f: Foo) {
+    match f {
+        #[cfg(test)]
+        Foo::T => {
+            test_only_arm();
+        },
+        Foo::P => {
+            prod_arm();
+        }
+    }
+}
+--- present: fn arms(, prod_arm(
+--- absent: test_only_arm(
+
+=== case where_clause_fn
+#[cfg(test)]
+fn helper<T>(x: T) -> u8
+where
+    T: Clone,
+{
+    helper_body_symbol(x)
+}
+fn next_prod() {}
+--- present: fn next_prod(
+--- absent: helper_body_symbol(
+
+=== case where_clause_impl
+#[cfg(test)]
+impl<T> X<T>
+where
+    T: Y,
+{
+    fn impl_body_symbol() {}
+}
+fn after_impl() {}
+--- present: fn after_impl(
+--- absent: impl_body_symbol(

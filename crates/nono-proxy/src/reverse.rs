@@ -12599,6 +12599,11 @@ pub(crate) mod reverse_close_tests {
         indent: usize,
         /// The item's own block has opened.
         entered: bool,
+        /// The target starts an item ([`starts_item`]). Plan 126.1-95
+        /// (R7-A-IN-03): an item's brace-less close is `;` only, never `,`,
+        /// so a multi-line `where` clause (`    T: Clone,`) cannot end the
+        /// region before the item's body opens.
+        item: bool,
     }
 
     /// Production text of `text` (`label` names it in panics). Comments are
@@ -12616,7 +12621,10 @@ pub(crate) mod reverse_close_tests {
     ///   and closes when the depth is back at the attribute's (so a one-line
     ///   `fn hook() {}` closes on its own line);
     /// - a region that never opened a block closes at the first line ending
-    ///   in `;` or `,` at the attribute's brace and paren depth;
+    ///   in `;` or `,` at the attribute's brace and paren depth; when the
+    ///   target starts an item ([`starts_item`]) only `;` closes it (plan
+    ///   126.1-95, R7-A-IN-03: a `where` clause's `T: Clone,` must not end a
+    ///   gated fn or impl before its body);
     /// - sibling-item invariant: a line inside an open region, at the gated
     ///   item's own indent, that starts an item panics ("swallowed a sibling
     ///   item"), as do a region that runs out of its enclosing scope, an
@@ -12684,6 +12692,7 @@ pub(crate) mod reverse_close_tests {
                             nest: n,
                             indent: indent_of(line),
                             entered: false,
+                            item: starts_item(&rest),
                         });
                         opened_here = true;
                     }
@@ -12723,7 +12732,7 @@ pub(crate) mod reverse_close_tests {
                     || (!r.entered
                         && depth == r.depth
                         && nest == r.nest
-                        && (t.ends_with(';') || t.ends_with(',')));
+                        && (t.ends_with(';') || (!r.item && t.ends_with(','))));
                 assert!(
                     closes || depth >= r.depth,
                     "{label}:{}: #[cfg(test)] item ran out of its enclosing scope",
@@ -12848,7 +12857,7 @@ pub(crate) mod reverse_close_tests {
             .join("src")
             .join("cfg_test_region_cases.txt");
         let cases = parse_region_cases(&read_case_table_at(&path));
-        assert!(cases.len() >= 24, "only {} cases", cases.len());
+        assert!(cases.len() >= 29, "only {} cases", cases.len());
         for (name, src, present, absent) in &cases {
             let prod = production_text_of_source(src, &format!("case {name}"));
             for p in present {

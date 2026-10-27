@@ -32,10 +32,17 @@
 //! any kind (round-8 WR-01): an inline `mod foo {`, a `fn`, a `const`, a
 //! `static`, a `use`, a bare `mod foo;` declaration.
 //!
-//! A block item's region ends at the closing brace at the ITEM's own
-//! indentation, so test modules nested inside another module
-//! (`agent_daemon/launch.rs`'s live inside `mod windows_impl`) close
-//! correctly. A self-contained item — one whose code text is brace-balanced
+//! A block item's region ends where its BRACE DEPTH, counted from the header
+//! over code text with literal contents blanked (and multi-line string
+//! contents skipped), returns to the header's starting depth (plan 126.1-95,
+//! R7-C-WR-02). The closing line must ALSO be a closer at the ITEM's own
+//! indentation, `}` followed by any mix of `)`, `;`, `,` and `]` (so `});`,
+//! `};`, `},` close a gated statement, `let` or match arm), so test modules
+//! nested inside another module (`agent_daemon/launch.rs`'s live inside
+//! `mod windows_impl`) close correctly. The two rules are a cross-check: when
+//! depth and indent disagree the disagreement is recorded in
+//! [`ProductionScan::closer_disagreements`] and fails loudly, never guessed.
+//! A self-contained item — one whose code text is brace-balanced
 //! and ends in `;` or `}` — is its own region, which is how a bare
 //! `#[cfg(test)] mod test_env;` declaration (`main.rs:156`) is skipped without
 //! a closer search: treating that as a BLOCK region start silently truncated
@@ -59,8 +66,9 @@
 //! literal contents.
 //!
 //! A second, independent detector backs the brace rule: no skipped BLOCK
-//! region may contain, before its closer, a code line at the gated item's
-//! OWN indent that starts an item (a SIBLING of the gated item). rustfmt puts
+//! region may contain, before its closer, ANY code line at the gated item's
+//! OWN indent (a SIBLING of the gated item: an item, or since plan 126.1-95
+//! a statement such as `deny_if_untrusted();` or `if x {`). rustfmt puts
 //! siblings at the same indent and a gated item's own body deeper, so a
 //! region that swallowed a sibling is recorded in
 //! [`ProductionScan::swallowed_siblings`] and fails
@@ -998,7 +1006,8 @@ pub struct ProductionScan {
     pub unterminated_block_comment: Option<usize>,
     /// R6-C-WR-03: `(region first line, sibling line)`, zero-based, for every
     /// skipped BLOCK region that contains, before its closer, a code line at
-    /// the gated item's OWN indent that starts an item. rustfmt puts a gated
+    /// the gated item's OWN indent (R7-C-WR-02: any code line, not only an
+    /// item start; see [`is_swallowed_sibling`]). rustfmt puts a gated
     /// item's body deeper than the item and its siblings at the same indent,
     /// so such a line is a production sibling the region swallowed.
     ///
@@ -1008,6 +1017,15 @@ pub struct ProductionScan {
     /// a swallowed MIDDLE item, and it does not depend on the brace count
     /// that decided the region's shape.
     pub swallowed_siblings: Vec<(usize, usize)>,
+    /// Plan 126.1-95 (R7-C-WR-02): `(region first line, line)`, zero-based,
+    /// for every BLOCK region whose two closing rules disagree: the brace
+    /// depth returned to the header's depth on a line that is not a closer
+    /// at the item's indent, or a closer at the item's indent appeared while
+    /// the depth was still open. The region is taken to end where the DEPTH
+    /// closes, and the disagreement is reported, never guessed.
+    ///
+    /// Callers MUST assert it is empty (both assertion helpers do).
+    pub closer_disagreements: Vec<(usize, usize)>,
 }
 
 impl ProductionScan {
@@ -1124,6 +1142,17 @@ impl ProductionScan {
             self.swallowed_siblings.first().map(|(r, _)| r + 1),
             self.swallowed_siblings.first().map(|(_, s)| s + 1)
         );
+        assert!(
+            self.closer_disagreements.is_empty(),
+            "R7-C-WR-02: {} skipped `#[cfg(test)]` region(s) in {label} have a closing line on \
+             which brace depth and indentation disagree (first: the region opened at line {:?}, \
+             disagreeing line {:?}), so where the gated item ends is not decidable from this \
+             source and the split cannot be trusted. Check for an unbalanced brace the literal \
+             blanking missed, or a closer that is not at the item's own indent.",
+            self.closer_disagreements.len(),
+            self.closer_disagreements.first().map(|(r, _)| r + 1),
+            self.closer_disagreements.first().map(|(_, s)| s + 1)
+        );
         let leaked = self.leaked_test_attributes();
         assert!(
             leaked.is_empty(),
@@ -1231,6 +1260,12 @@ fn attribute_span(lines: &[&str], idx: usize) -> (String, usize) {
 /// than a `" ".repeat(len)` reconstruction, so tab-indented modules can close;
 /// and a trailing comment after the brace (`} // end of tests`, which rustfmt
 /// preserves) still closes.
+///
+/// Plan 126.1-95 (R7-C-WR-02): `}` may be followed by any mix of `)`, `;`,
+/// `,` and `]` before the end or a comment, so a gated statement
+/// (`HOOK.with(|h| { .. });`), `let` (`let p = P { .. };`) or match arm
+/// (`Foo::T => { .. },`) closes at its own closer instead of at the next
+/// bare `}` at its indent.
 fn is_region_closer(line: &str, indent: &str) -> bool {
     let Some(rest) = line.strip_prefix(indent) else {
         return false;
@@ -1243,8 +1278,52 @@ fn is_region_closer(line: &str, indent: &str) -> bool {
     let Some(after) = rest.strip_prefix('}') else {
         return false;
     };
-    let after = after.trim();
+    let after = after
+        .trim_start_matches(|c: char| matches!(c, ')' | ';' | ',' | ']') || c.is_whitespace())
+        .trim();
     after.is_empty() || after.starts_with("//") || after.starts_with("/*")
+}
+
+/// Net brace change of one raw source line inside a block region, counted
+/// over its code text with literal contents blanked ([`blank_literals`]).
+///
+/// `string_at_start` is the multi-line string still open at the start of the
+/// line ([`advance_string_state`]): the part of the line inside it is string
+/// contents, not code, so only what follows its closing delimiter counts (a
+/// line that does not close it counts nothing). A fixture string with an
+/// unbalanced brace cannot move the depth.
+fn brace_delta(raw: &str, code: Option<&str>, string_at_start: Option<OpenString>) -> i64 {
+    let count = |text: &str| -> i64 {
+        let blanked = blank_literals(text);
+        let opens = i64::try_from(blanked.matches('{').count()).unwrap_or(i64::MAX);
+        let closes = i64::try_from(blanked.matches('}').count()).unwrap_or(i64::MAX);
+        opens.saturating_sub(closes)
+    };
+    match string_at_start {
+        Some(open) => match string_close(raw, 0, open) {
+            Some(after) => count(&code_text(raw.get(after..).unwrap_or_default(), &mut 0)),
+            None => 0,
+        },
+        None => code.map_or(0, count),
+    }
+}
+
+/// Is the raw line `raw` (with code text `code`) a SIBLING of a gated block
+/// item indented with `indent`, met between the item's header and its
+/// closer?
+///
+/// Plan 126.1-95 (R7-C-WR-02): ANY code line at the item's own indent, not
+/// only an item start. rustfmt never puts a gated item's body at the item's
+/// indent, so a statement there (`deny_if_untrusted();`, `if x {`) is
+/// production code the region swallowed. Two shapes are not siblings: a line
+/// that starts inside a multi-line string (fixture text, `string_at_start`),
+/// and a line whose code starts with `}` (the item's own block continuing,
+/// as in `} else {`).
+fn is_swallowed_sibling(raw: &str, code: &str, indent: &str, string_at_start: bool) -> bool {
+    !string_at_start
+        && at_exact_indent(raw, indent)
+        && !code.trim().is_empty()
+        && !code.trim_start().starts_with('}')
 }
 
 /// Block-comment nesting carried across lines, plus where the outermost open
@@ -1278,6 +1357,7 @@ pub fn scan_production(src: &str) -> ProductionScan {
     let mut skipped_regions: Vec<(usize, usize)> = Vec::new();
     let mut unclosed_regions: Vec<usize> = Vec::new();
     let mut swallowed_siblings: Vec<(usize, usize)> = Vec::new();
+    let mut closer_disagreements: Vec<(usize, usize)> = Vec::new();
     // The code of the current line after its leading attributes, when a gated
     // item shares the attribute's line (see the attribute branch).
     let mut same_line_item: Option<String> = None;
@@ -1384,11 +1464,13 @@ pub fn scan_production(src: &str) -> ProductionScan {
             //
             //   * balanced and ending in `;` or `}` -> the item is this line
             //     (`const X: &str = "…";`, `use a::b;`, `mod t { … }`);
-            //   * a line that opens a block -> the item ends at the closer at
-            //     its OWN indent, the same rule `mod` has always used, chosen
-            //     over brace counting because a brace inside a raw string
-            //     closes early in the LOUD direction (a leaked `#[test]`)
-            //     rather than swallowing the rest of the file;
+            //   * a line that opens a block -> the item ends where its brace
+            //     depth (literal contents blanked, multi-line string contents
+            //     skipped) returns to the header's, and that line must ALSO
+            //     be a closer at its OWN indent (plan 126.1-95, R7-C-WR-02:
+            //     the indent rule alone let `});` slip past and close at the
+            //     next bare `}`, swallowing production statements). A
+            //     disagreement between the two is recorded and fails loudly;
             //   * neither, for up to `MAX_ITEM_HEADER` lines -> a multi-line
             //     header (`pub fn f(\n a: u32,\n) -> bool {`) that has not
             //     resolved yet.
@@ -1457,26 +1539,44 @@ pub fn scan_production(src: &str) -> ProductionScan {
             for line in lines.iter().take(header.saturating_add(1)).skip(start) {
                 advance_string_state(line, &mut open_string);
             }
+            // Plan 126.1-95 (R7-C-WR-02): the region closes where the BRACE
+            // DEPTH, counted from the header, returns to the header's own
+            // starting depth. The indent closer (widened to `});`, `};`,
+            // `},` ..) is the cross-check: depth closing on a non-closer
+            // line, or a closer at the item's indent while the depth is still
+            // open, is a disagreement and is reported, never guessed.
+            let mut depth: i64 = {
+                let opens = header_text.matches('{').count();
+                let closes = header_text.matches('}').count();
+                i64::try_from(opens.saturating_sub(closes)).unwrap_or(i64::MAX)
+            };
             let mut siblings: Vec<(usize, usize)> = Vec::new();
+            let mut disagreements: Vec<(usize, usize)> = Vec::new();
             idx = header.saturating_add(1);
             let mut closed_at = None;
             while idx < lines.len() {
                 // Comment state is carried THROUGH the region body too, so
                 // it stays coherent afterwards and so a `}` sitting inside
                 // a block comment cannot close the region early.
-                let in_string_at_start = open_string.is_some();
+                let string_at_start = open_string;
                 advance_string_state(lines[idx], &mut open_string);
                 let code = comments.feed(lines[idx], idx);
-                let has_code = code.is_some();
-                if has_code && is_region_closer(lines[idx], indent) {
+                depth =
+                    depth.saturating_add(brace_delta(lines[idx], code.as_deref(), string_at_start));
+                let indent_closer = code.is_some()
+                    && string_at_start.is_none()
+                    && is_region_closer(lines[idx], indent);
+                if depth <= 0 {
+                    if !indent_closer {
+                        disagreements.push((start, idx));
+                    }
                     closed_at = Some(idx);
                     break;
                 }
-                if let Some(code) = code {
-                    if !in_string_at_start
-                        && at_exact_indent(lines[idx], indent)
-                        && starts_item(code.trim())
-                    {
+                if indent_closer {
+                    disagreements.push((start, idx));
+                } else if let Some(code) = code {
+                    if is_swallowed_sibling(lines[idx], &code, indent, string_at_start.is_some()) {
                         siblings.push((start, idx));
                     }
                 }
@@ -1486,6 +1586,7 @@ pub fn scan_production(src: &str) -> ProductionScan {
             // fails loudly through `unclosed_regions`.
             if closed_at.is_some() {
                 swallowed_siblings.extend(siblings);
+                closer_disagreements.extend(disagreements);
             }
             match closed_at {
                 Some(end) => {
@@ -1514,6 +1615,7 @@ pub fn scan_production(src: &str) -> ProductionScan {
         unclosed_regions,
         unterminated_block_comment: comments.opened_at,
         swallowed_siblings,
+        closer_disagreements,
     }
 }
 
@@ -1610,7 +1712,7 @@ mod tests {
         );
         let cases = parse_region_cases(table);
         assert!(
-            cases.len() >= 12,
+            cases.len() >= 29,
             "anti-vacuity: only {} cases parsed from cfg_test_region_cases.txt",
             cases.len()
         );
@@ -1642,13 +1744,15 @@ mod tests {
         let _ = parse_region_cases("=== case x\nfn a() {}\n--- presnt: a\n");
     }
 
-    /// R6-C-WR-03 second detector: a gated item whose body closer is not at
-    /// its own indent (a source that defeats the closer rule without any
-    /// literal) makes its region run to the NEXT item's closer. The region is
-    /// "closed" and nothing leaks, so only the sibling-item invariant sees it.
+    /// R6-C-WR-03 / plan 126.1-95: a gated item whose body closer is not at
+    /// its own indent (a source that defeats the indent rule without any
+    /// literal). The round-7 indent-only rule let the region run to the NEXT
+    /// item's closer, swallowing `swallowed_middle`; the depth rule now ends
+    /// the region at `inner(); }` and the indent cross-check reports the
+    /// disagreement loudly instead.
     #[test]
-    #[should_panic(expected = "swallowed a sibling item")]
-    fn sibling_item_invariant_fires() {
+    #[should_panic(expected = "brace depth and indentation disagree")]
+    fn depth_and_indent_disagreement_fires() {
         let src = concat!(
             "#[cfg(test)]\n",
             "fn helper() {\n",
@@ -1664,9 +1768,101 @@ mod tests {
             "the region must be closed"
         );
         assert!(scan.leaked_test_attributes().is_empty());
-        assert_eq!(scan.swallowed_siblings, vec![(1, 3)]);
-        assert!(!scan.code().contains("swallowed_middle"));
+        assert!(scan.swallowed_siblings.is_empty());
+        assert_eq!(scan.closer_disagreements, vec![(1, 2)]);
+        assert!(scan.code().contains("swallowed_middle"));
+        scan.assert_no_misclassification("disagreement fixture");
+    }
+
+    /// The swallowed-sibling invariant still fires through the whole scan.
+    /// The multi-line string tracker does not see block comments (its stated
+    /// limit), so a `"` inside `/* " */` makes it treat the gated fn's `}` as
+    /// string text: the depth count misses the closer, the region runs on,
+    /// and the production fn at the item's own indent is a recorded sibling.
+    #[test]
+    #[should_panic(expected = "swallowed a sibling item")]
+    fn sibling_item_invariant_fires() {
+        let src = concat!(
+            "#[cfg(test)]\n",
+            "fn helper() {\n",
+            "    /* \" */\n",
+            "\x7d\n",
+            "/* \" */\n",
+            "fn swallowed_middle() {\n",
+            "    real_call();\n",
+            "\x7d\n",
+            "\x7d\n",
+        );
+        let scan = scan_production(src);
+        assert!(
+            !scan.code().contains("swallowed_middle"),
+            "fixture no longer exercises a swallow:\n{}",
+            scan.code()
+        );
+        assert_eq!(scan.swallowed_siblings, vec![(1, 5)]);
         scan.assert_no_misclassification("sibling fixture");
+    }
+
+    /// Plan 126.1-95 (R7-C-WR-02): the sibling recorder flags ANY code line
+    /// at the gated item's indent, not only an item start. This is the
+    /// review's fixture, line by line, with the region taken to run from the
+    /// `HOOK.with` header to the `if` block's bare `}` (the round-7 indent
+    /// rule's extent): every production statement in between is a sibling.
+    #[test]
+    fn swallowed_sibling_recorder_sees_statements() {
+        use super::is_swallowed_sibling;
+        let indent = "    ";
+        for (line, sibling) in [
+            ("        h.fire();", false),
+            ("    });", false),
+            ("    deny_if_untrusted();", true),
+            ("    if x {", true),
+            ("        prod_branch();", false),
+            ("    } else {", false),
+            ("    fn nested_item() {}", true),
+            ("", false),
+        ] {
+            assert_eq!(
+                is_swallowed_sibling(line, line, indent, false),
+                sibling,
+                "`{line}`"
+            );
+        }
+        // Fixture text inside a multi-line string is never a sibling.
+        assert!(!is_swallowed_sibling(
+            "    deny_if_untrusted();",
+            "    deny_if_untrusted();",
+            indent,
+            true
+        ));
+    }
+
+    /// Plan 126.1-95: the widened closer accepts `}` followed by any mix of
+    /// `)`, `;`, `,`, `]`, at exactly the indent; nothing else.
+    #[test]
+    fn region_closer_accepts_suffixed_braces_only() {
+        use super::is_region_closer;
+        for yes in [
+            "    }",
+            "    });",
+            "    };",
+            "    },",
+            "    })]",
+            "    } // end",
+            "    });  /* x */",
+        ] {
+            assert!(is_region_closer(yes, "    "), "{yes}");
+        }
+        for no in [
+            "      });",
+            "  }",
+            "    } else {",
+            "    }}",
+            "    }; x();",
+            "    x }",
+        ] {
+            assert!(!is_region_closer(no, "    "), "{no}");
+        }
     }
 
     /// The sibling check is keyword-aware: a statement or a deeper line at the

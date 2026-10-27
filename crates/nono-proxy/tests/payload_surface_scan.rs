@@ -58,7 +58,8 @@
 //! gate (`cfg(test)`, `cfg(all(test, ..))`, on one line or several) removes
 //! its target item or statement and nothing else; a region whose depth
 //! rose on a line closes when the depth is back, so a one-line braced item
-//! closes on its own line; a brace-less one closes at its `;` or `,`. A
+//! closes on its own line; a brace-less one closes at its `;` or `,` (an
+//! item at its `;` only, so a `where` clause's `T: Clone,` does not end it). A
 //! region may not reach an item start at its own target's indent (the
 //! sibling-item invariant): if it does, the scan panics with "swallowed a
 //! sibling item" instead of silently hiding production code. The table is
@@ -484,6 +485,11 @@ struct Region {
     indent: usize,
     /// The target's own block has opened.
     entered: bool,
+    /// The target starts an item ([`is_item_start`]). Plan 126.1-95
+    /// (R7-A-IN-03): an item's brace-less close is `;` only, never `,`, so a
+    /// multi-line `where` clause (`    T: Clone,`) cannot end the region
+    /// before the item's body opens.
+    item: bool,
 }
 
 /// Every line of `source` as `(code, excluded)`: `code` is [`code_only`]'s
@@ -508,7 +514,11 @@ struct Region {
 ///   whole);
 /// - a region that never opened a block closes at the first line ending in
 ///   `;` or `,` with braces and parens back at the attribute's depth
-///   (`use`, `const X: T = ..;`, `mod m;`, a statement, a match arm);
+///   (`use`, `const X: T = ..;`, `mod m;`, a statement, a match arm). When
+///   the target starts an item ([`is_item_start`]) only `;` closes it, never
+///   `,` (plan 126.1-95, R7-A-IN-03: a multi-line `where` clause's
+///   `    T: Clone,` closed a gated fn or impl before its body opened, and
+///   the body was kept as production text);
 /// - sibling-item invariant: a line inside an open region, at the target's
 ///   own indent and starting in plain code, that begins an item
 ///   ([`is_item_start`]) panics with "swallowed a sibling item".
@@ -580,6 +590,7 @@ fn classify(source: &str) -> Vec<(String, bool)> {
                         nest: n,
                         indent: indent_of(raw_line),
                         entered: false,
+                        item: is_item_start(&rest),
                     });
                     opened_here = true;
                 }
@@ -622,7 +633,7 @@ fn classify(source: &str) -> Vec<(String, bool)> {
                 || (!r.entered
                     && depth == r.depth
                     && nest == r.nest
-                    && (trimmed.ends_with(';') || trimmed.ends_with(',')));
+                    && (trimmed.ends_with(';') || (!r.item && trimmed.ends_with(','))));
             assert!(
                 closes || depth >= r.depth,
                 "classify: the #[cfg(test)] target at line {} ran out of its enclosing scope",
@@ -1206,7 +1217,7 @@ fn payload_scan_passes_case_table() {
         .join("src")
         .join("cfg_test_region_cases.txt");
     let cases = parse_region_cases(&read_case_table_at(&path));
-    assert!(cases.len() >= 24, "only {} cases", cases.len());
+    assert!(cases.len() >= 29, "only {} cases", cases.len());
     for (name, src, present, absent) in &cases {
         let prod = production_lines(src);
         for p in present {
