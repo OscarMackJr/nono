@@ -1627,10 +1627,7 @@ mod probe {
     /// does not exist yet can aim the helpers at the real nono.
     fn r6_sink_decision(sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
         if !sink.is_absolute() {
-            return Err(format!(
-                "NONO_R6_SINK must be absolute: {}",
-                sink.display()
-            ));
+            return Err(format!("NONO_R6_SINK must be absolute: {}", sink.display()));
         }
         if sink
             .components()
@@ -1713,7 +1710,11 @@ mod probe {
         assert!(r6_sink_decision(Path::new(r"nono\receipts"), &real_nono).is_err());
 
         let plain_temp = temp.join("nono-r7-unborn-ok").join("receipts");
-        assert!(!plain_temp.exists(), "precondition: {}", plain_temp.display());
+        assert!(
+            !plain_temp.exists(),
+            "precondition: {}",
+            plain_temp.display()
+        );
         assert_eq!(
             r6_sink_decision(&plain_temp, &real_nono).as_deref(),
             Ok(plain_temp.as_path())
