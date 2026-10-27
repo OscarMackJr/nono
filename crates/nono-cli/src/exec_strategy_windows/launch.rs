@@ -13289,7 +13289,11 @@ mod agent_hold_job_tests {
         );
         assert!(hold_second_owners("exec_strategy_windows/launch.rs", &production).is_empty());
         // A definer may name only the guard it defines.
-        let definer = "pub struct SinkSidGuard {\n    sid: String,\n\x7d\n";
+        let definer = concat!(
+            "pub struct SinkSidGuard {\n",
+            "    sid: String,\n",
+            "\x7d\n"
+        );
         assert!(hold_second_owners("receipt_sink.rs", definer).is_empty());
         assert_eq!(
             hold_second_owners("receipt_sink.rs", &production).len(),
