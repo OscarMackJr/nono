@@ -602,11 +602,19 @@ function Format-ElevatedLiteral {
 #      by then);
 #   2. refuses a top-level reparse point ('stop: <path> is a reparse point');
 #   3. refuses a non-directory;
-#   4. deletes with [System.IO.Directory]::Delete(<path>, $true), which removes a NESTED
-#      junction or directory symlink as a link (RemoveDirectory on the link) and never descends
-#      into it (self-test rows D1 and D1b, depth 1 and depth 2, under Windows PowerShell 5.1 and
-#      pwsh);
-#   5. throws when the path still exists afterwards.
+#   4. UNLINKS every nested reparse point first, with a walk that never descends into one (the
+#      attributes of each entry are read with File.GetAttributes, which does not follow a link;
+#      a reparse directory is removed with Directory.Delete(<link>, $false), which is
+#      RemoveDirectory on the link itself; a reparse file with File.Delete);
+#   5. deletes with [System.IO.Directory]::Delete(<path>, $true);
+#   6. throws when the path still exists afterwards.
+# Why step 4 (plan 126.1-93 measurement, 2026-10-27, both shells): Directory.Delete(<path>, $true)
+# never descends into a nested junction, but for a mount-point reparse tag it first calls
+# DeleteVolumeMountPoint, which fails with ERROR_ACCESS_DENIED for a non-elevated caller; .NET
+# then throws "Access to the path 'j' is denied." and leaves the tree behind. Unlinking first
+# makes the line behave the same elevated or not. A link created after the walk is still never
+# traversed by Directory.Delete (at worst the line throws and the path is reported as residue).
+# Rows D1 and D1b prove it at depth 1 and depth 2 under Windows PowerShell 5.1 and pwsh.
 # Why not Remove-Item -Recurse: Windows PowerShell 5.1's provider recurses INTO a directory
 # junction and deletes the target's contents. Why not the cmd shell's rd /s /q: the path would be
 # interpreted by cmd, whose metacharacters (&, |, %, ^, ") are not refused by Test-UatMetachar.
@@ -626,6 +634,9 @@ function Format-LinkSafeDelete {
         '$i = Get-Item -LiteralPath $p -Force -ErrorAction Stop',
         "if ((`$i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('stop: ' + `$p + ' is a reparse point') }",
         "if (-not `$i.PSIsContainer) { throw ('stop: ' + `$p + ' is not a directory') }",
+        '$uatS = New-Object System.Collections.Generic.Stack[string]',
+        '$uatS.Push($p)',
+        'while ($uatS.Count -gt 0) { $uatD = $uatS.Pop(); foreach ($uatE in [System.IO.Directory]::GetFileSystemEntries($uatD)) { $uatA = [System.IO.File]::GetAttributes($uatE); if (($uatA -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { if (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { [System.IO.Directory]::Delete($uatE, $false) } else { [System.IO.File]::Delete($uatE) } } elseif (($uatA -band [System.IO.FileAttributes]::Directory) -ne 0) { $uatS.Push($uatE) } } }',
         '[System.IO.Directory]::Delete($p, $true)',
         "if (Test-Path -LiteralPath `$p) { throw ('stop: ' + `$p + ' still exists') }"
     )
@@ -853,10 +864,10 @@ $script:UatBlockSilent = $false
 $script:UatBlockNonce = $null
 
 # The `<edition> <major>.<minor>` shells the plan-93 self-test exercised the link-safe delete
-# rows D1, D1b and D2 under, with every row passing. Set from the plan-93 measurement (Task 2);
-# until then only the baseline Windows PowerShell 5.1. A transcript from any other shell is
-# refused by Test-UatShellExercised (plan 96).
-$script:UatExercisedShells = @('Desktop 5.1')
+# rows D1, D1b, D2 and D2-nocheck under, with every row passing (plan-93 measurement,
+# 2026-10-27: Windows PowerShell 5.1.26100.9711 Desktop, full self-test; pwsh 7.6.7 Core,
+# -Only D). A transcript from any other shell is refused by Test-UatShellExercised (plan 96).
+$script:UatExercisedShells = @('Desktop 5.1', 'Core 7.6')
 
 # True when the transcript's shell stamp (Edition plus a version string such as 5.1.26100.9711)
 # names a shell in $script:UatExercisedShells, compared on edition and major.minor.
