@@ -1132,7 +1132,10 @@ fn check_sink_final_path(
 /// Administrators full and inheritable, Users [`HARDENED_SINK_USERS_RIGHTS`]
 /// not inheritable, OWNER RIGHTS read/traverse not inheritable (so the
 /// creating user holds no WRITE_DAC on it).
-fn hardened_sink_entries() -> Vec<ProtectedAce> {
+///
+/// `pub(crate)` since plan 126.1-78: `receipt_commands`' tests build a
+/// Hardened scratch sink with this exact shape.
+pub(crate) fn hardened_sink_entries() -> Vec<ProtectedAce> {
     vec![
         ProtectedAce {
             sid: SYSTEM_SID.to_string(),

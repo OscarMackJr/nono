@@ -709,7 +709,9 @@ const LEGACY_VERDICT: &str =
 /// verify result, human and JSON.
 #[cfg(target_os = "windows")]
 const PROVENANCE_NOTE: &str = "provenance is checked against each segment file's protected \
-     owner/DACL and the session's writer, not against an identity outside the sink";
+     owner/DACL, its mandatory label and the session's writer, not against an identity outside \
+     the sink; and it is only as strong as the sink's own verdict (on a sink that is not \
+     Hardened every verified segment is legacy-sink)";
 
 /// `SECURITY_MANDATORY_MEDIUM_RID`: a segment carrying any mandatory-label ACE
 /// below this was created by a low-integrity process (plan 126.1-78).
@@ -1138,11 +1140,82 @@ fn expected_broker_arm(primary_records: &[ReceiptRecord]) -> Option<TokenArm> {
     }
 }
 
+/// The sink's own verdict as verify reports it (plan 126.1-78, R6-B-IN-06):
+/// a segment's provenance is never stronger than the directory it lives in.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SinkStatus {
+    /// `receipt_sink::sink_verdict` says Hardened.
+    Hardened,
+    /// Legacy, with the fixed `LegacyReason` Display text.
+    Legacy(String),
+    /// The sink could not be held and classified; the read detail, on one
+    /// line.
+    Unclassified(String),
+}
+
+#[cfg(target_os = "windows")]
+impl SinkStatus {
+    /// Read the sink's verdict (read-only: the holds are dropped before this
+    /// returns, and nothing is written).
+    fn of(dir: &Path) -> SinkStatus {
+        use crate::receipt_sink::SinkShape;
+        match crate::receipt_sink::held_sink_verdict_unhinted(dir) {
+            Ok(held) => match held.verdict.shape {
+                SinkShape::Hardened => SinkStatus::Hardened,
+                SinkShape::Legacy => SinkStatus::Legacy(held.verdict.reason.to_string()),
+            },
+            Err(e) => SinkStatus::Unclassified(one_line(&e.to_string())),
+        }
+    }
+
+    fn is_hardened(&self) -> bool {
+        matches!(self, SinkStatus::Hardened)
+    }
+
+    /// The JSON `sink_shape` value.
+    fn shape(&self) -> &'static str {
+        match self {
+            SinkStatus::Hardened => "Hardened",
+            SinkStatus::Legacy(_) => "Legacy",
+            SinkStatus::Unclassified(_) => "unclassified",
+        }
+    }
+
+    /// The JSON `sink_reason` value.
+    fn reason(&self) -> String {
+        match self {
+            SinkStatus::Hardened => crate::receipt_sink::LegacyReason::None.to_string(),
+            SinkStatus::Legacy(reason) | SinkStatus::Unclassified(reason) => reason.clone(),
+        }
+    }
+
+    /// The human `sink:` line.
+    fn line(&self) -> String {
+        match self {
+            SinkStatus::Hardened => "sink: Hardened".to_string(),
+            SinkStatus::Legacy(reason) => format!("sink: Legacy ({reason})"),
+            SinkStatus::Unclassified(detail) => format!("sink: unclassified ({detail})"),
+        }
+    }
+}
+
+/// `text` with every line break replaced by a space.
+#[cfg(target_os = "windows")]
+fn one_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The whole verify result for one session.
 #[cfg(target_os = "windows")]
 struct VerifyReport {
     session_id: String,
     segments: Vec<(SegmentKind, SegmentVerdict)>,
+    sink: SinkStatus,
 }
 
 #[cfg(target_os = "windows")]
@@ -1151,11 +1224,15 @@ impl VerifyReport {
         !self.segments.is_empty() && self.segments.iter().all(|(_, v)| v.is_verified())
     }
 
-    /// `protected`, `legacy-unprotected` (every segment verified and legacy)
-    /// or `failed`.
+    /// `failed`; else `legacy-sink` when the sink is not Hardened (plan
+    /// 126.1-78: never `protected` there); else `legacy-unprotected` (a
+    /// verified legacy segment) or `protected`.
     fn provenance_label(&self) -> &'static str {
         if !self.all_ok() {
             return "failed";
+        }
+        if !self.sink.is_hardened() {
+            return "legacy-sink";
         }
         let any_legacy = self.segments.iter().any(|(_, v)| {
             matches!(
@@ -1174,13 +1251,28 @@ impl VerifyReport {
     }
 }
 
-/// Check every segment of `session_id` under `dir`.
+/// Check every segment of `session_id` under `dir`, and read the sink's own
+/// verdict ([`SinkStatus::of`], read-only) for the report.
 ///
 /// # Errors
 ///
 /// `Err` when `session_id` is not filename-safe or no segment exists.
 #[cfg(target_os = "windows")]
 fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
+    build_verify_report_with_sink_status(session_id, dir, SinkStatus::of(dir))
+}
+
+/// [`build_verify_report`] with the sink status given.
+///
+/// # Errors
+///
+/// As [`build_verify_report`].
+#[cfg(target_os = "windows")]
+fn build_verify_report_with_sink_status(
+    session_id: &str,
+    dir: &Path,
+    sink: SinkStatus,
+) -> Result<VerifyReport> {
     let segments = segments_for_session(dir, session_id)?;
     if segments.is_empty() {
         return Err(NonoError::Snapshot(format!(
@@ -1257,11 +1349,21 @@ fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
     Ok(VerifyReport {
         session_id: session_id.to_string(),
         segments: out,
+        sink,
     })
 }
 
 #[cfg(target_os = "windows")]
 fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
+    // Plan 126.1-78: on a sink that is not Hardened every verified segment's
+    // provenance is `legacy-sink`, whatever the file's own shape.
+    let segment_provenance = |own: &'static str| {
+        if report.sink.is_hardened() {
+            own
+        } else {
+            "legacy-sink"
+        }
+    };
     let segments: Vec<serde_json::Value> = report
         .segments
         .iter()
@@ -1273,7 +1375,7 @@ fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
                 "segment": kind.label(),
                 "verified": true,
                 "record_count": count,
-                "provenance": "protected",
+                "provenance": segment_provenance("protected"),
                 "writer_sid": writer,
             }),
             SegmentVerdict::Verified {
@@ -1283,7 +1385,7 @@ fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
                 "segment": kind.label(),
                 "verified": true,
                 "record_count": count,
-                "provenance": "legacy-unprotected",
+                "provenance": segment_provenance("legacy-unprotected"),
                 "owner_sid": owner,
                 "verdict": LEGACY_VERDICT,
             }),
@@ -1298,6 +1400,8 @@ fn verify_report_json(report: &VerifyReport) -> serde_json::Value {
         "session_id": report.session_id,
         "verified": report.all_ok(),
         "provenance": report.provenance_label(),
+        "sink_shape": report.sink.shape(),
+        "sink_reason": report.sink.reason(),
         "claim": "tamper-evident: an edit is detectable (keyless hash chain, D-25) — this \
                   does not prove who wrote it",
         "provenance_note": PROVENANCE_NOTE,
@@ -1315,28 +1419,62 @@ fn verify_report_lines(report: &VerifyReport) -> Vec<String> {
             SegmentVerdict::Verified {
                 count,
                 provenance: Provenance::Protected { writer },
-            } => format!(
+            } if report.sink.is_hardened() => format!(
                 "{} segment: verified — {count} record(s), chain intact; protected segment, \
                  writer {writer}",
+                kind.label()
+            ),
+            // Plan 126.1-78: the file's shape is not a protection on a sink
+            // that does not protect it.
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Protected { writer },
+            } => format!(
+                "{} segment: verified — {count} record(s), chain intact; protected-shape \
+                 segment on a sink that is not Hardened ({}), writer {writer}",
+                kind.label(),
+                report.sink.reason()
+            ),
+            SegmentVerdict::Verified {
+                count,
+                provenance: Provenance::Legacy { owner },
+            } if report.sink.is_hardened() => format!(
+                "{} segment: {LEGACY_VERDICT} — {count} record(s), chain intact; owner {owner}",
                 kind.label()
             ),
             SegmentVerdict::Verified {
                 count,
                 provenance: Provenance::Legacy { owner },
             } => format!(
-                "{} segment: {LEGACY_VERDICT} — {count} record(s), chain intact; owner {owner}",
-                kind.label()
+                "{} segment: {LEGACY_VERDICT} — {count} record(s), chain intact; owner {owner}; \
+                 on a sink that is not Hardened ({})",
+                kind.label(),
+                report.sink.reason()
             ),
             SegmentVerdict::Failed { verdict, detail } => {
                 format!("{} segment: {verdict} — {detail}", kind.label())
             }
         });
     }
+    lines.push(report.sink.line());
     lines.push(String::new());
     lines.push(match report.provenance_label() {
         "protected" => "Result: tamper-evident — an edit is detectable (keyless hash chain, D-25; \
                         this does not prove who wrote it)."
             .to_string(),
+        "legacy-sink" => match &report.sink {
+            SinkStatus::Unclassified(detail) => format!(
+                "Result: chain intact (keyless hash chain, D-25; this does not prove who wrote \
+                 it); the sink is not Hardened: it could not be classified ({detail}), so \
+                 whether another principal could have replaced or removed segments is unknown."
+            ),
+            sink => format!(
+                "Result: chain intact (keyless hash chain, D-25; this does not prove who wrote \
+                 it); the sink is not Hardened, so {} — a principal it names could have \
+                 replaced or removed segments.",
+                sink.reason()
+            ),
+        },
         "legacy-unprotected" => format!(
             "Result: {LEGACY_VERDICT} — an edit is detectable (keyless hash chain, D-25; this \
              does not prove who wrote it)."
@@ -1365,7 +1503,9 @@ fn cmd_verify_in_dir(args: &ReceiptVerifyArgs, dir: &Path) -> Result<()> {
         );
         for line in verify_report_lines(&report) {
             if line.starts_with("Result:") {
-                if all_ok {
+                if all_ok && !report.sink.is_hardened() {
+                    eprintln!("  {}", line.yellow());
+                } else if all_ok {
                     eprintln!("  {}", line.green());
                 } else {
                     eprintln!("  {}", line.red());
@@ -2247,6 +2387,15 @@ mod tests {
         }
     }
 
+    /// The report with the sink status GIVEN as Hardened (plan 126.1-78):
+    /// for tests of the segment rules, whose %TEMP% directory is not a
+    /// Hardened sink. The real verdict is covered by the `verify_reports_sink_*`
+    /// tests.
+    #[cfg(target_os = "windows")]
+    fn on_hardened_sink(session_id: &str, dir: &Path) -> VerifyReport {
+        build_verify_report_with_sink_status(session_id, dir, SinkStatus::Hardened).unwrap()
+    }
+
     /// The verdict text of `kind`'s line in the report (`verified`, the
     /// legacy verdict, or the `FAILED (...)` text).
     #[cfg(target_os = "windows")]
@@ -2301,7 +2450,7 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        let report = build_verify_report("p62-protected", dir.path()).unwrap();
+        let report = on_hardened_sink("p62-protected", dir.path());
         let user = nono::current_user_sid_string().unwrap();
         assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
         assert_eq!(report.provenance_label(), "protected");
@@ -2320,6 +2469,8 @@ mod tests {
         let json = verify_report_json(&report);
         assert_eq!(json["verified"], true);
         assert_eq!(json["provenance"], "protected");
+        assert_eq!(json["sink_shape"], "Hardened");
+        assert_eq!(json["segments"][0]["provenance"], "protected");
         assert_eq!(json["segments"][0]["writer_sid"], user.as_str());
         let lines = verify_report_lines(&report).join("\n");
         assert!(lines.contains("does not prove who wrote it"), "{lines}");
@@ -2338,7 +2489,7 @@ mod tests {
         let records = chain_of(vec![sample_receipt("p62-legacy", SessionOutcome::Ran)]);
         std::fs::write(dir.path().join("p62-legacy.jsonl"), records_text(&records)).unwrap();
 
-        let report = build_verify_report("p62-legacy", dir.path()).unwrap();
+        let report = on_hardened_sink("p62-legacy", dir.path());
         assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
         assert_eq!(verdict_of(&report, SegmentKind::Primary), LEGACY_VERDICT);
         assert_eq!(report.provenance_label(), "legacy-unprotected");
@@ -2364,6 +2515,21 @@ mod tests {
         for json in [false, true] {
             cmd_verify_in_dir(&verify_args("p62-legacy", json), dir.path()).unwrap();
         }
+
+        // Plan 126.1-78: on a sink that is not Hardened the legacy segment
+        // is `legacy-sink` too, top-level and per segment.
+        let report = build_verify_report_with_sink_status(
+            "p62-legacy",
+            dir.path(),
+            SinkStatus::Legacy("a fixed reason".to_string()),
+        )
+        .unwrap();
+        assert_eq!(report.provenance_label(), "legacy-sink");
+        let json = verify_report_json(&report);
+        assert_eq!(json["provenance"], "legacy-sink");
+        assert_eq!(json["segments"][0]["provenance"], "legacy-sink");
+        assert_eq!(json["sink_shape"], "Legacy");
+        assert_eq!(json["sink_reason"], "a fixed reason");
     }
 
     /// A protected primary and an inherited-DACL broker segment in one
@@ -2563,7 +2729,7 @@ mod tests {
         genuine_broker_arm_primary(dir.path(), "p62-present");
         write_genuine_broker(dir.path(), "p62-present");
 
-        let report = build_verify_report("p62-present", dir.path()).unwrap();
+        let report = on_hardened_sink("p62-present", dir.path());
         assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
         assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
         assert_eq!(verdict_of(&report, SegmentKind::Broker), "verified");
@@ -2852,6 +3018,264 @@ mod tests {
         let lines = verify_report_lines(&report).join("\n");
         assert!(lines.contains("1 of 2 record(s)"), "{lines}");
         cmd_verify_in_dir(&verify_args("p78-path-p", false), dir.path()).unwrap_err();
+    }
+
+    // -----------------------------------------------------------------
+    // Plan 126.1-78 Task 2: the sink's own verdict in the report.
+    // -----------------------------------------------------------------
+
+    /// A Hardened scratch sink `<root>\nono\receipts`: created plain, a
+    /// WRITE_DAC handle retained, then given the writer's exact hardened DACL
+    /// (`receipt_sink::hardened_sink_entries`; OWNER RIGHTS caps the creating
+    /// owner, so a FRESH WRITE_DAC open is denied). Drop re-ACLs the sink
+    /// through the retained handle to the user's full control, so the tempdir
+    /// removes it and its chain files (no residue).
+    #[cfg(target_os = "windows")]
+    struct HardenedScratchSink {
+        sink: PathBuf,
+        retained: std::fs::File,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl HardenedScratchSink {
+        fn new(root: &Path) -> Self {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                READ_CONTROL, WRITE_DAC,
+            };
+            let sink = root.join("nono").join("receipts");
+            std::fs::create_dir_all(&sink).unwrap();
+            let retained = std::fs::OpenOptions::new()
+                .access_mode(WRITE_DAC | READ_CONTROL)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&sink)
+                .unwrap();
+            nono::apply_protected_dacl(&sink, &crate::receipt_sink::hardened_sink_entries())
+                .unwrap();
+            Self { sink, retained }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for HardenedScratchSink {
+        fn drop(&mut self) {
+            use std::os::windows::ffi::OsStrExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
+            };
+            use windows_sys::Win32::Security::{
+                GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+                PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            };
+            let Ok(me) = nono::current_user_sid_string() else {
+                eprintln!("residue_path='{}'", self.sink.display());
+                return;
+            };
+            let sddl: Vec<u16> = std::ffi::OsStr::new(&format!("D:P(A;OICI;FA;;;{me})"))
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: `sddl` is nul-terminated; `sd` is a valid out-pointer.
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            let mut status = u32::MAX;
+            if converted != 0 {
+                let mut present = 0;
+                let mut defaulted = 0;
+                let mut dacl: *mut ACL = std::ptr::null_mut();
+                // SAFETY: `sd` is the valid SD just allocated; the out-pointers
+                // are valid.
+                let got = unsafe {
+                    GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+                };
+                if got != 0 && present != 0 && !dacl.is_null() {
+                    // SAFETY: `retained` owns a live handle opened with
+                    // WRITE_DAC; `dacl` points into `sd`, alive across the call.
+                    status = unsafe {
+                        SetSecurityInfo(
+                            self.retained.as_raw_handle() as HANDLE,
+                            SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            dacl,
+                            std::ptr::null(),
+                        )
+                    };
+                }
+                // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+                unsafe { LocalFree(sd) };
+            }
+            if status != 0 {
+                eprintln!(
+                    "HardenedScratchSink NOT re-ACL'd ({status}): residue_path='{}'",
+                    self.sink.display()
+                );
+            }
+        }
+    }
+
+    /// The trusted-chain seam (scratch sinks under %TEMP% have user-owned
+    /// ancestors; the Ancestor rule is covered by receipt_sink's tests) over
+    /// a Hardened scratch sink: `sink_shape: Hardened`, the session is
+    /// `protected`, and the human output has a `sink: Hardened` line.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_reports_sink_hardened() {
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _seam =
+            crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        genuine_broker_arm_primary(&hardened.sink, "p78-hard");
+        write_genuine_broker(&hardened.sink, "p78-hard");
+
+        let report = build_verify_report("p78-hard", &hardened.sink).unwrap();
+        assert_eq!(report.sink, SinkStatus::Hardened);
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(report.provenance_label(), "protected");
+        let json = verify_report_json(&report);
+        assert_eq!(json["sink_shape"], "Hardened");
+        assert_eq!(json["sink_reason"], "the sink is in the hardened shape");
+        assert_eq!(json["provenance"], "protected");
+        for segment in json["segments"].as_array().unwrap() {
+            assert_eq!(segment["provenance"], "protected", "{segment}");
+        }
+        let lines = verify_report_lines(&report);
+        assert!(lines.iter().any(|l| l == "sink: Hardened"), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .filter(|l| l.contains("protected segment, writer"))
+                .count()
+                == 2,
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("Result: tamper-evident")));
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p78-hard", json), &hardened.sink).unwrap();
+        }
+    }
+
+    /// The same Hardened-leaf scratch sink WITHOUT the seam is
+    /// Legacy(UntrustedAncestor): the protected-shape segments are
+    /// `legacy-sink`, never `protected`, and the Result line names the sink.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_reports_sink_legacy() {
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _serial = crate::receipt_sink::test_sink_root::serial();
+        genuine_broker_arm_primary(&hardened.sink, "p78-legacy-sink");
+        write_genuine_broker(&hardened.sink, "p78-legacy-sink");
+        let expected_reason = crate::receipt_sink::held_sink_verdict_unhinted(&hardened.sink)
+            .unwrap()
+            .verdict
+            .reason
+            .to_string();
+        assert!(
+            expected_reason.starts_with("its ancestor "),
+            "{expected_reason}"
+        );
+
+        let report = build_verify_report("p78-legacy-sink", &hardened.sink).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(report.provenance_label(), "legacy-sink");
+        let json = verify_report_json(&report);
+        assert_eq!(json["provenance"], "legacy-sink");
+        assert_eq!(json["sink_shape"], "Legacy");
+        assert_eq!(json["sink_reason"], expected_reason.as_str());
+        for segment in json["segments"].as_array().unwrap() {
+            assert_eq!(segment["provenance"], "legacy-sink", "{segment}");
+        }
+        let lines = verify_report_lines(&report);
+        for line in &lines {
+            assert!(!line.contains("protected segment"), "{line}");
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == format!("sink: Legacy ({expected_reason})")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("protected-shape segment on a sink that is not Hardened"))
+                .count(),
+            2,
+            "{lines:?}"
+        );
+        let result = lines.iter().find(|l| l.starts_with("Result:")).unwrap();
+        assert!(result.starts_with("Result: chain intact"), "{result}");
+        assert!(
+            result.contains(&format!("the sink is not Hardened, so {expected_reason}")),
+            "{result}"
+        );
+        assert!(!result.contains("tamper-evident"), "{result}");
+        for json in [false, true] {
+            cmd_verify_in_dir(&verify_args("p78-legacy-sink", json), &hardened.sink).unwrap();
+        }
+    }
+
+    /// A sink path that is a junction (refused by the holding open):
+    /// `sink_shape: unclassified`, and the verified session is `legacy-sink`
+    /// (the weaker claim), with the read detail on one line.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_sink_unclassified() {
+        let root = tempdir().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let status =
+            std::process::Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"))
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+        genuine_broker_arm_primary(&real, "p78-junction");
+        write_genuine_broker(&real, "p78-junction");
+
+        let report = build_verify_report("p78-junction", &link).unwrap();
+        std::fs::remove_dir(&link).unwrap();
+        assert!(
+            matches!(&report.sink, SinkStatus::Unclassified(_)),
+            "{:?}",
+            report.sink
+        );
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(report.provenance_label(), "legacy-sink");
+        let json = verify_report_json(&report);
+        assert_eq!(json["sink_shape"], "unclassified");
+        assert_eq!(json["provenance"], "legacy-sink");
+        let reason = json["sink_reason"].as_str().unwrap();
+        assert!(!reason.is_empty() && !reason.contains('\n'), "{reason}");
+        assert!(reason.contains("reparse point"), "{reason}");
+        let lines = verify_report_lines(&report);
+        let sink_lines: Vec<&String> = lines.iter().filter(|l| l.starts_with("sink:")).collect();
+        assert_eq!(sink_lines.len(), 1, "{lines:?}");
+        assert_eq!(*sink_lines[0], format!("sink: unclassified ({reason})"));
+        for line in &lines {
+            assert!(!line.contains("protected segment"), "{line}");
+        }
     }
 
     /// Structural secondary guard: the provenance reader opens the file once
