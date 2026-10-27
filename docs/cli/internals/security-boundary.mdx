@@ -58,14 +58,32 @@ discovery-based scan — built by *class*, never by naming known functions — o
 list: `serde_json::from_slice` / `from_str` / `from_reader` and their `serde_json::de::`
 module-path forms; `serde_json::to_vec` / `to_string` / `to_writer` and their
 `serde_json::ser::` forms; the streaming `Deserializer::from_*` and `Deserializer::new`; a
-turbofish parse into a `Value` (`.parse::<Value>()`) and `Value::from_str`; and a
-`use serde_json::..` import of one of those functions or of the `de` / `ser` modules.
-Outside the lexical scan, because they cannot be decided without types: `Display` /
-`.to_string()` / `format!("{value}")` on a `Value`, a type-inferred `s.parse()` into a `Value`,
-a call through a renaming alias, and any non-`serde_json` mechanism; the behaviour tests and
-code reading carry those. It reads code only (comments and string contents are ignored), and
-a `#[cfg(test)]`-gated item or statement excludes exactly its own code, by the same rule the
-CLI's classifier follows (the shared case table `crates/nono-cli/src/cfg_test_region_cases.txt`).
+turbofish parse into a `Value` through any path whose last segment is `Value`
+(`.parse::<Value>()`, `.parse::<serde_json::value::Value>()`), `Value::from_str` and the UFCS
+`<Value as FromStr>::from_str`; and a `use serde_json::..` import of one of those functions or
+of the `de` / `ser` modules. The import rule reads each `use serde_json..;` statement whole,
+joined across lines, so rustfmt's multi-line group (`use serde_json::{` / `from_slice, Value,` /
+`};`) is an import, and a glob (`use serde_json::*;`, `serde_json::de::*`, `serde_json::ser::*`)
+counts as importing every function in the class. Call spellings are matched on a copy of each
+code line with all whitespace removed, so `.parse::< Value >()` and `serde_json :: from_slice`
+are the same site as their rustfmt spellings.
+Outside the lexical scan, each for a stated reason: `Display` / `.to_string()` /
+`format!("{value}")` on a `Value` (deciding that the receiver is a `Value` needs types, and
+`.to_string()` is everywhere); a type-inferred `let v: Value = s.parse()?` (the target type is
+on the binding, not the call, so only type inference can see it); a call through a renaming
+alias (`use serde_json as sj;`, because every later `sj::from_slice` would need the alias table
+of the whole file); and any non-`serde_json` mechanism. The behaviour tests and code reading
+carry those. It reads code only (comments and string contents are ignored), and a
+`#[cfg(test)]`-gated item or statement excludes exactly its own code for every shape in the
+shared case table (`crates/nono-cli/src/cfg_test_region_cases.txt`), by the same rule the CLI's
+classifier follows. The table pins, among others: a gated statement, `let` or match arm whose
+block closer carries a suffix (`});`, `};`, `},`), which ends at that closer and not at the
+next bare `}`; a gated `fn` or `impl` with a multi-line `where` clause, whose `T: Clone,` line
+does not end the item (an item's brace-less end is `;` only); one-line braced items; braces
+inside string, raw-string and char literals; multi-line `cfg` attributes; and nested test
+modules. In the CLI's reference classifier a block region ends where its brace depth returns
+to the header's, cross-checked against a closer at the item's own indent, and any code line at
+that indent inside the region fails the scan as a swallowed sibling.
 It pins today's 6-site payload-touching set and is perturbation-proved: a synthetic new
 payload-touching call site makes the scan fail. If a future change adds a body-touching call site outside this
 documented set, the test goes red before this page's claim becomes stale — not after.
