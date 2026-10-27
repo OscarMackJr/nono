@@ -5700,6 +5700,40 @@ mod low_il_arm_sink_tests {
         }
     }
 
+    /// Read-only, host-specific: the production decision (the real resolver
+    /// and the held verdict) over the REAL machine sink lets both Low-IL arms
+    /// run on a host whose sink is Hardened, so the operator's normal PTY
+    /// sessions are not refused. Writes nothing (descriptor and label read
+    /// before and after).
+    #[test]
+    #[ignore = "host-specific: reads the real %ProgramData%\\nono\\receipts (read-only)"]
+    fn low_il_arm_real_sink_readonly() {
+        let _serial = crate::receipt_sink::test_sink_root::serial();
+        let dir = crate::receipt_sink::resolve_sink_dir().unwrap();
+        let read = |d: &Path| {
+            (
+                nono::owner_dacl_sddl(d).ok(),
+                nono::read_mandatory_label_ace(d).ok(),
+            )
+        };
+        let before = read(&dir);
+        let verdict = super::held_sink_verdict_of(&dir);
+        for arm in [WindowsTokenArm::BrokerLaunch, WindowsTokenArm::LowIlPrimary] {
+            let decision = low_il_arm_requires_hardened_sink(
+                arm,
+                crate::receipt_sink::resolve_sink_dir,
+                super::held_sink_verdict_of,
+            );
+            println!(
+                "low_il_arm_real_sink arm={arm:?} sink={} verdict={verdict:?} decision_ok={}",
+                dir.display(),
+                decision.is_ok()
+            );
+            assert!(decision.is_ok(), "{arm:?} refused: {decision:?}");
+        }
+        assert_eq!(read(&dir), before, "the read-only probe changed the sink");
+    }
+
     /// The step runs in `finish_spawned_child` before the gate, at the Gate
     /// stage.
     #[test]
