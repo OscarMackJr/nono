@@ -12987,11 +12987,150 @@ mod agent_hold_job_tests {
         assert!(!production.contains("const X"));
     }
 
-    /// Every session-lifetime guard (`RecordHold`, `SinkSidGuard`) has exactly
-    /// one production owner after spawn: `ProcessContainment` (plus the
-    /// documented pre-spawn transient slots: `AgentSessionContext`'s hold slot
-    /// and the launch.rs local between creation and attach). Panics on a
-    /// vacuous scan.
+    /// The session-lifetime guard types [`agent_hold_job_single_owner`]
+    /// tracks: (type, needles, the files, relative to `src/`, allowed to
+    /// mention it in production code). Owners are `ProcessContainment`
+    /// (exec_strategy_windows/mod.rs + launch.rs), the documented pre-spawn
+    /// transient slots (`AgentSessionContext`'s hold slot in
+    /// agent_session.rs and the launch.rs local between creation and
+    /// attach), and, for `SinkSidGuard` only, the agent_daemon tenant
+    /// (reap.rs) and its launcher: daemon tenants are not agent-key sessions
+    /// (no record hold, no session job drain).
+    const HOLD_GUARDS: [(&str, &[&str], &[&str]); 3] = [
+        (
+            "RecordHold",
+            &["RecordHold", "record_hold"],
+            &[
+                "exec_strategy_windows/mod.rs",
+                "exec_strategy_windows/launch.rs",
+                "exec_strategy_windows/agent_session.rs",
+            ],
+        ),
+        (
+            "SinkSidGuard",
+            &["SinkSidGuard", "sink_sid_guard"],
+            &[
+                "exec_strategy_windows/mod.rs",
+                "exec_strategy_windows/launch.rs",
+                "agent_daemon/launch.rs",
+                "agent_daemon/reap.rs",
+            ],
+        ),
+        // Plan 126.1-52 addendum: the session's own chain-file hold.
+        (
+            "ChainFileHold",
+            &["ChainFileHold", "chain_hold"],
+            &[
+                "exec_strategy_windows/mod.rs",
+                "exec_strategy_windows/launch.rs",
+            ],
+        ),
+    ];
+
+    /// R7-C-IN-03: the files (relative to `src/`) that DEFINE a guarded
+    /// type, with the reason. A definer may mention only the guard types it
+    /// defines (its production code contains `struct <Guard>`); a mention of
+    /// any other guard there is a second owner. A row whose file no longer
+    /// defines a guard fails the scan (stale row).
+    const ALLOWED_DEFINERS: &[(&str, &str)] = &[
+        (
+            "agent_session_files.rs",
+            "defines RecordHold and its constructor; stores none",
+        ),
+        (
+            "receipt_sink.rs",
+            "defines SinkSidGuard and its constructor; stores none",
+        ),
+    ];
+
+    /// R7-C-IN-03: files (relative to `src/`) the item-aware scanner
+    /// cannot split, with the reason. `production_code_of_any` panics on
+    /// them (the scanner tracks string state per line, so a slash-star
+    /// inside a backslash-continued string reads as an unterminated block
+    /// comment), so [`agent_hold_job_single_owner`] scans their raw text
+    /// instead: a superset of their production code, so it fails closed. A
+    /// row whose file no longer exists fails the scan.
+    const RAW_SCANNED: &[(&str, &str)] = &[
+        (
+            "cfg_test_regions.rs",
+            "its own tests hold unterminated block-comment fixtures in string literals",
+        ),
+        (
+            "dynamic_tokens.rs",
+            "a backslash-continued string literal holds a slash-star glob (worktrees gitdir)",
+        ),
+        (
+            "proxy_runtime.rs",
+            "a backslash-continued string literal holds a slash-star glob (allow-endpoint example)",
+        ),
+    ];
+
+    /// The guard holds `production` (the production code of the file at
+    /// `rel`, relative to `src/`) names outside the single owner: one
+    /// message per guard. Empty when the file is an owner, an allowed
+    /// definer of that guard, or names no guard.
+    fn hold_second_owners(rel: &str, production: &str) -> Vec<String> {
+        let definer = ALLOWED_DEFINERS.iter().any(|(path, _)| *path == rel);
+        let mut out = Vec::new();
+        for (guard, needles, owners) in HOLD_GUARDS {
+            let hits = production
+                .lines()
+                .filter(|l| needles.iter().any(|n| l.contains(n)))
+                .count();
+            if hits == 0 || owners.contains(&rel) {
+                continue;
+            }
+            if definer && production.contains(&format!("struct {guard} ")) {
+                continue;
+            }
+            out.push(format!(
+                "{rel} holds a {guard} ({hits} lines); only ProcessContainment \
+                 (exec_strategy_windows/mod.rs, launch.rs), the documented transient \
+                 slots and, for SinkSidGuard, the daemon tenant may"
+            ));
+        }
+        out
+    }
+
+    /// Every `.rs` file under `root`, as (path relative to `root` with `/`
+    /// separators, absolute path), sorted. std only: a stack of directories.
+    fn rs_files_under(root: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if kind.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.push((rel, path));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Every session-lifetime guard (`RecordHold`, `SinkSidGuard`,
+    /// `ChainFileHold`) has exactly one production owner after spawn:
+    /// `ProcessContainment`, plus the documented pre-spawn transient slots
+    /// and the daemon tenant (see [`HOLD_GUARDS`]). R7-C-IN-03: the scan
+    /// covers the WHOLE crate, every `.rs` file under `src/` recursively, so
+    /// a holder in any file is seen; the defining files are listed in
+    /// [`ALLOWED_DEFINERS`]. Panics on a vacuous scan.
     ///
     /// Plan 126.1-82: every scanned file goes through [`hold_scan_file`], so
     /// the sibling-item invariant is the per-file guarantee that no item was
@@ -12999,143 +13138,163 @@ mod agent_hold_job_tests {
     /// secondary check only.
     #[test]
     fn agent_hold_job_single_owner() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("exec_strategy_windows");
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // Plan 126.1-69 anti-vacuity: a production symbol far below the
         // first `#[cfg(test)]` text of each owner file must be in its scanned
         // production code. Secondary since plan 126.1-82: the per-file
         // guarantee is the sibling-item invariant in `hold_scan_file`.
-        fn late_symbol_of(name: &str) -> Option<&'static str> {
-            match name {
-                "launch.rs" => Some("pub(crate) fn is_windows_detached_launch("),
-                "mod.rs" => Some("pub(crate) fn resolve_interpreter_paths("),
-                "agent_session.rs" => Some("impl AgentLaunchSteps for ProductionSteps"),
+        fn late_symbol_of(rel: &str) -> Option<&'static str> {
+            match rel {
+                "exec_strategy_windows/launch.rs" => {
+                    Some("pub(crate) fn is_windows_detached_launch(")
+                }
+                "exec_strategy_windows/mod.rs" => Some("pub(crate) fn resolve_interpreter_paths("),
+                "exec_strategy_windows/agent_session.rs" => {
+                    Some("impl AgentLaunchSteps for ProductionSteps")
+                }
+                "agent_daemon/reap.rs" => Some("pub(crate) fn delete_app_container_profile("),
                 _ => None,
             }
         }
-        const DAEMON_LATE_SYMBOL: &str = "pub(crate) fn delete_app_container_profile(";
-        let mut daemon_late_symbol_seen = false;
-        let mut files_scanned: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        // (guard type, needles, files allowed to mention it in production code)
-        let guards: [(&str, &[&str], &[&str]); 3] = [
-            (
-                "RecordHold",
-                &["RecordHold", "record_hold"],
-                &["mod.rs", "launch.rs", "agent_session.rs"],
-            ),
-            (
-                "SinkSidGuard",
-                &["SinkSidGuard", "sink_sid_guard"],
-                &["mod.rs", "launch.rs"],
-            ),
-            // Plan 126.1-52 addendum: the session's own chain-file hold.
-            (
-                "ChainFileHold",
-                &["ChainFileHold", "chain_hold"],
-                &["mod.rs", "launch.rs"],
-            ),
-        ];
-        for (guard, needles, allowed) in guards {
-            let mut matches_by_file: Vec<(String, usize)> = Vec::new();
-            for entry in std::fs::read_dir(&root).unwrap() {
-                let path = entry.unwrap().path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let src = std::fs::read_to_string(&path).unwrap();
-                // Plan 126.1-69: the whole file's production code
-                // (item-aware, comments removed), not the text above the
-                // first `#[cfg(test)]` substring.
-                let (production, hits) = hold_scan_file(&src, &name, needles);
-                files_scanned.insert(format!("exec_strategy_windows/{name}"));
-                if let Some(late) = late_symbol_of(&name) {
-                    assert!(
-                        production.contains(late),
-                        "non-vacuity: {name} production code lacks {late}"
-                    );
-                }
-                matches_by_file.push((name, hits));
+        let all_needles: Vec<&str> = HOLD_GUARDS
+            .iter()
+            .flat_map(|(_, needles, _)| needles.iter().copied())
+            .collect();
+        let files = rs_files_under(&src_root);
+        let mut late_seen = std::collections::BTreeSet::new();
+        let mut hits_by_guard = [0usize; 3];
+        let mut definers_seen = std::collections::BTreeSet::new();
+        let mut violations = Vec::new();
+        let mut raw_scanned_seen = std::collections::BTreeSet::new();
+        for (rel, path) in &files {
+            let src = std::fs::read_to_string(path).unwrap();
+            // Plan 126.1-69: the whole file's production code (item-aware,
+            // comments removed), not the text above the first
+            // `#[cfg(test)]` substring.
+            // A file the item-aware scanner cannot split is scanned as its
+            // RAW text, a superset of its production code, so it fails
+            // closed: any guard needle anywhere in it is a second owner.
+            let production = if RAW_SCANNED.iter().any(|(p, _)| p == rel) {
+                raw_scanned_seen.insert(rel.clone());
+                src.clone()
+            } else {
+                hold_scan_file(&src, rel, &all_needles).0
+            };
+            if let Some(late) = late_symbol_of(rel) {
+                assert!(
+                    production.contains(late),
+                    "non-vacuity: {rel} production code lacks {late}"
+                );
+                late_seen.insert(rel.clone());
             }
-            let total: usize = matches_by_file.iter().map(|(_, n)| n).sum();
-            assert!(total > 0, "vacuous scan: no {guard} found anywhere");
-            for (name, hits) in &matches_by_file {
-                if *hits > 0 {
-                    assert!(
-                        allowed.contains(&name.as_str()),
-                        "{name} holds a {guard} ({hits} lines); only ProcessContainment \
-                         (mod.rs/launch.rs) and the documented transient slots may"
-                    );
+            for (i, (guard, needles, _)) in HOLD_GUARDS.iter().enumerate() {
+                let hits = production
+                    .lines()
+                    .filter(|l| needles.iter().any(|n| l.contains(n)))
+                    .count();
+                hits_by_guard[i] = hits_by_guard[i].saturating_add(hits);
+                if ALLOWED_DEFINERS.iter().any(|(p, _)| p == rel)
+                    && production.contains(&format!("struct {guard} "))
+                {
+                    definers_seen.insert(rel.clone());
                 }
             }
-            let supervisor = matches_by_file
-                .iter()
-                .find(|(n, _)| n == "supervisor.rs")
-                .unwrap();
-            assert_eq!(
-                supervisor.1, 0,
-                "WindowsSupervisedChild must not own a {guard}"
+            violations.extend(hold_second_owners(rel, &production));
+        }
+        assert!(violations.is_empty(), "{}", violations.join("\n"));
+        for (i, (guard, _, _)) in HOLD_GUARDS.iter().enumerate() {
+            assert!(
+                hits_by_guard[i] > 0,
+                "vacuous scan: no {guard} found anywhere"
             );
-            let mod_rs = std::fs::read_to_string(root.join("mod.rs")).unwrap();
-            let containment_decl = mod_rs
-                .split("pub(crate) struct ProcessContainment")
-                .nth(1)
-                .unwrap()
-                .split("\x7d")
-                .next()
-                .unwrap();
+        }
+        assert_eq!(
+            late_seen.len(),
+            4,
+            "non-vacuity: an owner file was not scanned: {late_seen:?}"
+        );
+        for (path, reason) in RAW_SCANNED {
+            assert!(
+                raw_scanned_seen.contains(*path),
+                "stale RAW_SCANNED row {path} ({reason}): no such file"
+            );
+        }
+        for (path, reason) in ALLOWED_DEFINERS {
+            assert!(
+                definers_seen.contains(*path),
+                "stale ALLOWED_DEFINERS row {path} ({reason}): it defines no guard"
+            );
+        }
+        let mod_rs =
+            std::fs::read_to_string(src_root.join("exec_strategy_windows").join("mod.rs")).unwrap();
+        let containment_decl = mod_rs
+            .split("pub(crate) struct ProcessContainment")
+            .nth(1)
+            .unwrap()
+            .split("\x7d")
+            .next()
+            .unwrap();
+        for (guard, _, _) in HOLD_GUARDS {
             assert!(
                 containment_decl.contains(guard),
                 "ProcessContainment must own the {guard}"
             );
         }
+        let supervisor = src_root.join("exec_strategy_windows").join("supervisor.rs");
+        let supervisor_src = std::fs::read_to_string(&supervisor).unwrap();
+        let (_, supervisor_hits) = hold_scan_file(
+            &supervisor_src,
+            "exec_strategy_windows/supervisor.rs",
+            &all_needles,
+        );
+        assert_eq!(
+            supervisor_hits, 0,
+            "WindowsSupervisedChild must not own a session guard"
+        );
+        // R7-C-IN-03 anti-vacuity: every `.rs` file of the crate went through
+        // the invariant-carrying per-file scan. FILE_FLOOR is the count at
+        // this change minus a slack of 10, so deleting a few files does not
+        // fail the test but a walk narrowed to one directory does.
+        // 146 `.rs` files under src/ at plan 126.1-97.
+        const FILES_AT_CHANGE: usize = 146;
+        const FILE_FLOOR: usize = FILES_AT_CHANGE - 10;
+        println!("agent_hold_job_single_owner: {} files scanned", files.len());
+        assert!(
+            files.len() >= FILE_FLOOR,
+            "the src walk covered only {} files (floor {FILE_FLOOR}): {:?}",
+            files.len(),
+            files.iter().map(|(r, _)| r).collect::<Vec<_>>()
+        );
+    }
 
-        // The agent_daemon tenant also stores a SinkSidGuard; daemon tenants
-        // are not agent-key sessions (no record hold, no session job drain),
-        // so it is listed here with that reason and nothing else may.
-        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut daemon_hits = 0usize;
-        for entry in std::fs::read_dir(src_root.join("agent_daemon")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let src = std::fs::read_to_string(&path).unwrap();
-            let (production, hits) = hold_scan_file(&src, &name, &["SinkSidGuard"]);
-            files_scanned.insert(format!("agent_daemon/{name}"));
-            if name == "reap.rs" {
-                daemon_late_symbol_seen = production.contains(DAEMON_LATE_SYMBOL);
-            }
-            if hits > 0 {
-                assert!(
-                    matches!(name.as_str(), "launch.rs" | "reap.rs"),
-                    "{name}: only the daemon tenant (reap.rs) and its launcher may own a SinkSidGuard"
-                );
-                daemon_hits += hits;
-            }
-        }
-        assert!(
-            daemon_hits > 0,
-            "vacuous scan: daemon tenant guard not found"
+    /// R7-C-IN-03: a guard stored outside the two directories the round-7
+    /// scan read is a second owner. In memory: a synthetic `app_runtime.rs`
+    /// storing a `ChainFileHold` in a struct field is rejected, while the
+    /// same text in an owner file and a definer's own struct are not.
+    #[test]
+    fn single_owner_scan_sees_outside_files() {
+        let src = concat!(
+            "pub(crate) struct Runtime {\n",
+            "    hold: Option<ChainFileHold>,\n",
+            "\x7d\n",
+            "pub(crate) fn tail_item() {}\n",
         );
+        let (production, hits) = hold_scan_file(src, "app_runtime.rs", &["ChainFileHold"]);
+        assert_eq!(hits, 1, "{production}");
+        let violations = hold_second_owners("app_runtime.rs", &production);
+        assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(
-            daemon_late_symbol_seen,
-            "non-vacuity: reap.rs production code lacks {DAEMON_LATE_SYMBOL}"
+            violations[0].contains("app_runtime.rs holds a ChainFileHold"),
+            "{violations:?}"
         );
-        // Plan 126.1-82 anti-vacuity: every file of both directories went
-        // through the invariant-carrying per-file scan (20 at this commit:
-        // 13 in exec_strategy_windows, 7 in agent_daemon).
-        println!(
-            "agent_hold_job_single_owner: {} files scanned",
-            files_scanned.len()
-        );
-        assert!(
-            files_scanned.len() >= 20,
-            "the directory scan covered only {} files: {files_scanned:?}",
-            files_scanned.len()
+        assert!(hold_second_owners("exec_strategy_windows/launch.rs", &production).is_empty());
+        // A definer may name only the guard it defines.
+        let definer = "pub struct SinkSidGuard {\n    sid: String,\n\x7d\n";
+        assert!(hold_second_owners("receipt_sink.rs", definer).is_empty());
+        assert_eq!(
+            hold_second_owners("receipt_sink.rs", &production).len(),
+            1,
+            "a definer storing a guard it does not define is a second owner"
         );
     }
 }
