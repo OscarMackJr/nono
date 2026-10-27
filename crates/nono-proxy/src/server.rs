@@ -7160,6 +7160,50 @@ mod tests {
         handle.shutdown();
     }
 
+    /// R6-A-IN-03: production's `spawn_connection` is exactly one statement,
+    /// a call to `spawn_connection_with` whose handler calls
+    /// `handle_connection`. So `spawn_connection_slot_released_on_panic`,
+    /// which drives `spawn_connection_with`, keeps covering production: if
+    /// `spawn_connection` stopped delegating, this fails.
+    #[test]
+    fn spawn_connection_delegates() {
+        let src = include_str!("server.rs");
+        let sig = concat!("\nfn ", "spawn_connection(\n");
+        assert_eq!(
+            src.matches(sig).count(),
+            1,
+            "exactly one production `fn spawn_connection(`"
+        );
+        let start = src.find(sig).expect("fn spawn_connection") + sig.len();
+        let rest = &src[start..];
+        let open = rest.find(") {\n").expect("signature end") + ") {\n".len();
+        let close = rest[open..]
+            .find(concat!("\n", "\x7d", "\n"))
+            .expect("fn end at column 0");
+        let body: String = rest[open..open + close]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            body.starts_with("spawn_connection_with(stream,addr,state,shutdown_rx,")
+                && body.ends_with(");"),
+            "spawn_connection's body is not one call to spawn_connection_with: {body}"
+        );
+        assert_eq!(
+            body.matches(';').count(),
+            1,
+            "spawn_connection holds a statement besides the delegation: {body}"
+        );
+        assert!(
+            body.contains("handle_connection(s,&st).await"),
+            "spawn_connection does not pass handle_connection: {body}"
+        );
+        assert!(
+            !body.contains("tokio::spawn") && body.matches("spawn_connection_with(").count() == 1,
+            "spawn_connection spawns by itself: {body}"
+        );
+    }
+
     /// R5-A-IN-03: `spawn_connection_with` itself (the function production's
     /// `spawn_connection` is a one-line call of) releases the slot when its
     /// handler panics. Secondary guard (structural seam): the production

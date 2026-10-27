@@ -40,9 +40,13 @@
 //! Remaining copies, outside this module's control: rustls's TLS record
 //! buffers and tokio's socket I/O inside their crates, and `url::Url`'s parse
 //! of `token_url` (T-126.1-144 class); serde_json's internal scratch buffer
-//! for a string with escapes during `from_str` (T-126.1-212 class); the
-//! JWT-SVID inside `spiffe_workload`'s own SVID value (see
-//! [`crate::spiffe::SpiffeJwtSource::fetch_token`]).
+//! for a string with escapes, while `capture::parse_json_zeroizing` reads
+//! the token response (the only copy left on that parse; contract 3 (e)
+//! Copies item 3; T-126.1-212 class); the JWT-SVID inside
+//! `spiffe_workload`'s own SVID value (see
+//! [`crate::spiffe::SpiffeJwtSource::fetch_token`]). The values that parse
+//! drops on trailing data, on a mid-parse error and on a duplicate key are
+//! zeroized by its visitor (plan 126.1-63), so they are not remaining copies.
 
 use crate::capture::ZeroizeOnDropJson;
 use crate::error::{ProxyError, Result};
@@ -1172,9 +1176,105 @@ mod tests {
         s.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
-    /// Secondary guard (structural): no `Instant::now() +` in oauth2.rs's
-    /// production code and no `- now_ts` in spiffe.rs's. The behaviour tests
-    /// above are the primary guards.
+    /// Tokens of `src`: identifier/number runs and single punctuation
+    /// characters, whitespace dropped. Token sequences are boundary-exact
+    /// (`snow +` is not `now +`) and blind to spacing and line breaks.
+    fn tokens(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut word = String::new();
+        for c in src.chars() {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+                continue;
+            }
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            if !c.is_whitespace() {
+                out.push(c.to_string());
+            }
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+        out
+    }
+
+    /// Every way `src` adds a `Duration` to an `Instant` other than
+    /// `checked_add` (R6-A-IN-03). Bindings are collected from
+    /// `let [mut] <name> [: <type>] = [tokio::time:: | std::time::]Instant::now();`
+    /// and then `<name> +` (which covers `+=`) and `<name>.add(` are
+    /// forbidden, as are `Instant::now() +` and `Instant::now().add(` under
+    /// any path prefix. `checked_add` is a method call and matches neither.
+    fn unchecked_instant_add(src: &str) -> Vec<String> {
+        const NOW: [&str; 6] = ["Instant", ":", ":", "now", "(", ")"];
+        const INITS: [&str; 3] = [
+            "Instant::now()",
+            "tokio::time::Instant::now()",
+            "std::time::Instant::now()",
+        ];
+        let t = tokens(src);
+        let seq = |i: usize, pat: &[&str]| -> bool {
+            pat.iter()
+                .enumerate()
+                .all(|(k, p)| t.get(i + k).is_some_and(|x| x == p))
+        };
+        let mut bindings: Vec<String> = Vec::new();
+        for i in 0..t.len() {
+            if t[i] != "let" {
+                continue;
+            }
+            let mut j = i + 1;
+            if t.get(j).is_some_and(|x| x == "mut") {
+                j += 1;
+            }
+            let Some(name) = t.get(j) else { continue };
+            let Some(eq) = (j..t.len()).find(|&k| t[k] == "=" || t[k] == ";") else {
+                continue;
+            };
+            if t[eq] != "=" || t.get(eq + 1).is_some_and(|x| x == "=") {
+                continue;
+            }
+            let Some(semi) = (eq..t.len()).find(|&k| t[k] == ";") else {
+                continue;
+            };
+            if INITS.contains(&t[eq + 1..semi].concat().as_str()) {
+                bindings.push(name.clone());
+            }
+        }
+        let mut found = Vec::new();
+        for i in 0..t.len() {
+            if seq(i, &NOW) {
+                let after = i + NOW.len();
+                if seq(after, &["+"]) {
+                    found.push("Instant::now() +".to_string());
+                }
+                if seq(after, &[".", "add", "("]) {
+                    found.push("Instant::now().add(".to_string());
+                }
+            }
+            // `.b` is a field or method of another value, not the binding.
+            if i > 0 && t[i - 1] == "." {
+                continue;
+            }
+            for b in &bindings {
+                if seq(i, &[b.as_str(), "+"]) {
+                    found.push(format!("binding `{b}` from Instant::now(): `{b} +`"));
+                }
+                if seq(i, &[b.as_str(), ".", "add", "("]) {
+                    found.push(format!("binding `{b}` from Instant::now(): `{b}.add(`"));
+                }
+            }
+        }
+        found
+    }
+
+    /// Secondary guard (structural): no `Duration` is added to an `Instant`
+    /// in oauth2.rs's production code except through `checked_add`, in any
+    /// spelling [`unchecked_instant_add`] knows (a `let` binding of
+    /// `Instant::now()` then `+`, `+=` or `.add(`, or `Instant::now()`
+    /// directly), and no `- now_ts` in spiffe.rs's. The behaviour tests
+    /// above are the primary guards; this is a spelling guard only.
     #[test]
     fn time_arithmetic_checked_structurally() {
         let oauth2 = production_part(include_str!("oauth2.rs"));
@@ -1182,6 +1282,7 @@ mod tests {
         assert!(
             oauth2.contains("async fn exchange_assertion_for_token(")
                 && oauth2.contains("fn still_fresh(")
+                && oauth2.contains("Instant::now().checked_add(")
                 && !oauth2.contains("fn time_arithmetic_checked_structurally"),
             "non-vacuity: oauth2.rs production part"
         );
@@ -1191,18 +1292,45 @@ mod tests {
                 && !spiffe.contains("fn spiffe_remaining_checked"),
             "non-vacuity: spiffe.rs production part"
         );
-        let (oauth2, spiffe) = (no_ws(&oauth2), no_ws(&spiffe));
+        let found = unchecked_instant_add(&oauth2);
         assert!(
-            !oauth2.contains("Instant::now()+"),
-            "unchecked `Instant::now() +` in oauth2.rs production code"
+            found.is_empty(),
+            "unchecked Instant + Duration in oauth2.rs production code: {found:?}"
         );
+        let spiffe = no_ws(&spiffe);
         assert!(
             !spiffe.contains("-now_ts"),
             "unchecked `- now_ts` in spiffe.rs production code"
         );
         assert!(spiffe.contains("checked_sub(now_ts)"));
-        // The matchers catch the old forms in any spacing.
-        assert!(no_ws("let t = Instant::now()\n        + expires_in;").contains("Instant::now()+"));
+
+        // The matcher catches every spelling, one by one, in any spacing.
+        for probe in [
+            "let now = Instant::now();\nlet t = now + d;",
+            "let mut now = Instant::now();\nnow += d;",
+            "let now = Instant::now(); let t = now.add(d);",
+            "let now: Instant = std::time::Instant::now();\nlet t = now\n    + d;",
+            "let t = Instant::now() + d;",
+            "let t = Instant::now()\n        + expires_in;",
+            "let t = Instant::now().add(d);",
+            "let t = tokio::time::Instant::now() + d;",
+            "let now = tokio::time::Instant::now();\nlet t = now + d;",
+        ] {
+            assert!(
+                !unchecked_instant_add(probe).is_empty(),
+                "matcher missed {probe:?}"
+            );
+        }
+        // The checked spellings, and look-alike names, are not flagged.
+        for ok in [
+            "let now = Instant::now();\nlet t = now.checked_add(d);",
+            "let t = Instant::now().checked_add(d);",
+            "let now = Instant::now();\nlet t = snow + d; let u = self.now + d;",
+            "let now = Instant::now().checked_add(d);\nlet t = now;",
+        ] {
+            let found = unchecked_instant_add(ok);
+            assert!(found.is_empty(), "false positive {found:?} on {ok:?}");
+        }
         assert!(no_ws("let remaining = exp_ts - now_ts;").contains("-now_ts"));
     }
 
