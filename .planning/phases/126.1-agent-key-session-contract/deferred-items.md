@@ -596,3 +596,152 @@ since the operator migrated it on 2026-10-26 (`ae3aca3b`); nothing below assumes
     `proxy_runtime.rs:97` (`/repos/*/issues`), plus `cfg_test_regions.rs`'s own fixtures. Plan 97's single-owner scan
     lists the three in `RAW_SCANNED` and scans their raw text (fail closed). Follow-up: carry string state across a
     trailing `\` in the scanner, then delete the two production rows.
+
+## From plan 126.1-98 (round 8, 2026-10-27)
+
+Decisions, residuals and one deferred review finding left by the round-8 gap closure (plans 126.1-90 to 126.1-97) of the
+round-7 review. Each is stated in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 1, 2, 3 (e), 4, 5, 6.4 "Receipt sink", 8
+and the round-8 compatibility notes) by symbol only. Every measured value below is copied from a plan 90-97 SUMMARY. The
+full gate, the 21-ID audit and the blocking operator UAT are plan 99.
+
+### Deferred review findings
+
+43. **R7-B-IN-03 DEFERRED (the broker's `unknown-session` fallback).** With an empty or not filename-safe
+    `NONO_SESSION_ID`, `BrokerReceiptWriter` (`crates/nono-shell-broker/src/main.rs`) writes the shared
+    `unknown-session.broker.jsonl`, and each record carries the RAW id, while the resume (`broker_resume_point`), the
+    hold and verify compare against the raw id. Rationale for deferring:
+    - it fails closed on every path: a second such session with a different raw id is refused on resume ("does not
+      name this session"), so D-04 degrades and no broker receipt is written; `nono receipt verify unknown-session`
+      FAILS with `FAILED (foreign record: a record names another session)`; the real session's primary then reports
+      `MISSING (expected for token arm ...)`;
+    - its input is CLI-controlled (review R7-B-IN-03), not child-controlled;
+    - it is in a different crate (`nono-shell-broker`) and a different class from every round-8 fix.
+
+    Follow-up: write NO broker receipt for an id that is not filename-safe (warn, D-04) instead of sharing a fallback
+    segment. Contract: section 8, row "Shared `unknown-session.broker.jsonl`".
+
+### Decisions (each with its reason)
+
+44. **A verified session on a Legacy sink exits 2** (plan 90; `NonoError::ActionRequired`, expected
+    `a Hardened receipt sink`, actual `Legacy (<reason>)`, `resolve_via` `SINK_HINT_POINTER`). Exit 0 needs every
+    segment verified AND a Hardened sink; an unclassified sink exits 1 and no segment is read
+    (`FAILED (not read: the sink could not be held and classified)`). Reason: a consumer that tests the exit code
+    must not read a Legacy result as a Hardened pass, and a real failure must stay distinct from it. The
+    `--allow-legacy-sink` alternative was rejected. Exit 2 also is clap's usage-error code, so consumers key on JSON
+    `sink_hardened` plus the exit code; `nono receipt verify --help` says so (`RECEIPT_VERIFY_AFTER_HELP`, plan 97).
+45. **The verify-time sink verdict is account-independent** (plan 90; reference `None`, the orchestrator's decision
+    after plan check 1; `HeldVerdict::verify_verdict`, `verify_verdict_of`). Every user-owned capped sink is
+    `Legacy(ForeignOwner)` for every verifier, its owner included, so a user-owned sink never verifies Hardened.
+    Reason: the owner may hold a WRITE_DAC handle from before the OWNER RIGHTS cap (plan 54 premise 3), and owner ==
+    writer is exactly that case, so a writer-relative rule would call a substituted session Hardened (perturbations P4
+    and P4b of plan 90 made the user-owned sink read `Hardened`). `sink_owner_sid` and `session_writer_sid` are
+    information only. A failing ancestor takes priority over a ForeignOwner leaf (`UntrustedAncestor`), which the
+    untrusted-chain test requires. The real sink verifies Hardened: its owner is BA (read-only `icacls` of 2026-10-27,
+    `O:BAD:PAI(A;;0x1200af;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`, Medium `NW`).
+46. **The r7 harness is amended in place** (plan 96, planner decision); there is no r8 file. Reason: the operator keeps
+    one live harness, and its header now carries the round-8 paragraph and the paste order.
+47. **The spanning real-tree compare is strict, with nono-agentd's presence recorded** (plan 96).
+    `real_tree_untouched_since_prepare` FAILs on any field of any entry, a new or removed entry included, across every
+    elevated block since prepare; the row prints `nono-agentd seen at prepare: <bool>` and prepare WARNs naming
+    `liam/scripts/nono-reinstall.ps1 -Stop`. Reason: a writer between prepare and cleanup must FAIL the row, not be
+    excused; `Invoke-UatSpanCheck` reports `OnlyNewReceipts` when a FAIL is only new `receipts\*.jsonl` entries plus the
+    directory mtime, and the row still FAILs.
+48. **`Directory.Delete` over `cmd rd`** in `Format-LinkSafeDelete` (plan 93). Reason: `Test-UatMetachar` refuses only
+    `'`, `;`, backtick, `$`, CR and LF, so under `cmd /c` the characters `&`, `|`, `%`, `^` and `"` would be live. The
+    line also unlinks every nested reparse point first, because the plan's bare `Directory.Delete(p, true)` failed
+    non-elevated on a nested junction on both 5.1 and pwsh 7.6 (`Access to the path 'j' is denied.`, tree left,
+    sentinel intact), and the walk re-checks each directory before enumerating it (f72b1991).
+49. **One exchange guard per reverse site, passed `&mut`** (plan 91). Reason: a separate capture guard would need a
+    second `write_upstream_or_deny` call, and the first-upstream-write anchor could not hold. `relay_response_with_capture`
+    became `pub(crate)` because `AuditOnDrop` is `pub(crate)` (`private_interfaces`). `DropGuard` gained `status: bool`
+    because `log_allowed` has no status parameter.
+50. **No `\\?\` strip in `r6_sink_decision`** (plan 92). Reason: the verbatim rows are already refused through
+    `nearest_existing_form` (an existing ancestor is canonicalized); no widening of the r6/r7 guard was made.
+51. **The turbofish rule matches the path's LAST segment `Value`** and a glob anywhere in a `use serde_json..`
+    statement counts as an import (plan 95). Reason: `.parse::<HeaderValue>()` is not a site, and a glob can only add a
+    site, which an unknown-site comparison reports loudly.
+52. **An enum is never a leaf** in `check_self_contained` (plan 97); neither `InjectMode` nor `CaptureResponseFieldKind`
+    is `#[non_exhaustive]`, so the cross-crate exhaustive match works. **Unscannable files are read raw**
+    (`RAW_SCANNED`, fail-closed) rather than skipped, and the exit codes are an `after_help` block so `-h` shows them.
+
+### Residuals (accepted unless stated)
+
+53. **R7-B-IN-01: the unguarded write rests on a time-of-check premise.** On `Legacy(ForeignOwner)` the leaf is judged
+    to deny every confined child only when nono reads it; the owner can add an ACE afterwards, and `Unguarded` writes
+    no DENY ACE to override it. Stated in the `legacy_guard_action` doc, the module doc and
+    `LEGACY_UNGUARDED_CONSEQUENCE` (and the broker mirror). Follow-up (optional, deferred): re-read the sink DACL after
+    the receipt is written and warn if it changed. Note: plan 90's SUMMARY also lists the `LegacyReason::ForeignOwner`
+    doc as stating the premise; at `7466ad82` that doc states the account-independent verify reason instead. Follow-up:
+    add the sentence there when the code is next touched.
+54. **Token-endpoint contacts are outside the exchange-record class** (plan 91 scope statement, declared out of class by
+    the plan and the orchestrator). `managed_auth.acquire` (the OAuth2 client-credentials fetch in
+    `handle_reverse_proxy`'s credential step) and `spiffe_assertion.cache.get_or_refresh()` (in
+    `handle_spiffe_assertion_credential`) precede the exchange, so a cancelled token acquisition is not recorded as an
+    exchange. Follow-up: decide whether the acquisition itself needs its own audit event.
+55. **The capture-cancel record shape differs by route** (plan 91, stated): a SPIFFE-route capture exchange cancelled
+    during the buffered read records the site's `log_l7_request` (status 502, `spiffe_context`), not `log_allowed`; a
+    non-SPIFFE capture exchange records `log_allowed` with no `capture_context`. Each is exactly one record. Follow-up:
+    none.
+56. **Item 29 narrowed, one window left** (plan 91): the external path while draining the enterprise proxy's response
+    headers, before its `log_allowed`, still leaves no record on cancellation. Follow-up: as item 29.
+57. **Same-user rewrite of the r7 state plus the pinned snapshot** (plan 96, T-126.1-358): both are in `%TEMP%`, so
+    `real_tree_untouched_since_prepare` cannot see a same-user process rewriting both. Mitigation: prepare prints the
+    pinned hash (`Note this hash; verify and cleanup print it again.`) and the operator compares it across phases
+    (plan 99 step).
+58. **A host without 8.3 names:** r7 row (2a) is SKIPPED (WARN) there and the 8.3 spelling is not proven on that host.
+    This host has short names: `r5_root_decision_refuses_real_nono` printed
+    `r5_root_decision row=short refused=true path=C:\PROGRA~3\nono` (plan 92). Follow-up: none; the row says SKIPPED.
+59. **Plan 93 mechanisms not RED or not measured on this host:**
+    - P-a (the round-7 `Remove-Item -Recurse -Force -LiteralPath`) did NOT make D1 or D1b RED on 5.1 or pwsh (this
+      host's `Remove-Item` did not traverse); the traversal proof is P-a2 (a hand-written traversing delete: D1
+      `keep.txt DELETED`, D1b junction and, under pwsh, symlink sentinels DELETED). D2 went RED under P-a;
+    - P-b went RED on the message only (`stop: ...\d2-R2 became a reparse point`), because the walk's second reparse
+      check still refused; P-b' (both checks dropped) went RED;
+    - elevated `DeleteVolumeMountPoint` behaviour was not measured (the unlink walk makes the line independent of it);
+      elevated D rows stay an operator check;
+    - the symlink half of D1b ran only under pwsh 7.6.7 (`symlink_privilege=false` under 5.1 here);
+    - the FULL self-test under pwsh was never run (the permission classifier denied it; `-Only D` ran under both);
+    - `-SelfTestSpan` ran only under Windows PowerShell 5.1 (plan 96).
+    Follow-up: plan 99 runs the elevated rows; the operator may run the full pwsh self-test.
+60. **The real-tree pin, span and positive-control rows have no live run yet** (plan 96); their logic is proven only on
+    the fake tree via `-SelfTestSpan` (P1 to P3 RED). Plan 99 is their first live run.
+61. **The r7 planted row does not assert `exit=1` in the harness** (plan 96 deviation 5, plan 97 note). The Rust row
+    `verify_e2e_low_il_planted_broker_segment` asserts `exit=1` and prints `sink_hardened=<b> exit=1`; the harness row
+    still keys on `verified=false provenance="failed"`, which cannot be read as success. Follow-up: add `exit=1` to that
+    row of `scripts/uat-126.1-r7-sink.ps1` if wanted.
+62. **The creator of an auto-created (user-owned) sink now sees `legacy-sink`** (exit 2) for sessions that read
+    `protected` and exited 0 before (plan 90). The writer path is unchanged. Follow-up: the administrator-built form.
+63. **Scanner string state** (plan 95, plan 97): the line lexers carry no string state through a block comment
+    (`/* " */`), and item 42 stands (a `/*` in a backslash-continued string). Follow-up: item 42.
+64. **Load-sensitive flakes seen once in a full `--bin nono` run** (plan 90):
+    `dynamic_tokens::tests::git_read_toplevel_returns_worktree_root_in_linked_worktree` and
+    `output::tests::attestation_downgrade_banner_cold_vs_warm_dedup_marker_latency` failed once (2771 passed / 11
+    failed / 32 ignored) and passed on a single re-run (2 passed). Neither touches the receipt files. Plans 91, 92, 95
+    and 97 saw exactly baseline items 1-9. Follow-up: watch.
+65. **`nono-shell-broker` tests do not build on this host** (aws-lc-sys needs NASM; BASELINE line 19, environmental;
+    plan 90). Its mirrored texts were checked with a script and through the CLI-side `broker_sink_rule_matches_cli`.
+    Follow-up: run the broker suite on a host with NASM (or CI).
+66. **Operator row `verify_real_sink_hardened_readonly`** (`#[ignore]`, read-only; plan 90) was not run by any executor.
+    It belongs on the plan-99 UAT list.
+
+### Status changes to earlier items
+
+67. **R6-C-IN-04 RESOLVED by plan 94:** the contract cites code by symbol only, and `contract_has_no_numeric_code_cites`
+    (`crates/nono-cli/tests/contract_cites.rs`) fails on any numeric cite (326 converted, 0 unresolved; plan 98 ran it
+    after every contract edit: 2 passed). R7-C-IN-05 is resolved with it.
+68. **Item 39's footprint statement is now cross-referenced from the contract:** the plan-88 sentence "No test or UAT
+    writes under `C:\ProgramData\nono`" is withdrawn as false and restated in section 8's real-sink migration row (no
+    UAT step and no ignored live helper writes there by design; the non-ignored suite writes new entries only, a
+    documented footprint; descriptors and existing entries unchanged, re-measured by plan 99's snapshot).
+69. **Item 41:** the operator steps no longer pass `-ExecutionPolicy Bypass` by default; the r7 harness header says
+    `Add -ExecutionPolicy Bypass only if your policy refuses the script.` (plan 96).
+70. **Item 29 narrowed by plan 91** (item 56 above): the forward upstream write, the inside of `write_upstream_or_deny`
+    and the capture relay's buffered read are now in the `AuditOnDrop` class.
+71. **Item 26 updated by plan 95:** a proxy ITEM target closes at `;` only; a statement still closes at `;` or `,`.
+72. **Item 21 / R7-B-IN-02:** the setup block's freeze note now states that freezing a hard-linked record also freezes
+    the same file under its other names (plan 90; no command line changed). The link-count check stays the follow-up.
+73. **Plan 94's "claims to re-check" resolved by plan 98:** the section-4 `is_session_route` wording corrected (the
+    caller in `reverse.rs` sets `audit_path`); the `profile/agent.rs` refusal rows re-read at HEAD (every
+    `validate_agent_config` and `normalize_service_fqdn` text confirmed; `user_key_refusal` and `validate_user_key`
+    re-filed from `profile/mod.rs` to `profile/agent.rs`); the `server.rs` env-var rows re-read at HEAD (true; the
+    `managed_loopback_upstream` setter corrected from `start` to `start_inner`).
