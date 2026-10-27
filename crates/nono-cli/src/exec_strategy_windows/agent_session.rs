@@ -2196,11 +2196,37 @@ mod tests {
                 "matcher missed {probe:?}"
             );
         }
+        // R6-A-IN-03: each new form, appended to the real body, is caught by
+        // its OWN entry.
+        for (probe, form) in [
+            ("a.ends_with(b)", ".ends_with("),
+            ("Ord::cmp(&a,&b)", "::cmp("),
+            ("PartialOrd::partial_cmp(&a,&b)", "::partial_cmp("),
+            ("x.contains(&y)", ".contains("),
+            ("a.into_iter().position(|v| v != 0)", ".position("),
+        ] {
+            let body = format!("{body}\n        {probe}\n");
+            let found = short_circuit_forms(&body);
+            assert!(
+                found.contains(&form),
+                "{form:?} not found in {probe:?}: {found:?}"
+            );
+        }
     }
 
     /// The short-circuiting compare forms the structural guard forbids. The
     /// proxy's `short_circuit_compare_forms` (credential.rs) forbids the same
-    /// list; `forbidden_forms_equal_across_crates` pins the equality.
+    /// list, in the same order; the cross-platform test
+    /// `crates/nono-proxy/tests/compare_forms_parity.rs` parses both lists
+    /// and asserts they are equal, so keep this one plain string per line.
+    ///
+    /// R6-A-IN-03 added the UFCS `::cmp(` / `::partial_cmp(`, `.ends_with(`,
+    /// `.contains(` and `.position(` reached by any receiver (it subsumes the
+    /// old `.iter().position(`). Spelling-only, with a stated residual: the
+    /// ordering operators `<`, `>`, `<=` and `>=` between two digests are
+    /// NOT listed, because legitimate loop and length comparisons cannot be
+    /// told apart from them lexically. The behaviour asserts above (match,
+    /// other value, one-character change) are the primary guard.
     const SHORT_CIRCUIT_FORMS: &[&str] = &[
         "==",
         "!=",
@@ -2212,8 +2238,12 @@ mod tests {
         ".zip(",
         "::eq(",
         ".starts_with(",
-        ".iter().position(",
         "matches!(",
+        "::cmp(",
+        "::partial_cmp(",
+        ".ends_with(",
+        ".contains(",
+        ".position(",
     ];
 
     fn collapse_ws(s: &str) -> String {
@@ -2229,38 +2259,6 @@ mod tests {
             .copied()
             .filter(|f| collapsed.contains(f))
             .collect()
-    }
-
-    /// R5-A-IN-03: the proxy and CLI constant-time guards forbid the same
-    /// list. The proxy list is read from credential.rs, between its
-    /// `const FORBIDDEN: &[&str] = &[` line and the next `];` line.
-    #[test]
-    fn forbidden_forms_equal_across_crates() {
-        let src = include_str!("../../../nono-proxy/src/credential.rs");
-        let head = "const FORBIDDEN: &[&str] = &[";
-        let start = src.find(head).unwrap() + head.len();
-        let len = src[start..].find("];").unwrap();
-        let proxy: Vec<String> = src[start..start + len]
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                let item = l.strip_suffix(',').unwrap_or(l);
-                assert!(
-                    item.len() >= 2 && item.starts_with('"') && item.ends_with('"'),
-                    "not one plain string per line: {l:?}"
-                );
-                item[1..item.len() - 1].to_string()
-            })
-            .collect();
-        // Non-vacuity only: the list was found and parsed. The size is not
-        // asserted here, so a dropped form fails on the equality below.
-        assert!(!proxy.is_empty(), "non-vacuity: no proxy list parsed");
-        let cli: Vec<String> = SHORT_CIRCUIT_FORMS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        assert_eq!(proxy, cli, "proxy and CLI forbidden-form lists differ");
     }
 
     fn guard_for(stub: &PopeyeStub) -> AgentKeySession {

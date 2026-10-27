@@ -1668,12 +1668,22 @@ mod tests {
     /// canonical form. The forms are the property "a compare that can stop
     /// at the first differing byte": `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
     /// `.partial_cmp(`, element-wise `.all(` / `.zip(` folds, the UFCS
-    /// `PartialEq::eq(` (`::eq(`), `.starts_with(`, `.iter().position(` and
-    /// `matches!(` (R5-A-IN-03).
+    /// `PartialEq::eq(` (`::eq(`), `.starts_with(`, `matches!(`
+    /// (R5-A-IN-03), the UFCS `Ord::cmp(` / `PartialOrd::partial_cmp(`
+    /// (`::cmp(` / `::partial_cmp(`), `.ends_with(`, `.contains(` and
+    /// `.position(` reached by any receiver (`.into_iter().position(` too;
+    /// it subsumes the old `.iter().position(`) (R6-A-IN-03).
+    ///
+    /// Spelling-only, with a stated residual: the ordering operators `<`,
+    /// `>`, `<=` and `>=` between two digests (arrays are `PartialOrd`) are
+    /// NOT in the list, because a scanned body's legitimate loop and length
+    /// comparisons cannot be told apart from them lexically. The behaviour
+    /// tests (matching, other and one-bit digests) are the primary guard.
     fn short_circuit_compare_forms(body: &str) -> Vec<&'static str> {
         // The CLI's `user_key_digest_matches_constant_time` forbids the same
-        // list; `forbidden_forms_equal_across_crates` (CLI) parses this one
-        // and asserts equality, so keep it one string per line.
+        // list; the cross-platform `tests/compare_forms_parity.rs` parses
+        // both lists and asserts they are equal, so keep this one plain
+        // string per line.
         const FORBIDDEN: &[&str] = &[
             "==",
             "!=",
@@ -1685,8 +1695,12 @@ mod tests {
             ".zip(",
             "::eq(",
             ".starts_with(",
-            ".iter().position(",
             "matches!(",
+            "::cmp(",
+            "::partial_cmp(",
+            ".ends_with(",
+            ".contains(",
+            ".position(",
         ];
         let collapsed: String = body.chars().filter(|c| !c.is_whitespace()).collect();
         FORBIDDEN
@@ -1734,12 +1748,30 @@ mod tests {
             "d.iter()
     .position(f)",
             "matches!(d, x)",
+            // R6-A-IN-03 forms.
+            "a.ends_with(b)",
+            "Ord::cmp(&a,&b)",
+            "PartialOrd::partial_cmp(&a,&b)",
+            "x.contains(&y)",
+            "a.into_iter().position(|v| v != 0)",
         ];
         for probe in bad {
             assert!(
                 !short_circuit_compare_forms(probe).is_empty(),
                 "matcher missed {probe:?}"
             );
+        }
+        // Each R6-A-IN-03 form is caught by its OWN entry, not by an older
+        // form that happens to share the text.
+        for (probe, form) in [
+            ("a.ends_with(b)", ".ends_with("),
+            ("Ord::cmp(&a,&b)", "::cmp("),
+            ("PartialOrd::partial_cmp(&a,&b)", "::partial_cmp("),
+            ("x.contains(&y)", ".contains("),
+            ("a.into_iter().position(|v| v != 0)", ".position("),
+        ] {
+            let found = short_circuit_compare_forms(probe);
+            assert!(found.contains(&form), "{form:?} not found in {probe:?}: {found:?}");
         }
         // Split across lines and spaces, still the same form.
         assert!(!short_circuit_compare_forms("d.iter()\n    .zip(x)").is_empty());

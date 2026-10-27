@@ -131,8 +131,11 @@ steps in this order; no child process exists during any of them:
    `nono_proxy::token::constant_time_eq` (test `user_key_digest_matches_constant_time`: behaviour
    rows, plus a secondary structural half that rejects `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
    `.partial_cmp(`, `.all(` and `.zip(` in any spacing; since plan 126.1-65, R5-A-IN-03, twelve forms:
-also `::eq(`, `.starts_with(`, `.iter().position(` and `matches!(`, the same list as the proxy's
-`short_circuit_compare_forms`, kept equal by `forbidden_forms_equal_across_crates`). On success the console control handler and the panic hook are installed
+also `::eq(`, `.starts_with(`, `.iter().position(` and `matches!(`; since plan 126.1-81, R6-A-IN-03, sixteen
+forms: also `::cmp(`, `::partial_cmp(`, `.ends_with(`, `.contains(` and a bare `.position(` (replacing
+`.iter().position(`), the same list as the proxy's `short_circuit_compare_forms`, kept equal on every platform by
+the proxy integration test `compare_forms_parity`; ordering operators between digests are a stated spelling-guard
+residual, the behaviour rows are primary). On success the console control handler and the panic hook are installed
    (`install_ctrl_handler`, `agent_session.rs:1094`).
 4. **Arm the revoke guard** with the session directory (`attach_session`, `agent_session.rs:914`). From
    here every early return drops the guard, which revokes, writes a `Refused` receipt if none exists
