@@ -4195,14 +4195,57 @@ mod tests {
         );
     }
 
-    /// Plan 126.1-66: the quiet paths, now for both files. The console path
-    /// (quiet + wait) runs both removals and the stored write with no log
-    /// line; the panic-hook path (quiet + no-wait) skips them (it never
-    /// sleeps and never writes a projection), and still writes `.end.json`.
+    /// A tracing writer that counts every event it is asked to write, then
+    /// blocks on a lock the test holds (plan 126.1-84, R6-C-IN-07).
+    #[derive(Clone)]
+    struct CountingBlockedWriter {
+        events: Arc<AtomicUsize>,
+        gate: Arc<Mutex<()>>,
+    }
+
+    impl std::io::Write for CountingBlockedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _g = self
+                .gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CountingBlockedWriter {
+        type Writer = CountingBlockedWriter;
+        fn make_writer(&'a self) -> CountingBlockedWriter {
+            self.events.fetch_add(1, Ordering::SeqCst);
+            self.clone()
+        }
+    }
+
+    /// Plan 126.1-66: the quiet paths, for both files. The console path
+    /// (quiet + wait) runs both removals and the stored write; the panic-hook
+    /// path (quiet + no-wait) skips them (it never sleeps and never writes a
+    /// projection), and still writes `.end.json`.
+    ///
+    /// Plan 126.1-84 (R6-C-IN-07): silence is asserted through a GLOBAL
+    /// subscriber that counts every event from any thread and blocks its
+    /// writer, as `agent_hold_job_console_path_quiet` does, in an isolated
+    /// child process. `capture_logs` around a body that runs under `silenced`
+    /// would see nothing whatever the code logs. A positive control emits one
+    /// event outside `silenced` and must be counted.
     #[test]
     fn guard_quiet_paths_unchanged() {
-        let stub = spawn_stub(StubMode::Normal);
+        run_isolated("guard_quiet_paths_unchanged", guard_quiet_paths_scenario);
+    }
+
+    fn guard_quiet_paths_scenario() {
         let _serial = lock(&STALE_WARNING_SERIAL);
+        let stub = spawn_stub(StubMode::Normal);
+        // Every session is set up (the reconcile logs) before the global
+        // subscriber exists.
+        let mut cases = Vec::new();
         for (sid, console) in [("sess-stale-console", true), ("sess-stale-panic", false)] {
             let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
             let allowed = steps.allowed();
@@ -4225,16 +4268,64 @@ mod tests {
             assert!(prepared.context.projection_stale(), "{sid}: {logs}");
             hold_agent.release();
             hold_receipt.release();
+            cases.push((sid, console, steps, prepared, refused, ran_bytes));
+        }
 
-            let slot = Mutex::new(Some(Arc::clone(&prepared.guard.ctx)));
-            let quiet_logs = crate::test_links::capture_logs(|| {
+        let gate = Arc::new(Mutex::new(()));
+        let held = lock(&gate);
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(CountingBlockedWriter {
+                events: Arc::clone(&events),
+                gate: Arc::clone(&gate),
+            })
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+
+        let mut returned = Vec::new();
+        for (sid, console, _, prepared, _, _) in &cases {
+            let slot = Arc::new(Mutex::new(Some(Arc::clone(&prepared.guard.ctx))));
+            let console = *console;
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
                 if console {
-                    assert!(ctrl_event_body(CTRL_C_EVENT, &slot, &Win32JobOps));
+                    let _ = tx.send(ctrl_event_body(CTRL_C_EVENT, &slot, &Win32JobOps));
                 } else {
                     panic_revoke_with(&slot, &Win32JobOps);
+                    let _ = tx.send(true);
                 }
             });
-            assert!(quiet_logs.is_empty(), "{sid}: no log line: {quiet_logs}");
+            returned.push((*sid, rx.recv_timeout(Duration::from_secs(10))));
+        }
+        let quiet_events = events.load(Ordering::SeqCst);
+        // Positive control: an event outside `silenced` reaches the subscriber.
+        std::thread::spawn(|| tracing::warn!("control event outside silenced"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while events.load(Ordering::SeqCst) == quiet_events && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let control_events = events.load(Ordering::SeqCst) - quiet_events;
+        // Release the writer first so a failing run does not leak blocked threads.
+        drop(held);
+        for (sid, ret) in &returned {
+            assert!(
+                *ret == Ok(true),
+                "{sid}: the quiet body did not return: {ret:?}"
+            );
+        }
+        assert_eq!(
+            quiet_events, 0,
+            "events reached the global subscriber from the quiet paths"
+        );
+        assert!(
+            control_events >= 1,
+            "the global subscriber is not live: the control event was not counted"
+        );
+
+        for (sid, console, steps, prepared, refused, ran_bytes) in cases {
+            let agent = prepared.context.paths.agent.clone();
+            let receipt = prepared.context.paths.receipt.clone();
             assert!(prepared.context.paths.end.exists(), "{sid}: .end.json");
             if console {
                 assert!(!agent.exists(), "{sid}: the agent record was removed");
@@ -4254,6 +4345,69 @@ mod tests {
             assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
             assert!(prepared.guard.finish(0), "{sid}: revoked once already");
         }
+    }
+
+    /// Plan 126.1-84 (R6-C-IN-07): a `CTRL_CLOSE_EVENT` with both stale
+    /// projections (`.receipt.json` and `.agent.json`) held for the whole
+    /// window. The handler runs the stale retry without a pause and returns
+    /// within the HANDLER-FIRST budget; the held projections remain and
+    /// `.end.json` is written.
+    #[test]
+    fn close_event_stale_retry_within_budget() {
+        let stub = spawn_stub(StubMode::Normal);
+        let mut steps = TestSteps::new(&stub, &["hometown.example.com"]);
+        let allowed = steps.allowed();
+        let _serial = lock(&STALE_WARNING_SERIAL);
+        let sid = "sess-close-stale";
+        let prepared =
+            prepare_agent_launch(&mut steps, &launch_req(3600, &["hometown"]), sid, &allowed)
+                .unwrap();
+        let refused = ran_then_refused(&steps, &prepared, sid);
+        write_stale_agent_record(&prepared);
+        let agent = prepared.context.paths.agent.clone();
+        let receipt = prepared.context.paths.receipt.clone();
+        let ran_bytes = std::fs::read(&receipt).unwrap();
+        let hold_agent = crate::agent_session_files::scanner_hold(&agent);
+        let hold_receipt = crate::agent_session_files::scanner_hold(&receipt);
+        let logs = crate::test_links::capture_logs(|| {
+            super::super::launch::reconcile_agent_projections(&prepared.context, Some(&refused));
+        });
+        assert!(prepared.context.projection_stale(), "{logs}");
+
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&prepared.guard.ctx))));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let handled = ctrl_event_body(CTRL_CLOSE_EVENT, &slot, &Win32JobOps);
+            let _ = tx.send((handled, start.elapsed()));
+        });
+        let budget = Duration::from_millis(CLOSE_HANDLER_FIRST_MILLIS as u64);
+        let got = rx.recv_timeout(budget + Duration::from_secs(1));
+        let agent_held = agent.exists();
+        let receipt_now = std::fs::read(&receipt).unwrap();
+        hold_agent.release();
+        hold_receipt.release();
+        let (handled, elapsed) = got.expect("the close handler did not return");
+        assert!(handled);
+        assert!(
+            elapsed < budget + Duration::from_millis(250),
+            "the close handler exceeded its budget: {elapsed:?}"
+        );
+        assert!(
+            agent_held,
+            "held for the whole window: the agent record remains"
+        );
+        assert_eq!(
+            receipt_now, ran_bytes,
+            "held for the whole window: the receipt projection remains"
+        );
+        assert!(prepared.context.paths.end.exists(), ".end.json written");
+        assert!(
+            end_key_revoked(&prepared.context.dir),
+            "the end record says the key was not revoked"
+        );
+        assert_eq!(steps.after_mint_refusals.load(Ordering::SeqCst), 0);
+        assert!(prepared.guard.finish(0), "revoked once already");
     }
 
     #[test]
