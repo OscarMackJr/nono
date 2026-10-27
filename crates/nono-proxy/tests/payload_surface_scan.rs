@@ -11,17 +11,32 @@
 //! - the streaming `Deserializer::from_*` and `Deserializer::new(`, with or
 //!   without the `serde_json::` prefix (so also inside
 //!   `Value::deserialize(&mut Deserializer::..)`);
-//! - a turbofish `FromStr` parse into a `Value` (`.parse::<Value>()`,
-//!   `.parse::<serde_json::Value>()`) and `Value::from_str(`;
+//! - a turbofish `FromStr` parse into any path whose last segment is
+//!   `Value` (`.parse::<Value>()`, `.parse::<serde_json::Value>()`,
+//!   `.parse::<serde_json::value::Value>()`), `Value::from_str(` and the
+//!   UFCS `<Value as FromStr>::from_str(`;
 //! - a `use serde_json::..` import of one of those functions or of the `de`
-//!   / `ser` modules.
+//!   / `ser` modules, read as the WHOLE statement joined across lines up to
+//!   its `;` (rustfmt's multi-line `use serde_json::{` group), where a glob
+//!   (`serde_json::*`, `serde_json::de::*`, `serde_json::ser::*`) imports
+//!   every function in the class (plan 126.1-95, R7-A-IN-01).
 //!
-//! OUTSIDE the class, because a lexical scan cannot decide them without
-//! types: `Display` / `.to_string()` / `format!("{value}")` on a `Value`
-//! (a re-serialization through `Display`), a type-inferred
-//! `let v: Value = s.parse()?`, a call through a renaming alias, and any
-//! non-`serde_json` mechanism. The behaviour tests and code reading carry
-//! those.
+//! Call spellings are matched on each code line with ALL whitespace
+//! removed, so `.parse::< Value >()` and `serde_json :: from_slice` are the
+//! same site as their rustfmt spellings (plan 126.1-95, R7-A-IN-02).
+//!
+//! OUTSIDE the class, each for a stated reason:
+//! - `Display` / `.to_string()` / `format!("{value}")` on a `Value` (a
+//!   re-serialization through `Display`): deciding that the receiver is a
+//!   `Value` needs types, and `.to_string()` is on every other type too;
+//! - a type-inferred `let v: Value = s.parse()?`: the target type is on the
+//!   binding, not on the call, so only type inference connects them;
+//! - a call through a renaming alias (`use serde_json as sj;`): every later
+//!   `sj::from_slice` would need the file's whole alias table, which a
+//!   line scan does not keep;
+//! - any non-`serde_json` mechanism.
+//!
+//! The behaviour tests and code reading carry those.
 //!
 //! **This is a class-based scan, never a by-name allow-list.** The scanner
 //! (`payload_touching_sites`) discovers matches by the literal call-pattern
@@ -87,7 +102,11 @@
 //!    regions; a pattern inside a comment or a string is not a site.
 //! 7. Class — the `Deserializer::from_*` forms and a `use serde_json::`
 //!    function import are discovered; so is every module-path and trait
-//!    spelling of the list above (`payload_scan_module_path_spellings`).
+//!    spelling of the list above (`payload_scan_module_path_spellings`), a
+//!    multi-line or glob import (`payload_scan_multiline_use_group`,
+//!    `payload_scan_glob_use`) and the spaced / deep-path / UFCS spellings
+//!    (`payload_scan_spaced_spellings`), with no new site for what is outside
+//!    the class (`payload_scan_negatives_unchanged`).
 //! 8. Scope — the scanned file set is the five files, each read and
 //!    non-vacuous.
 
@@ -160,6 +179,11 @@ const CALL_PATTERNS: &[(&str, &str)] = &[
     ("::<Value>()", "parse::<Value>"),
     ("::<serde_json::Value>()", "parse::<Value>"),
     ("Value::from_str(", "Value::from_str"),
+    // Plan 126.1-95 (R7-A-IN-02): the UFCS spelling
+    // `<Value as FromStr>::from_str(` / `<serde_json::Value as
+    // std::str::FromStr>::from_str(`. A turbofish into any path whose last
+    // segment is `Value` is matched by `value_turbofish_starts`.
+    ("FromStr>::from_str(", "Value::from_str"),
 ];
 
 /// Function names whose `use serde_json::..` import would let a call site
@@ -675,6 +699,73 @@ fn production_lines(source: &str) -> String {
     text
 }
 
+/// `s` with every whitespace character removed.
+fn collapse_ws(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Byte offsets, in whitespace-collapsed code, of every turbofish `::<P>()`
+/// whose path `P`'s last segment is exactly `Value` (plan 126.1-95,
+/// R7-A-IN-02): `::<Value>()`, `::<serde_json::Value>()`,
+/// `::<serde_json::value::Value>()`. A segment rule, not a suffix rule, so
+/// `::<HeaderValue>()` is not a site.
+fn value_turbofish_starts(collapsed: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (at, _) in collapsed.match_indices("::<") {
+        let rest = &collapsed[at + 3..];
+        let path_len = rest
+            .find(|c: char| !(is_ident_char(c) || c == ':'))
+            .unwrap_or(rest.len());
+        let path = &rest[..path_len];
+        let last = path.rsplit("::").next().unwrap_or_default();
+        if last == "Value" && rest[path_len..].starts_with(">()") {
+            out.push(at);
+        }
+    }
+    out
+}
+
+/// Byte offset in `code` of a word-bounded `use` that begins a
+/// `use serde_json` path (any spacing, any visibility before it).
+fn use_serde_json_start(code: &str) -> Option<usize> {
+    for (at, _) in code.match_indices("use") {
+        let before = code[..at].chars().next_back();
+        if before.is_some_and(is_ident_char) {
+            continue;
+        }
+        let rest = &code[at + 3..];
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let path = rest.trim_start();
+        if let Some(after) = path.strip_prefix("serde_json") {
+            if !after.chars().next().is_some_and(is_ident_char) {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// Does the joined `use serde_json..` statement `stmt` (without its `;`)
+/// import a function in the class (plan 126.1-95, R7-A-IN-01)? Either an
+/// [`IMPORTABLE_FNS`] name, word-bounded, or a glob: a `*` anywhere in a
+/// `use serde_json` statement (`serde_json::*`, `serde_json::de::*`,
+/// `serde_json::ser::*`, a glob inside a group) imports every function the
+/// class names. Conservative: a glob of a module that exports none of them
+/// is still reported, which can only add a site, and an unknown site fails
+/// the [`KNOWN_SITES`] comparison loudly.
+fn imports_a_class_fn(stmt: &str) -> bool {
+    stmt.contains('*')
+        || IMPORTABLE_FNS.iter().any(|f| {
+            stmt.match_indices(f).any(|(i, _)| {
+                let before = stmt[..i].chars().next_back();
+                let after = stmt[i + f.len()..].chars().next();
+                !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+            })
+        })
+}
+
 /// Discovers every payload-touching call site in `source`, outside
 /// `#[cfg(test)]` regions ([`classify`]), returning `(enclosing_fn_name,
 /// 1-based line_no, call_kind)` triples. The enclosing `fn` is the most
@@ -696,54 +787,85 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
 
     let mut sites = Vec::new();
     let mut current_fn: Option<String> = None;
+    // Plan 126.1-95 (R7-A-IN-01): a `use serde_json..` statement being joined
+    // across lines up to its `;`: (1-based start line, enclosing fn at the
+    // start, joined code).
+    let mut use_stmt: Option<(usize, Option<String>, String)> = None;
 
     for (idx, (code, inside_cfg_test)) in classify(source).into_iter().enumerate() {
         let line_no = idx + 1;
-        let trimmed = code.trim();
 
         if let Some(name) = extract_fn_name(&code) {
             current_fn = Some(name);
         }
 
         if !inside_cfg_test {
-            let mut hits: Vec<&'static str> = Vec::new();
+            // Plan 126.1-95 (R7-A-IN-02): calls are matched on the line with
+            // ALL whitespace removed (the patterns hold none), so
+            // `.parse::< Value >()` and `serde_json :: from_slice` are the same
+            // site as their rustfmt spellings.
+            let collapsed = collapse_ws(&code);
+            let mut hits: Vec<(usize, &'static str)> = Vec::new();
             // One hit per start position: `serde_json::de::from_slice` is
             // found by its specific pattern, not again by the fallback.
             let mut starts: Vec<usize> = Vec::new();
             for (pattern, kind) in CALL_PATTERNS {
-                for (at, _) in code.match_indices(pattern) {
+                for (at, _) in collapsed.match_indices(&collapse_ws(pattern)) {
                     if !starts.contains(&at) {
                         starts.push(at);
-                        hits.push(kind);
+                        hits.push((line_no, kind));
                     }
                 }
             }
-            if trimmed.contains("use serde_json")
-                && IMPORTABLE_FNS.iter().any(|f| {
-                    trimmed.match_indices(f).any(|(i, _)| {
-                        let before = trimmed[..i].chars().next_back();
-                        let after = trimmed[i + f.len()..].chars().next();
-                        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
-                    })
-                })
-            {
-                hits.push("use_import");
+            for at in value_turbofish_starts(&collapsed) {
+                if !starts.contains(&at) {
+                    starts.push(at);
+                    hits.push((line_no, "parse::<Value>"));
+                }
             }
-            for kind in hits {
-                let fn_name = if kind == "use_import" {
-                    current_fn.clone().unwrap_or_else(|| "<module>".to_string())
-                } else {
-                    current_fn.clone().unwrap_or_else(|| {
-                        panic!(
-                            "payload_touching_sites: matched {kind} at line {line_no} \
-                             with no enclosing `fn` tracked yet"
-                        )
-                    })
-                };
-                sites.push((fn_name, line_no, kind));
+            // R7-A-IN-01: the import rule reads the WHOLE `use` statement,
+            // joined across lines, so rustfmt's multi-line group is seen.
+            if use_stmt.is_none() {
+                if let Some(at) = use_serde_json_start(&code) {
+                    use_stmt = Some((line_no, current_fn.clone(), String::new()));
+                    if let Some((_, _, text)) = use_stmt.as_mut() {
+                        text.push_str(&code[at..]);
+                    }
+                }
+            } else if let Some((_, _, text)) = use_stmt.as_mut() {
+                text.push(' ');
+                text.push_str(code.trim());
+            }
+            let finished = use_stmt
+                .as_ref()
+                .is_some_and(|(_, _, text)| text.contains(';'));
+            if finished {
+                if let Some((start, fn_at_start, text)) = use_stmt.take() {
+                    let stmt = text.split(';').next().unwrap_or_default();
+                    if imports_a_class_fn(stmt) {
+                        sites.push((
+                            fn_at_start.unwrap_or_else(|| "<module>".to_string()),
+                            start,
+                            "use_import",
+                        ));
+                    }
+                }
+            }
+            for (at_line, kind) in hits {
+                let fn_name = current_fn.clone().unwrap_or_else(|| {
+                    panic!(
+                        "payload_touching_sites: matched {kind} at line {at_line}                          with no enclosing `fn` tracked yet"
+                    )
+                });
+                sites.push((fn_name, at_line, kind));
             }
         }
     }
+    assert!(
+        use_stmt.is_none(),
+        "payload_touching_sites: a `use serde_json` statement opened at line {:?} never          reached its `;`",
+        use_stmt.map(|(l, _, _)| l)
+    );
 
     sites
 }
@@ -1139,6 +1261,114 @@ fn display_only(v: &Value) -> String {
         ],
         "{sites:?}"
     );
+}
+
+/// The `(fn, kind)` pairs [`payload_touching_sites`] finds in `src`.
+fn site_kinds(src: &str) -> Vec<(String, &'static str)> {
+    payload_touching_sites(src)
+        .into_iter()
+        .map(|(f, _, k)| (f, k))
+        .collect()
+}
+
+/// Plan 126.1-95 (R7-A-IN-01): rustfmt's multi-line `use` group is joined
+/// before the import rule runs, so the bare call it enables is reported
+/// through its import, at the statement's first line.
+#[test]
+fn payload_scan_multiline_use_group() {
+    let synthetic = "\
+use serde_json::{
+    from_slice, Value,
+\x7d;
+fn f(b: &[u8]) { let _ = from_slice::<X>(b); \x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    assert_eq!(
+        sites,
+        vec![("<module>".to_string(), 1, "use_import")],
+        "{sites:?}"
+    );
+}
+
+/// Plan 126.1-95 (R7-A-IN-01): a glob of `serde_json`, `serde_json::de` or
+/// `serde_json::ser` imports every class function, so it is reported.
+#[test]
+fn payload_scan_glob_use() {
+    for glob in [
+        "use serde_json::*;",
+        "use serde_json::de::*;",
+        "use serde_json::ser::*;",
+        "use serde_json::{de::*, Value};",
+    ] {
+        let synthetic = format!(
+            "{glob}\nfn bare(b: &[u8]) -> Value {{\n    from_slice(b).unwrap_or_default()\n}}\n"
+        );
+        assert_eq!(
+            site_kinds(&synthetic),
+            vec![("<module>".to_string(), "use_import")],
+            "{glob}"
+        );
+    }
+}
+
+/// Plan 126.1-95 (R7-A-IN-02): calls are matched with whitespace removed,
+/// a turbofish into any path whose last segment is `Value` is a parse, and
+/// the UFCS `FromStr` spelling is a `Value::from_str`.
+#[test]
+fn payload_scan_spaced_spellings() {
+    let synthetic = "\
+fn spaced_turbofish(s: &str) -> Value {
+    s.parse::< Value >().unwrap_or_default()
+\x7d
+fn deep_path_turbofish(s: &str) -> Value {
+    s.parse::<serde_json::value::Value>().unwrap_or_default()
+\x7d
+fn ufcs_short(s: &str) -> Value {
+    <Value as FromStr>::from_str(s).unwrap_or_default()
+\x7d
+fn ufcs_long(s: &str) -> Value {
+    <serde_json::Value as std::str::FromStr>::from_str(s).unwrap_or_default()
+\x7d
+fn spaced_path(b: &[u8]) -> Value {
+    serde_json :: from_slice(b).unwrap_or_default()
+\x7d
+";
+    let kinds = site_kinds(synthetic);
+    let expect: Vec<(String, &str)> = [
+        ("spaced_turbofish", "parse::<Value>"),
+        ("deep_path_turbofish", "parse::<Value>"),
+        ("ufcs_short", "Value::from_str"),
+        ("ufcs_long", "Value::from_str"),
+        ("spaced_path", "from_slice"),
+    ]
+    .iter()
+    .map(|(f, k)| ((*f).to_string(), *k))
+    .collect();
+    assert_eq!(kinds, expect);
+}
+
+/// Plan 126.1-95: the widened rules add no site for what was never in the
+/// class: a `Value` import with no function, a `Display` of a `Value`, a
+/// turbofish into a type that merely ends in `Value`, and spaced spellings
+/// inside a comment or a string.
+#[test]
+fn payload_scan_negatives_unchanged() {
+    let synthetic = "\
+use serde_json::Value;
+use serde_json::{
+    Map, Value as V,
+\x7d;
+fn display_only(v: &Value) -> String {
+    v.to_string()
+\x7d
+fn header(s: &str) -> http::HeaderValue {
+    // serde_json :: from_slice(b) and .parse::< Value >()
+    let _ = \"serde_json :: from_slice( <Value as FromStr>::from_str(\";
+    s.parse::<HeaderValue>().unwrap()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    assert!(sites.is_empty(), "{sites:?}");
 }
 
 /// The shared case table, read at test time (never `include_str!`: this
