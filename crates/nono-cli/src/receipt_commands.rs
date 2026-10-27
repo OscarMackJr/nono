@@ -253,7 +253,15 @@ fn discover_segments(dir: &Path) -> Result<Vec<SegmentFile>> {
             ))
         })?;
         let path = entry.path();
+        #[cfg(not(target_os = "windows"))]
         if !path.is_file() {
+            continue;
+        }
+        // Plan 126.1-90 (R7-B-IN-04): the no-follow probe verify uses; a
+        // link or directory under a segment name is listed (as FOREIGN by
+        // its row), never followed.
+        #[cfg(target_os = "windows")]
+        if probe_segment_path(dir, &path).is_none() {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -279,6 +287,11 @@ fn discover_segments(dir: &Path) -> Result<Vec<SegmentFile>> {
 /// Resolve both possible D-15 segment paths for `session_id` (validating it
 /// is filename-safe first) and return the ones that actually exist as
 /// files — zero, one, or two.
+///
+/// Off Windows only (and its cross-platform test): `Path::is_file` follows a
+/// link, so the Windows commands use the no-follow probe
+/// (`probe_session_segments`, plan 126.1-90).
+#[cfg(any(not(target_os = "windows"), test))]
 fn segments_for_session(dir: &Path, session_id: &str) -> Result<Vec<SegmentFile>> {
     let mut out = Vec::new();
     let primary_path = validated_primary_path(session_id, dir)?;
@@ -337,9 +350,6 @@ fn probe_session_segments(
     dir: &Path,
     session_id: &str,
 ) -> Result<Vec<(SegmentFile, SegmentProbe)>> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
     let primary_path = validated_primary_path(session_id, dir)?;
     let broker_path = dir.join(format!("{session_id}.broker.jsonl"));
     let mut out = Vec::new();
@@ -347,35 +357,8 @@ fn probe_session_segments(
         (SegmentKind::Primary, primary_path),
         (SegmentKind::Broker, broker_path),
     ] {
-        let probe = match nono::open_file_no_follow(
-            &path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        ) {
-            Ok(_) => SegmentProbe::Present,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            // `open_file_no_follow`'s two refusal texts (reparse point first:
-            // a directory junction is both).
-            Err(e) if e.to_string().contains("is a reparse point") => {
-                SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
-            }
-            Err(e) if e.to_string().contains("is a directory, not a regular file") => {
-                SegmentProbe::Refused(SEGMENT_DIRECTORY_REASON)
-            }
-            // A planted link inside a hardened sink inherits only the
-            // SYSTEM/Administrators ACEs, so the probe is denied. The
-            // directory entry's own attributes (read by listing the held
-            // sink, never by opening the entry) still name a reparse point.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    && entry_is_reparse_point(dir, &path) =>
-            {
-                SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
-            }
-            Err(e) => SegmentProbe::Unprobeable(format!(
-                "receipt: failed to probe segment {}: {e}",
-                path.display()
-            )),
+        let Some(probe) = probe_segment_path(dir, &path) else {
+            continue;
         };
         out.push((
             SegmentFile {
@@ -387,6 +370,47 @@ fn probe_session_segments(
         ));
     }
     Ok(out)
+}
+
+/// The no-follow existence probe of ONE segment path under `dir` (plan
+/// 126.1-90): `None` when absent (`NotFound`), else what was found. Used by
+/// verify, show and list alike.
+#[cfg(target_os = "windows")]
+fn probe_segment_path(dir: &Path, path: &Path) -> Option<SegmentProbe> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let probe = match nono::open_file_no_follow(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    ) {
+        Ok(_) => SegmentProbe::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // `open_file_no_follow`'s two refusal texts (reparse point first:
+        // a directory junction is both).
+        Err(e) if e.to_string().contains("is a reparse point") => {
+            SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
+        }
+        Err(e) if e.to_string().contains("is a directory, not a regular file") => {
+            SegmentProbe::Refused(SEGMENT_DIRECTORY_REASON)
+        }
+        // A planted link inside a hardened sink inherits only the
+        // SYSTEM/Administrators ACEs, so the probe is denied. The
+        // directory entry's own attributes (read by listing the held
+        // sink, never by opening the entry) still name a reparse point.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && entry_is_reparse_point(dir, path) =>
+        {
+            SegmentProbe::Refused(SEGMENT_REPARSE_REASON)
+        }
+        Err(e) => SegmentProbe::Unprobeable(format!(
+            "receipt: failed to probe segment {}: {e}",
+            path.display()
+        )),
+    };
+    Some(probe)
 }
 
 /// `true` when `dir`'s listing has an entry named exactly as `path`'s file
@@ -428,6 +452,10 @@ fn entry_is_reparse_point(dir: &Path, path: &Path) -> bool {
 /// empty-segment fail-closed rule lives in [`verify_records`], not here,
 /// since an empty segment is a legitimate (if unusual) `Ok` result for
 /// `show`/`list` to render as "no records."
+///
+/// Off Windows only (and in tests): on Windows every command reads through
+/// `read_segment_with_provenance` (no-follow open, plan 126.1-90).
+#[cfg(any(not(target_os = "windows"), test))]
 fn read_segment(path: &Path) -> Result<Vec<ReceiptRecord>> {
     let contents = std::fs::read_to_string(path).map_err(|e| {
         NonoError::Snapshot(format!(
@@ -498,7 +526,7 @@ fn cmd_list_in_dir(args: &ReceiptListArgs, dir: &Path) -> Result<()> {
     for seg in &segments {
         let kind_tag = format!("[{}]", seg.kind.label());
         let kind_label = theme::fg(&kind_tag, theme::current().subtext);
-        match read_segment(&seg.path) {
+        match read_listed_segment(&seg.path) {
             Ok(records) => match records.last() {
                 Some(last) => {
                     let entry_path = format!("{:?}", last.receipt.entry_path);
@@ -539,7 +567,7 @@ fn outcome_label(receipt: &EnforcementReceipt) -> colored::ColoredString {
 }
 
 fn list_entry_json(seg: &SegmentFile) -> serde_json::Value {
-    match read_segment(&seg.path) {
+    match read_listed_segment(&seg.path) {
         Ok(records) => serde_json::json!({
             "session_id": seg.session_id,
             "segment": seg.kind.label(),
@@ -554,6 +582,38 @@ fn list_entry_json(seg: &SegmentFile) -> serde_json::Value {
     }
 }
 
+/// A listed segment's records. Off Windows (D-18) the plain strict read.
+#[cfg(not(target_os = "windows"))]
+fn read_listed_segment(path: &Path) -> Result<Vec<ReceiptRecord>> {
+    read_segment(path)
+}
+
+/// A listed segment's records on Windows (plan 126.1-90, R7-B-IN-04): probed
+/// no-follow and read through the provenance reader; a link, a directory or
+/// a foreign descriptor is an `Err` reading `FOREIGN: not shown (<reason>)`,
+/// and its bytes are not read.
+#[cfg(target_os = "windows")]
+fn read_listed_segment(path: &Path) -> Result<Vec<ReceiptRecord>> {
+    let dir = path.parent().unwrap_or(path);
+    match probe_segment_path(dir, path) {
+        None => Err(NonoError::Snapshot(format!(
+            "receipt: segment {} is absent",
+            path.display()
+        ))),
+        Some(SegmentProbe::Refused(reason)) => Err(NonoError::Snapshot(format!(
+            "FOREIGN: not shown ({reason})"
+        ))),
+        Some(SegmentProbe::Unprobeable(e)) => Err(NonoError::Snapshot(e)),
+        Some(SegmentProbe::Present) => match read_segment_with_provenance(path)? {
+            LoadedSegment::Foreign(foreign) => Err(NonoError::Snapshot(format!(
+                "FOREIGN: not shown ({})",
+                foreign.reason
+            ))),
+            LoadedSegment::Read { records, .. } => records,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // nono receipt show
 // ---------------------------------------------------------------------------
@@ -564,7 +624,9 @@ fn cmd_show(args: ReceiptShowArgs) -> Result<()> {
 }
 
 /// The directory-parameterized core of `cmd_show` — see [`cmd_list_in_dir`]'s
-/// doc for why this split exists.
+/// doc for why this split exists. Off Windows (D-18) no provenance exists;
+/// the Windows implementation (below) prints each segment's provenance.
+#[cfg(not(target_os = "windows"))]
 fn cmd_show_in_dir(args: &ReceiptShowArgs, dir: &Path) -> Result<()> {
     let segments = segments_for_session(dir, &args.session_id)?;
 
@@ -615,6 +677,7 @@ fn cmd_show_in_dir(args: &ReceiptShowArgs, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn print_receipt_human(record: &ReceiptRecord) {
     let receipt = &record.receipt;
     eprintln!(
@@ -632,6 +695,194 @@ fn print_receipt_human(record: &ReceiptRecord) {
             layer_status_label(row.status)
         );
     }
+}
+
+/// One shown segment on Windows (plan 126.1-90, R7-B-IN-04).
+#[cfg(target_os = "windows")]
+enum ShownSegment {
+    /// The descriptor classified (protected or legacy) and the bytes,
+    /// read through the same handle, parsed.
+    Records {
+        provenance: Provenance,
+        records: Vec<ReceiptRecord>,
+    },
+    /// A foreign, low-labelled or link-reached segment: its records are
+    /// withheld; `reason` is the fixed foreign reason.
+    Withheld { reason: String },
+}
+
+/// Hold the sink and read every segment of `session_id` through the held
+/// sink (plan 126.1-90, R7-B-IN-04): the no-follow probe verify uses, then
+/// [`read_segment_with_provenance`]. A sink that cannot be held and
+/// classified shows nothing.
+///
+/// # Errors
+///
+/// `Err` when the sink cannot be held and classified, `session_id` is not
+/// filename-safe, no segment exists, or a segment cannot be opened, read or
+/// parsed.
+#[cfg(target_os = "windows")]
+fn shown_segments(session_id: &str, dir: &Path) -> Result<Vec<(SegmentFile, ShownSegment)>> {
+    let HeldSinkStatus { status, held } = held_sink_status(dir);
+    let Some(held) = held else {
+        return Err(NonoError::Snapshot(format!(
+            "receipt show: the sink {} could not be held and classified ({}); no segment is \
+             shown",
+            dir.display(),
+            status.reason()
+        )));
+    };
+    let segments = probe_session_segments(held.held.path(), session_id)?;
+    if segments.is_empty() {
+        return Err(NonoError::Snapshot(format!(
+            "receipt show: no receipt segment found for session {session_id} (checked both \
+             {session_id}.jsonl and {session_id}.broker.jsonl)"
+        )));
+    }
+    let mut out = Vec::new();
+    for (seg, probe) in segments {
+        let shown = match probe {
+            SegmentProbe::Refused(reason) => ShownSegment::Withheld {
+                reason: reason.to_string(),
+            },
+            SegmentProbe::Unprobeable(e) => return Err(NonoError::Snapshot(e)),
+            SegmentProbe::Present => match read_segment_with_provenance(&seg.path)? {
+                LoadedSegment::Foreign(foreign) => ShownSegment::Withheld {
+                    reason: foreign.reason,
+                },
+                LoadedSegment::Read {
+                    provenance,
+                    records,
+                } => ShownSegment::Records {
+                    provenance,
+                    records: records?,
+                },
+            },
+        };
+        out.push((seg, shown));
+    }
+    // The holds are dropped only after every segment was read.
+    drop(held);
+    Ok(out)
+}
+
+/// The human lines of one record (uncoloured).
+#[cfg(target_os = "windows")]
+fn receipt_human_lines(record: &ReceiptRecord) -> Vec<String> {
+    let receipt = &record.receipt;
+    let mut lines = vec![format!(
+        "    [{}] pid={} entry_path={:?} token_arm={:?} outcome={:?}",
+        record.sequence, receipt.pid, receipt.entry_path, receipt.token_arm, receipt.outcome,
+    )];
+    for row in &receipt.layers {
+        lines.push(format!(
+            "        {:<28} {}",
+            format!("{:?}", row.id),
+            layer_status_label(row.status)
+        ));
+    }
+    lines
+}
+
+/// The human `show` lines on Windows, segment by segment: the provenance
+/// line, then the records, or `FOREIGN: not shown (<reason>)` instead.
+#[cfg(target_os = "windows")]
+fn show_lines(shown: &[(SegmentFile, ShownSegment)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (seg, segment) in shown {
+        lines.push(String::new());
+        lines.push(format!(
+            "  {} segment ({})",
+            seg.kind.label(),
+            seg.path.display()
+        ));
+        match segment {
+            ShownSegment::Withheld { reason } => {
+                lines.push(format!("    FOREIGN: not shown ({reason})"));
+            }
+            ShownSegment::Records {
+                provenance,
+                records,
+            } => {
+                lines.push(match provenance {
+                    Provenance::Protected { writer } => {
+                        format!("    provenance: protected (writer {writer})")
+                    }
+                    Provenance::Legacy { owner } => {
+                        format!("    provenance: legacy (owner {owner})")
+                    }
+                });
+                if records.is_empty() {
+                    lines.push("    empty segment (0 records)".to_string());
+                }
+                for record in records {
+                    lines.extend(receipt_human_lines(record));
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// The `show --json` value on Windows: one entry per segment with its
+/// `provenance` (`protected`, `legacy` or `foreign`); a foreign entry has a
+/// `reason` and no `records`.
+#[cfg(target_os = "windows")]
+fn show_json(shown: &[(SegmentFile, ShownSegment)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        shown
+            .iter()
+            .map(|(seg, segment)| match segment {
+                ShownSegment::Withheld { reason } => serde_json::json!({
+                    "segment": seg.kind.label(),
+                    "provenance": "foreign",
+                    "reason": reason,
+                }),
+                ShownSegment::Records {
+                    provenance: Provenance::Protected { writer },
+                    records,
+                } => serde_json::json!({
+                    "segment": seg.kind.label(),
+                    "provenance": "protected",
+                    "writer_sid": writer,
+                    "records": records.iter().map(record_json).collect::<Vec<_>>(),
+                }),
+                ShownSegment::Records {
+                    provenance: Provenance::Legacy { owner },
+                    records,
+                } => serde_json::json!({
+                    "segment": seg.kind.label(),
+                    "provenance": "legacy",
+                    "owner_sid": owner,
+                    "records": records.iter().map(record_json).collect::<Vec<_>>(),
+                }),
+            })
+            .collect(),
+    )
+}
+
+/// Windows `show` (plan 126.1-90, R7-B-IN-04): the segments are read through
+/// the held sink with the provenance reader verify uses; each segment's
+/// provenance is printed before its records, and the records of a foreign,
+/// low-labelled or link-reached segment are withheld.
+#[cfg(target_os = "windows")]
+fn cmd_show_in_dir(args: &ReceiptShowArgs, dir: &Path) -> Result<()> {
+    let shown = shown_segments(&args.session_id, dir)?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&show_json(&shown))
+            .map_err(|e| NonoError::Snapshot(format!("JSON serialization failed: {e}")))?;
+        println!("{json}");
+        return Ok(());
+    }
+    eprintln!(
+        "{} Enforcement receipt(s) for session: {}",
+        prefix(),
+        args.session_id.white().bold(),
+    );
+    for line in show_lines(&shown) {
+        eprintln!("{line}");
+    }
+    Ok(())
 }
 
 fn receipt_summary_json(receipt: &EnforcementReceipt) -> serde_json::Value {
@@ -4384,6 +4635,179 @@ mod tests {
             assert_eq!(json["sink_hardened"], false, "as {verifier}");
             assert_legacy_sink_exit(exit);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Plan 126.1-90 Task 3 (R7-B-IN-04): `show` prints provenance.
+    // -----------------------------------------------------------------
+
+    /// A pid no other fixture uses: a record field that must not appear
+    /// when a segment's records are withheld.
+    #[cfg(target_os = "windows")]
+    const SHOW_MARKER_PID: u32 = 909_017;
+
+    #[cfg(target_os = "windows")]
+    fn marked_records(session_id: &str) -> Vec<ReceiptRecord> {
+        let mut receipt = sample_receipt(session_id, SessionOutcome::Ran);
+        receipt.pid = SHOW_MARKER_PID;
+        chain_of(vec![receipt])
+    }
+
+    /// No record field of the marked fixture appears in `text`.
+    #[cfg(target_os = "windows")]
+    fn assert_no_record_fields(text: &str) {
+        for needle in [
+            SHOW_MARKER_PID.to_string().as_str(),
+            "pid=",
+            "\"records\"",
+            "leaf_hash",
+            "chain_head",
+        ] {
+            assert!(!text.contains(needle), "{needle} shown: {text}");
+        }
+    }
+
+    /// Plan 126.1-90: `show` on a Hardened scratch sink with a protected
+    /// primary prints `provenance: protected (writer <sid>)` BEFORE the
+    /// records, and `show --json` carries `provenance: protected`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn show_prints_provenance() {
+        let root = tempdir().unwrap();
+        let hardened = HardenedScratchSink::new(root.path());
+        let _seam =
+            crate::receipt_sink::test_sink_root::Override::with_trusted_chain(root.path().into());
+        write_session_fixture(
+            &hardened.sink.join("p90-show.jsonl"),
+            &marked_records("p90-show"),
+        );
+        let user = nono::current_user_sid_string().unwrap();
+
+        let shown = shown_segments("p90-show", &hardened.sink).unwrap();
+        let lines = show_lines(&shown);
+        let provenance_at = lines
+            .iter()
+            .position(|l| *l == format!("    provenance: protected (writer {user})"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let record_at = lines
+            .iter()
+            .position(|l| l.starts_with("    [0] pid="))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(provenance_at < record_at, "{lines:?}");
+        assert!(lines[record_at].contains(&SHOW_MARKER_PID.to_string()));
+        let json = show_json(&shown);
+        assert_eq!(json[0]["provenance"], "protected", "{json}");
+        assert_eq!(json[0]["writer_sid"], user.as_str());
+        assert_eq!(json[0]["records"].as_array().unwrap().len(), 1);
+        for json in [false, true] {
+            cmd_show_in_dir(
+                &ReceiptShowArgs {
+                    session_id: "p90-show".to_string(),
+                    json,
+                    help: None,
+                },
+                &hardened.sink,
+            )
+            .unwrap();
+        }
+    }
+
+    /// Plan 126.1-90: a low-labelled primary (the plan-78 fixture: created
+    /// in a sink carrying an inheritable Low label) is shown as `FOREIGN: not
+    /// shown (<reason>)`, and none of its record fields appear, human or
+    /// JSON (`provenance: foreign`, no `records`).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn show_hides_foreign_segment() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("low");
+        std::fs::create_dir(&sink).unwrap();
+        set_inheritable_low_label(&sink);
+        let primary = sink.join("p90-low.jsonl");
+        write_session_fixture(&primary, &marked_records("p90-low"));
+        assert_eq!(label_rids(&primary), vec![0x1000]);
+
+        let shown = shown_segments("p90-low", &sink).unwrap();
+        let lines = show_lines(&shown);
+        assert!(
+            lines
+                .iter()
+                .any(|l| *l == format!("    FOREIGN: not shown ({SEGMENT_LOW_LABEL_REASON})")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("provenance:")),
+            "{lines:?}"
+        );
+        assert_no_record_fields(&lines.join("\n"));
+        let json = show_json(&shown);
+        assert_eq!(json[0]["provenance"], "foreign", "{json}");
+        assert_eq!(json[0]["reason"], SEGMENT_LOW_LABEL_REASON);
+        assert!(json[0].get("records").is_none(), "{json}");
+        assert_no_record_fields(&serde_json::to_string(&json).unwrap());
+    }
+
+    /// Plan 126.1-90: a junction (and, when the host allows it, a file
+    /// symbolic link) at the segment name is not followed: `FOREIGN: not
+    /// shown (... reparse point)`, though the target holds a readable
+    /// session (control).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn show_refuses_link() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("sink");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&sink).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for id in ["p90-show-j", "p90-show-s"] {
+            write_session_fixture(&outside.join(format!("{id}.jsonl")), &marked_records(id));
+        }
+        let control = shown_segments("p90-show-s", &outside).unwrap();
+        assert!(
+            show_lines(&control)
+                .iter()
+                .any(|l| l.contains(&SHOW_MARKER_PID.to_string())),
+            "control: the target is readable"
+        );
+        mklink_junction(&sink.join("p90-show-j.jsonl"), &outside);
+        let symlink_privilege = std::os::windows::fs::symlink_file(
+            outside.join("p90-show-s.jsonl"),
+            sink.join("p90-show-s.jsonl"),
+        )
+        .is_ok();
+        println!("symlink_privilege={symlink_privilege}");
+        let mut ids = vec!["p90-show-j"];
+        if symlink_privilege {
+            ids.push("p90-show-s");
+        }
+        for id in ids {
+            let shown = shown_segments(id, &sink).unwrap();
+            let lines = show_lines(&shown);
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| *l == format!("    FOREIGN: not shown ({SEGMENT_REPARSE_REASON})")),
+                "{id}: {lines:?}"
+            );
+            assert!(SEGMENT_REPARSE_REASON.ends_with("reparse point"));
+            assert_no_record_fields(&lines.join("\n"));
+            let json = show_json(&shown);
+            assert_eq!(json[0]["provenance"], "foreign", "{id}: {json}");
+            assert!(json[0].get("records").is_none(), "{id}: {json}");
+        }
+        // `list` probes no-follow too: the link is a FOREIGN row, never read.
+        let listed = discover_segments(&sink).unwrap();
+        let junction = listed
+            .iter()
+            .find(|s| s.session_id == "p90-show-j")
+            .unwrap_or_else(|| panic!("the link is listed: {listed:?}"));
+        let row = list_entry_json(junction);
+        let error = row["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("FOREIGN: not shown") && error.contains("reparse point"),
+            "{row}"
+        );
+        assert_no_record_fields(&row.to_string());
     }
 
     /// Structural secondary guard: the provenance reader opens the file once

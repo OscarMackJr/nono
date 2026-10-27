@@ -2046,8 +2046,10 @@ mod broker {
                 .to_string(),
             "Existing records are frozen first (their inherited access is copied to explicit \
              access), so no record is moved, rewritten or deleted and none changes effective \
-             access; hard-linked records are frozen too, and only reparse-point children \
-             (junctions, symbolic links) are skipped and listed, never frozen."
+             access; hard-linked records are frozen too, and freezing one also freezes the same \
+             file under its other names, wherever they are (a DACL belongs to the file, not the \
+             name); only reparse-point children (junctions, symbolic links) are skipped and \
+             listed, never frozen."
                 .to_string(),
             "These commands cannot revoke a handle another user opened on the sink or a record \
              before they ran; end those sessions before relying on the hardened shape."
@@ -2184,7 +2186,9 @@ mod broker {
 
     /// Mirror of `LEGACY_UNGUARDED_CONSEQUENCE` (plan 126.1-75).
     const MIRROR_LEGACY_UNGUARDED_CONSEQUENCE: &str = "receipts are still written to it, but \
-         whoever owns the sink or controls an ancestor of it can rename or delete them.";
+         whoever owns the sink or controls an ancestor of it can rename or delete them, and the \
+         sink was judged to deny every confined child only when nono read it: its owner can add \
+         an access entry afterwards, and no per-session deny entry is written to override it.";
 
     /// Mirror of `legacy_unguarded_hint_text` (plan 126.1-75).
     fn broker_legacy_unguarded_hint_text(

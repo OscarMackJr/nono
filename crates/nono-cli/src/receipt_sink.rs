@@ -95,7 +95,20 @@
 //! already denies every confined child there, and on the capped DACL of a
 //! writer-created sink the writer could not make the writes anyway. Those
 //! receipts are written but not protected from whoever owns the sink or
-//! controls the failing ancestor.
+//! controls the failing ancestor. The premise "the leaf denies every
+//! confined child" is TIME-OF-CHECK (plan 126.1-90, R7-B-IN-01): it holds
+//! when the verdict is read; the owning user can add an ACE afterwards, and
+//! Unguarded skips the per-session DENY ACEs that would have overridden it.
+//! A post-write DACL re-read is not implemented (deferred, plan 126.1-98).
+//!
+//! **Whose verdict.** The writer and guard path's verdict
+//! ([`HeldVerdict::verdict`]) is relative to the CURRENT user: a capped sink
+//! the current user owns passes the owner rule (plan 54 premise 3, writer
+//! protection). The verify verdict ([`HeldVerdict::verify_verdict`], plan
+//! 126.1-90, R7-B-WR-02) is ACCOUNT-INDEPENDENT: no account passes the owner
+//! rule, so a user-owned sink is Legacy(ForeignOwner) for every verifier, its
+//! owner included, and only a sink owned by SYSTEM, Administrators or
+//! TrustedInstaller can verify Hardened.
 //!
 //! # Shared plumbing, not a call site (Phase 118 Plan 05)
 //!
@@ -519,7 +532,9 @@ pub(crate) enum LegacyReason {
     /// cap).
     Descriptor,
     /// The DACL is hardened and capped by OWNER RIGHTS, but the owner is not
-    /// the current user (R5-B-CR-01 fix 2).
+    /// the current user (R5-B-CR-01 fix 2). In the verify verdict (plan
+    /// 126.1-90) there is no reference account: every capped sink whose
+    /// owner is not trusted gets this reason.
     ForeignOwner,
     /// A mandatory label below Medium, or any label without `NO_WRITE_UP`,
     /// effective or inheritable (R5-B-IN-01, R6-B-WR-03).
@@ -1673,7 +1688,9 @@ impl SinkSetupBlock {
 ///    points. The filter is the ReparsePoint ATTRIBUTE, the same test as
 ///    the link checks, so a hard-linked record (PowerShell's
 ///    `LinkType = HardLink`) is frozen like any other (plan 126.1-79,
-///    R6-B-IN-05). Running the freeze FIRST means no later command changes
+///    R6-B-IN-05); freezing it also freezes the same file under its other
+///    names, wherever they are, since a DACL belongs to the file, not the
+///    name (plan 126.1-90, R7-B-IN-02, stated in the notes). Running the freeze FIRST means no later command changes
 ///    an existing record's effective access, and no record is moved,
 ///    rewritten or deleted;
 /// 4. harden the parent ([`ancestor_commands`], `/reset` included, so an
@@ -1701,8 +1718,10 @@ pub(crate) fn sink_setup_block(sink: &Path) -> Result<SinkSetupBlock> {
             .to_string(),
         "Existing records are frozen first (their inherited access is copied to explicit \
          access), so no record is moved, rewritten or deleted and none changes effective \
-         access; hard-linked records are frozen too, and only reparse-point children \
-         (junctions, symbolic links) are skipped and listed, never frozen."
+         access; hard-linked records are frozen too, and freezing one also freezes the same \
+         file under its other names, wherever they are (a DACL belongs to the file, not the \
+         name); only reparse-point children (junctions, symbolic links) are skipped and \
+         listed, never frozen."
             .to_string(),
         "These commands cannot revoke a handle another user opened on the sink or a record \
          before they ran; end those sessions before relying on the hardened shape."
@@ -1877,7 +1896,9 @@ fn sink_hint_text(sink: &Path, cause: SinkHintCause) -> String {
 /// half of the cause's first sentence. Mirrored by the broker
 /// (`MIRROR_LEGACY_UNGUARDED_CONSEQUENCE`).
 const LEGACY_UNGUARDED_CONSEQUENCE: &str = "receipts are still written to it, but whoever owns \
-     the sink or controls an ancestor of it can rename or delete them.";
+     the sink or controls an ancestor of it can rename or delete them, and the sink was judged to \
+     deny every confined child only when nono read it: its owner can add an access entry \
+     afterwards, and no per-session deny entry is written to override it.";
 
 /// The LegacyUnguarded hint (plan 126.1-75, R6-B-WR-01): the first sentence
 /// naming the sink and `reason`, then the pointer, the notes, the setup
@@ -2946,6 +2967,14 @@ pub(crate) enum LegacyGuardAction {
 ///
 /// What this does NOT give, and the warning says: whoever owns the sink, or
 /// controls the failing ancestor, can rename or delete the records.
+///
+/// For `ForeignOwner` the premise "the leaf already denies every confined
+/// child" is TIME-OF-CHECK (plan 126.1-90, R7-B-IN-01): it holds when the
+/// verdict is read. The owning user may add an ACE afterwards, and
+/// `Unguarded` skips the per-session DENY ACEs that would have overridden it.
+/// The warning says so ([`LEGACY_UNGUARDED_CONSEQUENCE`]). An optional
+/// post-write DACL re-read is not implemented; plan 126.1-98 records it as
+/// deferred.
 ///
 /// No wildcard: a new [`LegacyReason`] fails to compile until it is
 /// classified here.
