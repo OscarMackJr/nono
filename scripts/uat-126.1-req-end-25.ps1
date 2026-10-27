@@ -23,7 +23,7 @@
 # tests' cfg(test) sink override, plan 126.1-46: the sink is <root>\nono\receipts,
 # auto-created hardened by the writer), and removes the variable and the scratch root at
 # exit. A hardened sink that holds chain files cannot be removed non-elevated (by
-# design); the script then prints the elevated Remove-Item for it as BLOCK R25-Z, only when
+# design); the script then prints the elevated link-safe delete for it as BLOCK R25-Z, only when
 # every check passed. No step writes to the real C:\ProgramData\nono by design.
 #
 # Plan 126.1-86 (R6-C-WR-04/05/06, R6-C-IN-06/08): the snapshot, the scratch-root guard, the
@@ -39,6 +39,22 @@
 # created. Every residue path (the scratch root and each `residue_path='<path>'` line a test
 # prints) is re-validated before it reaches elevated text, and the block file is written only
 # when the run passes.
+#
+# Plan 126.1-96 (round 8; R7-C-WR-01, R7-C-IN-02, R7-C-IN-07):
+#   - every BLOCK R25-Z line is the library's Format-LinkSafeDelete line (re-checked at paste
+#     time, refused on a reparse point, never traversing a link), and the non-elevated scratch
+#     delete in the finally runs that same line in-process; a throw is logged and the path is
+#     reported as residue, never swallowed, and it never changes the exit code;
+#   - the run clears this harness's earlier block files and transcripts, binds BLOCK R25-Z to a
+#     fresh nonce and writes { nonce, log, exit_code, r25z_printed } to
+#     %TEMP%\uat-126.1-req-end-25-state.json; uat-126.1-r7-sink.ps1 -Phase verify checks R25-Z's
+#     transcript against that nonce and the exercised-shell rule;
+#   - the write-class row asserts the measurement line's write_dac_denied, delete_denied,
+#     rename_denied and end_create_denied fields, and the token_arm row requires exactly
+#     Some(WriteRestricted);
+#   - every check row and the RESULT line also go to the run log.
+# Paste order: run this script AFTER uat-126.1-r7-sink.ps1 -Phase prepare has printed its pinned
+# hash, and paste BLOCK R25-Z with R7-A..R7-S, so the r7 spanning row covers it.
 
 $ErrorActionPreference = 'Stop'
 # cargo writes progress to stderr; never promote that to a terminating error.
@@ -94,6 +110,35 @@ if (-not $tempRoot) {
     Write-Host "FAIL: the temp directory cannot be resolved by final path."
     exit 1
 }
+# Plan 126.1-96 (R7-C-IN-02): clear this harness's earlier block files and transcripts before
+# anything else writes, and bind this run's block to a fresh nonce.
+$Harness = 'req-end-25'
+$cleared = Clear-UatBlockArtifacts -Harness $Harness
+$nonce = New-UatNonce
+$logPath = Join-Path $tempRoot ("uat-126.1-req-end-25-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+Set-UatCheckLog $logPath
+$r25StatePath = Join-Path $tempRoot 'uat-126.1-req-end-25-state.json'
+function Write-R25State {
+    param([int]$ExitCode, [bool]$Printed)
+    [ordered]@{ nonce = $nonce; log = $logPath; exit_code = $ExitCode; r25z_printed = $Printed } | ConvertTo-Json | Set-Content -LiteralPath $r25StatePath -Encoding UTF8
+}
+Write-R25State -ExitCode -1 -Printed $false
+Write-Host ("Run nonce: uat_nonce={0} (state {1})" -f $nonce, $r25StatePath)
+Write-Host ("Earlier block artifacts cleared: {0}" -f $(if (@($cleared).Count -gt 0) { @($cleared) -join ', ' } else { 'none' }))
+[System.IO.File]::AppendAllText($logPath, ("uat_nonce={0}`nstate={1}`ncleared={2}`n" -f $nonce, $r25StatePath, (@($cleared) -join ',')), (New-Object System.Text.UTF8Encoding($false)))
+
+# Run one Format-LinkSafeDelete line IN-PROCESS. Returns Ok and Error; never swallows a throw.
+function Invoke-R25LinkSafeDeleteInProcess {
+    param($Validated)
+    try {
+        $line = Format-LinkSafeDelete $Validated
+        & ([scriptblock]::Create($line))
+        return (New-Object PSObject -Property @{ Ok = $true; Error = '' })
+    } catch {
+        return (New-Object PSObject -Property @{ Ok = $false; Error = $_.Exception.Message })
+    }
+}
+
 $realLogPath = Join-Path $tempRoot ("uat-126.1-req-end-25-realsink-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 $realBefore = Get-SinkSnapshot $realNono
 @("===== real C:\ProgramData\nono before (read only): $realNono =====", $realBefore) | Add-Content -LiteralPath $realLogPath -Encoding UTF8
@@ -107,7 +152,7 @@ if (-not $scratchCheck.Ok) {
 }
 $scratchRoot = $scratchCheck.Path
 New-Item -ItemType Directory -Force -Path $scratchRoot | Out-Null
-Initialize-UatBlocks -Harness 'req-end-25'
+Initialize-UatBlocks -Harness $Harness -Nonce $nonce
 $savedLiveRoot = $env:NONO_LIVE_SINK_ROOT
 $env:NONO_LIVE_SINK_ROOT = $scratchRoot
 Write-Host ("Scratch sink root (NONO_LIVE_SINK_ROOT): {0}" -f $scratchRoot)
@@ -126,7 +171,6 @@ try {
 # ---------------------------------------------------------------------------
 # 2. Run the live test
 # ---------------------------------------------------------------------------
-$logPath = Join-Path $env:TEMP ("uat-126.1-req-end-25-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
 Write-Host ""
 Write-Host "Running: cargo test -p nono-sandbox-cli --bin nono $TestName -- --ignored --nocapture"
 Write-Host "Log:     $logPath"
@@ -139,7 +183,8 @@ $output = & cargo test -p nono-sandbox-cli --bin nono $TestName -- --ignored --n
 $cargoExit = $LASTEXITCODE
 $ErrorActionPreference = $prevPref
 
-$output | Set-Content -LiteralPath $logPath -Encoding UTF8
+# Appended: the log already holds the nonce lines, and every check row follows.
+$output | Add-Content -LiteralPath $logPath -Encoding UTF8
 $output | Where-Object {
     $_ -match '^(running \d+ test|test .+ \.\.\. |test result:|agent_files_acl_live measurement:|thread .+ panicked|error)'
 } | ForEach-Object { Write-Host "  $_" }
@@ -167,6 +212,7 @@ if ($text -match 'agent_files_acl_live measurement: token_arm=(\S+) child_exit=(
     $rawArm = $m[1]
     $armValue = if ($rawArm -match '^Some\((.+)\)$') { $Matches[1] } else { $rawArm }
     $measure = [ordered]@{
+        token_arm_raw = $rawArm
         token_arm   = $armValue
         child_exit  = [int]$m[2]
         revoked     = $m[3]
@@ -182,11 +228,22 @@ $readOk = $ranOk -and ($null -ne $measure) -and ($measure.child_exit -eq 0)
 $readDetail = if ($measure) { "child exit {0} (14/15/16 = could not read receipt/agent/control)" -f $measure.child_exit } else { 'no measurement line in the test output' }
 $allOk = (Write-Check 'Child read both files' $readOk $readDetail) -and $allOk
 
-# Write denial: the test asserts no MARK in the receipt or the agent record, no file
-# created in the session directory, both files still valid JSON (agent record
-# schema-valid), and that the positive-control file WAS written (probe not blind).
-$writeOk = $ranOk
-$allOk = (Write-Check 'Both write attempts denied' $writeOk 'append to receipt and agent record and create-in-dir all denied; control file written (asserted inside the passing test)') -and $allOk
+# Write denial (plan 126.1-96, R7-C-IN-07): the row asserts the measurement line's own fields,
+# not only that the test passed. Each of write_dac_denied, delete_denied, rename_denied and
+# end_create_denied must be present and exactly 'true'; an absent or false field FAILs. (The
+# test itself also asserts no MARK in either file, no file created in the session directory,
+# both files still valid JSON, and the positive-control file written.)
+$plan19Fields = @('write_dac_denied', 'delete_denied', 'rename_denied', 'end_create_denied')
+$measureLine = ($output | Where-Object { $_ -match 'agent_files_acl_live measurement:' } | Select-Object -First 1)
+$plan19Values = [ordered]@{}
+foreach ($field in $plan19Fields) {
+    $value = $null
+    if ($measureLine -and ("$measureLine" -match ("\b{0}=(\w+)" -f $field))) { $value = $Matches[1] }
+    $plan19Values[$field] = $value
+}
+$writeOk = $ranOk -and ($plan19Values['write_dac_denied'] -ceq 'true') -and ($plan19Values['delete_denied'] -ceq 'true') -and ($plan19Values['rename_denied'] -ceq 'true') -and ($plan19Values['end_create_denied'] -ceq 'true')
+$writeDetail = (@($plan19Fields | ForEach-Object { "{0}={1}" -f $_, $(if ($null -eq $plan19Values[$_]) { '<missing>' } else { $plan19Values[$_] }) }) -join ' ') + ("; test ran ok {0}" -f $ranOk)
+$allOk = (Write-Check 'Write-class attempts denied (write_dac, delete, rename, end_create)' $writeOk $writeDetail) -and $allOk
 
 # Hash: the receipt projection the child saw hashes to the leaf_hash of the chain
 # record this run appended to the scratch sink.
@@ -211,11 +268,8 @@ $allOk = (Write-Check 'Hashes unchanged' $hashOk $hashDetail) -and $allOk
 # Plan 126.1-19: WRITE_DAC (icacls grant on both files and the directory),
 # delete of both files, rename of .agent.json and creation of <sid>.end.json by
 # the real child. Each field must be exactly 'true'; a missing field FAILS.
-$plan19Fields = @('write_dac_denied', 'delete_denied', 'rename_denied', 'end_create_denied')
-$measureLine = ($output | Where-Object { $_ -match 'agent_files_acl_live measurement:' } | Select-Object -First 1)
 foreach ($field in $plan19Fields) {
-    $value = $null
-    if ($measureLine -and ("$measureLine" -match ("\b{0}=(\w+)" -f $field))) { $value = $Matches[1] }
+    $value = $plan19Values[$field]
     $fieldOk = ($value -eq 'true')
     $fieldDetail = if ($null -eq $value) { 'field missing from the measurement line' } else { "{0}={1}" -f $field, $value }
     Write-Host ("{0}: {1}" -f $field, $(if ($null -eq $value) { '<missing>' } else { $value }))
@@ -225,10 +279,13 @@ foreach ($field in $plan19Fields) {
 # token_arm: printed by the test from the receipt it read back. The test pins the
 # ExecConfig shape `nono run` builds without windows_low_il_broker, for which
 # select_windows_token_arm returns WriteRestricted.
+# Plan 126.1-96 (R7-C-IN-07): PASS only on exactly Some(WriteRestricted), the value the sixth run
+# measured; the detail names the value seen.
 $armOk = $false
+$armSeen = if ($measure) { $measure.token_arm_raw } else { '<not recorded>' }
 if ($measure) {
     $arm = $measure.token_arm
-    $armOk = $true
+    $armOk = ($measure.token_arm_raw -ceq 'Some(WriteRestricted)')
     Write-Host ""
     Write-Host ("token_arm (recorded by the test from the receipt): {0}" -f $arm)
     Write-Host "Copy this value into 126.1-UAT.md (O1 input for Liam)."
@@ -237,7 +294,7 @@ if ($measure) {
     Write-Host "token_arm: NOT RECORDED (no measurement line). The arm this test pins is"
     Write-Host "WriteRestricted (non-PTY, no windows_low_il_broker), but it was not observed."
 }
-$allOk = (Write-Check 'token_arm recorded' $armOk $(if ($measure) { $measure.token_arm } else { 'not recorded' })) -and $allOk
+$allOk = (Write-Check 'token_arm is exactly Some(WriteRestricted)' $armOk ("token_arm={0} (required: Some(WriteRestricted))" -f $armSeen)) -and $allOk
 
 # ---------------------------------------------------------------------------
 # 4. Plan 126.1-29 (R2-B-CR-02): a grandchild that outlives the main child
@@ -315,20 +372,28 @@ $realCmp = Compare-SinkSnapshot $realBefore $realAfter $realNono
 $allOk = (Write-Check 'real_nono_untouched' ($realCmp.Verdict -eq 'PASS') ("{0} [{1}]; snapshots in {2}" -f $realCmp.Text, $realCmp.Verdict, $realLogPath)) -and $allOk
 
 Write-Host ""
-if ($allOk) {
-    Write-Host "RESULT: PASS (all checks). Full cargo output: $logPath"
-    $exitCode = 0
-} else {
-    Write-Host "RESULT: FAIL (see FAIL rows above). Full cargo output: $logPath"
-    $exitCode = 1
-}
+Write-UatResult $allOk
+Write-Host "Full cargo output and every check row: $logPath"
+if ($allOk) { $exitCode = 0 } else { $exitCode = 1 }
 } finally {
     $env:NONO_LIVE_SINK_ROOT = $savedLiveRoot
-    Remove-Item -Recurse -Force -LiteralPath $scratchRoot -ErrorAction SilentlyContinue
+    # R7-C-WR-01: the non-elevated scratch delete is the link-safe line, run in-process. A throw
+    # (a writer-created hardened sink, by design; a ReadOnly file, W7) is logged and the path is
+    # reported as residue below; it never changes $exitCode.
+    if ($null -ne (Get-UatAttributes $scratchRoot)) {
+        $sv = Test-UatResiduePath -Path $scratchRoot -Residue
+        if ($sv.Ok) {
+            $sd = Invoke-R25LinkSafeDeleteInProcess $sv
+            if (-not $sd.Ok) { Write-UatWarn 'scratch root not removed non-elevated (link-safe delete)' ("{0}; residue_path='{1}' (a writer-created hardened sink cannot be removed non-elevated, by design; BLOCK R25-Z removes it)" -f $sd.Error, $scratchRoot) }
+        } else {
+            Write-UatWarn 'scratch root not removed non-elevated (validation refused it)' ("{0}; residue_path='{1}'" -f $sv.Reason, $scratchRoot)
+        }
+    }
     # Residue: the scratch root (a writer-created hardened sink with chain files cannot be
     # removed non-elevated, by design) and every `residue_path='<path>'` a live test printed.
     # Each path is re-validated here (Test-UatResiduePath -Residue) and quoted through
     # Format-ElevatedLiteral; the cleanup block is printed only when every check passed.
+    $r25zPrinted = $false
     $candidates = @($scratchRoot) + @(Get-UatResidueLines (@($output) + @($gcOutput)))
     $cleanup = New-Object System.Collections.Generic.List[string]
     $refusedResidue = New-Object System.Collections.Generic.List[string]
@@ -337,7 +402,7 @@ if ($allOk) {
         if (-not (Test-Path -LiteralPath $candidate)) { continue }
         $v = Test-UatResiduePath -Path $candidate -Residue
         if ($v.Ok) {
-            $line = "Remove-Item -Recurse -Force -LiteralPath {0} -ErrorAction Continue" -f (Format-ElevatedLiteral $v)
+            $line = Format-LinkSafeDelete $v
             if (-not $cleanup.Contains($line)) { $cleanup.Add($line) }
         } else {
             $refusedResidue.Add($v.Reason)
@@ -348,11 +413,19 @@ if ($allOk) {
         Write-Host ""
         Write-Host "Scratch residue: a non-elevated user cannot delete a writer-created hardened sink with entries (by design)."
         if (($exitCode -eq 0) -and (Write-ElevatedBlock 'R25-Z' 'cleanup' $cleanup.ToArray())) {
+            $r25zPrinted = $true
             Write-Host "Paste BLOCK R25-Z into an ELEVATED PowerShell."
+            Write-Host "Paste BLOCK R25-Z after ``uat-126.1-r7-sink.ps1 -Phase prepare`` has printed its pinned hash, with R7-A..R7-S, so the r7 spanning row covers it."
         } else {
             Write-Host "This run did not pass: no elevated block is printed. Report the FAIL rows; the residue stays."
         }
     }
-    [void](Complete-ElevatedBlocks -Passed ($exitCode -eq 0))
+    $completed = Complete-ElevatedBlocks -Passed ($exitCode -eq 0)
+    try {
+        Write-R25State -ExitCode $exitCode -Printed $r25zPrinted
+    } catch {
+        Write-Host ("FAIL: the req-end-25 state could not be updated: {0}" -f $_.Exception.Message)
+        $exitCode = 1
+    }
 }
 exit $exitCode
