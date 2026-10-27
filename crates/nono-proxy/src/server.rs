@@ -1822,11 +1822,44 @@ async fn handle_forward_http(
         return deny_forward_upstream(stream, state.audit_log.as_ref(), &host, port, reason).await;
     }
 
+    // The forward path is transparent pass-through: no managed credential is
+    // ever consulted or injected, so the audit record positively asserts
+    // managed_credential_active = false (not merely omitted) — this is the
+    // T-109-12 mitigation the plan's threat model requires.
+    // R6-A-WR-01: the request already reached the origin, so the record is
+    // held by a drop guard built before the relay: a relay cancelled at a
+    // client write (proxy shutdown against a stalled client) still records
+    // the exchange once, with the status seen so far (502 before the first
+    // chunk).
+    let mut audit_guard = reverse::AuditOnDrop::new(|status_code| {
+        audit::log_l7_request(
+            state.audit_log.as_ref(),
+            audit::ProxyMode::Reverse,
+            &audit::EventContext {
+                auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+                managed_credential_active: Some(false),
+                ..audit::EventContext::default()
+            },
+            &audit::L7RequestInfo {
+                host: &host,
+                port,
+                method: &method,
+                path: &crate::redact::RedactedTarget {
+                    upstream: "",
+                    path: &inbound_path,
+                    phantom: state.session_token.as_str(),
+                }
+                .to_string(),
+                status: status_code,
+            },
+        );
+    });
+
     // Stream the response back to the client without buffering, tracking the
     // upstream status code for the audit record (mirrors the reverse-proxy
     // streaming loop in reverse.rs).
     let mut response_buf = [0u8; 8192];
-    let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
     loop {
@@ -1848,7 +1881,7 @@ async fn handle_forward_http(
         };
 
         if first_chunk {
-            status_code = reverse::parse_response_status(&response_buf[..n]);
+            audit_guard.status = reverse::parse_response_status(&response_buf[..n]);
             first_chunk = false;
         }
 
@@ -1871,33 +1904,7 @@ async fn handle_forward_http(
             }
         }
     }
-
-    // The forward path is transparent pass-through: no managed credential is
-    // ever consulted or injected, so the audit record positively asserts
-    // managed_credential_active = false (not merely omitted) — this is the
-    // T-109-12 mitigation the plan's threat model requires.
-    audit::log_l7_request(
-        state.audit_log.as_ref(),
-        audit::ProxyMode::Reverse,
-        &audit::EventContext {
-            auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
-            auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
-            managed_credential_active: Some(false),
-            ..audit::EventContext::default()
-        },
-        &audit::L7RequestInfo {
-            host: &host,
-            port,
-            method: &method,
-            path: &crate::redact::RedactedTarget {
-                upstream: "",
-                path: &inbound_path,
-                phantom: state.session_token.as_str(),
-            }
-            .to_string(),
-            status: status_code,
-        },
-    );
+    drop(audit_guard);
 
     Ok(())
 }
@@ -6858,6 +6865,82 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         false
+    }
+
+    #[tokio::test]
+    async fn forward_http_audit_on_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // R6-A-WR-01: an origin that answers 200 and streams a body forever;
+        // the client sends its request and never reads, so the forward
+        // relay blocks writing to the client. Proxy shutdown then cancels the
+        // connection task at that write. The request already reached the
+        // origin, so exactly one `log_l7_request` record must remain, with
+        // the status seen at the first chunk.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<()>();
+        let origin_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let _ = head_tx.send(());
+                if sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let chunk = vec![b'z'; 64 * 1024];
+                while sock.write_all(&chunk).await.is_ok() {}
+            }
+        });
+        let (handle, creds) = forward_close_proxy().await;
+        handle.set_forward_timeouts_for_test(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(120),
+        );
+        let weak = handle.state_weak();
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let head = format!(
+            "GET http://127.0.0.1:{origin_port}/big HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), head_rx)
+            .await
+            .expect("non-vacuity: the request reached the origin")
+            .unwrap();
+        // Let the relay fill the client's socket and block on its write.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(
+            handle.drain_audit_events().is_empty(),
+            "non-vacuity: the relay is still running (no record yet)"
+        );
+        handle.shutdown();
+        assert!(
+            slots_released(&weak).await,
+            "the cancelled connection must release its slot"
+        );
+        let events = handle.drain_audit_events();
+        assert_eq!(events.len(), 1, "exactly one record: {events:?}");
+        let ev = &events[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        assert_eq!(ev.status, Some(200), "the status seen at the first chunk");
+        assert_eq!(ev.target, "127.0.0.1");
+        assert_eq!(ev.managed_credential_active, Some(false));
+        drop(client);
+        origin_task.abort();
     }
 
     /// R4-A-WR-01: an origin that reads the request head and then resets the

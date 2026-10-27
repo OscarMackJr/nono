@@ -893,10 +893,6 @@ pub(crate) async fn handle_reverse_proxy(
         .await;
     }
 
-    // Stream the response back to the client without buffering.
-    // This handles SSE (text/event-stream), chunked transfer, and regular responses.
-    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
-
     // A-WR-07: an agent-session route records no path (the path and query
     // are agent traffic content). Other routes keep the redacted path.
     let audit_path = if ctx.route_store.is_session_route(&service) {
@@ -904,13 +900,23 @@ pub(crate) async fn handle_reverse_proxy(
     } else {
         Some(path_target(&upstream_path, phantom).to_string())
     };
-    audit::log_reverse_proxy(
-        ctx.audit_log,
-        &service,
-        &method,
-        audit_path.as_deref(),
-        status_code,
-    );
+    // R6-A-WR-01: the record is held by a drop guard built before the relay,
+    // so a relay cancelled at a client write (shutdown) still records the
+    // exchange once, with the status seen so far.
+    let mut audit_guard = AuditOnDrop::new(|status_code| {
+        audit::log_reverse_proxy(
+            ctx.audit_log,
+            &service,
+            &method,
+            audit_path.as_deref(),
+            status_code,
+        );
+    });
+
+    // Stream the response back to the client without buffering.
+    // This handles SSE (text/event-stream), chunked transfer, and regular responses.
+    relay_response_streaming(&mut tls_stream, stream, exchange, &mut audit_guard.status).await;
+    drop(audit_guard);
     Ok(())
 }
 
@@ -1245,10 +1251,6 @@ async fn handle_spiffe_route(
         return result;
     }
 
-    // Stream the response back to the client without buffering, under the
-    // same idle and overall bounds as every other reverse route.
-    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
-
     // SC2/D-08: log_l7_request (NOT log_reverse_proxy — the ctx-less function
     // kept untouched per Landmine L3), carrying structured spiffe_context.
     // The raw token never appears in this record (T-113-16) — only identity
@@ -1257,26 +1259,35 @@ async fn handle_spiffe_route(
     // A-WR-07: an agent-session route never reaches this handler (session
     // routes are synthesised with `spiffe: None`), so the path kept in this
     // record is never agent traffic.
-    audit::log_l7_request(
-        ctx.audit_log,
-        audit::ProxyMode::Reverse,
-        &audit::EventContext {
-            route_id: Some(service),
-            auth_mechanism: Some(managed_auth.audit_mechanism()),
-            auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
-            managed_credential_active: Some(true),
-            injection_mode: managed_auth.audit_injection_mode(),
-            spiffe_context: Some(material.spiffe_audit_context()),
-            ..Default::default()
-        },
-        &audit::L7RequestInfo {
-            host: &upstream_host,
-            port: upstream_port,
-            method: &method,
-            path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
-            status: status_code,
-        },
-    );
+    // R6-A-WR-01: held by a drop guard built before the relay, so a relay
+    // cancelled at a client write still records the exchange once.
+    let mut audit_guard = AuditOnDrop::new(|status_code| {
+        audit::log_l7_request(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            &audit::EventContext {
+                route_id: Some(service),
+                auth_mechanism: Some(managed_auth.audit_mechanism()),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+                managed_credential_active: Some(true),
+                injection_mode: managed_auth.audit_injection_mode(),
+                spiffe_context: Some(material.spiffe_audit_context()),
+                ..Default::default()
+            },
+            &audit::L7RequestInfo {
+                host: &upstream_host,
+                port: upstream_port,
+                method: &method,
+                path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
+                status: status_code,
+            },
+        );
+    });
+
+    // Stream the response back to the client without buffering, under the
+    // same idle and overall bounds as every other reverse route.
+    relay_response_streaming(&mut tls_stream, stream, exchange, &mut audit_guard.status).await;
+    drop(audit_guard);
 
     Ok(())
 }
@@ -1578,8 +1589,6 @@ async fn handle_spiffe_assertion_credential(
         return result;
     }
 
-    let status_code = relay_response_streaming(&mut tls_stream, stream, exchange).await?;
-
     // The assertion-cache path has no ManagedUpstreamAuth/UpstreamAuthMaterial
     // chain (Plan 113-03) — build the SpiffeAuditContext inline rather than
     // via UpstreamAuthMaterial::spiffe_audit_context(), which is specific to
@@ -1590,33 +1599,40 @@ async fn handle_spiffe_assertion_credential(
     let workload_spiffe_id = spiffe_assertion.cache.workload_spiffe_id.clone();
     let trust_domain = crate::auth::extract_trust_domain(&workload_spiffe_id);
 
-    audit::log_l7_request(
-        ctx.audit_log,
-        audit::ProxyMode::Reverse,
-        &audit::EventContext {
-            route_id: Some(service),
-            auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::SpiffeOAuthAssertion),
-            auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
-            managed_credential_active: Some(true),
-            injection_mode: Some(nono::undo::NetworkAuditInjectionMode::OAuth2),
-            spiffe_context: Some(nono::undo::SpiffeAuditContext {
-                workload_spiffe_id,
-                trust_domain,
-                svid_type: "jwt".to_string(),
-                source: "spire-workload-api".to_string(),
-                upstream_spiffe_id: None,
-                delegation: None,
-            }),
-            ..Default::default()
-        },
-        &audit::L7RequestInfo {
-            host: &upstream_host,
-            port: upstream_port,
-            method: &method,
-            path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
-            status: status_code,
-        },
-    );
+    // R6-A-WR-01: held by a drop guard built before the relay, so a relay
+    // cancelled at a client write still records the exchange once.
+    let mut audit_guard = AuditOnDrop::new(|status_code| {
+        audit::log_l7_request(
+            ctx.audit_log,
+            audit::ProxyMode::Reverse,
+            &audit::EventContext {
+                route_id: Some(service),
+                auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::SpiffeOAuthAssertion),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+                managed_credential_active: Some(true),
+                injection_mode: Some(nono::undo::NetworkAuditInjectionMode::OAuth2),
+                spiffe_context: Some(nono::undo::SpiffeAuditContext {
+                    workload_spiffe_id,
+                    trust_domain,
+                    svid_type: "jwt".to_string(),
+                    source: "spire-workload-api".to_string(),
+                    upstream_spiffe_id: None,
+                    delegation: None,
+                }),
+                ..Default::default()
+            },
+            &audit::L7RequestInfo {
+                host: &upstream_host,
+                port: upstream_port,
+                method: &method,
+                path: &spiffe_audit_path(upstream_path, ctx.session_token.as_str()),
+                status: status_code,
+            },
+        );
+    });
+
+    relay_response_streaming(&mut tls_stream, stream, exchange, &mut audit_guard.status).await;
+    drop(audit_guard);
 
     Ok(())
 }
@@ -2604,21 +2620,27 @@ async fn send_error(stream: &mut TcpStream, status: u16, reason: &str) -> Result
 /// 114-06 wires capture into those) — so this extraction deliberately
 /// does not touch them.
 ///
-/// Returns the parsed HTTP status code (502 if the response never
-/// produced a valid status line — identical to the pre-extraction
-/// behavior).
+/// Writes the parsed HTTP status code into `status_code` at the first
+/// chunk. The caller passes the field of its [`AuditOnDrop`] guard, which
+/// starts at 502 (the value recorded when the response never produced a
+/// valid status line, identical to the pre-extraction behavior).
 ///
 /// R3-A-WR-03: every upstream read is bounded by `bounds.idle` and the whole
 /// relay (client writes included) by `bounds.deadline`. On expiry or a client
 /// write failure the relay stops, the caller closes both sides and audits the
 /// status seen so far; nothing relayed is logged.
+///
+/// R6-A-WR-01: the status is written through `&mut u16`, not only returned,
+/// so a caller cancelled at any await of this loop (a client stall raced
+/// against proxy shutdown) still records the status seen so far through its
+/// guard's `Drop`.
 async fn relay_response_streaming<R: AsyncRead + Unpin>(
     tls_stream: &mut R,
     stream: &mut TcpStream,
     bounds: ExchangeBounds,
-) -> Result<u16> {
+    status_code: &mut u16,
+) {
     let mut response_buf = [0u8; 8192];
-    let mut status_code: u16 = 502;
     let mut first_chunk = true;
 
     loop {
@@ -2642,7 +2664,7 @@ async fn relay_response_streaming<R: AsyncRead + Unpin>(
         // "HTTP/1.1 200 OK\r\n..." — we need the 3-digit code after the
         // first space. We scan up to 32 bytes (enough for any valid status line).
         if first_chunk {
-            status_code = parse_response_status(&response_buf[..n]);
+            *status_code = parse_response_status(&response_buf[..n]);
             first_chunk = false;
         }
 
@@ -2662,8 +2684,42 @@ async fn relay_response_streaming<R: AsyncRead + Unpin>(
             }
         }
     }
+}
 
-    Ok(status_code)
+/// The status a streaming relay records when the upstream never produced a
+/// valid status line (the value `relay_response_streaming` starts from).
+pub(crate) const STREAMING_STATUS_UNSEEN: u16 = 502;
+
+/// R6-A-WR-01: the audit record of a streaming exchange, emitted when the
+/// guard is dropped. A streaming relay records "the upstream was contacted"
+/// together with the status seen, and its client writes are awaits that a
+/// client stall raced against proxy shutdown can cancel (the connection
+/// task's `select!` drops the handler future at its current await). Built
+/// right after the upstream contact, before the relay, with the site's own
+/// audit call in `record`; `Drop` is the single emit point, so a completed
+/// relay, every early return and a cancellation each emit exactly once, with
+/// the status seen so far (`STREAMING_STATUS_UNSEEN` before the first chunk).
+pub(crate) struct AuditOnDrop<F: FnOnce(u16)> {
+    /// The status to record; the relay writes it at the first chunk.
+    pub(crate) status: u16,
+    record: Option<F>,
+}
+
+impl<F: FnOnce(u16)> AuditOnDrop<F> {
+    pub(crate) fn new(record: F) -> Self {
+        Self {
+            status: STREAMING_STATUS_UNSEEN,
+            record: Some(record),
+        }
+    }
+}
+
+impl<F: FnOnce(u16)> Drop for AuditOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            record(self.status);
+        }
+    }
 }
 
 // ============================================================================
@@ -3067,9 +3123,10 @@ fn read_capture_body_path<'a>(body: &'a Value, path: &str) -> Option<&'a str> {
     current.as_str()
 }
 
-/// Which arm the capture relay's client write ended in (R5-A-WR-03). Every
-/// arm records the same single audit event; the arm is observable only to
-/// tests, through [`CAPTURE_CLIENT_WRITE_ARM`].
+/// Which arm the capture relay's client write ended in (R5-A-WR-03). The
+/// single audit event is emitted before the write (R6-A-WR-01), so no arm
+/// affects it; the arm is observable only to tests, through
+/// [`CAPTURE_CLIENT_WRITE_ARM`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClientWriteArm {
     Written,
@@ -3363,17 +3420,31 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
         phantom_ids,
     };
 
-    // Step 10: release to the client, bounded by the exchange deadline
-    // (R3-A-WR-03).
+    // Step 10: emit the record, then release to the client, bounded by the
+    // exchange deadline (R3-A-WR-03).
     //
-    // R5-A-WR-03: by now the credential reached the upstream, the upstream
-    // answered, and the rewrite minted phantoms and stored the real tokens.
-    // The audit is a record that the upstream was contacted, not a delivery
-    // receipt, so every outcome of this write (written, client I/O error,
-    // exchange deadline) records the same single `log_allowed` with the
-    // `capture_context` and returns `Ok(())`. This is the rule
-    // `relay_response_streaming` follows: a client-write failure breaks and
-    // the caller audits what was seen.
+    // R5-A-WR-03 / R6-A-WR-01: by now the credential reached the upstream,
+    // the upstream answered, and the rewrite minted phantoms and stored the
+    // real tokens. The audit is a record that the upstream was contacted,
+    // not a delivery receipt, and nothing in it depends on the write. It is
+    // therefore emitted BEFORE the release: every outcome of the write
+    // (written, client I/O error, exchange deadline, and a cancellation of
+    // this future at the write by proxy shutdown) leaves exactly one
+    // `log_allowed` with the `capture_context`. The match below only notes
+    // the arm (tests) and debug-logs it; every arm returns `Ok(())`.
+    audit::log_allowed(
+        audit_log,
+        audit::ProxyMode::Reverse,
+        &audit::EventContext {
+            route_id: Some(route_id),
+            capture_context: Some(capture_context),
+            ..Default::default()
+        },
+        route_id,
+        0,
+        "",
+    );
+
     let release = async {
         stream.write_all(response.as_bytes()).await?;
         stream.write_all(&rewritten_body).await?;
@@ -3393,19 +3464,6 @@ pub async fn relay_response_with_capture<R: AsyncRead + Unpin>(
             debug!("OAuth capture: client write hit the overall bound for route '{route_id}'");
         }
     }
-
-    audit::log_allowed(
-        audit_log,
-        audit::ProxyMode::Reverse,
-        &audit::EventContext {
-            route_id: Some(route_id),
-            capture_context: Some(capture_context),
-            ..Default::default()
-        },
-        route_id,
-        0,
-        "",
-    );
 
     Ok(())
 }
@@ -4260,6 +4318,251 @@ mod capture_relay_tests {
         drop(client_stream);
     }
 
+    /// R6-A-WR-01: the capture relay against a client that never reads,
+    /// raced in `select!` against a shutdown signal, as
+    /// `spawn_connection_with` races every handler against
+    /// `wait_for_shutdown`. The upstream response is read and rewritten at
+    /// once (an in-memory duplex), then the release blocks on the stalled
+    /// client, far from its deadline; the shutdown branch wins and drops the
+    /// relay future at the write. The arm counter shows that no write arm
+    /// ran (the relay was cancelled inside the write, not after it), and the
+    /// audit log still holds exactly one allow with the `capture_context`.
+    #[tokio::test]
+    async fn capture_audit_survives_shutdown() {
+        let upstream_bytes = padded_token_response(64 * 1024);
+        let capture = capture_config_with_field_and_cap(
+            "access_token",
+            Some(crate::config::CAPTURE_MAX_RESPONSE_BYTES_CEILING),
+        );
+        let store = crate::capture::CapturePhantomStore::new();
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (client_stream, mut server_stream, info) = super::stalled_client_pair().await;
+        eprintln!("capture_audit_survives_shutdown: {info}");
+        let (mut upstream_client, mut upstream_server) = tokio::io::duplex(1 << 20);
+        upstream_client.write_all(upstream_bytes).await.unwrap();
+        drop(upstream_client);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let fire = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = shutdown_tx.send(());
+        });
+        let before = client_write_arms();
+        let finished = tokio::select! {
+            biased;
+            r = relay_response_with_capture(
+                &mut upstream_server,
+                &mut server_stream,
+                &capture,
+                &store,
+                "testroute",
+                Some(&audit_log),
+                test_bounds(),
+            ) => Some(r),
+            _ = shutdown_rx => None,
+        };
+        let after = client_write_arms();
+        fire.await.unwrap();
+        assert!(
+            finished.is_none(),
+            "non-vacuity: the release must still be blocked when shutdown fires: {finished:?}"
+        );
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [0, 0, 0],
+            "no write arm may have run: the relay was cancelled inside the write"
+        );
+        assert_single_capture_allow(&audit_log);
+        drop(client_stream);
+    }
+
+    /// R6-A-WR-01 (T-126.1-312): the normal, fully written capture exchange
+    /// records exactly once; moving the record before the release must not
+    /// add a second one.
+    #[tokio::test]
+    async fn capture_audit_exactly_once_on_written() {
+        let upstream_bytes = padded_token_response(1024);
+        let capture = capture_config_with_field("access_token");
+        let store = crate::capture::CapturePhantomStore::new();
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut client_stream, mut server_stream) = client_stream_pair().await;
+        let (mut upstream_client, mut upstream_server) = tokio::io::duplex(1 << 20);
+        upstream_client.write_all(upstream_bytes).await.unwrap();
+        drop(upstream_client);
+
+        let before = client_write_arms();
+        let relay = async {
+            let r = relay_response_with_capture(
+                &mut upstream_server,
+                &mut server_stream,
+                &capture,
+                &store,
+                "testroute",
+                Some(&audit_log),
+                test_bounds(),
+            )
+            .await;
+            let _ = server_stream.shutdown().await;
+            r
+        };
+        let read_client = async {
+            let mut buf = Vec::new();
+            client_stream.read_to_end(&mut buf).await.unwrap();
+            buf
+        };
+        let (result, received) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(relay, read_client)
+        })
+        .await
+        .expect("the written exchange must finish");
+        let after = client_write_arms();
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2]
+            ],
+            [1, 0, 0],
+            "the Written arm must be the one that ran ([Written, IoError, Deadline])"
+        );
+        assert!(
+            String::from_utf8_lossy(&received).starts_with("HTTP/1.1 200"),
+            "non-vacuity: the client received the rewritten response"
+        );
+        assert_single_capture_allow(&audit_log);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// R6-A-WR-01, SPIFFE class (plan check W7): the SPIFFE handlers record
+    /// through `audit::log_l7_request` with their `spiffe_context`, now from
+    /// inside an `AuditOnDrop` closure. The handlers cannot be driven end to
+    /// end here (no SPIRE Workload API, see `relay_capture_if_declared`), so
+    /// this test (1) drives the guard and the real `relay_response_streaming`
+    /// with `handle_spiffe_route`'s own closure shape (a real
+    /// `UpstreamAuthMaterial::spiffe_audit_context()`), cancelled mid-write
+    /// against a stalled client, and requires exactly one record carrying
+    /// the SPIFFE fields and the status seen; and (2) reads both production
+    /// handlers and requires their guard closure to hold `log_l7_request`
+    /// with `spiffe_context: Some(` and the guard's status, built before the
+    /// relay.
+    #[tokio::test]
+    async fn spiffe_streaming_audit_keeps_context() {
+        let audit_log: audit::SharedAuditLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let material = crate::auth::UpstreamAuthMaterial::BearerToken {
+            header: "Authorization".to_string(),
+            token: Zeroizing::new("not-a-jwt".to_string()),
+            workload_spiffe_id: "spiffe://example.org/agent".to_string(),
+            credential_format: "Bearer {}".to_string(),
+        };
+        let (client_stream, mut server_stream, info) = super::stalled_client_pair().await;
+        eprintln!("spiffe_streaming_audit_keeps_context: {info}");
+        let (mut upstream_client, mut upstream_server) = tokio::io::duplex(1 << 20);
+        upstream_client
+            .write_all(b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 1000000\r\n\r\n")
+            .await
+            .unwrap();
+        let service = "spiffe-route";
+        let method = "GET".to_string();
+        let upstream_host = "127.0.0.1".to_string();
+        let upstream_port = 443u16;
+        let relay = async {
+            let mut audit_guard = AuditOnDrop::new(|status_code| {
+                audit::log_l7_request(
+                    Some(&audit_log),
+                    audit::ProxyMode::Reverse,
+                    &audit::EventContext {
+                        route_id: Some(service),
+                        auth_mechanism: Some(
+                            nono::undo::NetworkAuditAuthMechanism::SpiffeJwtBearer,
+                        ),
+                        auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
+                        managed_credential_active: Some(true),
+                        injection_mode: Some(nono::undo::NetworkAuditInjectionMode::SpiffeJwt),
+                        spiffe_context: Some(material.spiffe_audit_context()),
+                        ..Default::default()
+                    },
+                    &audit::L7RequestInfo {
+                        host: &upstream_host,
+                        port: upstream_port,
+                        method: &method,
+                        path: "/v1/x",
+                        status: status_code,
+                    },
+                );
+            });
+            relay_response_streaming(
+                &mut upstream_server,
+                &mut server_stream,
+                test_bounds(),
+                &mut audit_guard.status,
+            )
+            .await;
+            drop(audit_guard);
+        };
+        let finished = tokio::select! {
+            biased;
+            () = relay => true,
+            () = tokio::time::sleep(Duration::from_millis(500)) => false,
+        };
+        assert!(
+            !finished,
+            "non-vacuity: the relay must be blocked mid-write"
+        );
+        let events = audit::drain_audit_events(&audit_log);
+        assert_eq!(events.len(), 1, "exactly one record: {events:?}");
+        let ev = &events[0];
+        assert_eq!(ev.status, Some(207), "the status seen at the first chunk");
+        assert_eq!(ev.route_id.as_deref(), Some(service));
+        let spiffe = ev
+            .spiffe_context
+            .as_ref()
+            .expect("the cancelled SPIFFE record keeps its spiffe_context");
+        assert_eq!(spiffe.workload_spiffe_id, "spiffe://example.org/agent");
+        assert_eq!(spiffe.trust_domain, "example.org");
+        assert_eq!(spiffe.svid_type, "jwt");
+        assert_eq!(spiffe.source, "spire-workload-api");
+        drop(client_stream);
+        drop(upstream_client);
+
+        // (2) The production SPIFFE handlers hold the same shape.
+        let prod = super::reverse_close_tests::production_text_of("reverse.rs");
+        for handler in [
+            "async fn handle_spiffe_route(",
+            "async fn handle_spiffe_assertion_credential(",
+        ] {
+            let body = super::reverse_close_tests::fn_text(&prod, handler);
+            let guard_at = body
+                .find("let mut audit_guard = AuditOnDrop::new(|status_code| \x7b")
+                .unwrap_or_else(|| panic!("{handler} builds no AuditOnDrop guard"));
+            let relay_at = body
+                .find("relay_response_streaming(&mut tls_stream, stream, exchange, &mut audit_guard.status)")
+                .unwrap_or_else(|| panic!("{handler} has no guarded streaming relay"));
+            assert!(guard_at < relay_at, "{handler}: guard after the relay");
+            let closure = &body[guard_at..relay_at];
+            for needle in [
+                "audit::log_l7_request(",
+                "spiffe_context: Some(",
+                "status: status_code,",
+            ] {
+                assert!(
+                    closure.contains(needle),
+                    "{handler}: the guard closure lacks `{needle}`"
+                );
+            }
+            assert!(
+                !body[relay_at..].contains("audit::log_l7_request("),
+                "{handler}: a second record after the relay"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn capture_fails_closed_on_unrewritten_token_field() {
         // No response_fields configured at all — access_token is an
@@ -4616,10 +4919,14 @@ mod capture_relay_tests {
         };
 
         let relay = async {
-            let status =
-                relay_response_streaming(&mut upstream_server, &mut server_stream, test_bounds())
-                    .await
-                    .unwrap();
+            let mut status = STREAMING_STATUS_UNSEEN;
+            relay_response_streaming(
+                &mut upstream_server,
+                &mut server_stream,
+                test_bounds(),
+                &mut status,
+            )
+            .await;
             let _ = server_stream.shutdown().await;
             status
         };
@@ -11073,7 +11380,7 @@ fn test_bounds() -> ExchangeBounds {
 /// applied buffer sizes and the bytes pre-filled.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-async fn stalled_client_pair() -> (TcpStream, TcpStream, String) {
+pub(crate) async fn stalled_client_pair() -> (TcpStream, TcpStream, String) {
     use tokio::net::TcpSocket;
     const SMALL_BUF: u32 = 4096;
     let listener_socket = TcpSocket::new_v4().unwrap();
@@ -11264,11 +11571,29 @@ pub(crate) mod reverse_close_tests {
         response: String,
         heads: Vec<String>,
         audit: Vec<nono::undo::NetworkAuditEvent>,
+        /// The handler future was dropped by the cancel branch
+        /// (`run_with(.., Some(_))` only).
+        cancelled: bool,
     }
 
     /// Drive one request through `handle_reverse_proxy` against `shape`, with
     /// the given bounds and an optional request body.
     async fn run(shape: Shape, capture: bool, bounds: ReverseBounds, body: &[u8]) -> Out {
+        run_with(shape, capture, bounds, body, None).await
+    }
+
+    /// `run`, or with `cancel_after: Some(d)`: the proxy-side client socket is
+    /// a `stalled_client_pair` (the client never reads), and the handler is
+    /// raced in `select!` against a `d` timer, the shape of
+    /// `spawn_connection_with` racing a handler against proxy shutdown. When
+    /// the timer wins, the handler future is dropped at its current await.
+    async fn run_with(
+        shape: Shape,
+        capture: bool,
+        bounds: ReverseBounds,
+        body: &[u8],
+        cancel_after: Option<Duration>,
+    ) -> Out {
         let up = spawn_up(shape).await;
         let routes = vec![RouteConfig {
             spiffe: None,
@@ -11342,11 +11667,16 @@ pub(crate) mod reverse_close_tests {
             rate_limiter: &limiter,
             bounds,
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        let mut server_stream = a.unwrap().0;
-        let mut client = c.unwrap();
+        let (mut client, mut server_stream) = if cancel_after.is_some() {
+            let (client, relay_side, info) = super::stalled_client_pair().await;
+            eprintln!("run_with: stalled client: {info}");
+            (client, relay_side)
+        } else {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            (c.unwrap(), a.unwrap().0)
+        };
         let (method, header) = if body.is_empty() {
             ("GET", "Host: localhost\r\n\r\n".to_string())
         } else {
@@ -11357,18 +11687,23 @@ pub(crate) mod reverse_close_tests {
         };
         let first_line = format!("{method} /svc/v1/x HTTP/1.1");
         let start = std::time::Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(8),
-            handle_reverse_proxy(
-                &first_line,
-                &mut server_stream,
-                &crate::http_headers::parse_request_headers(header.as_bytes()).unwrap(),
-                &ctx,
-                body,
+        let headers = crate::http_headers::parse_request_headers(header.as_bytes()).unwrap();
+        let handler = handle_reverse_proxy(&first_line, &mut server_stream, &headers, &ctx, body);
+        let (result, cancelled) = match cancel_after {
+            None => (
+                tokio::time::timeout(Duration::from_secs(8), handler)
+                    .await
+                    .expect(
+                        "reverse handler hung past the test-level timeout: exchange is unbounded",
+                    ),
+                false,
             ),
-        )
-        .await
-        .expect("reverse handler hung past the test-level timeout: exchange is unbounded");
+            Some(after) => tokio::select! {
+                biased;
+                r = handler => (r, false),
+                () = tokio::time::sleep(after) => (Ok(()), true),
+            },
+        };
         let elapsed = start.elapsed();
         assert!(result.is_ok(), "handler error: {result:?}");
         drop(server_stream);
@@ -11380,6 +11715,7 @@ pub(crate) mod reverse_close_tests {
             response: String::from_utf8_lossy(&buf).into_owned(),
             heads,
             audit: audit::drain_audit_events(&audit_log),
+            cancelled,
         }
     }
 
@@ -11656,6 +11992,60 @@ pub(crate) mod reverse_close_tests {
         drop(client);
     }
 
+    /// R6-A-WR-01: a reverse streaming relay against a client that never
+    /// reads, cancelled while it is blocked writing the first chunk (the
+    /// `select!` shape of proxy shutdown), still records the exchange
+    /// exactly once through `handle_reverse_proxy`'s `AuditOnDrop` guard,
+    /// with the status parsed from that chunk.
+    #[tokio::test]
+    async fn streaming_audit_on_cancel() {
+        let bounds = ReverseBounds {
+            connect: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+            response_deadline: Duration::from_secs(60),
+        };
+        let out = run_with(
+            Shape::Trickle,
+            false,
+            bounds,
+            &[],
+            Some(Duration::from_millis(1500)),
+        )
+        .await;
+        assert!(
+            out.cancelled,
+            "non-vacuity: the relay must still be running when the cancel fires"
+        );
+        assert_eq!(
+            out.heads.len(),
+            1,
+            "non-vacuity: the upstream was contacted"
+        );
+        assert_eq!(out.audit.len(), 1, "exactly one record: {:?}", out.audit);
+        let ev = &out.audit[0];
+        assert!(
+            matches!(ev.decision, nono::undo::NetworkAuditDecision::Allow),
+            "{ev:?}"
+        );
+        assert_eq!(ev.route_id.as_deref(), Some("svc"));
+        assert_eq!(ev.status, Some(200), "the status seen at the first chunk");
+    }
+
+    /// R6-A-WR-01 (T-126.1-312): the same relay completing normally records
+    /// exactly once (the guard's `Drop` is the single emit point).
+    #[tokio::test]
+    async fn streaming_audit_exactly_once_on_complete() {
+        let out = run(Shape::KeepAlive, false, quick(5_000, 300, 10_000), &[]).await;
+        assert!(!out.cancelled);
+        assert!(
+            out.response.starts_with("HTTP/1.1 200"),
+            "non-vacuity: the response was relayed: {}",
+            out.response
+        );
+        assert_eq!(out.audit.len(), 1, "exactly one record: {:?}", out.audit);
+        assert_eq!(out.audit[0].status, Some(200));
+    }
+
     /// Production source of reverse.rs (see [`production_text_of`]).
     fn production_text() -> String {
         production_text_of("reverse.rs")
@@ -11732,6 +12122,20 @@ pub(crate) mod reverse_close_tests {
             );
         }
         out
+    }
+
+    /// The text of the top-level fn whose signature starts with `sig`, from
+    /// `sig` to its column-0 closing brace (exclusive). Panics when either
+    /// is missing, so a renamed fn fails loudly.
+    pub(crate) fn fn_text(prod: &str, sig: &str) -> String {
+        let start = prod
+            .find(sig)
+            .unwrap_or_else(|| panic!("fn not found in production text: {sig}"));
+        let rest = &prod[start..];
+        let end = rest
+            .find("\n\x7d\n")
+            .unwrap_or_else(|| panic!("no end of body: {sig}"));
+        rest[..end].to_string()
     }
 
     /// Anti-vacuity for a reverse.rs production text: it holds production

@@ -126,8 +126,10 @@ pub(crate) async fn handle_connect(
         }
     };
 
-    // Send 200 Connection Established
-    send_response(stream, 200, "Connection Established").await?;
+    // R6-A-WR-01: the upstream was contacted, so record it BEFORE the 200.
+    // A failed 200 write returns through `?`, and a cancellation (proxy
+    // shutdown against a stalled client) drops this future at the write;
+    // neither may lose the record.
     audit::log_allowed(
         audit_log,
         audit::ProxyMode::Connect,
@@ -136,6 +138,8 @@ pub(crate) async fn handle_connect(
         port,
         "CONNECT",
     );
+    // Send 200 Connection Established
+    send_response(stream, 200, "Connection Established").await?;
 
     // Bidirectional relay
     let result = tokio::io::copy_bidirectional(stream, &mut upstream).await;
@@ -457,6 +461,122 @@ mod tests {
 
     /// D-02 / #1151 keep-open equivalence test.
     ///
+    /// An upstream listener that accepts and holds every connection; returns
+    /// its port and a counter of accepted connections.
+    async fn holding_upstream() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(sock);
+            }
+        });
+        (port, accepted, task)
+    }
+
+    /// Exactly one CONNECT allow record for `127.0.0.1:port`.
+    fn assert_single_connect_allow(log: &audit::SharedAuditLog, port: u16) {
+        let events = audit::drain_audit_events(log);
+        assert_eq!(events.len(), 1, "exactly one record: {events:?}");
+        let ev = &events[0];
+        assert_eq!(ev.decision, NetworkAuditDecision::Allow, "{ev:?}");
+        assert_eq!(ev.mode, NetworkAuditMode::Connect);
+        assert_eq!(ev.target, "127.0.0.1");
+        assert_eq!(ev.port, Some(port));
+        assert_eq!(ev.method.as_deref(), Some("CONNECT"));
+    }
+
+    /// R6-A-WR-01: the upstream connect succeeded, then the 200 to the
+    /// client fails (the proxy-side socket can no longer send, as after the
+    /// client hung up). `handle_connect` returns the write error through `?`,
+    /// and the record of the upstream contact must already be in the log.
+    #[tokio::test]
+    async fn connect_audit_when_200_fails() {
+        use tokio::io::AsyncWriteExt;
+        let (port, accepted, upstream) = holding_upstream().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = c.unwrap();
+        let mut server_stream = a.unwrap().0;
+        server_stream.shutdown().await.unwrap();
+        let log = audit::new_audit_log();
+        let token = Zeroizing::new("tok".to_string());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_connect(
+                &format!("CONNECT 127.0.0.1:{port} HTTP/1.1"),
+                &mut server_stream,
+                &crate::filter::ProxyFilter::allow_all(),
+                &token,
+                &crate::http_headers::parse_request_headers(b"Host: x\r\n\r\n").unwrap(),
+                Some(&log),
+                false,
+            ),
+        )
+        .await
+        .expect("handle_connect must end when the 200 cannot be written");
+        assert!(
+            result.is_err(),
+            "non-vacuity: the 200 write must fail: {result:?}"
+        );
+        // The listener task may not have polled its accept yet.
+        for _ in 0..100 {
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-vacuity: the upstream was contacted"
+        );
+        assert_single_connect_allow(&log, port);
+        drop(client);
+        upstream.abort();
+    }
+
+    /// R6-A-WR-01: the 200 blocks on a client that never reads, and the
+    /// handler is dropped there (the `select!` shape of proxy shutdown). The
+    /// record of the upstream contact must already be in the log.
+    #[tokio::test]
+    async fn connect_audit_when_200_cancelled() {
+        let (port, accepted, upstream) = holding_upstream().await;
+        let (client, mut server_stream, info) = crate::reverse::stalled_client_pair().await;
+        eprintln!("connect_audit_when_200_cancelled: {info}");
+        let log = audit::new_audit_log();
+        let token = Zeroizing::new("tok".to_string());
+        let filter = crate::filter::ProxyFilter::allow_all();
+        let headers = crate::http_headers::parse_request_headers(b"Host: x\r\n\r\n").unwrap();
+        let line = format!("CONNECT 127.0.0.1:{port} HTTP/1.1");
+        let finished = tokio::select! {
+            biased;
+            r = handle_connect(&line, &mut server_stream, &filter, &token, &headers, Some(&log), false) => Some(r),
+            () = tokio::time::sleep(std::time::Duration::from_millis(1000)) => None,
+        };
+        assert!(
+            finished.is_none(),
+            "non-vacuity: the 200 must still be blocked: {finished:?}"
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-vacuity: the upstream was contacted"
+        );
+        assert_single_connect_allow(&log, port);
+        drop(client);
+        upstream.abort();
+    }
+
     /// Drives `handle_connect` with a CONNECT request that has NO `Proxy-Authorization`
     /// header. Asserts the handler does NOT send a 407 (Proxy Authentication Required)
     /// and does NOT return an `InvalidToken` error — i.e. missing auth is treated

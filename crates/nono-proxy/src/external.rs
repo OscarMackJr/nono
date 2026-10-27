@@ -234,8 +234,10 @@ pub(crate) async fn handle_external_proxy(
     // Get the inner stream back from BufReader
     let proxy_stream = buf_reader.into_inner();
 
-    // Send 200 to agent
-    send_response(stream, 200, "Connection Established").await?;
+    // R6-A-WR-01: the enterprise proxy accepted the tunnel, so record it
+    // BEFORE the 200. A failed 200 write returns through `?`, and a
+    // cancellation (proxy shutdown against a stalled client) drops this
+    // future at the write; neither may lose the record.
     audit::log_allowed(
         ctx.audit_log,
         audit::ProxyMode::External,
@@ -244,6 +246,8 @@ pub(crate) async fn handle_external_proxy(
         port,
         "CONNECT",
     );
+    // Send 200 to agent
+    send_response(stream, 200, "Connection Established").await?;
 
     // Bidirectional tunnel: agent <-> enterprise proxy <-> upstream
     let result = tokio::io::copy_bidirectional(stream, proxy_stream).await;
@@ -310,6 +314,156 @@ async fn send_response(stream: &mut TcpStream, status: u16, reason: &str) -> Res
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A fake enterprise proxy: accepts, reads the CONNECT head, answers
+    /// `200`, and holds the tunnel. Returns its address and a counter of
+    /// CONNECT heads it answered.
+    async fn accepting_enterprise_proxy() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&answered);
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                if sock
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await
+                    .is_ok()
+                {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                held.push(sock);
+            }
+        });
+        (addr, answered, task)
+    }
+
+    fn external_config(address: String) -> ExternalProxyConfig {
+        ExternalProxyConfig {
+            address,
+            auth: None,
+            bypass_hosts: vec![],
+        }
+    }
+
+    /// Exactly one external allow record for `example.com:443`.
+    fn assert_single_external_allow(log: &audit::SharedAuditLog) {
+        let events = audit::drain_audit_events(log);
+        assert_eq!(events.len(), 1, "exactly one record: {events:?}");
+        let ev = &events[0];
+        assert_eq!(
+            ev.decision,
+            nono::undo::NetworkAuditDecision::Allow,
+            "{ev:?}"
+        );
+        assert_eq!(ev.mode, nono::undo::NetworkAuditMode::External);
+        assert_eq!(ev.target, "example.com");
+        assert_eq!(ev.port, Some(443));
+    }
+
+    /// R6-A-WR-01: the enterprise proxy accepted the tunnel, then the 200 to
+    /// the client fails (the proxy-side socket can no longer send, as after
+    /// the client hung up). The record must already be in the log.
+    #[tokio::test]
+    async fn external_audit_when_200_fails() {
+        let (address, answered, enterprise) = accepting_enterprise_proxy().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, a) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = c.unwrap();
+        let mut server_stream = a.unwrap().0;
+        server_stream.shutdown().await.unwrap();
+        let log = audit::new_audit_log();
+        let token = Zeroizing::new("tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let ctx = ExternalProxyCtx {
+            filter: &filter,
+            session_token: &token,
+            audit_log: Some(&log),
+            require_auth: false,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_external_proxy(
+                "CONNECT example.com:443 HTTP/1.1",
+                &mut server_stream,
+                &crate::http_headers::parse_request_headers(b"Host: x\r\n\r\n").unwrap(),
+                &ctx,
+                &external_config(address),
+            ),
+        )
+        .await
+        .expect("handle_external_proxy must end when the 200 cannot be written");
+        assert!(
+            result.is_err(),
+            "non-vacuity: the 200 write must fail: {result:?}"
+        );
+        assert_eq!(
+            answered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-vacuity: the enterprise proxy accepted the tunnel"
+        );
+        assert_single_external_allow(&log);
+        drop(client);
+        enterprise.abort();
+    }
+
+    /// R6-A-WR-01: the 200 blocks on a client that never reads, and the
+    /// handler is dropped there (the `select!` shape of proxy shutdown).
+    #[tokio::test]
+    async fn external_audit_when_200_cancelled() {
+        let (address, answered, enterprise) = accepting_enterprise_proxy().await;
+        let (client, mut server_stream, info) = crate::reverse::stalled_client_pair().await;
+        eprintln!("external_audit_when_200_cancelled: {info}");
+        let log = audit::new_audit_log();
+        let token = Zeroizing::new("tok".to_string());
+        let filter = ProxyFilter::allow_all();
+        let ctx = ExternalProxyCtx {
+            filter: &filter,
+            session_token: &token,
+            audit_log: Some(&log),
+            require_auth: false,
+        };
+        let headers = crate::http_headers::parse_request_headers(b"Host: x\r\n\r\n").unwrap();
+        let config = external_config(address);
+        let finished = tokio::select! {
+            biased;
+            r = handle_external_proxy(
+                "CONNECT example.com:443 HTTP/1.1",
+                &mut server_stream,
+                &headers,
+                &ctx,
+                &config,
+            ) => Some(r),
+            () = tokio::time::sleep(std::time::Duration::from_millis(1000)) => None,
+        };
+        assert!(
+            finished.is_none(),
+            "non-vacuity: the 200 must still be blocked: {finished:?}"
+        );
+        assert_eq!(
+            answered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-vacuity: the enterprise proxy accepted the tunnel"
+        );
+        assert_single_external_allow(&log);
+        drop(client);
+        enterprise.abort();
+    }
 
     /// D-24: the enterprise-proxy path is name-only; it must not call the
     /// resolving `check_host` (the enterprise proxy resolves the name).
