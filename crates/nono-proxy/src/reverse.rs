@@ -12397,6 +12397,344 @@ pub(crate) mod reverse_close_tests {
         assert_eq!(found, 3, "no handler found");
     }
 
+    /// Where a production exchange record is emitted relative to the client
+    /// write (R6-A-WR-01).
+    #[derive(Clone, Copy, Debug)]
+    enum RecordClass {
+        /// Emitted before the client write: the `contact` anchor (the
+        /// upstream contact) precedes the call, and the call precedes the
+        /// first `client_write` anchor after the contact.
+        RecordFirst {
+            contact: &'static str,
+            client_write: &'static str,
+        },
+        /// Held by an `AuditOnDrop` closure that is built, and closed, before
+        /// the `relay` anchor, and whose call passes the guard's status.
+        DropGuard { relay: &'static str },
+    }
+
+    /// The record calls the class covers (word-bounded, with or without the
+    /// `audit::` path). Deny-path `log_denied` sites are outside it: they
+    /// audit before their write (plans 64/65).
+    const RECORD_CALLS: [&str; 3] = ["log_allowed(", "log_reverse_proxy(", "log_l7_request("];
+
+    /// The files scanned, each with a late production symbol (anti-vacuity:
+    /// the stripper kept the whole file).
+    const RECORD_FILES: [(&str, &str); 4] = [
+        ("reverse.rs", "fn transform_query_param("),
+        ("server.rs", "async fn handle_connection("),
+        ("connect.rs", "async fn write_upstream_failure<"),
+        ("external.rs", "async fn send_response("),
+    ];
+
+    /// Every production exchange-record site, classified: (file, fn, call,
+    /// class). A site found and not listed fails, and so does a row whose
+    /// site is gone.
+    const EXCHANGE_RECORD_SITES: [(&str, &str, &str, RecordClass); 7] = [
+        (
+            "reverse.rs",
+            "handle_reverse_proxy",
+            "log_reverse_proxy(",
+            RecordClass::DropGuard {
+                relay: "relay_response_streaming(",
+            },
+        ),
+        (
+            "reverse.rs",
+            "handle_spiffe_route",
+            "log_l7_request(",
+            RecordClass::DropGuard {
+                relay: "relay_response_streaming(",
+            },
+        ),
+        (
+            "reverse.rs",
+            "handle_spiffe_assertion_credential",
+            "log_l7_request(",
+            RecordClass::DropGuard {
+                relay: "relay_response_streaming(",
+            },
+        ),
+        (
+            "reverse.rs",
+            "relay_response_with_capture",
+            "log_allowed(",
+            RecordClass::RecordFirst {
+                contact: "rewrite_response_fields(",
+                client_write: "stream.write_all(response.as_bytes())",
+            },
+        ),
+        (
+            "server.rs",
+            "handle_forward_http",
+            "log_l7_request(",
+            RecordClass::DropGuard {
+                relay: "upstream.read(&mut response_buf)",
+            },
+        ),
+        (
+            "connect.rs",
+            "handle_connect",
+            "log_allowed(",
+            RecordClass::RecordFirst {
+                contact: "connect_to_resolved(",
+                client_write: "send_response(stream, 200,",
+            },
+        ),
+        (
+            "external.rs",
+            "handle_external_proxy",
+            "log_allowed(",
+            RecordClass::RecordFirst {
+                contact: "TcpStream::connect(&external_config.address)",
+                client_write: "send_response(stream, 200,",
+            },
+        ),
+    ];
+
+    /// `prod` with whole-line `//` comments blanked and trailing ` // `
+    /// comments cut, line count kept, so a comment quoting a call or an
+    /// anchor is neither a site nor an anchor.
+    fn record_code(prod: &str) -> String {
+        prod.lines()
+            .map(|l| {
+                if l.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    l.split(" // ").next().unwrap_or(l)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The fn a line declares, if any (`pub(crate) async fn name(` ..).
+    fn declared_fn(line: &str) -> Option<String> {
+        let mut t = line.trim_start();
+        loop {
+            let before = t;
+            for prefix in [
+                "pub(crate) ",
+                "pub(super) ",
+                "pub ",
+                "async ",
+                "unsafe ",
+                "const ",
+            ] {
+                t = t.strip_prefix(prefix).unwrap_or(t);
+            }
+            if t == before {
+                break;
+            }
+        }
+        let rest = t.strip_prefix("fn ")?;
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Byte offsets of word-bounded `call` in `text` (the char before it is
+    /// not part of an identifier; `audit::` is allowed).
+    fn call_offsets(text: &str, call: &str) -> Vec<usize> {
+        text.match_indices(call)
+            .filter(|(i, _)| {
+                !text[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Every record call in `code` with its enclosing fn.
+    fn record_sites(code: &str) -> Vec<(String, &'static str)> {
+        let mut current = String::from("<file scope>");
+        let mut sites = Vec::new();
+        for line in code.lines() {
+            if let Some(name) = declared_fn(line) {
+                current = name;
+            }
+            for call in RECORD_CALLS {
+                for _ in call_offsets(line, call) {
+                    sites.push((current.clone(), call));
+                }
+            }
+        }
+        sites
+    }
+
+    /// The body of top-level fn `name` in `code`.
+    fn record_fn_body(code: &str, name: &str) -> String {
+        for sig in [format!("fn {name}("), format!("fn {name}<")] {
+            if code.contains(&sig) {
+                return fn_text(code, &sig);
+            }
+        }
+        panic!("fn {name} not found")
+    }
+
+    /// The class rule for one site, over its fn body.
+    fn check_record_site(
+        body: &str,
+        call: &str,
+        class: RecordClass,
+    ) -> std::result::Result<(), String> {
+        let calls = call_offsets(body, call);
+        let [at] = calls[..] else {
+            return Err(format!("{call} appears {} times, not once", calls.len()));
+        };
+        match class {
+            RecordClass::RecordFirst {
+                contact,
+                client_write,
+            } => {
+                let c = body
+                    .find(contact)
+                    .ok_or_else(|| format!("contact anchor `{contact}` missing"))?;
+                let w = body[c..]
+                    .find(client_write)
+                    .map(|w| w + c)
+                    .ok_or_else(|| format!("client-write anchor `{client_write}` missing"))?;
+                if !(c < at && at < w) {
+                    return Err(format!(
+                        "{call} at {at} is not between the contact ({c}) and the client write ({w})"
+                    ));
+                }
+            }
+            RecordClass::DropGuard { relay } => {
+                let g = body
+                    .find("AuditOnDrop::new(|status_code| \x7b")
+                    .ok_or("no AuditOnDrop guard")?;
+                let end = body[g..]
+                    .find("\n    \x7d);")
+                    .map(|e| e + g)
+                    .ok_or("the guard closure never closes")?;
+                let r = body
+                    .find(relay)
+                    .ok_or_else(|| format!("relay anchor `{relay}` missing"))?;
+                if !(g < at && at < end && end < r) {
+                    return Err(format!(
+                        "{call} at {at} is not inside the guard closure ({g}..{end}) built before the relay ({r})"
+                    ));
+                }
+                if !body[at..end].contains("status_code") {
+                    return Err(format!("{call} does not record the guard's status"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sites of `code` (file `file`) that no table row names.
+    fn unclassified_record_sites(file: &str, code: &str) -> Vec<String> {
+        record_sites(code)
+            .into_iter()
+            .filter(|(f, call)| {
+                !EXCHANGE_RECORD_SITES
+                    .iter()
+                    .any(|(rf, rfn, rc, _)| *rf == file && rfn == f && rc == call)
+            })
+            .map(|(f, call)| format!("{file}: fn {f}: {call}"))
+            .collect()
+    }
+
+    /// R6-A-WR-01 discovery: every production `log_allowed` /
+    /// `log_reverse_proxy` / `log_l7_request` call in reverse.rs, server.rs,
+    /// connect.rs and external.rs is classified (record first, or held by a
+    /// drop guard), and each classified site obeys its class rule. A new
+    /// site fails until classified. In-memory probes show that the rule
+    /// catches a record moved after the client write's await, a record
+    /// moved out of its guard to after the relay, and an unclassified site.
+    #[test]
+    fn every_exchange_record_is_classified() {
+        let mut found = 0usize;
+        let mut unclassified = Vec::new();
+        let mut violations = Vec::new();
+        for (file, late_symbol) in RECORD_FILES {
+            let prod = production_text_of(file);
+            assert!(
+                prod.contains(late_symbol),
+                "non-vacuity: {file} production text lacks {late_symbol}"
+            );
+            let code = record_code(&prod);
+            let sites = record_sites(&code);
+            found += sites.len();
+            unclassified.extend(unclassified_record_sites(file, &code));
+            for (rf, rfn, call, class) in EXCHANGE_RECORD_SITES {
+                if rf != file {
+                    continue;
+                }
+                let n = sites.iter().filter(|(f, c)| f == rfn && *c == call).count();
+                assert_eq!(
+                    n, 1,
+                    "{file}: fn {rfn}: {call} found {n} times (stale row?)"
+                );
+                if let Err(e) = check_record_site(&record_fn_body(&code, rfn), call, class) {
+                    violations.push(format!("{file}: fn {rfn}: {e}"));
+                }
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "unclassified exchange-record sites: {unclassified:?}"
+        );
+        assert!(
+            violations.is_empty(),
+            "class rule violations: {violations:?}"
+        );
+        // Anti-vacuity: the 7 sites recorded at plan 80.
+        assert!(found >= 7, "only {found} record sites found");
+        assert_eq!(found, EXCHANGE_RECORD_SITES.len());
+
+        // Probe 1: a record moved after the client write's await fails the
+        // RecordFirst rule (connect.rs).
+        let connect = record_code(&production_text_of("connect.rs"));
+        let body = record_fn_body(&connect, "handle_connect");
+        let start = body.find("audit::log_allowed(").unwrap();
+        let len = body[start..].find("\n    );").unwrap() + "\n    );".len();
+        let stmt = body[start..start + len].to_string();
+        let without = format!("{}{}", &body[..start], &body[start + len..]);
+        let w = without.find("send_response(stream, 200,").unwrap();
+        let eol = w + without[w..].find('\n').unwrap();
+        let moved = format!("{}\n    {stmt}{}", &without[..eol], &without[eol..]);
+        let class = EXCHANGE_RECORD_SITES[5].3;
+        assert!(check_record_site(&body, "log_allowed(", class).is_ok());
+        assert!(
+            check_record_site(&moved, "log_allowed(", class).is_err(),
+            "probe: a record after `send_response(..).await?` must be caught"
+        );
+
+        // Probe 2: a record moved out of its guard, after the relay, fails
+        // the DropGuard rule (handle_reverse_proxy).
+        let reverse = record_code(&production_text_of("reverse.rs"));
+        let body = record_fn_body(&reverse, "handle_reverse_proxy");
+        let class = EXCHANGE_RECORD_SITES[0].3;
+        let moved = format!(
+            "{}\n    audit::log_reverse_proxy(ctx.audit_log, &service, &method, None, 0);\n",
+            body.replacen("audit::log_reverse_proxy(", "let _ = (", 1)
+        );
+        assert!(
+            check_record_site(&moved, "log_reverse_proxy(", class).is_err(),
+            "probe: a record after the relay must be caught"
+        );
+
+        // Probe 3: a new production record call in an unlisted fn is
+        // reported with its file and fn.
+        let probe = connect.clone()
+            + "\nasync fn probe_new_exchange() \x7b\n"
+            + "    audit::log_allowed(None, audit::ProxyMode::Connect, \
+               &audit::EventContext::default(), \"h\", 1, \"CONNECT\");\n\x7d\n";
+        let hits = unclassified_record_sites("connect.rs", &probe);
+        assert_eq!(
+            hits,
+            vec!["connect.rs: fn probe_new_exchange: log_allowed(".to_string()],
+            "probe: an unclassified site must be reported"
+        );
+    }
+
     #[test]
     fn reverse_close_exchange_window_is_capped_and_checked() {
         let b = ReverseBounds::PRODUCTION;
