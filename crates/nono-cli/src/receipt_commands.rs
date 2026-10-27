@@ -711,6 +711,27 @@ const LEGACY_VERDICT: &str =
 const PROVENANCE_NOTE: &str = "provenance is checked against each segment file's protected \
      owner/DACL and the session's writer, not against an identity outside the sink";
 
+/// `SECURITY_MANDATORY_MEDIUM_RID`: a segment carrying any mandatory-label ACE
+/// below this was created by a low-integrity process (plan 126.1-78).
+#[cfg(target_os = "windows")]
+const SEGMENT_MIN_LABEL_RID: u32 = 0x2000;
+
+/// The fixed foreign reason for a segment labelled below Medium.
+#[cfg(target_os = "windows")]
+const SEGMENT_LOW_LABEL_REASON: &str =
+    "the segment carries a mandatory label below Medium (written by a low-integrity process)";
+
+/// The fixed reason for a record whose `session_id` is not the segment's
+/// session (plan 126.1-78, deferred 71 #20).
+#[cfg(target_os = "windows")]
+const RECORD_OTHER_SESSION_REASON: &str = "a record names another session";
+
+/// The fixed reason for a record whose entry path does not match the segment
+/// kind: every broker-segment record is `EntryPath::Broker`, and no primary
+/// record is.
+#[cfg(target_os = "windows")]
+const RECORD_ENTRY_PATH_REASON: &str = "a record's entry path does not match the segment kind";
+
 /// A segment's provenance, read from the handle its bytes were read through.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +880,17 @@ fn read_segment_with_provenance(path: &Path) -> Result<LoadedSegment> {
             named_writer: None,
         }));
     }
+    // Plan 126.1-78 (R6-B-CR-01, the verify half): an object created by a
+    // Low-IL process carries a Low label, which its creator cannot raise and
+    // no Medium or elevated writer produces. Read through the same handle
+    // (READ_CONTROL); a read failure is an `Err` (FAILED, unreadable).
+    let labels = nono::mandatory_label_aces_of_file(&file, path)?;
+    if labels.iter().any(|label| label.rid < SEGMENT_MIN_LABEL_RID) {
+        return Ok(LoadedSegment::Foreign(ForeignSegment {
+            reason: SEGMENT_LOW_LABEL_REASON.to_string(),
+            named_writer: None,
+        }));
+    }
     let sddl = nono::owner_dacl_sddl_of_file(&file, path)?;
     let provenance = match classify_segment_sddl(&sddl) {
         Ok(provenance) => provenance,
@@ -892,25 +924,71 @@ enum SegmentState {
         provenance: Provenance,
         chain: std::result::Result<Vec<ReceiptRecord>, String>,
     },
+    /// The descriptor classified and the chain verified, but `failing` of the
+    /// `total` records break a per-record rule (plan 126.1-78): `reason` is
+    /// one of the fixed `RECORD_*_REASON` texts.
+    ForeignRecord {
+        reason: &'static str,
+        failing: usize,
+        total: usize,
+    },
+}
+
+/// The first per-record rule `records` break, with how many records break
+/// it: every record names `session_id` (the file stem), and every record's
+/// entry path matches `kind` (`Broker` exactly in a broker segment).
+#[cfg(target_os = "windows")]
+fn record_rule_violation(
+    records: &[ReceiptRecord],
+    session_id: &str,
+    kind: SegmentKind,
+) -> Option<(&'static str, usize)> {
+    let other_session = records
+        .iter()
+        .filter(|record| record.receipt.session_id != session_id)
+        .count();
+    if other_session > 0 {
+        return Some((RECORD_OTHER_SESSION_REASON, other_session));
+    }
+    let wrong_path = records
+        .iter()
+        .filter(|record| {
+            let is_broker = record.receipt.entry_path == nono::EntryPath::Broker;
+            is_broker != (kind == SegmentKind::Broker)
+        })
+        .count();
+    if wrong_path > 0 {
+        return Some((RECORD_ENTRY_PATH_REASON, wrong_path));
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
-fn load_segment_state(path: &Path) -> SegmentState {
+fn load_segment_state(path: &Path, session_id: &str, kind: SegmentKind) -> SegmentState {
     match read_segment_with_provenance(path) {
         Err(e) => SegmentState::Unreadable(e.to_string()),
         Ok(LoadedSegment::Foreign(foreign)) => SegmentState::Foreign(foreign),
         Ok(LoadedSegment::Read {
             provenance,
             records,
-        }) => SegmentState::Read {
-            provenance,
-            chain: records
+        }) => {
+            let chain = records
                 .and_then(|records| {
                     verify_records(&records)?;
                     Ok(records)
                 })
-                .map_err(|e| e.to_string()),
-        },
+                .map_err(|e| e.to_string());
+            if let Ok(records) = &chain {
+                if let Some((reason, failing)) = record_rule_violation(records, session_id, kind) {
+                    return SegmentState::ForeignRecord {
+                        reason,
+                        failing,
+                        total: records.len(),
+                    };
+                }
+            }
+            SegmentState::Read { provenance, chain }
+        }
     }
 }
 
@@ -959,6 +1037,17 @@ fn verdict_alone(state: &SegmentState) -> SegmentVerdict {
             provenance: provenance.clone(),
         },
         SegmentState::Read { chain: Err(e), .. } => SegmentVerdict::failed("FAILED", e.clone()),
+        SegmentState::ForeignRecord {
+            reason,
+            failing,
+            total,
+        } => SegmentVerdict::failed(
+            format!("FAILED (foreign record: {reason})"),
+            format!(
+                "{failing} of {total} record(s) break this rule; the chain itself is intact, \
+                 and no record content is printed"
+            ),
+        ),
     }
 }
 
@@ -1103,11 +1192,11 @@ fn build_verify_report(session_id: &str, dir: &Path) -> Result<VerifyReport> {
     let primary = segments
         .iter()
         .find(|s| s.kind == SegmentKind::Primary)
-        .map(|s| load_segment_state(&s.path));
+        .map(|s| load_segment_state(&s.path, session_id, s.kind));
     let broker = segments
         .iter()
         .find(|s| s.kind == SegmentKind::Broker)
-        .map(|s| load_segment_state(&s.path));
+        .map(|s| load_segment_state(&s.path, session_id, s.kind));
 
     let mut out = Vec::new();
     // The broker expectation is decided only from a primary segment that
@@ -2570,6 +2659,201 @@ mod tests {
         cmd_verify_in_dir(&verify_args("p62-broker-only", false), dir.path()).unwrap_err();
     }
 
+    // -----------------------------------------------------------------
+    // Plan 126.1-78 Task 1: the segment label and the per-record rules.
+    // -----------------------------------------------------------------
+
+    /// Give `dir` an inheritable Low label `(OI)(CI)` (the plan-54 premise-4
+    /// mechanism, non-elevated on a user-owned %TEMP% directory), so a file
+    /// created inside it inherits rid 0x1000 whoever creates it.
+    #[cfg(target_os = "windows")]
+    fn set_inheritable_low_label(dir: &Path) {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let status = std::process::Command::new(
+            PathBuf::from(system_root)
+                .join("System32")
+                .join("icacls.exe"),
+        )
+        .arg(dir)
+        .args(["/setintegritylevel", "(OI)(CI)L"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+        assert!(status.success(), "icacls /setintegritylevel must succeed");
+    }
+
+    /// Every mandatory-label RID of `path`, read through a fresh handle.
+    #[cfg(target_os = "windows")]
+    fn label_rids(path: &Path) -> Vec<u32> {
+        let file = std::fs::File::open(path).unwrap();
+        nono::mandatory_label_aces_of_file(&file, path)
+            .unwrap()
+            .iter()
+            .map(|ace| ace.rid)
+            .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn assert_low_label_foreign(verdict: &str) {
+        assert_eq!(
+            verdict,
+            format!("FAILED (foreign: {SEGMENT_LOW_LABEL_REASON})"),
+            "{verdict}"
+        );
+        assert!(verdict.contains("below Medium"), "{verdict}");
+    }
+
+    /// A protected-shape primary with a valid chain, created inside a sink
+    /// carrying an inheritable Low label, inherits rid 0x1000: foreign, and
+    /// its records are not read (the same bytes made unparseable give the
+    /// same verdict, not a parse error).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_low_label_segment_foreign() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("low");
+        std::fs::create_dir(&sink).unwrap();
+        set_inheritable_low_label(&sink);
+        let primary = sink.join("p78-low.jsonl");
+        write_session_fixture(
+            &primary,
+            &chain_of(vec![sample_receipt("p78-low", SessionOutcome::Ran)]),
+        );
+        assert_eq!(label_rids(&primary), vec![0x1000]);
+
+        let report = build_verify_report("p78-low", &sink).unwrap();
+        assert_low_label_foreign(&verdict_of(&report, SegmentKind::Primary));
+        assert!(!report.all_ok());
+        assert_eq!(report.provenance_label(), "failed");
+        assert!(matches!(
+            load_segment_state(&primary, "p78-low", SegmentKind::Primary),
+            SegmentState::Foreign(_)
+        ));
+        cmd_verify_in_dir(&verify_args("p78-low", true), &sink).unwrap_err();
+
+        // Not parsed: unparseable bytes under the same label are foreign too.
+        write_protected_fixture(
+            &sink.join("p78-low-garbage.jsonl"),
+            b"not a receipt\n",
+            &nono::current_user_sid_string().unwrap(),
+        );
+        let report = build_verify_report("p78-low-garbage", &sink).unwrap();
+        assert_low_label_foreign(&verdict_of(&report, SegmentKind::Primary));
+    }
+
+    /// Positive control: the same segment created in an unlabelled sink
+    /// verifies; the label is the only difference.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_low_label_control() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("plain");
+        std::fs::create_dir(&sink).unwrap();
+        let primary = sink.join("p78-low.jsonl");
+        write_session_fixture(
+            &primary,
+            &chain_of(vec![sample_receipt("p78-low", SessionOutcome::Ran)]),
+        );
+        assert!(label_rids(&primary).is_empty());
+
+        let report = build_verify_report("p78-low", &sink).unwrap();
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+    }
+
+    /// A genuine primary next to a broker segment that inherited a Low label
+    /// (created in a Low-labelled directory, then moved beside the primary):
+    /// the broker line is FAILED (foreign), and the session fails.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_low_label_broker_segment() {
+        let root = tempdir().unwrap();
+        let sink = root.path().join("sink");
+        let low = root.path().join("low");
+        std::fs::create_dir(&sink).unwrap();
+        std::fs::create_dir(&low).unwrap();
+        set_inheritable_low_label(&low);
+        genuine_broker_arm_primary(&sink, "p78-broker");
+        let planted = low.join("p78-broker.broker.jsonl");
+        write_genuine_broker(&low, "p78-broker");
+        let broker = sink.join("p78-broker.broker.jsonl");
+        std::fs::rename(&planted, &broker).unwrap();
+        assert_eq!(label_rids(&broker), vec![0x1000]);
+
+        let report = build_verify_report("p78-broker", &sink).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_low_label_foreign(&verdict_of(&report, SegmentKind::Broker));
+        assert!(!report.all_ok());
+        cmd_verify_in_dir(&verify_args("p78-broker", false), &sink).unwrap_err();
+    }
+
+    /// A valid chain whose second record names another session: FAILED
+    /// (foreign record), with the fixed text and the count only.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_record_names_other_session() {
+        const OTHER: &str = "p78-other-P78SESSIONMARKER";
+        let dir = tempdir().unwrap();
+        let first = sample_receipt("p78-session", SessionOutcome::Ran);
+        let mut second = sample_receipt("p78-session", SessionOutcome::Refused);
+        second.session_id = OTHER.to_string();
+        write_session_fixture(
+            &dir.path().join("p78-session.jsonl"),
+            &chain_of(vec![first, second]),
+        );
+
+        let report = build_verify_report("p78-session", dir.path()).unwrap();
+        assert_eq!(
+            verdict_of(&report, SegmentKind::Primary),
+            format!("FAILED (foreign record: {RECORD_OTHER_SESSION_REASON})")
+        );
+        assert!(!report.all_ok());
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(lines.contains("1 of 2 record(s)"), "{lines}");
+        assert!(!lines.contains("P78SESSIONMARKER"), "{lines}");
+        let rendered = serde_json::to_string(&verify_report_json(&report)).unwrap();
+        assert!(!rendered.contains("P78SESSIONMARKER"), "{rendered}");
+        cmd_verify_in_dir(&verify_args("p78-session", true), dir.path()).unwrap_err();
+    }
+
+    /// A broker segment holding a `DirectCli` record fails; a primary holding
+    /// a `Broker` record fails.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_broker_record_entry_path() {
+        let want = format!("FAILED (foreign record: {RECORD_ENTRY_PATH_REASON})");
+        let dir = tempdir().unwrap();
+        genuine_broker_arm_primary(dir.path(), "p78-path-b");
+        write_session_fixture(
+            &dir.path().join("p78-path-b.broker.jsonl"),
+            &chain_of(vec![receipt_with(
+                "p78-path-b",
+                SessionOutcome::Ran,
+                None,
+                EntryPath::DirectCli,
+            )]),
+        );
+        let report = build_verify_report("p78-path-b", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), "verified");
+        assert_eq!(verdict_of(&report, SegmentKind::Broker), want);
+        assert!(!report.all_ok());
+
+        let mut broker_record = sample_receipt("p78-path-p", SessionOutcome::Ran);
+        broker_record.entry_path = EntryPath::Broker;
+        write_session_fixture(
+            &dir.path().join("p78-path-p.jsonl"),
+            &chain_of(vec![
+                sample_receipt("p78-path-p", SessionOutcome::Ran),
+                broker_record,
+            ]),
+        );
+        let report = build_verify_report("p78-path-p", dir.path()).unwrap();
+        assert_eq!(verdict_of(&report, SegmentKind::Primary), want);
+        let lines = verify_report_lines(&report).join("\n");
+        assert!(lines.contains("1 of 2 record(s)"), "{lines}");
+        cmd_verify_in_dir(&verify_args("p78-path-p", false), dir.path()).unwrap_err();
+    }
+
     /// Structural secondary guard: the provenance reader opens the file once
     /// and passes that handle to both the descriptor read and the byte read
     /// (no second open by path).
@@ -2584,6 +2868,11 @@ mod tests {
         assert_eq!(body.matches(".open(").count(), 1, "{body}");
         assert_eq!(body.matches("OpenOptions::new()").count(), 1, "{body}");
         assert!(body.contains("nono::owner_dacl_sddl_of_file(&file, path)"));
+        // Plan 126.1-78: the label is read through the same handle, before
+        // the owner/DACL classification.
+        assert!(body.contains("nono::mandatory_label_aces_of_file(&file, path)?"));
+        let label_at = body.find("mandatory_label_aces_of_file").unwrap();
+        assert!(label_at < body.find("owner_dacl_sddl_of_file").unwrap());
         assert!(body.contains("file\n        .read_to_string(&mut contents)"));
         for forbidden in [
             "std::fs::read(",
