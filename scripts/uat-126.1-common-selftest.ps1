@@ -1,8 +1,19 @@
 # uat-126.1-common-selftest.ps1 - non-elevated self-test of scripts/lib/uat-126.1-common.ps1
 # (Phase 126.1, plan 86).
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uat-126.1-common-selftest.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uat-126.1-common-selftest.ps1 -ParseCheck
+#   powershell -NoProfile -File scripts/uat-126.1-common-selftest.ps1
+#   powershell -NoProfile -File scripts/uat-126.1-common-selftest.ps1 -ParseCheck
+#   pwsh -NoProfile -File scripts/uat-126.1-common-selftest.ps1 -Only D
+#
+# Plan 126.1-93 rows: P1/P2 (pinned snapshot spans a block; a tampered pin is refused), D1/D1b/
+# D2/D2-nocheck (the link-safe delete never traverses a junction or directory symlink at depth 1
+# or 2, and refuses a root swapped for a junction at paste time), R1-readonly (a throw stays
+# visible and the path stays as residue), E1/E1b (shell stamp), N1 (block nonce), L1 (check log),
+# C1 (Clear-UatBlockArtifacts). -Only D runs the D rows alone. Every D-row link and every
+# sentinel lives under this run's own %TEMP% root, and before any delete line runs the script
+# asserts that the final target of every link left in the tree is under that root (abort
+# otherwise). The finally never deletes recursively through a link: a root whose junction removal
+# failed is skipped (FAIL row), every other root goes through the link-safe line.
 #
 # Default mode works ONLY under a fresh %TEMP%\nono-uat-selftest-<rand> tree (plus one
 # %TEMP%\nono-r7-symlink-<rand> fixture root and this harness's own block files), and removes
@@ -26,10 +37,11 @@
 #
 # Exit codes: 0 = RESULT: PASS (all checks), 1 = a row FAILED, 2 = refused (elevated shell).
 
-param([switch]$ParseCheck, [string[]]$Extra = @())
+param([switch]$ParseCheck, [string[]]$Extra = @(), [string]$Only = '')
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\uat-126.1-common.ps1')
+if ($Only -and ($Only -cne 'D')) { Write-Host ("REFUSED: -Only accepts D only, not {0}" -f $Only); exit 1 }
 
 $script:Fails = New-Object System.Collections.Generic.List[string]
 function Row {
@@ -49,7 +61,7 @@ function Finish {
     exit 1
 }
 
-Write-Host ("uat-126.1-common self-test (plan 126.1-86), PowerShell {0}" -f $PSVersionTable.PSVersion)
+Write-Host ("uat-126.1-common self-test (plans 126.1-86, -93), PowerShell {0} {1}{2}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $(if ($Only) { ' -Only ' + $Only } else { '' }))
 
 # ---------------------------------------------------------------------------------------------
 # -ParseCheck
@@ -180,7 +192,283 @@ function Test-DiffRow {
     Row $Name $ok ("verdict {0}; {1} differs in: {2} (expected {3})" -f $c.Verdict, $Rel, $(if ($fields.Count) { $fields -join ',' } else { 'nothing' }), $Field)
 }
 
-try {
+# ---------------------------------------------------------------------------------------------
+# Plan 126.1-93 helpers
+# ---------------------------------------------------------------------------------------------
+$script:ShellTag = '{0} {1}' -f $PSVersionTable.PSEdition, $PSVersionTable.PSVersion
+$readOnly = New-Object System.Collections.Generic.List[string]
+
+# Every reparse point under $Tree (the tree itself included), found WITHOUT descending into any
+# link, with the final path its target resolves to ('<unresolvable>' when it cannot be opened).
+function Get-TreeLinks {
+    param([string]$Tree)
+    $out = New-Object System.Collections.Generic.List[object]
+    $a = Get-UatAttributes $Tree
+    if ($null -eq $a) { return , $out.ToArray() }
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    if (($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $out.Add((Get-LinkFact $Tree))
+        return , $out.ToArray()
+    }
+    if (($a -band [System.IO.FileAttributes]::Directory) -ne 0) { $stack.Push($Tree) }
+    while ($stack.Count -gt 0) {
+        $d = $stack.Pop()
+        foreach ($e in [System.IO.Directory]::GetFileSystemEntries($d)) {
+            $ea = Get-UatAttributes $e
+            if ($null -eq $ea) { continue }
+            if (($ea -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $out.Add((Get-LinkFact $e)); continue }
+            if (($ea -band [System.IO.FileAttributes]::Directory) -ne 0) { $stack.Push($e) }
+        }
+    }
+    return , $out.ToArray()
+}
+
+function Get-LinkFact {
+    param([string]$Link)
+    $t = '<unresolvable>'
+    try { $t = [NonoUat.Native]::FinalPath($Link) } catch { }
+    return (New-Object PSObject -Property @{ Link = $Link; Target = $t })
+}
+
+# SAFETY (plan 126.1-93): before ANY delete line runs (link-safe or a traversing perturbation),
+# every link left in $Tree must resolve to a final path under this run's own %TEMP% root $sel.
+# Throws (aborting the row) otherwise, and for a link whose target cannot be resolved.
+function Assert-LinksUnderRoot {
+    param([string]$Tree)
+    foreach ($l in (Get-TreeLinks $Tree)) {
+        if (($l.Target -eq '<unresolvable>') -or (-not (Test-UatUnder $l.Target $sel))) {
+            throw ("ABORT: link {0} resolves to {1}, not under the self-test root {2}; no delete runs" -f $l.Link, $l.Target, $sel)
+        }
+    }
+}
+
+# Run one delete line in-process; returns the error text ('' when it did not throw).
+function Invoke-DeleteLine {
+    param([string]$Line, [string]$Tree)
+    Assert-LinksUnderRoot $Tree
+    try {
+        & ([scriptblock]::Create($Line))
+        return ''
+    } catch {
+        return ("{0}" -f $_.Exception.Message)
+    }
+}
+
+function New-Sentinel {
+    param([string]$Dir)
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    $k = Join-Path $Dir 'keep.txt'
+    [System.IO.File]::WriteAllText($k, ('sentinel ' + [guid]::NewGuid().ToString('N')))
+    return [NonoUat.Native]::Sha256Text([System.IO.File]::ReadAllText($k))
+}
+
+function Test-Sentinel {
+    param([string]$Dir, [string]$Hash)
+    $k = Join-Path $Dir 'keep.txt'
+    if (-not (Test-Path -LiteralPath $k -PathType Leaf)) { return 'keep.txt DELETED' }
+    $h = [NonoUat.Native]::Sha256Text([System.IO.File]::ReadAllText($k))
+    if ($h -ne $Hash) { return 'keep.txt CHANGED' }
+    return 'keep.txt present, hash unchanged'
+}
+
+function New-DirSymlink {
+    param([string]$Link, [string]$Target)
+    try {
+        New-Item -ItemType SymbolicLink -Path $Link -Target $Target -ErrorAction Stop | Out-Null
+        $junctions.Add($Link)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# D1, D1b, D2, D2-nocheck: the link-safe delete (plan 126.1-93), run under every shell.
+function Invoke-DRows {
+    $dBase = Join-Path $sel 'd'
+    New-Item -ItemType Directory -Path $dBase | Out-Null
+
+    # ---- D1: depth-1 junction ---------------------------------------------------------------
+    $R = Join-Path $dBase 'd1-R'
+    $S = Join-Path $dBase 'd1-S'
+    New-Item -ItemType Directory -Path (Join-Path $R 'a') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $R 'a\b.txt'), 'b')
+    $hS = New-Sentinel $S
+    New-Junction (Join-Path $R 'j') $S
+    $v = Test-UatResiduePath -Path $R -ScratchBase $sel
+    $line = Format-LinkSafeDelete $v
+    $err = Invoke-DeleteLine $line $R
+    $st = Test-Sentinel $S $hS
+    $gone = -not (Test-Path -LiteralPath $R)
+    Row 'D1: the link-safe line removes a tree with a depth-1 junction and leaves the junction target intact' ($gone -and ($st -eq 'keep.txt present, hash unchanged') -and ($err -eq '')) ("shell {0}; R removed {1}; sentinel {2}; error '{3}'" -f $script:ShellTag, $gone, $st, $err)
+
+    # ---- D1b: depth-2 junction, plus a depth-2 directory symlink when the privilege exists --
+    $R = Join-Path $dBase 'd1b-R'
+    $S = Join-Path $dBase 'd1b-S'
+    $S2 = Join-Path $dBase 'd1b-S2'
+    New-Item -ItemType Directory -Path (Join-Path $R 'a') | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $R 'a\b.txt'), 'b')
+    $hS = New-Sentinel $S
+    $hS2 = New-Sentinel $S2
+    New-Junction (Join-Path $R 'a\j') $S
+    $sym = New-DirSymlink (Join-Path $R 'a\l') $S2
+    if (-not $sym) { Write-Host 'symlink_privilege=false' } else { Write-Host 'symlink_privilege=true' }
+    $v = Test-UatResiduePath -Path $R -ScratchBase $sel
+    $line = Format-LinkSafeDelete $v
+    $err = Invoke-DeleteLine $line $R
+    $st = Test-Sentinel $S $hS
+    $st2 = Test-Sentinel $S2 $hS2
+    $gone = -not (Test-Path -LiteralPath $R)
+    $ok = $gone -and ($st -eq 'keep.txt present, hash unchanged') -and ($st2 -eq 'keep.txt present, hash unchanged') -and ($err -eq '')
+    Row 'D1b: the link-safe line removes a tree with a depth-2 junction (and depth-2 dir symlink) and leaves both targets intact' $ok ("shell {0}; symlink {1}; R removed {2}; junction sentinel {3}; symlink sentinel {4}; error '{5}'" -f $script:ShellTag, $sym, $gone, $st, $st2, $err)
+
+    # ---- D2: the root is swapped for a junction after validation -----------------------------
+    $R2 = Join-Path $dBase 'd2-R2'
+    $S2 = Join-Path $dBase 'd2-S2'
+    New-Item -ItemType Directory -Path $R2 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $R2 'x.txt'), 'x')
+    $hS2 = New-Sentinel $S2
+    $v = Test-UatResiduePath -Path $R2 -ScratchBase $sel
+    $line = Format-LinkSafeDelete $v
+    [System.IO.Directory]::Move($R2, (Join-Path $dBase 'd2-R2-moved'))
+    New-Junction $R2 $S2
+    $err = Invoke-DeleteLine $line $dBase
+    $st = Test-Sentinel $S2 $hS2
+    $ja = Get-UatAttributes $R2
+    $jStill = ($null -ne $ja) -and (($ja -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    Row 'D2: a root swapped for a junction after validation is refused at paste time; target and junction remain' ($v.Ok -and ($err -match 'is a reparse point') -and $jStill -and ($st -eq 'keep.txt present, hash unchanged')) ("shell {0}; validated at print time {1}; error '{2}'; junction still there {3}; sentinel {4}" -f $script:ShellTag, $v.Ok, $err, $jStill, $st)
+    Remove-Junction $R2
+
+    # ---- D2-nocheck: the residual window (Directory.Delete on a reparse root, no check) -----
+    $Rn = Join-Path $dBase 'd2n-R'
+    New-Junction $Rn $S2
+    Assert-LinksUnderRoot $dBase
+    $err = ''
+    try { [System.IO.Directory]::Delete($Rn, $true) } catch { $err = $_.Exception.Message }
+    $st = Test-Sentinel $S2 $hS2
+    $linkGone = $null -eq (Get-UatAttributes $Rn)
+    Row 'D2-nocheck: Directory.Delete(<junction root>, $true) removes the link itself and does not recurse through it' ($linkGone -and ($st -eq 'keep.txt present, hash unchanged') -and ($err -eq '')) ("shell {0}; link removed {1}; sentinel {2}; error '{3}'" -f $script:ShellTag, $linkGone, $st, $err)
+    if (-not $linkGone) { Remove-Junction $Rn }
+}
+
+# P1, P2, R1-readonly, E1, E1b, N1, L1, C1 (plan 126.1-93).
+function Invoke-Plan93Rows {
+    $pBase = Join-Path $sel 'p'
+    New-Item -ItemType Directory -Path $pBase | Out-Null
+
+    # ---- P1: the pinned compare spans a block; a per-phase compare does not ------------------
+    $F = Join-Path $pBase 'F'
+    New-Item -ItemType Directory -Path $F | Out-Null
+    $fx = Join-Path $F 'x.txt'
+    [System.IO.File]::WriteAllText($fx, 'x')
+    $pin = Save-UatPinnedSnapshot -Harness $harness -Snapshot (Get-SinkSnapshot $F)
+    # The simulated elevated block: an extra ACE for the current user (non-elevated, user-owned).
+    Invoke-Quiet 'icacls.exe' @($fx, '/grant', ("*{0}:(RD)" -f $userSid), '/Q')
+    $phaseBefore = Get-SinkSnapshot $F
+    $now = Get-SinkSnapshot $F
+    $perPhase = Compare-SinkSnapshot $phaseBefore $now 'P1 per-phase'
+    $rp = Read-UatPinnedSnapshot -Harness $harness -ExpectedSha256 $pin.Sha256
+    $pinned = $null
+    $pinnedFields = @()
+    if ($rp.Ok) {
+        $pinned = Compare-SinkSnapshot $rp.Snapshot $now 'P1 pinned'
+        if ($pinned.Diff.ContainsKey('x.txt')) { $pinnedFields = @($pinned.Diff['x.txt']) }
+    }
+    $ok = ($perPhase.Verdict -eq 'PASS') -and $rp.Ok -and ($null -ne $pinned) -and ($pinned.Verdict -eq 'FAIL') -and ($pinnedFields -contains 'sddl')
+    Row 'P1: a per-phase compare after a block PASSes (vacuous); the pinned compare FAILs naming sddl' $ok ("per-phase {0}; pin read ok {1} ({2}); pinned {3}, x.txt differs in {4}; pin {5} sha256={6}" -f $perPhase.Verdict, $rp.Ok, $rp.Reason, $(if ($pinned) { $pinned.Verdict } else { '<none>' }), ($pinnedFields -join ','), $pin.Path, $pin.Sha256)
+
+    # ---- P2: a tampered, missing or wrongly-keyed pin is refused -----------------------------
+    [System.IO.File]::AppendAllText($pin.Path, 'x')
+    $t1 = Read-UatPinnedSnapshot -Harness $harness -ExpectedSha256 $pin.Sha256
+    $t2 = Read-UatPinnedSnapshot -Harness $harness -ExpectedSha256 'ABC'
+    Remove-Item -LiteralPath $pin.Path -Force
+    $t3 = Read-UatPinnedSnapshot -Harness $harness -ExpectedSha256 $pin.Sha256
+    $ok = (-not $t1.Ok) -and ($t1.Reason -match 'hash mismatch') -and ($null -eq $t1.Snapshot) -and (-not $t2.Ok) -and (-not $t3.Ok) -and ($t3.Reason -match '^missing')
+    Row 'P2: a pinned file with one byte appended is refused (hash mismatch); a bad key and a missing pin too' $ok ("appended: {0}; bad key: {1}; missing: {2}" -f $t1.Reason, $t2.Reason, $t3.Reason)
+
+    # ---- R1-readonly: a throw stays visible and the path stays as residue --------------------
+    $R3 = Join-Path $pBase 'r1-R3'
+    New-Item -ItemType Directory -Path (Join-Path $R3 'sub') | Out-Null
+    $ro = Join-Path $R3 'sub\ro.txt'
+    [System.IO.File]::WriteAllText($ro, 'ro')
+    (Get-Item -LiteralPath $ro).Attributes = [System.IO.FileAttributes]::ReadOnly
+    $readOnly.Add($ro)
+    $v = Test-UatResiduePath -Path $R3 -ScratchBase $sel
+    $line = Format-LinkSafeDelete $v
+    $err = Invoke-DeleteLine $line $R3
+    $still = Test-Path -LiteralPath $R3
+    Row 'R1-readonly: a ReadOnly file makes the line throw visibly (naming the file); the root stays as reported residue' (($err -ne '') -and ($err -match 'ro\.txt') -and $still) ("error '{0}'; still exists {1}; residue_path='{2}'" -f $err, $still, $R3)
+    (Get-Item -LiteralPath $ro).Attributes = [System.IO.FileAttributes]::Normal
+
+    # ---- E1: the shell stamp -----------------------------------------------------------------
+    $nA = New-UatNonce
+    $nB = New-UatNonce
+    Initialize-UatBlocks -Harness $harness -Silent -Nonce $nA
+    [void](Write-ElevatedBlock 'ST-E' 'self-test only' @("Write-Output 'self-test only'"))
+    $written = @(Complete-ElevatedBlocks -Passed:$true)
+    $content = if ($written.Count -eq 1) { @([System.IO.File]::ReadAllText($written[0]).TrimEnd("`n") -split "`n") } else { @() }
+    $stampLine = "Write-Output ('ps_version=' + `$PSVersionTable.PSVersion + ' edition=' + `$PSVersionTable.PSEdition)"
+    $blockOk = ($content.Count -eq 5) -and ($content[1] -ceq ("Write-Output 'uat_nonce={0}'" -f $nA)) -and ($content[2] -ceq $stampLine)
+    $trPath = (Get-UatBlockPaths 'ST-E').Transcript
+    $ver = "$($PSVersionTable.PSVersion)"
+    $ed = "$($PSVersionTable.PSEdition)"
+    [System.IO.File]::WriteAllText($trPath, ("**********`nWindows PowerShell transcript start`n**********`nuat_nonce={0}`nps_version={1} edition={2}`nself-test only`n**********`n" -f $nA, $ver, $ed))
+    $tr = Read-BlockTranscript -Harness $harness -Id 'ST-E' -Nonce $nA
+    $parsed = ($tr.PsVersion -eq $ver) -and ($tr.Edition -eq $ed)
+    $accepts = Test-UatShellExercised -Edition $ed -Version $ver
+    $refuses = -not (Test-UatShellExercised -Edition 'Core' -Version '6.0')
+    Row 'E1: the block carries the ps_version line after the nonce; the transcript stamp parses; the exercised-shell test accepts this shell and refuses Core 6.0' ($blockOk -and $parsed -and $accepts -and $refuses) ("block lines {0}, line 2: {1}; parsed {2} {3}; accepts {4} {5}: {6}; refuses Core 6.0: {7}" -f $content.Count, $(if ($content.Count -gt 2) { $content[2] } else { '<none>' }), $tr.Edition, $tr.PsVersion, $ed, $ver, $accepts, $refuses)
+
+    # ---- E1b: a REAL transcript from running the block file non-elevated in this same shell --
+    Remove-Item -LiteralPath $trPath -Force
+    $exe = [System.Diagnostics.Process]::GetCurrentProcess().Path
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $null = & $exe -NoProfile -File $written[0] 2>&1; $code = $LASTEXITCODE } finally { $ErrorActionPreference = $prev }
+    $tr = Read-BlockTranscript -Harness $harness -Id 'ST-E' -Nonce $nA
+    Row 'E1b: running the block writes a transcript holding this run''s nonce and this shell''s stamp' ($tr.Exists -and $tr.HasNonce -and (-not $tr.HasError) -and ($tr.PsVersion -eq $ver) -and ($tr.Edition -eq $ed)) ("exit {0}; exists {1}; nonce {2}; error {3}; stamp {4} {5}" -f $code, $tr.Exists, $tr.HasNonce, $tr.HasError, $tr.Edition, $tr.PsVersion)
+
+    # ---- N1: the block nonce -----------------------------------------------------------------
+    Initialize-UatBlocks -Harness $harness -Silent -Nonce $nA
+    [void](Write-ElevatedBlock 'ST-N' 'self-test only' @("Write-Output 'self-test only'"))
+    [void](Complete-ElevatedBlocks -Passed:$true)
+    $trN = (Get-UatBlockPaths 'ST-N').Transcript
+    $body = "**********`nWindows PowerShell transcript start`n**********`n{0}ps_version={1} edition={2}`nself-test only`n**********`n"
+    [System.IO.File]::WriteAllText($trN, ($body -f ("uat_nonce={0}`n" -f $nB), $ver, $ed))
+    $older = Read-BlockTranscript -Harness $harness -Id 'ST-N' -Nonce $nA
+    [System.IO.File]::WriteAllText($trN, ($body -f '', $ver, $ed))
+    $none = Read-BlockTranscript -Harness $harness -Id 'ST-N' -Nonce $nA
+    [System.IO.File]::WriteAllText($trN, ($body -f ("uat_nonce={0}`n" -f $nA), $ver, $ed))
+    $good = Read-BlockTranscript -Harness $harness -Id 'ST-N' -Nonce $nA
+    $badNonce = $false
+    try { Initialize-UatBlocks -Harness $harness -Silent -Nonce 'not-hex' } catch { $badNonce = $true }
+    $ok = (-not $older.HasNonce) -and $older.HasError -and (-not $none.HasNonce) -and $none.HasError -and $good.HasNonce -and (-not $good.HasError) -and $badNonce
+    Row 'N1: a transcript with an older nonce or none is an error; this run''s nonce is accepted; a malformed nonce is refused' $ok ("older: nonce {0} error {1}; none: nonce {2} error {3}; current: nonce {4} error {5}; malformed refused {6}" -f $older.HasNonce, $older.HasError, $none.HasNonce, $none.HasError, $good.HasNonce, $good.HasError, $badNonce)
+
+    # ---- L1: check rows land in the log ------------------------------------------------------
+    $log = Join-Path $pBase 'l1.log'
+    Set-UatCheckLog -Path $log
+    [void](Write-Check 'L1-pass' $true 'logged pass')
+    [void](Write-Check 'L1-fail' $false 'deliberate fail (self-test only)')
+    Write-UatWarn 'L1-warn' 'logged warn'
+    Write-UatResult $false
+    Set-UatCheckLog -Path ''
+    $script:UatAnyCheckFailed = $false
+    $logLines = @()
+    if (Test-Path -LiteralPath $log) { $logLines = @([System.IO.File]::ReadAllText($log).TrimEnd("`n") -split "`n") }
+    $want = @('[PASS] L1-pass - logged pass', '[FAIL] L1-fail - deliberate fail (self-test only)', '[WARN] L1-warn - logged warn', 'RESULT: FAIL')
+    $ok = ($logLines.Count -eq 4)
+    for ($k = 0; $ok -and ($k -lt 4); $k++) { if ($logLines[$k] -cne $want[$k]) { $ok = $false } }
+    Row 'L1: Write-Check PASS and FAIL rows, a WARN row and the RESULT line land in the check log' $ok ("{0} line(s): {1}" -f $logLines.Count, ($logLines -join ' | '))
+
+    # ---- C1: Clear-UatBlockArtifacts ---------------------------------------------------------
+    [void](Save-UatPinnedSnapshot -Harness $harness -Snapshot 'absent')
+    $deleted = [string[]](Clear-UatBlockArtifacts -Harness $harness)
+    if ($null -eq $deleted) { $deleted = @() }
+    $left = @(Get-ChildItem -LiteralPath $tempRoot -Filter ("uat-126.1-{0}-*" -f $harness) -ErrorAction SilentlyContinue)
+    Row 'C1: Clear-UatBlockArtifacts deletes this harness''s block files, transcripts and pinned snapshot' (($deleted.Count -ge 5) -and ($left.Count -eq 0) -and ($deleted -contains ('uat-126.1-{0}-real-pinned.txt' -f $harness))) ("deleted {0}: {1}; left {2}" -f $deleted.Count, ($deleted -join ', '), $left.Count)
+}
+
+function Invoke-MainRows {
     New-Item -ItemType Directory -Path $tree, $outside, (Join-Path $tree 'sub'), (Join-Path $outside 't1'), (Join-Path $outside 't2') | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $tree 'f.txt'), 'hello world')
     [System.IO.File]::WriteAllText((Join-Path $tree 'sub\g.txt'), 'hello world')
@@ -258,11 +546,20 @@ try {
     Row ("G1: Resolve-UatBase refuses the 8.3 spelling {0}" -f $shortNono) ((-not $r.Ok) -and ($r.Reason -match 'under the real') -and ($short -ne $pd)) ("short form differs: {0}; reason: {1}" -f ($short -ne $pd), $r.Reason)
     $r = Resolve-UatBase (Join-Path $pd 'nono\..\nono\x')
     Row 'G2: Resolve-UatBase refuses <ProgramData>\nono\..\nono\x' ((-not $r.Ok) -and ($r.Reason -match "'\.\.'")) ("reason: {0}" -f $r.Reason)
+    # G3 (plan 126.1-93): the junction to the real nono exists only for this read-only probe and
+    # is removed immediately in its own finally; the outer finally re-checks it and never deletes
+    # recursively through a root that still holds it.
     $jn = Join-Path $sel 'jn-real-nono'
-    New-Junction $jn (Join-Path $pd 'nono')
-    $r = Resolve-UatBase (Join-Path $jn 'x')
-    Row 'G3: Resolve-UatBase refuses a %TEMP% junction to the real nono (by final path)' ((-not $r.Ok) -and ($r.Reason -match 'under the real')) ("reason: {0}" -f $r.Reason)
-    Remove-Junction $jn
+    try {
+        New-Junction $jn (Join-Path $pd 'nono')
+        $r = Resolve-UatBase (Join-Path $jn 'x')
+        Row 'G3: Resolve-UatBase refuses a %TEMP% junction to the real nono (by final path)' ((-not $r.Ok) -and ($r.Reason -match 'under the real')) ("reason: {0}" -f $r.Reason)
+    } finally {
+        $g3Err = ''
+        try { Remove-Junction $jn } catch { $g3Err = $_.Exception.Message }
+        $g3Gone = $null -eq (Get-UatAttributes $jn)
+        Row 'G3-cleanup: the junction to the real nono is removed right after the probe' $g3Gone ("removed {0}{1}" -f $g3Gone, $(if ($g3Err) { '; error: ' + $g3Err } else { '' }))
+    }
     $jt = Join-Path $sel 'jn-temp'
     New-Junction $jt $outside
     $r = Resolve-UatBase (Join-Path $jt 'x')
@@ -351,20 +648,53 @@ try {
     [void](Write-ElevatedBlock 'ST-C' 'self-test only' @("Write-Output 'self-test only'"))
     $written = @(Complete-ElevatedBlocks -Passed:$true)
     $content = if ($written.Count -eq 1) { @([System.IO.File]::ReadAllText($written[0]).TrimEnd("`n") -split "`n") } else { @() }
-    $wrapOk = ($content.Count -eq 3) -and ($content[0] -match "^Start-Transcript -LiteralPath '.+uat-126\.1-$harness-block-ST-C\.transcript\.txt' -Force$") -and ($content[2] -eq 'Stop-Transcript')
-    Row 'B2: a passed run writes its block, wrapped in Start-/Stop-Transcript' $wrapOk ("{0} file(s); first line: {1}" -f $written.Count, $(if ($content.Count) { $content[0] } else { '<none>' }))
+    # Plan 126.1-93: no nonce was set, so line 2 is the shell stamp.
+    $wrapOk = ($content.Count -eq 4) -and ($content[0] -match "^Start-Transcript -LiteralPath '.+uat-126\.1-$harness-block-ST-C\.transcript\.txt' -Force$") -and ($content[1] -match "^Write-Output \('ps_version='") -and ($content[3] -eq 'Stop-Transcript')
+    Row 'B2: a passed run writes its block, wrapped in Start-/Stop-Transcript, shell stamp first' $wrapOk ("{0} file(s); first line: {1}" -f $written.Count, $(if ($content.Count) { $content[0] } else { '<none>' }))
     $tr = Read-BlockTranscript -Harness $harness -Id 'ST-C'
     Row 'B3: Read-BlockTranscript flags a missing transcript as an error' ((-not $tr.Exists) -and $tr.HasError) ("exists {0}, error {1}" -f $tr.Exists, $tr.HasError)
     foreach ($w in $written) { Remove-Item -LiteralPath $w -Force }
+}
+
+try {
+    New-Item -ItemType Directory -Path $sel | Out-Null
+    if ($Only -ne 'D') {
+        Invoke-MainRows
+        Invoke-Plan93Rows
+    }
+    Invoke-DRows
 } catch {
     Row 'self-test ran to the end' $false ("{0} (line {1})" -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)
 } finally {
-    foreach ($jl in $junctions) { try { Remove-Junction $jl } catch { Write-Host ("cleanup: junction {0} not removed: {1}" -f $jl, $_.Exception.Message) } }
+    # Plan 126.1-93: never delete recursively through a link. Every junction/symlink is removed
+    # as a link first; a root that still holds a failed one is SKIPPED (FAIL row, residue), and
+    # every other root goes through the link-safe line after the links-under-root assertion.
+    $failedLinks = New-Object System.Collections.Generic.List[string]
+    foreach ($jl in $junctions) {
+        try { Remove-Junction $jl } catch { Write-Host ("cleanup: junction {0} not removed: {1}" -f $jl, $_.Exception.Message) }
+        $la = Get-UatAttributes $jl
+        if (($null -ne $la) -and (($la -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) { $failedLinks.Add($jl) }
+    }
     foreach ($d in $denied) { try { Invoke-Quiet 'icacls.exe' @($d, '/remove:d', ("*{0}" -f $userSid), '/Q') } catch { } }
+    foreach ($ro in $readOnly) { try { if (Test-Path -LiteralPath $ro) { (Get-Item -LiteralPath $ro -Force).Attributes = [System.IO.FileAttributes]::Normal } } catch { } }
     foreach ($root in @($sel, $symRoot)) {
-        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        $held = @($failedLinks | Where-Object { Test-UatUnder $_ $root })
+        if ($held.Count -gt 0) {
+            Row ("cleanup {0}: junction {1} not removed; recursive delete skipped" -f $root, ($held -join ', ')) $false ("residue_path='{0}'" -f $root)
+            continue
+        }
+        try {
+            $v = Test-UatResiduePath -Path $root
+            if (-not $v.Ok) { throw ("not validated: {0}" -f $v.Reason) }
+            $cerr = Invoke-DeleteLine (Format-LinkSafeDelete $v) $root
+            if ($cerr) { throw $cerr }
+        } catch {
+            Row ("cleanup {0}" -f $root) $false ("link-safe delete failed: {0}; residue_path='{1}'" -f $_.Exception.Message, $root)
+            continue
+        }
         if (Test-Path -LiteralPath $root) { Row ("cleanup {0}" -f $root) $false 'not removed' }
     }
-    Get-ChildItem -LiteralPath $tempRoot -Filter ("uat-126.1-{0}-block-*" -f $harness) -ErrorAction SilentlyContinue | Remove-Item -Force
+    try { [void](Clear-UatBlockArtifacts -Harness $harness) } catch { Write-Host ("cleanup: block artifacts not cleared: {0}" -f $_.Exception.Message) }
 }
 Finish
