@@ -2959,6 +2959,86 @@ mod tests {
         assert!(!report.all_ok());
     }
 
+    /// Plan 126.1-79 (orchestrator check): a pre-plan-45 record frozen by the
+    /// PRINTED freeze line of the new block, here a hard-linked one (frozen
+    /// since R6-B-IN-05), still has exactly the frozen-legacy shape plan 78's
+    /// verify recognises: LEGACY, `legacy-unprotected` on a Hardened sink,
+    /// never foreign. Live and non-elevated: a `legacy_real`-shaped scratch
+    /// sink under %TEMP% (CREATOR OWNER inherit-only on the parent), the
+    /// record created plainly so it inherits, the line run through
+    /// PowerShell as rendered.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_record_frozen_by_printed_block_is_legacy() {
+        let scratch = tempdir().unwrap();
+        let canonical = std::fs::canonicalize(scratch.path()).unwrap();
+        let root = PathBuf::from(canonical.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let parent = root.join("legacy_real");
+        std::fs::create_dir(&parent).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)(F)",
+                "*S-1-5-32-544:(OI)(CI)(F)",
+                "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)",
+                "*S-1-3-0:(OI)(CI)(IO)(F)",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+                "/Q",
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls must build the legacy_real parent");
+        let sink = parent.join("receipts");
+        std::fs::create_dir(&sink).unwrap();
+
+        let user = nono::current_user_sid_string().unwrap();
+        let session = "p79-frozen-hl";
+        let path = sink.join(format!("{session}.jsonl"));
+        let records = chain_of(vec![sample_receipt(session, SessionOutcome::Ran)]);
+        std::fs::write(&path, records_text(&records)).unwrap();
+        std::fs::hard_link(&path, sink.join("p79-frozen-hl-hardlink.txt")).unwrap();
+        let before = nono::owner_dacl_sddl(&path).unwrap();
+        assert!(before.contains(";ID;"), "precondition: inherits: {before}");
+        // Unfrozen, it is the plan-62 legacy shape already.
+        assert_eq!(
+            verdict_of(&on_hardened_sink(session, &sink), SegmentKind::Primary),
+            LEGACY_VERDICT
+        );
+
+        let block = crate::receipt_sink::sink_setup_block(&sink).unwrap();
+        let freeze = block
+            .preflight
+            .iter()
+            .find(|c| c.contains("/inheritance:d"))
+            .unwrap();
+        let out = crate::receipt_sink::run_printed_line(freeze).unwrap();
+        assert!(out.status.success(), "{freeze}: {out:?}");
+
+        let after = nono::owner_dacl_sddl(&path).unwrap();
+        assert!(after.contains("D:P"), "frozen: {after}");
+        assert!(!after.contains(";ID;"), "frozen: {after}");
+        let report = on_hardened_sink(session, &sink);
+        let verdict = verdict_of(&report, SegmentKind::Primary);
+        assert_eq!(verdict, LEGACY_VERDICT, "{after}");
+        assert!(!verdict.starts_with("FAILED"), "{verdict}");
+        assert!(report.all_ok(), "{:?}", verify_report_lines(&report));
+        assert_eq!(report.provenance_label(), "legacy-unprotected");
+        let json = verify_report_json(&report);
+        assert_eq!(json["segments"][0]["owner_sid"], user.as_str());
+        println!(
+            "verify_record_frozen_by_printed_block sddl={after} verdict={verdict:?} \
+             provenance={:?}",
+            report.provenance_label()
+        );
+        let residue = scratch.path().to_path_buf();
+        if let Err(e) = scratch.close() {
+            println!("residue_path='{}' ({e})", residue.display());
+        }
+    }
+
     // -----------------------------------------------------------------
     // Plan 126.1-62 Task 2: expected segments from the launch arm.
     // -----------------------------------------------------------------

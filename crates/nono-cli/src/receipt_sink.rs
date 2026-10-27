@@ -1534,6 +1534,23 @@ pub(crate) fn sink_setup_commands(sink: &Path) -> Result<Vec<String>> {
     Ok(sink_setup_block(sink)?.commands())
 }
 
+/// Run ONE printed remedy line exactly as rendered, in Windows PowerShell
+/// (tests, plan 126.1-79). The line goes through `-EncodedCommand`
+/// (UTF-16LE, base64), so no argv quoting can alter the printed text: the
+/// live tests prove the PRINTED commands, not a re-typed equivalent.
+///
+/// # Errors
+///
+/// `Err` when powershell.exe cannot be started (a failure, never a skip).
+#[cfg(test)]
+pub(crate) fn run_printed_line(line: &str) -> std::io::Result<std::process::Output> {
+    let utf16: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(nono::trust::base64::base64_encode(&utf16))
+        .output()
+}
+
 /// Why a sink hint is printed (plan 126.1-58, R5-B-IN-03, plan checker
 /// warning 8). Each cause has its own first sentence; all share the setup
 /// block and the prose terminator.
@@ -7149,6 +7166,256 @@ mod tests {
                 .any(|n| n.contains("hard-linked records are frozen too")),
             "{block:#?}"
         );
+    }
+
+    /// The starting states of the parent-lines live tests (plan 126.1-79):
+    /// a label, the icacls arguments that build the state on a fresh
+    /// user-created directory under %TEMP%, and the SID of the explicit ACE
+    /// the printed lines must remove.
+    /// - a foreign explicit full-control ACE (R5-B-CR-01 attack 3, R6-B-WR-04);
+    /// - broad explicit write ACEs for Everyone, Authenticated Users and
+    ///   Interactive (plan 126.1-73's carry-forward);
+    /// - the `legacy_real` parent with its CREATOR OWNER inherit-only ACE
+    ///   (this host's real `C:\ProgramData\nono` before the migration).
+    const PARENT_START_STATES: [(&str, &[&str], &str); 5] = [
+        (
+            "foreign Guests (OI)(CI)F",
+            &["/grant", "*S-1-5-32-546:(OI)(CI)F"],
+            "S-1-5-32-546",
+        ),
+        (
+            "Everyone (OI)(CI)M",
+            &["/grant", "*S-1-1-0:(OI)(CI)M"],
+            EVERYONE_SID,
+        ),
+        (
+            "Authenticated Users (OI)(CI)(W,DE)",
+            &["/grant", "*S-1-5-11:(OI)(CI)(W,DE)"],
+            AUTHENTICATED_USERS_SID,
+        ),
+        (
+            "Interactive (OI)(CI)(WDAC)",
+            &["/grant", "*S-1-5-4:(OI)(CI)(WDAC)"],
+            INTERACTIVE_SID,
+        ),
+        (
+            "legacy_real parent, CREATOR OWNER (OI)(CI)(IO)F",
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)(F)",
+                "*S-1-5-32-544:(OI)(CI)(F)",
+                "*S-1-5-32-545:(CI)(WD,AD,WEA,WA)",
+                "*S-1-3-0:(OI)(CI)(IO)(F)",
+                "*S-1-5-32-545:(OI)(CI)(RX)",
+            ],
+            CREATOR_OWNER_SID,
+        ),
+    ];
+
+    /// A fresh user-created directory `name` under `root` (long form), with
+    /// `args` applied by icacls. The owner is the current user throughout
+    /// (no owner change, so no OWNER RIGHTS ordering concern).
+    fn parent_fixture(root: &Path, name: &str, args: &[&str]) -> PathBuf {
+        let parent = root.join(name);
+        std::fs::create_dir(&parent).unwrap();
+        let status = std::process::Command::new("icacls")
+            .arg(&parent)
+            .args(args)
+            .arg("/Q")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls must build {name}: {args:?}");
+        parent
+    }
+
+    /// Whether any ACE of the owner+DACL SDDL `sddl` names `sid` (alias or
+    /// full SID; `BG` is Guests).
+    fn dacl_names_sid(sddl: &str, sid: &str) -> bool {
+        let (_, dacl) = split_owner_dacl(sddl).unwrap();
+        let (_, aces) = parse_dacl_sddl(dacl).unwrap();
+        aces.iter().any(|ace| {
+            alias_to_sid(ace.trustee) == sid || (ace.trustee == "BG" && sid == "S-1-5-32-546")
+        })
+    }
+
+    /// The SDDL with its owner replaced by `BA`: what `takeown /A` (the
+    /// elevated first line, proven by the plan-89 UAT) leaves. A test-only
+    /// string operation; it does not prove the takeown half.
+    fn with_admin_owner(sddl: &str) -> String {
+        let (_, dacl) = split_owner_dacl(sddl).unwrap();
+        format!("O:BA{dacl}")
+    }
+
+    /// Run `lines` through PowerShell exactly as printed, each one asserted
+    /// to succeed.
+    fn run_lines(lines: &[String]) {
+        for line in lines {
+            let out = run_printed_line(line).unwrap();
+            assert!(
+                out.status.success(),
+                "{line}: {:?}\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Remove the scratch root; a leftover is printed, never hidden.
+    fn close_scratch(scratch: TempDir) {
+        let path = scratch.path().to_path_buf();
+        if let Err(e) = scratch.close() {
+            println!("residue_path='{}' ({e})", path.display());
+        }
+    }
+
+    /// Plan 126.1-79 (R6-B-WR-04), live and non-elevated in %TEMP%: from
+    /// every starting state in [`PARENT_START_STATES`], the PRINTED parent
+    /// lines after `takeown` (`/reset`, `/inheritance:r /grant:r`, the Users
+    /// create grant), each run through PowerShell as rendered, leave a
+    /// protected DACL with no inherited ACE and no ACE for the starting
+    /// state's principal. Under an Administrators owner that DACL passes
+    /// [`classify_ancestor_sddl`].
+    ///
+    /// Limit: `takeown /A` needs elevation, so the owner is substituted in
+    /// the SDDL (a string operation); the elevated takeown and the real
+    /// `C:\ProgramData\nono` are the plan-89 UAT's.
+    #[test]
+    fn parent_lines_clear_foreign_ace_live() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        for (i, (label, args, sid)) in PARENT_START_STATES.iter().enumerate() {
+            let parent = parent_fixture(&root, &format!("p{i}"), args);
+            let before = nono::owner_dacl_sddl(&parent).unwrap();
+            assert!(dacl_names_sid(&before, sid), "{label}: fixture: {before}");
+
+            let shown = command_path_text(&parent).unwrap();
+            let lines = ancestor_commands(&shown);
+            assert!(lines[0].starts_with("takeown "), "{lines:#?}");
+            assert_eq!(lines[1], format!("icacls '{shown}' /reset"));
+            run_lines(&lines[1..]);
+
+            let after = nono::owner_dacl_sddl(&parent).unwrap();
+            let (_, dacl) = split_owner_dacl(&after).unwrap();
+            let (flags, aces) = parse_dacl_sddl(dacl).unwrap();
+            assert!(dacl_flags_protected(flags), "{label}: {after}");
+            assert!(
+                !aces.iter().any(|a| a.flags.contains("ID")),
+                "{label}: an inherited ACE remains: {after}"
+            );
+            let removed = !dacl_names_sid(&after, sid);
+            assert!(removed, "{label}: the {sid} ACE survived: {after}");
+            let rule = classify_ancestor_sddl(&with_admin_owner(&after));
+            assert_eq!(rule, Ok(()), "{label}: {after}");
+            println!(
+                "parent_lines_live state={label:?} foreign_ace_removed={removed} \
+                 ancestor_rule_ok={} sddl={after}",
+                rule.is_ok()
+            );
+        }
+        println!("parent_lines_live foreign_ace_removed=true ancestor_rule_ok=true rows=5");
+        close_scratch(scratch);
+    }
+
+    /// Plan 126.1-79, positive control: the same fixtures under the round-6
+    /// lines (no `/reset`: `/inheritance:r /grant:r` and the Users grant
+    /// only) keep the starting state's explicit ACE, and every write-class
+    /// one fails [`classify_ancestor_sddl`]. The fixture exercises the gap.
+    #[test]
+    fn parent_lines_control_without_reset() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        for (i, (label, args, sid)) in PARENT_START_STATES.iter().enumerate() {
+            let parent = parent_fixture(&root, &format!("c{i}"), args);
+            let shown = command_path_text(&parent).unwrap();
+            let round6: Vec<String> = ancestor_commands(&shown)
+                .into_iter()
+                .filter(|l| !l.starts_with("takeown ") && !l.ends_with(" /reset"))
+                .collect();
+            assert_eq!(round6.len(), 2, "{round6:#?}");
+            run_lines(&round6);
+
+            let after = nono::owner_dacl_sddl(&parent).unwrap();
+            assert!(
+                dacl_names_sid(&after, sid),
+                "{label}: the control lost the {sid} ACE: {after}"
+            );
+            let rule = classify_ancestor_sddl(&with_admin_owner(&after));
+            if *sid != CREATOR_OWNER_SID {
+                assert!(rule.is_err(), "{label}: {after}");
+            }
+            println!(
+                "parent_lines_control state={label:?} foreign_ace_kept=true ancestor_rule={rule:?}"
+            );
+        }
+        close_scratch(scratch);
+    }
+
+    /// Plan 126.1-79 (R6-B-IN-05), live and non-elevated in %TEMP%: on a
+    /// `legacy_real` sink holding a record, a hard link to it, a plain record
+    /// and a junction child, the PRINTED freeze line protects the
+    /// hard-linked record and the plain one (no inherited ACE left), and the
+    /// PRINTED listing line names only the junction.
+    #[test]
+    fn freeze_hard_link_live() {
+        let scratch = tempdir().unwrap();
+        let root = long_form(scratch.path());
+        let sink = legacy_real_sink(&root);
+        let record = sink.join("p79-rec.jsonl");
+        std::fs::write(&record, b"{}\n").unwrap();
+        std::fs::hard_link(&record, sink.join("p79-rec-hardlink.jsonl")).unwrap();
+        let plain = sink.join("p79-plain.jsonl");
+        std::fs::write(&plain, b"{}\n").unwrap();
+        let target = root.join("p79-junction-target");
+        std::fs::create_dir(&target).unwrap();
+        mklink_junction(&sink.join("p79-junction"), &target);
+        for f in [&record, &plain] {
+            let sddl = nono::owner_dacl_sddl(f).unwrap();
+            assert!(sddl.contains(";ID;"), "precondition: inherits: {sddl}");
+        }
+
+        let block = sink_setup_block(&sink).unwrap();
+        let freeze: Vec<String> = block
+            .preflight
+            .iter()
+            .filter(|c| c.contains("/inheritance:d"))
+            .cloned()
+            .collect();
+        let listing = block
+            .preflight
+            .iter()
+            .find(|c| c.contains("skipped link (not frozen)"))
+            .unwrap();
+        assert_eq!(freeze.len(), 1);
+        run_lines(&freeze);
+        let out = run_printed_line(listing).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let listed: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+
+        let mut frozen = Vec::new();
+        for f in [&record, &plain] {
+            let sddl = nono::owner_dacl_sddl(f).unwrap();
+            let (_, dacl) = split_owner_dacl(&sddl).unwrap();
+            let (flags, aces) = parse_dacl_sddl(dacl).unwrap();
+            let is_frozen =
+                dacl_flags_protected(flags) && !aces.iter().any(|a| a.flags.contains("ID"));
+            assert!(is_frozen, "{}: not frozen: {sddl}", f.display());
+            frozen.push(is_frozen);
+        }
+        assert_eq!(listed.len(), 1, "only the junction is listed: {listed:?}");
+        assert!(
+            listed[0].starts_with("skipped link (not frozen): ")
+                && listed[0].ends_with(r"\p79-junction"),
+            "{listed:?}"
+        );
+        println!(
+            "freeze_hard_link_live hard_link_frozen={} plain_frozen={} listed={listed:?}",
+            frozen[0], frozen[1]
+        );
+        close_scratch(scratch);
     }
 
     #[test]
