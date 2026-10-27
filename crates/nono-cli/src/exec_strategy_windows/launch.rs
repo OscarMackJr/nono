@@ -12927,11 +12927,56 @@ mod agent_hold_job_tests {
         assert!(hold_session_chain_file(sink.path(), "../escape").is_err());
     }
 
+    /// The per-file body of [`agent_hold_job_single_owner`]'s directory scans:
+    /// the production code of `src` (via `production_code_of_any`, which runs
+    /// the over-claim checks, the R6-C-WR-03 sibling-item invariant and the
+    /// test-attribute leak check on EVERY file) and the number of its lines
+    /// naming any of `needles`.
+    fn hold_scan_file(src: &str, name: &str, needles: &[&str]) -> (String, usize) {
+        let production = crate::cfg_test_regions::production_code_of_any(src, name);
+        let hits = production
+            .lines()
+            .filter(|l| needles.iter().any(|n| l.contains(n)))
+            .count();
+        (production, hits)
+    }
+
+    /// Plan 126.1-82 (R6-C-WR-03): the directory scan's per-file function
+    /// cannot be blinded by a `#[cfg(test)]` item whose header has a brace
+    /// inside a string literal. Before the fix the gated const's region ran
+    /// to the END of the next production fn, so a chain-file holder written
+    /// there was silently dropped and the single-owner scan passed.
+    #[test]
+    fn agent_hold_job_scan_catches_swallow() {
+        let src = concat!(
+            "pub(crate) fn first_item() {}\n",
+            "#[cfg(test)]\n",
+            "const X: &str = \"{\";\n",
+            "pub(crate) fn hidden_holder(slot: &mut Option<ChainFileHold>) {\n",
+            "  let _ = slot.take();\n",
+            "\x7d\n",
+            "pub(crate) fn tail_item() {}\n",
+        );
+        let (production, hits) =
+            hold_scan_file(src, "daemon_fixture.rs", &["ChainFileHold", "chain_hold"]);
+        assert!(
+            hits >= 1,
+            "the holder behind a brace-in-string gated item must be scanned:\n{production}"
+        );
+        assert!(production.contains("fn tail_item("));
+        assert!(!production.contains("const X"));
+    }
+
     /// Every session-lifetime guard (`RecordHold`, `SinkSidGuard`) has exactly
     /// one production owner after spawn: `ProcessContainment` (plus the
     /// documented pre-spawn transient slots: `AgentSessionContext`'s hold slot
     /// and the launch.rs local between creation and attach). Panics on a
     /// vacuous scan.
+    ///
+    /// Plan 126.1-82: every scanned file goes through [`hold_scan_file`], so
+    /// the sibling-item invariant is the per-file guarantee that no item was
+    /// swallowed (including a middle one). The hand-listed late symbols are a
+    /// secondary check only.
     #[test]
     fn agent_hold_job_single_owner() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -12939,7 +12984,8 @@ mod agent_hold_job_tests {
             .join("exec_strategy_windows");
         // Plan 126.1-69 anti-vacuity: a production symbol far below the
         // first `#[cfg(test)]` text of each owner file must be in its scanned
-        // production code.
+        // production code. Secondary since plan 126.1-82: the per-file
+        // guarantee is the sibling-item invariant in `hold_scan_file`.
         fn late_symbol_of(name: &str) -> Option<&'static str> {
             match name {
                 "launch.rs" => Some("pub(crate) fn is_windows_detached_launch("),
@@ -12950,6 +12996,8 @@ mod agent_hold_job_tests {
         }
         const DAEMON_LATE_SYMBOL: &str = "pub(crate) fn delete_app_container_profile(";
         let mut daemon_late_symbol_seen = false;
+        let mut files_scanned: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         // (guard type, needles, files allowed to mention it in production code)
         let guards: [(&str, &[&str], &[&str]); 3] = [
             (
@@ -12981,17 +13029,14 @@ mod agent_hold_job_tests {
                 // Plan 126.1-69: the whole file's production code
                 // (item-aware, comments removed), not the text above the
                 // first `#[cfg(test)]` substring.
-                let production = crate::cfg_test_regions::production_code_of_any(&src, &name);
+                let (production, hits) = hold_scan_file(&src, &name, needles);
+                files_scanned.insert(format!("exec_strategy_windows/{name}"));
                 if let Some(late) = late_symbol_of(&name) {
                     assert!(
                         production.contains(late),
                         "non-vacuity: {name} production code lacks {late}"
                     );
                 }
-                let hits = production
-                    .lines()
-                    .filter(|l| needles.iter().any(|n| l.contains(n)))
-                    .count();
                 matches_by_file.push((name, hits));
             }
             let total: usize = matches_by_file.iter().map(|(_, n)| n).sum();
@@ -13039,14 +13084,11 @@ mod agent_hold_job_tests {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&path).unwrap();
-            let production = crate::cfg_test_regions::production_code_of_any(&src, &name);
+            let (production, hits) = hold_scan_file(&src, &name, &["SinkSidGuard"]);
+            files_scanned.insert(format!("agent_daemon/{name}"));
             if name == "reap.rs" {
                 daemon_late_symbol_seen = production.contains(DAEMON_LATE_SYMBOL);
             }
-            let hits = production
-                .lines()
-                .filter(|l| l.contains("SinkSidGuard"))
-                .count();
             if hits > 0 {
                 assert!(
                     matches!(name.as_str(), "launch.rs" | "reap.rs"),
@@ -13062,6 +13104,18 @@ mod agent_hold_job_tests {
         assert!(
             daemon_late_symbol_seen,
             "non-vacuity: reap.rs production code lacks {DAEMON_LATE_SYMBOL}"
+        );
+        // Plan 126.1-82 anti-vacuity: every file of both directories went
+        // through the invariant-carrying per-file scan (20 at this commit:
+        // 13 in exec_strategy_windows, 7 in agent_daemon).
+        println!(
+            "agent_hold_job_single_owner: {} files scanned",
+            files_scanned.len()
+        );
+        assert!(
+            files_scanned.len() >= 20,
+            "the directory scan covered only {} files: {files_scanned:?}",
+            files_scanned.len()
         );
     }
 }
