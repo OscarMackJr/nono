@@ -32,7 +32,9 @@
 //! - `cr01_grant`: `legacy_real` plus the CR-01 remedy
 //!   `icacls <sink> /grant *S-1-5-32-545:(OI)(CI)(M,WDAC,WO)`;
 //! - `hardened_ba` (operator only): the elevated setup's
-//!   Administrators-owned tree under `NONO_R5_SINK_ROOT`.
+//!   Administrators-owned tree under `NONO_R5_SINK_ROOT`, which is refused
+//!   when it is (or resolves to) the real `<ProgramData>\nono` or a path
+//!   under it (plan 126.1-92).
 //!
 //! Chain files are always written through the real `ReceiptWriter`.
 
@@ -1422,9 +1424,7 @@ mod probe {
             !super::super::is_admin_process(),
             "run the probe NON-elevated"
         );
-        let root = PathBuf::from(
-            std::env::var_os("NONO_R5_SINK_ROOT").expect("NONO_R5_SINK_ROOT must be set"),
-        );
+        let root = r5_root_from_env();
         let sink = root.join("receipts");
         // The REAL chain, no trusted-chain seam: the operator's printed
         // setup block (parent lines included) must make it trusted.
@@ -1505,23 +1505,7 @@ mod probe {
             !super::super::is_admin_process(),
             "seed NON-elevated: a pre-upgrade record was created by the non-elevated writer"
         );
-        let root = PathBuf::from(
-            std::env::var_os("NONO_R5_SINK_ROOT").expect("NONO_R5_SINK_ROOT must be set"),
-        );
-        assert!(
-            root.is_absolute(),
-            "NONO_R5_SINK_ROOT must be absolute: {}",
-            root.display()
-        );
-        let canonical_root = std::fs::canonicalize(&root).unwrap();
-        let real_nono = nono::known_folder_program_data().unwrap().join("nono");
-        if let Ok(canonical_nono) = std::fs::canonicalize(&real_nono) {
-            assert!(
-                !canonical_root.starts_with(&canonical_nono),
-                "refusing to seed under the real {} (the UAT never writes there)",
-                real_nono.display()
-            );
-        }
+        let root = r5_root_from_env();
         let sink = root.join("receipts");
         assert_eq!(
             sink_verdict(&sink).unwrap().shape,
@@ -1624,10 +1608,11 @@ mod probe {
     /// path, any `..` component, and a path under `real_nono` as written or
     /// in its nearest-existing-ancestor form (component compare, case
     /// folded), so neither a short name nor a junction above a sink that
-    /// does not exist yet can aim the helpers at the real nono.
-    fn r6_sink_decision(sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
+    /// does not exist yet can aim the helpers at the real nono. `var` names
+    /// the environment variable in the relative-path refusal only.
+    fn r6_sink_decision(var: &str, sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
         if !sink.is_absolute() {
-            return Err(format!("NONO_R6_SINK must be absolute: {}", sink.display()));
+            return Err(format!("{var} must be absolute: {}", sink.display()));
         }
         if sink
             .components()
@@ -1665,10 +1650,119 @@ mod probe {
         let sink =
             PathBuf::from(std::env::var_os("NONO_R6_SINK").expect("NONO_R6_SINK must be set"));
         let real_nono = nono::known_folder_program_data().unwrap().join("nono");
-        match r6_sink_decision(&sink, &real_nono) {
+        match r6_sink_decision("NONO_R6_SINK", &sink, &real_nono) {
             Ok(sink) => sink,
             Err(why) => panic!("{why}"),
         }
+    }
+
+    /// The round-5 UAT root (plan 126.1-53) from `NONO_R5_SINK_ROOT`, for the
+    /// two helpers that write chain files into `<root>\receipts`. Refuses an
+    /// elevated token and whatever [`r6_sink_decision`] refuses (relative,
+    /// any `..`, or the real `<ProgramData>\nono` or a path under it, in any
+    /// spelling the decision resolves), BEFORE either helper reads a verdict
+    /// or writes anything (plan 126.1-92, R7-C-WR-03).
+    fn r5_root_from_env() -> PathBuf {
+        assert!(
+            !super::super::is_admin_process(),
+            "run NON-elevated: the round-5 helpers measure what a standard user can do"
+        );
+        let real_nono = nono::known_folder_program_data().unwrap().join("nono");
+        let root = PathBuf::from(
+            std::env::var_os("NONO_R5_SINK_ROOT").expect("NONO_R5_SINK_ROOT must be set"),
+        );
+        match r6_sink_decision("NONO_R5_SINK_ROOT", &root, &real_nono) {
+            Ok(root) => root,
+            Err(why) => panic!("{why}"),
+        }
+    }
+
+    /// Plan 126.1-92 (R7-C-WR-03): the decision [`r5_root_from_env`] uses
+    /// refuses the real nono in every spelling the round-5 helpers could be
+    /// handed: plain, a child, `..`, verbatim `\\?\`, mixed case, verbatim
+    /// with an unborn tail, and (when the volume has short names) 8.3, plain
+    /// and verbatim. A fresh tempdir is accepted. No env is read or set and
+    /// nothing is created.
+    #[test]
+    fn r5_root_decision_refuses_real_nono() {
+        let program_data = nono::known_folder_program_data().unwrap();
+        let real_nono = program_data.join("nono");
+        let pd = program_data.display().to_string();
+        let flipped: String = pd
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 1 {
+                    c
+                } else if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+        let pid = std::process::id();
+        let unborn = PathBuf::from(format!(r"\\?\{pd}\nono\receipts\nono-unborn-{pid}\x"));
+        assert!(!unborn.exists(), "precondition: {}", unborn.display());
+        let mut rows: Vec<(&str, PathBuf)> = vec![
+            ("real", real_nono.clone()),
+            ("receipts", real_nono.join("receipts")),
+            ("dotdot", program_data.join("x").join("..").join("nono")),
+            ("verbatim", PathBuf::from(format!(r"\\?\{pd}\nono"))),
+            ("mixed_case", PathBuf::from(format!(r"{flipped}\NoNo"))),
+            ("verbatim_unborn_tail", unborn.clone()),
+        ];
+        match short_spelling(&program_data) {
+            Some(short) => {
+                rows.push(("short", short.join("nono")));
+                rows.push((
+                    "verbatim_short",
+                    PathBuf::from(format!(r"\\?\{}", short.display())).join("nono"),
+                ));
+            }
+            None => println!("r5_root_decision 8.3 row SKIPPED (no short name)"),
+        }
+        for (name, path) in &rows {
+            let decision = r6_sink_decision("NONO_R5_SINK_ROOT", path, &real_nono);
+            println!(
+                "r5_root_decision row={name} refused={} path={}",
+                decision.is_err(),
+                path.display()
+            );
+            let err = match decision {
+                Err(err) => err,
+                Ok(p) => panic!("row {name} accepted under the real nono: {}", p.display()),
+            };
+            if *name == "short" {
+                println!("r5_root_decision 8.3 row refused: {err}");
+            }
+        }
+        assert!(!unborn.exists(), "the decision created nothing");
+
+        let fresh = tempfile::tempdir().unwrap();
+        let accepted = r6_sink_decision("NONO_R5_SINK_ROOT", fresh.path(), &real_nono);
+        println!(
+            "r5_root_decision row=fresh_tempdir refused={}",
+            accepted.is_err()
+        );
+        assert_eq!(accepted.as_deref(), Ok(fresh.path()));
+        let relative = r6_sink_decision("NONO_R5_SINK_ROOT", Path::new(r"x\receipts"), &real_nono)
+            .unwrap_err();
+        assert!(
+            relative.starts_with("NONO_R5_SINK_ROOT must be absolute"),
+            "{relative}"
+        );
+        fresh.close().unwrap();
+    }
+
+    /// Plan 126.1-92 (perturbation P0's target): the pure comparator folds
+    /// case. Two paths that need no filesystem.
+    #[test]
+    fn under_by_component_ci_folds_case() {
+        assert!(under_by_component_ci(
+            Path::new(r"C:\PROGRAMDATA\NoNo\x"),
+            Path::new(r"C:\ProgramData\nono")
+        ));
     }
 
     /// The 8.3 short spelling of the existing path `p` (GetShortPathNameW),
@@ -1703,11 +1797,11 @@ mod probe {
         let temp = nono::long_path_name(&std::env::temp_dir()).unwrap();
 
         let dotdot = temp.join("nono-r7-a").join("..").join("nono-r7-b");
-        let err = r6_sink_decision(&dotdot, &real_nono).unwrap_err();
+        let err = r6_sink_decision("NONO_R6_SINK", &dotdot, &real_nono).unwrap_err();
         assert!(err.contains("'..'"), "{err}");
         let through_dotdot = real_nono.join("..").join("nono").join("x");
-        assert!(r6_sink_decision(&through_dotdot, &real_nono).is_err());
-        assert!(r6_sink_decision(Path::new(r"nono\receipts"), &real_nono).is_err());
+        assert!(r6_sink_decision("NONO_R6_SINK", &through_dotdot, &real_nono).is_err());
+        assert!(r6_sink_decision("NONO_R6_SINK", Path::new(r"nono\receipts"), &real_nono).is_err());
 
         let plain_temp = temp.join("nono-r7-unborn-ok").join("receipts");
         assert!(
@@ -1716,7 +1810,7 @@ mod probe {
             plain_temp.display()
         );
         assert_eq!(
-            r6_sink_decision(&plain_temp, &real_nono).as_deref(),
+            r6_sink_decision("NONO_R6_SINK", &plain_temp, &real_nono).as_deref(),
             Ok(plain_temp.as_path())
         );
         assert!(!plain_temp.exists(), "the decision created nothing");
@@ -1731,7 +1825,7 @@ mod probe {
                     unborn.display(),
                     real_nono.display()
                 );
-                let err = r6_sink_decision(&unborn, &real_nono).unwrap_err();
+                let err = r6_sink_decision("NONO_R6_SINK", &unborn, &real_nono).unwrap_err();
                 assert!(err.contains("under the real"), "{err}");
                 println!("r6_sink_from_env_refuses_unborn_short_name: {err}");
             }
@@ -1914,7 +2008,7 @@ mod probe {
         /// (as written or resolved through its nearest existing ancestor)
         /// are refused.
         fn r7_sink_decision(sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
-            r6_sink_decision(sink, real_nono)
+            r6_sink_decision("NONO_R6_SINK", sink, real_nono)
         }
 
         /// `child` is exactly one component below `parent` (by component,
