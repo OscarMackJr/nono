@@ -19,6 +19,12 @@
 #   Test-UatSymlinkFixture                  the plan-87 R7-S fixture rules.
 #   Initialize-UatBlocks / Write-ElevatedBlock / Complete-ElevatedBlocks / Read-BlockTranscript
 #                                           the deferred, transcript-wrapped block writer.
+#   (plan 126.1-93) Save-UatPinnedSnapshot / Read-UatPinnedSnapshot   a pinned real-tree baseline;
+#   Format-LinkSafeDelete                   a paste-time-checked, non-traversing delete line;
+#   New-UatNonce / Clear-UatBlockArtifacts / Test-UatShellExercised   per-run block binding;
+#   Set-UatCheckLog / Write-UatWarn / Write-UatResult                 rows also logged to a file.
+# Save-UatPinnedSnapshot, Clear-UatBlockArtifacts and a set check log also write (or delete) this
+# harness's own files under the validated %TEMP% only.
 #
 # Native reads go through a small Add-Type class (NonoUat.Native). Every handle it opens asks
 # for read access only (FILE_READ_ATTRIBUTES, READ_CONTROL, FILE_READ_DATA, and an attempted
@@ -285,6 +291,7 @@ namespace NonoUat {
 # Check rows
 # ---------------------------------------------------------------------------------------------
 $script:UatAnyCheckFailed = $false
+$script:UatCheckLog = $null
 
 # Record one check result without printing it. The first $false stops every later elevated
 # block (Write-ElevatedBlock refuses) and makes Complete-ElevatedBlocks delete instead of write.
@@ -293,12 +300,46 @@ function Register-UatCheckResult {
     if (-not $Ok) { $script:UatAnyCheckFailed = $true }
 }
 
+# Plan 126.1-93 (the sixth-run gap): every check row, WARN row and RESULT line is also appended
+# to the phase log once Set-UatCheckLog has been called, so the operator evidence no longer
+# depends on pasted console text. The path must be absolute; $null or '' turns logging off.
+function Set-UatCheckLog {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { $script:UatCheckLog = $null; return }
+    if (-not [System.IO.Path]::IsPathRooted($Path)) { throw ("Set-UatCheckLog: not an absolute path: {0}" -f $Path) }
+    $script:UatCheckLog = $Path
+}
+
+function Add-UatCheckLogLine {
+    param([string]$Line)
+    if (-not $script:UatCheckLog) { return }
+    [System.IO.File]::AppendAllText($script:UatCheckLog, ($Line + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Write-Check {
     param([string]$Name, [bool]$Ok, [string]$Detail)
     $verdict = if ($Ok) { 'PASS' } else { 'FAIL' }
-    Write-Host ("[{0}] {1} - {2}" -f $verdict, $Name, $Detail)
+    $line = "[{0}] {1} - {2}" -f $verdict, $Name, $Detail
+    Write-Host $line
+    Add-UatCheckLogLine $line
     Register-UatCheckResult $Ok
     return $Ok
+}
+
+# A WARN row: printed and logged, never fails the run.
+function Write-UatWarn {
+    param([string]$Name, [string]$Detail)
+    $line = "[WARN] {0} - {1}" -f $Name, $Detail
+    Write-Host $line
+    Add-UatCheckLogLine $line
+}
+
+# The RESULT line, printed and logged.
+function Write-UatResult {
+    param([bool]$Ok)
+    $line = if ($Ok) { 'RESULT: PASS (all checks)' } else { 'RESULT: FAIL' }
+    Write-Host $line
+    Add-UatCheckLogLine $line
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -554,6 +595,47 @@ function Format-ElevatedLiteral {
     return ("'" + $p.Replace("'", "''") + "'")
 }
 
+# Plan 126.1-93 (primitive for R7-C-WR-01): ONE elevated command line that deletes a validated
+# directory tree without ever traversing a link. Only an Ok NonoUat.ValidatedPath is accepted
+# (the literal comes from Format-ElevatedLiteral). At PASTE time the line:
+#   1. re-reads the object with Get-Item -LiteralPath -Force (the print-time validation is stale
+#      by then);
+#   2. refuses a top-level reparse point ('stop: <path> is a reparse point');
+#   3. refuses a non-directory;
+#   4. deletes with [System.IO.Directory]::Delete(<path>, $true), which removes a NESTED
+#      junction or directory symlink as a link (RemoveDirectory on the link) and never descends
+#      into it (self-test rows D1 and D1b, depth 1 and depth 2, under Windows PowerShell 5.1 and
+#      pwsh);
+#   5. throws when the path still exists afterwards.
+# Why not Remove-Item -Recurse: Windows PowerShell 5.1's provider recurses INTO a directory
+# junction and deletes the target's contents. Why not the cmd shell's rd /s /q: the path would be
+# interpreted by cmd, whose metacharacters (&, |, %, ^, ") are not refused by Test-UatMetachar.
+# No cmd invocation of any kind is emitted.
+# Errors stay visible: the line has no try/catch and no SilentlyContinue, so a throw (a ReadOnly
+# attribute, which Directory.Delete does not clear; a sharing violation; access denied) lands in
+# the block transcript as an error record, and the next phase reports the path as residue.
+# Residual window: between Get-Item and Directory.Delete a same-user process could swap the root
+# for a junction. That is safe because Directory.Delete(<reparse root>, $true) removes the link
+# itself and does not recurse through it (self-test row D2-nocheck records the observed
+# behaviour on each shell).
+function Format-LinkSafeDelete {
+    param($Validated)
+    $lit = Format-ElevatedLiteral $Validated
+    $parts = @(
+        ('$p = ' + $lit),
+        '$i = Get-Item -LiteralPath $p -Force -ErrorAction Stop',
+        "if ((`$i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('stop: ' + `$p + ' is a reparse point') }",
+        "if (-not `$i.PSIsContainer) { throw ('stop: ' + `$p + ' is not a directory') }",
+        '[System.IO.Directory]::Delete($p, $true)',
+        "if (Test-Path -LiteralPath `$p) { throw ('stop: ' + `$p + ' still exists') }"
+    )
+    $line = $parts -join '; '
+    if (($line -match '[\r\n]') -or $line.StartsWith('=====') -or $line.StartsWith('PASTE|') -or $line.StartsWith('HINT|')) {
+        throw 'Format-LinkSafeDelete: the line would be refused by Write-ElevatedBlock'
+    }
+    return $line
+}
+
 # ---------------------------------------------------------------------------------------------
 # Deep snapshot (R6-C-WR-04)
 # ---------------------------------------------------------------------------------------------
@@ -657,6 +739,44 @@ function Get-SinkSnapshotSummary {
     return ('sha256={0} entries={1} unreadable={2}' -f [NonoUat.Native]::Sha256Text($Snapshot), $entries, $unreadable)
 }
 
+# Plan 126.1-93 (primitive for R7-C-CR-01): a PINNED real-tree baseline, written once at prepare
+# and checked at every later phase, so the compare spans the elevated blocks (a per-phase
+# before/after pair taken after a block ran cannot see that block's change).
+# %TEMP%\uat-126.1-<harness>-real-pinned.txt, UTF-8 without BOM. Sha256 is the hash of the
+# TEXT ([NonoUat.Native]::Sha256Text), not of the file bytes, so encoding cannot drift.
+function Get-UatPinnedSnapshotPath {
+    param([string]$Harness)
+    if ($Harness -cnotmatch '^[a-z0-9-]{1,40}$') { throw ("bad harness name {0}" -f $Harness) }
+    $tempRoot = Get-UatTempRoot
+    if ((-not $tempRoot) -or (Test-UatMetachar $tempRoot)) { throw 'the temp root cannot be validated' }
+    return (Join-Path $tempRoot ('uat-126.1-{0}-real-pinned.txt' -f $Harness))
+}
+
+function Save-UatPinnedSnapshot {
+    param([Parameter(Mandatory = $true)][string]$Harness, [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Snapshot)
+    $path = Get-UatPinnedSnapshotPath $Harness
+    [System.IO.File]::WriteAllText($path, $Snapshot, (New-Object System.Text.UTF8Encoding($false)))
+    return @{ Path = $path; Sha256 = [NonoUat.Native]::Sha256Text($Snapshot) }
+}
+
+# Ok + Snapshot only when the file exists and the SHA-256 of its text equals ExpectedSha256.
+function Read-UatPinnedSnapshot {
+    param([Parameter(Mandatory = $true)][string]$Harness, [string]$ExpectedSha256)
+    $fail = { param($p, $why) New-Object PSObject -Property @{ Ok = $false; Snapshot = $null; Path = $p; Reason = $why } }
+    if ($Harness -cnotmatch '^[a-z0-9-]{1,40}$') { return (& $fail $null ("bad harness name {0}" -f $Harness)) }
+    if ($ExpectedSha256 -cnotmatch '^[0-9a-f]{64}$') { return (& $fail $null 'the expected SHA-256 is not 64 lowercase hex digits') }
+    $path = Get-UatPinnedSnapshotPath $Harness
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return (& $fail $path ("missing: {0}" -f $path)) }
+    try {
+        $text = [System.IO.File]::ReadAllText($path, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        return (& $fail $path ("unreadable: {0}: {1}" -f $path, $_.Exception.Message))
+    }
+    $actual = [NonoUat.Native]::Sha256Text($text)
+    if ($actual -cne $ExpectedSha256) { return (& $fail $path ("hash mismatch: {0} is {1}, expected {2}" -f $path, $actual, $ExpectedSha256)) }
+    return (New-Object PSObject -Property @{ Ok = $true; Snapshot = $text; Path = $path; Reason = '' })
+}
+
 # Compare two snapshots of one root. Returns Verdict (PASS/FAIL/WARN), Text (names exactly what
 # was compared), Diff (rel -> differing field names), UnreadableSetChanged, UnreadableCount.
 #   PASS: both present, byte-equal, the root's own descriptor readable.
@@ -730,14 +850,62 @@ function Compare-SinkSnapshot {
 $script:UatBlocks = New-Object System.Collections.Generic.List[object]
 $script:UatBlockHarness = $null
 $script:UatBlockSilent = $false
+$script:UatBlockNonce = $null
+
+# The `<edition> <major>.<minor>` shells the plan-93 self-test exercised the link-safe delete
+# rows D1, D1b and D2 under, with every row passing. Set from the plan-93 measurement (Task 2);
+# until then only the baseline Windows PowerShell 5.1. A transcript from any other shell is
+# refused by Test-UatShellExercised (plan 96).
+$script:UatExercisedShells = @('Desktop 5.1')
+
+# True when the transcript's shell stamp (Edition plus a version string such as 5.1.26100.9711)
+# names a shell in $script:UatExercisedShells, compared on edition and major.minor.
+function Test-UatShellExercised {
+    param([string]$Edition, [string]$Version)
+    if ([string]::IsNullOrEmpty($Edition) -or [string]::IsNullOrEmpty($Version)) { return $false }
+    if ($Version -notmatch '^([0-9]+)\.([0-9]+)') { return $false }
+    $key = '{0} {1}.{2}' -f $Edition, $Matches[1], $Matches[2]
+    foreach ($s in $script:UatExercisedShells) {
+        if ([string]::Equals($s, $key, [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+# A fresh per-run nonce (32 lowercase hex digits).
+function New-UatNonce {
+    return [guid]::NewGuid().ToString('N')
+}
 
 function Initialize-UatBlocks {
-    param([Parameter(Mandatory = $true)][string]$Harness, [switch]$Silent)
+    param([Parameter(Mandatory = $true)][string]$Harness, [switch]$Silent, [string]$Nonce)
     if ($Harness -cnotmatch '^[a-z0-9-]{1,40}$') { throw ("Initialize-UatBlocks: bad harness name {0}" -f $Harness) }
+    if ($PSBoundParameters.ContainsKey('Nonce') -and ($Nonce -cnotmatch '^[0-9a-f]{32}$')) { throw 'Initialize-UatBlocks: the nonce must be 32 lowercase hex digits' }
     $script:UatBlockHarness = $Harness
     $script:UatBlockSilent = [bool]$Silent
+    $script:UatBlockNonce = $null
+    if ($PSBoundParameters.ContainsKey('Nonce')) { $script:UatBlockNonce = $Nonce }
     $script:UatBlocks = New-Object System.Collections.Generic.List[object]
     $script:UatAnyCheckFailed = $false
+}
+
+# Plan 126.1-93 (R7-C-IN-02): delete this harness's block files, block transcripts and pinned
+# snapshot from %TEMP% (files only, each by literal path) so nothing from an earlier run can
+# satisfy a row. Returns the deleted file names.
+function Clear-UatBlockArtifacts {
+    param([Parameter(Mandatory = $true)][string]$Harness)
+    if ($Harness -cnotmatch '^[a-z0-9-]{1,40}$') { throw ("Clear-UatBlockArtifacts: bad harness name {0}" -f $Harness) }
+    $tempRoot = Get-UatTempRoot
+    if (-not $tempRoot) { throw 'the temp root cannot be validated' }
+    $h = [regex]::Escape($Harness)
+    $re = '^uat-126\.1-{0}-(block-[A-Z0-9]+(-[A-Z0-9]+)*\.(ps1|transcript\.txt)|real-pinned\.txt)$' -f $h
+    $deleted = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @(Get-ChildItem -LiteralPath $tempRoot -Filter ('uat-126.1-{0}-*' -f $Harness) -File -Force)) {
+        if ($f.Name -cnotmatch $re) { continue }
+        if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        Remove-Item -LiteralPath $f.FullName -Force
+        $deleted.Add($f.Name)
+    }
+    return , $deleted.ToArray()
 }
 
 # %TEMP% (long form, validated) and the file names one block uses.
@@ -766,7 +934,12 @@ function Write-ElevatedBlock {
     }
     $paths = Get-UatBlockPaths $Id
     $transcript = "Start-Transcript -LiteralPath '{0}' -Force" -f $paths.Transcript
-    $full = @($transcript) + $cmds + @('Stop-Transcript')
+    # Plan 126.1-93: the per-run nonce line (R7-C-IN-02) right after Start-Transcript, then the
+    # shell stamp, so Read-BlockTranscript can bind the transcript to this run and this shell.
+    $stamp = New-Object System.Collections.Generic.List[string]
+    if ($script:UatBlockNonce) { $stamp.Add(("Write-Output 'uat_nonce={0}'" -f $script:UatBlockNonce)) }
+    $stamp.Add("Write-Output ('ps_version=' + `$PSVersionTable.PSVersion + ' edition=' + `$PSVersionTable.PSEdition)")
+    $full = @($transcript) + @($stamp) + $cmds + @('Stop-Transcript')
     $script:UatBlocks.Add((New-Object PSObject -Property @{ Id = $Id; Purpose = $Purpose; Commands = $full; File = $paths.Block }))
     if (-not $script:UatBlockSilent) {
         Write-Host ''
@@ -809,16 +982,29 @@ function Complete-ElevatedBlocks {
 }
 
 # The transcript an earlier elevated block wrote: Exists, Path, Text, HasError (an error record
-# or a refusal text in it).
+# or a refusal text in it), HasNonce, PsVersion and Edition (the shell stamp; $null when absent).
+# With -Nonce (32 lowercase hex), HasNonce is true only when the transcript holds the exact line
+# uat_nonce=<nonce>; a transcript without it (or with an older run's nonce) sets HasError.
 function Read-BlockTranscript {
-    param([Parameter(Mandatory = $true)][string]$Harness, [Parameter(Mandatory = $true)][string]$Id)
+    param([Parameter(Mandatory = $true)][string]$Harness, [Parameter(Mandatory = $true)][string]$Id, [string]$Nonce)
     if (($Harness -cnotmatch '^[a-z0-9-]{1,40}$') -or ($Id -cnotmatch '^[A-Z0-9]+(-[A-Z0-9]+)*$')) { throw 'Read-BlockTranscript: bad harness or id' }
+    $wantNonce = $PSBoundParameters.ContainsKey('Nonce')
+    if ($wantNonce -and ($Nonce -cnotmatch '^[0-9a-f]{32}$')) { throw 'Read-BlockTranscript: the nonce must be 32 lowercase hex digits' }
     $tempRoot = Get-UatTempRoot
     $path = Join-Path $tempRoot ('uat-126.1-{0}-block-{1}.transcript.txt' -f $Harness, $Id)
     if (-not (Test-Path -LiteralPath $path)) {
-        return (New-Object PSObject -Property @{ Exists = $false; Path = $path; Text = ''; HasError = $true })
+        return (New-Object PSObject -Property @{ Exists = $false; Path = $path; Text = ''; HasError = $true; HasNonce = $false; PsVersion = $null; Edition = $null })
     }
     $text = [System.IO.File]::ReadAllText($path)
-    $hasError = $text -match '(FullyQualifiedErrorId|CategoryInfo|Exception|is not recognized|Access is denied|TerminatingError)'
-    return (New-Object PSObject -Property @{ Exists = $true; Path = $path; Text = $text; HasError = [bool]$hasError })
+    $hasError = [bool]($text -match '(FullyQualifiedErrorId|CategoryInfo|Exception|is not recognized|Access is denied|TerminatingError)')
+    $hasNonce = $false
+    if ($wantNonce) {
+        $hasNonce = [bool]($text -cmatch ('(?m)^uat_nonce={0}\r?$' -f $Nonce))
+        if (-not $hasNonce) { $hasError = $true }
+    }
+    $psVersion = $null
+    $edition = $null
+    $m = [regex]::Match($text, '(?m)^ps_version=([0-9][0-9.]*) edition=([A-Za-z]+)\r?$')
+    if ($m.Success) { $psVersion = $m.Groups[1].Value; $edition = $m.Groups[2].Value }
+    return (New-Object PSObject -Property @{ Exists = $true; Path = $path; Text = $text; HasError = $hasError; HasNonce = $hasNonce; PsVersion = $psVersion; Edition = $edition })
 }
