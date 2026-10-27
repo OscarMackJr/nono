@@ -558,3 +558,35 @@ since the operator migrated it on 2026-10-26 (`ae3aca3b`); nothing below assumes
     with the parent `/reset` from an explicit foreign ACE, owner Administrators), R7-P (profile-folder `/reset`), and
     the plan-75 foreign-owner (d) and fresh-host (e) rows. Run order: prepare `-WhatIfPaths`, prepare, elevated
     R7-A/R7-P/R7-B/R7-S, verify, elevated R7-Z, cleanup.
+
+### Gate footprint and gate findings (plan 89, 2026-10-27)
+
+39. Round-7 gate footprint on the real (Hardened) tree. A read-only deep snapshot of `C:\ProgramData\nono` was taken
+    with the plan-86 library (`Get-SinkSnapshot` / `Compare-SinkSnapshot`) before and after the full plan-89 gate:
+    - before: sha256 `fc3375cb4d606f3b15411f351139e5796615f50116f59d3e49fa389cdfa4ecdd`, 685 entries, 0 unreadable;
+    - after: sha256 `8bf844f1f129da8892c91fd6e161cd2c9c5f8d00840bffb2e74030d0ff7b6ad8`, 705 entries, 0 unreadable.
+
+    The library verdict is FAIL on presence only. The differences are:
+    - 18 new top-level `receipts\<sid>.jsonl` chain files, written by the gate's test binaries;
+    - 1 new session directory, `receipts\8183199a5fff8ff8`, holding `8183199a5fff8ff8.receipt.json`, a `DirectCli`
+      `Refused` projection. It was created at 08:32:35Z, while `agent_session_cli` ran, by the control run of
+      `agent_cli_dry_run_exits_zero_and_never_loads_the_user_key`. That test's doc records this footprint (plan 20,
+      B-WR-03). The before-snapshot already held 61 such session directories, so this is the known class: a session
+      directory with its projection, not only chain files;
+    - the `receipts` directory's own LastWriteTimeUtc.
+
+    The following are unchanged:
+    - the root line and root SDDL (`O:BAG:DUD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)`);
+    - the sink's own owner+group+DACL+label SDDL hash
+      (`c70f4dd4de4d94e04170f1511f8fefd9e65dde53b273aa7573ae7cb00bc3798e`), its attributes and its streams;
+    - every one of the 685 existing entries (no field differs).
+
+    So no descriptor changed. This supersedes the plan-89 must-have wording "the only expected difference is new chain
+    files": the projection directory of the `agent_session_cli` control run is the same documented footprint.
+40. Gate runtime: `profile_drafts_test` took 11718 s (3 h 15 min) for 19 passed, and `env_vars` took 2661 s. The
+    plan-71 estimate (2063 s for `profile_drafts_test`) was exceeded about 5.7x on this host. Neither was killed; both
+    ran without a timeout. Follow-up: find out why `profile_drafts_test` stalls (a console-input or network wait).
+41. Host tool policy: `powershell -ExecutionPolicy Bypass` was denied by the session's permission classifier
+    ("Security Weaken"). Plan 89 ran every PowerShell step without `-ExecutionPolicy Bypass`, and each ran under the
+    host's effective policy. The operator steps keep `-NoProfile -File` (the form plan 89's UAT task gives); add
+    `-ExecutionPolicy Bypass` only if the operator's own policy refuses the scripts.
