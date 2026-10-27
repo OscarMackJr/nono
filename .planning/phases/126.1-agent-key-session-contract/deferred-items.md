@@ -590,3 +590,9 @@ since the operator migrated it on 2026-10-26 (`ae3aca3b`); nothing below assumes
     ("Security Weaken"). Plan 89 ran every PowerShell step without `-ExecutionPolicy Bypass`, and each ran under the
     host's effective policy. The operator steps keep `-NoProfile -File` (the form plan 89's UAT task gives); add
     `-ExecutionPolicy Bypass` only if the operator's own policy refuses the scripts.
+42. (plan 126.1-97) `cfg_test_regions::scan_production` tracks string state per line, so a `/*` inside a
+    backslash-continued string literal (the continuation line starts mid-string) is read as an unterminated block
+    comment, and `production_code_of_any` panics (WR-02). Hit by `dynamic_tokens.rs:391` (`worktrees/*/gitdir`) and
+    `proxy_runtime.rs:97` (`/repos/*/issues`), plus `cfg_test_regions.rs`'s own fixtures. Plan 97's single-owner scan
+    lists the three in `RAW_SCANNED` and scans their raw text (fail closed). Follow-up: carry string state across a
+    trailing `\` in the scanner, then delete the two production rows.
