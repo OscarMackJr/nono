@@ -45,6 +45,33 @@
 //! and a comment naming the thing a gate hunts for would otherwise satisfy the
 //! gate.
 //!
+//! # Round-6 R6-C-WR-03: a brace inside a literal is not a block opener
+//!
+//! The gated item's SHAPE (block, or self-contained ending in `;`/`}`) is
+//! decided over its header's code text with the CONTENTS of every string,
+//! byte-string, raw-string and char literal blanked (see
+//! [`blank_literals`]). Before this, `#[cfg(test)] const OPEN: &str = "{";`
+//! counted one opener and no closer, so it was read as a block item whose
+//! region ran to the next closer at its indent: the END of the next
+//! production item. That region was "closed", nothing leaked, and every
+//! check passed while the production item in between was silently dropped
+//! from every gate. The kept production text is unchanged: gates still see
+//! literal contents.
+//!
+//! A second, independent detector backs the brace rule: no skipped BLOCK
+//! region may contain, before its closer, a code line at the gated item's
+//! OWN indent that starts an item (a SIBLING of the gated item). rustfmt puts
+//! siblings at the same indent and a gated item's own body deeper, so a
+//! region that swallowed a sibling is recorded in
+//! [`ProductionScan::swallowed_siblings`] and fails
+//! [`ProductionScan::assert_no_misclassification`] loudly. It also catches a
+//! swallowed MIDDLE item, which a caller's late-symbol assert cannot see.
+//!
+//! The rule is pinned as data in `cfg_test_region_cases.txt` (next to this
+//! file): named sources with the symbols that must and must not reach the
+//! production text. Every classifier mirror (the proxy's scanners too) must
+//! pass the same table.
+//!
 //! # Round-6 WR-02: one rule for "is this line code", stated once
 //!
 //! There used to be TWO comment rules in this module, both enumerations:
@@ -588,6 +615,51 @@ fn char_literal_len(s: &[u8], start: usize) -> Option<usize> {
 /// one from being lexed as a comment opener without carrying string state
 /// between lines — see the limits on [`code_text`].
 fn literal_len(line: &str, start: usize) -> Option<usize> {
+    literal_scan(line, start).map(|(len, _)| len)
+}
+
+/// A string literal left open at end of line: an ordinary (escaped) string
+/// when `raw_hashes` is `None`, a raw string closed by `"` plus that many `#`
+/// otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenString {
+    raw_hashes: Option<usize>,
+}
+
+/// Index just past the closing delimiter of a string of kind `open` whose
+/// contents resume at `from`, or `None` when it does not close on this line.
+fn string_close(line: &str, from: usize, open: OpenString) -> Option<usize> {
+    let s = line.as_bytes();
+    let mut j = from;
+    while j < s.len() {
+        match open.raw_hashes {
+            Some(hashes) => {
+                if s[j] == b'"' {
+                    let mut k = j.saturating_add(1);
+                    let mut seen = 0usize;
+                    while seen < hashes && s.get(k) == Some(&b'#') {
+                        seen = seen.saturating_add(1);
+                        k = k.saturating_add(1);
+                    }
+                    if seen == hashes {
+                        return Some(k);
+                    }
+                }
+                j = j.saturating_add(1);
+            }
+            None => match s[j] {
+                b'\\' => j = j.saturating_add(2),
+                b'"' => return Some(j.saturating_add(1)),
+                _ => j = j.saturating_add(1),
+            },
+        }
+    }
+    None
+}
+
+/// [`literal_len`], plus the kind of string left open at end of line when the
+/// literal does not close on it.
+fn literal_scan(line: &str, start: usize) -> Option<(usize, Option<OpenString>)> {
     let s = line.as_bytes();
     let prev_is_ident = start
         .checked_sub(1)
@@ -617,37 +689,177 @@ fn literal_len(line: &str, start: usize) -> Option<usize> {
     }
     match s.get(i) {
         Some(&b'"') => {
-            let mut j = i.saturating_add(1);
-            while j < s.len() {
-                if raw {
-                    if s[j] == b'"' {
-                        let mut k = j.saturating_add(1);
-                        let mut seen = 0usize;
-                        while seen < hashes && s.get(k) == Some(&b'#') {
-                            seen = seen.saturating_add(1);
-                            k = k.saturating_add(1);
-                        }
-                        if seen == hashes {
-                            return Some(k.saturating_sub(start));
-                        }
-                    }
-                    j = j.saturating_add(1);
-                } else {
-                    match s[j] {
-                        b'\\' => j = j.saturating_add(2),
-                        b'"' => return Some(j.saturating_add(1).saturating_sub(start)),
-                        _ => j = j.saturating_add(1),
-                    }
-                }
+            let open = OpenString {
+                raw_hashes: raw.then_some(hashes),
+            };
+            match string_close(line, i.saturating_add(1), open) {
+                Some(end) => Some((end.saturating_sub(start), None)),
+                None => Some((s.len().saturating_sub(start), Some(open))),
             }
-            Some(s.len().saturating_sub(start))
         }
         // Only when the literal starts exactly here: a `b`/`r` prefix followed
         // by `'` is not a byte-char literal opener at THIS position (`b'x'` is
         // reached one byte later, at the quote itself).
-        Some(&b'\'') if i == start => char_literal_len(s, start),
+        Some(&b'\'') if i == start => char_literal_len(s, start).map(|len| (len, None)),
         _ => None,
     }
+}
+
+/// `code` (already comment-free code text) with the CONTENTS of every string,
+/// byte-string, raw-string and char literal replaced by spaces. The prefix and
+/// opening quote are kept, and inside the literal only `"`, `'` and `#` are
+/// kept, so a closing delimiter stays visible.
+///
+/// R6-C-WR-03: used ONLY to decide a gated item's shape in
+/// [`scan_production`] (its header brace count and its `;`/`}` ending), so a
+/// `{` inside `"{"`, `r#"{"#` or `'{'` cannot make a one-line item read as a
+/// block that swallows the next production item. The kept production text
+/// is never blanked: gates still see literal contents.
+fn blank_literals(code: &str) -> String {
+    let s = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    while i < s.len() {
+        if matches!(s[i], b'"' | b'\'' | b'r' | b'b') {
+            if let Some(len) = literal_len(code, i) {
+                let end = i.saturating_add(len).min(s.len());
+                let lit = code.get(i..end).unwrap_or_default();
+                let quote = lit.find(['"', '\'']).unwrap_or(0);
+                out.push_str(lit.get(..=quote).unwrap_or_default());
+                for c in lit
+                    .get(quote.saturating_add(1)..)
+                    .unwrap_or_default()
+                    .chars()
+                {
+                    out.push(if matches!(c, '"' | '\'' | '#') {
+                        c
+                    } else {
+                        ' '
+                    });
+                }
+                i = end;
+                continue;
+            }
+        }
+        let Some(c) = code.get(i..).and_then(|r| r.chars().next()) else {
+            break;
+        };
+        out.push(c);
+        i = i.saturating_add(c.len_utf8());
+    }
+    out
+}
+
+/// Advance the multi-line string state over one RAW source line. `open` is
+/// the string still open at the start of the line (if any); on return it is
+/// the string still open at its end.
+///
+/// Used only by the sibling-item check, so a line INSIDE a multi-line fixture
+/// string (a raw-string test fixture whose lines start with `fn` at the test
+/// module's own indent) is not read as a sibling item. A `//` comment ends the
+/// line; block comments are not tracked here (a quote inside one may
+/// mis-set the state, which can only make the secondary check miss or fire,
+/// never change what the scan keeps).
+fn advance_string_state(line: &str, open: &mut Option<OpenString>) {
+    let s = line.as_bytes();
+    let mut i = 0usize;
+    if let Some(o) = *open {
+        match string_close(line, 0, o) {
+            Some(after) => {
+                i = after;
+                *open = None;
+            }
+            None => return,
+        }
+    }
+    while i < s.len() {
+        if s[i] == b'/' && s.get(i.saturating_add(1)) == Some(&b'/') {
+            return;
+        }
+        if matches!(s[i], b'"' | b'\'' | b'r' | b'b') {
+            if let Some((len, still_open)) = literal_scan(line, i) {
+                if still_open.is_some() {
+                    *open = still_open;
+                    return;
+                }
+                i = i.saturating_add(len);
+                continue;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+/// `s` with the keyword `word` stripped from its front, when `word` is there
+/// as a whole word.
+fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(word)?;
+    match rest.chars().next() {
+        Some(c) if c.is_alphanumeric() || c == '_' => None,
+        _ => Some(rest),
+    }
+}
+
+/// Does trimmed code text `code` begin an ITEM (after visibility and
+/// `unsafe`/`async`/`default` qualifiers)? Used by the sibling-item check.
+fn starts_item(code: &str) -> bool {
+    const ITEM_WORDS: [&str; 12] = [
+        "fn", "struct", "enum", "union", "impl", "mod", "trait", "type", "const", "static", "use",
+        "extern",
+    ];
+    let mut rest = code.trim_start();
+    loop {
+        if let Some(r) = strip_word(rest, "pub") {
+            let r = r.trim_start();
+            if let Some(inner) = r.strip_prefix('(') {
+                match inner.find(')') {
+                    Some(p) => {
+                        rest = inner
+                            .get(p.saturating_add(1)..)
+                            .unwrap_or_default()
+                            .trim_start();
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            rest = r;
+            continue;
+        }
+        if let Some(r) = ["unsafe", "async", "default"]
+            .iter()
+            .find_map(|w| strip_word(rest, w))
+        {
+            rest = r.trim_start();
+            continue;
+        }
+        break;
+    }
+    ITEM_WORDS.iter().any(|w| strip_word(rest, w).is_some()) || rest.starts_with("macro_rules!")
+}
+
+/// Trimmed code text `t` with its leading attributes (`#[..] #[..]`)
+/// removed; empty when the line is attributes only.
+fn after_leading_attributes(t: &str) -> &str {
+    let mut rest = t.trim_start();
+    while rest.starts_with("#[") {
+        let Some(first) = attributes_on_line(rest).first().copied() else {
+            // An attribute that does not close on this line: the whole line
+            // is attribute text.
+            return "";
+        };
+        if !rest.starts_with(first) {
+            return "";
+        }
+        rest = rest.get(first.len()..).unwrap_or_default().trim_start();
+    }
+    rest
+}
+
+/// Is `line` (raw) indented by EXACTLY `indent`?
+fn at_exact_indent(line: &str, indent: &str) -> bool {
+    line.strip_prefix(indent)
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(char::is_whitespace))
 }
 
 /// The CODE text of `line`, with comments removed, given the block-comment
@@ -784,6 +996,18 @@ pub struct ProductionScan {
     /// comments a tracked, nesting-aware state; this is the failure mode that
     /// state introduces, surfaced rather than left silent.
     pub unterminated_block_comment: Option<usize>,
+    /// R6-C-WR-03: `(region first line, sibling line)`, zero-based, for every
+    /// skipped BLOCK region that contains, before its closer, a code line at
+    /// the gated item's OWN indent that starts an item. rustfmt puts a gated
+    /// item's body deeper than the item and its siblings at the same indent,
+    /// so such a line is a production sibling the region swallowed.
+    ///
+    /// Same over-claim direction and obligation as
+    /// [`Self::unclosed_regions`]: callers MUST assert it is empty (both
+    /// assertion helpers do). Unlike a caller's late-symbol assert, this sees
+    /// a swallowed MIDDLE item, and it does not depend on the brace count
+    /// that decided the region's shape.
+    pub swallowed_siblings: Vec<(usize, usize)>,
 }
 
 impl ProductionScan {
@@ -838,7 +1062,9 @@ impl ProductionScan {
     ///
     /// 1. `unterminated_block_comment` — over-claim, everything after the
     ///    unclosed `/*` dropped as comment text.
-    /// 2. `unclosed_regions` — over-claim, production text silently unscanned.
+    /// 2. `unclosed_regions` — over-claim, production text silently unscanned;
+    ///    `swallowed_siblings` — over-claim, a CLOSED region that ran past a
+    ///    production item at its own indent (R6-C-WR-03).
     /// 3. `leaked_test_attributes` — under-claim, test assertions able to
     ///    satisfy the caller's gate.
     /// 4. `skipped_regions` non-empty — the zero-region case none of the
@@ -859,7 +1085,8 @@ impl ProductionScan {
     }
 
     /// Checks 1-3 of [`Self::assert_split_is_correct`] (no over-claim, no
-    /// leaked test attribute), without requiring that a region was skipped.
+    /// swallowed sibling item, no leaked test attribute), without requiring
+    /// that a region was skipped.
     ///
     /// For directory scans, where a production file may legitimately have no
     /// test module at all (plan 126.1-69). Callers that use this instead of
@@ -886,6 +1113,16 @@ impl ProductionScan {
              tab indentation, or a stray brace inside a raw string.",
             self.unclosed_regions.len(),
             self.unclosed_regions.first().map(|i| i + 1)
+        );
+        assert!(
+            self.swallowed_siblings.is_empty(),
+            "R6-C-WR-03: {} skipped `#[cfg(test)]` region(s) in {label} swallowed a sibling item \
+             (first: the region opened at line {:?} runs past an item at its own indent on line \
+             {:?}), so production code in between is silently absent from this gate. Check the \
+             gated item's header for a brace the shape rule misread.",
+            self.swallowed_siblings.len(),
+            self.swallowed_siblings.first().map(|(r, _)| r + 1),
+            self.swallowed_siblings.first().map(|(_, s)| s + 1)
         );
         let leaked = self.leaked_test_attributes();
         assert!(
@@ -1040,6 +1277,10 @@ pub fn scan_production(src: &str) -> ProductionScan {
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut skipped_regions: Vec<(usize, usize)> = Vec::new();
     let mut unclosed_regions: Vec<usize> = Vec::new();
+    let mut swallowed_siblings: Vec<(usize, usize)> = Vec::new();
+    // The code of the current line after its leading attributes, when a gated
+    // item shares the attribute's line (see the attribute branch).
+    let mut same_line_item: Option<String> = None;
     let mut idx = 0usize;
     let mut pending_test_attr = false;
     let mut comments = CommentState::default();
@@ -1050,9 +1291,15 @@ pub fn scan_production(src: &str) -> ProductionScan {
         // text — and a non-code line never ENDS a pending attribute window,
         // because between an attribute and the item it gates Rust permits
         // attributes, comments and blank lines and nothing else.
-        let Some(code) = comments.feed(lines[idx], idx) else {
-            idx += 1;
-            continue;
+        let code = match same_line_item.take() {
+            Some(rest) => rest,
+            None => match comments.feed(lines[idx], idx) {
+                Some(code) => code,
+                None => {
+                    idx += 1;
+                    continue;
+                }
+            },
         };
 
         let t = code.trim();
@@ -1062,6 +1309,20 @@ pub fn scan_production(src: &str) -> ProductionScan {
         if t.starts_with("#[") {
             let (attr, span) = attribute_span(&lines, idx);
             let end = idx.saturating_add(span).min(lines.len());
+            // Plan 126.1-82 (found by the shared case table): a gated item
+            // that shares its attribute's line (`#[cfg(test)] fn hook() {}`)
+            // IS the gated item. Consuming the whole line as an attribute
+            // made the NEXT production item the gated one, silently dropped.
+            // The line's code after its leading attributes is handed back to
+            // the loop as this line's code, without re-feeding comment state.
+            if span == 1 && (is_cfg_test_attr(&attr) || pending_test_attr) {
+                let rest = after_leading_attributes(t);
+                if !rest.is_empty() {
+                    pending_test_attr = true;
+                    same_line_item = Some(rest.to_string());
+                    continue;
+                }
+            }
             // A production attribute is production text — the `#[test]` leak
             // check depends on those lines being kept. An intervening
             // attribute inside a pending window (`#[allow(clippy::unwrap_used)]`)
@@ -1135,9 +1396,14 @@ pub fn scan_production(src: &str) -> ProductionScan {
             // An item whose extent cannot be resolved at all is recorded in
             // `unclosed_regions`, so it FAILS loudly instead of picking one of
             // the two silent directions.
+            //
+            // R6-C-WR-03: the shape is decided over the header with literal
+            // CONTENTS blanked (`blank_literals`), so `const OPEN: &str =
+            // "{";` is self-contained rather than a block whose closer is the
+            // next production item's.
             const MAX_ITEM_HEADER: usize = 16;
             let mut header = idx;
-            let mut header_text = t.to_string();
+            let mut header_text = blank_literals(t);
             let mut resolved: Option<Option<usize>> = None;
             while header < lines.len() {
                 let braces = header_text.matches('{').count();
@@ -1160,7 +1426,7 @@ pub fn scan_production(src: &str) -> ProductionScan {
                 match lines.get(header).and_then(|l| comments.feed(l, header)) {
                     Some(more) => {
                         header_text.push(' ');
-                        header_text.push_str(more.trim());
+                        header_text.push_str(&blank_literals(more.trim()));
                     }
                     None if header >= lines.len() => {
                         resolved = Some(None);
@@ -1185,18 +1451,41 @@ pub fn scan_production(src: &str) -> ProductionScan {
                 None => {}
             }
 
+            // R6-C-WR-03 sibling-item check: multi-line string state over the
+            // header first, so a fixture string the header opens is known.
+            let mut open_string: Option<OpenString> = None;
+            for line in lines.iter().take(header.saturating_add(1)).skip(start) {
+                advance_string_state(line, &mut open_string);
+            }
+            let mut siblings: Vec<(usize, usize)> = Vec::new();
             idx = header.saturating_add(1);
             let mut closed_at = None;
             while idx < lines.len() {
                 // Comment state is carried THROUGH the region body too, so
                 // it stays coherent afterwards and so a `}` sitting inside
                 // a block comment cannot close the region early.
-                let has_code = comments.feed(lines[idx], idx).is_some();
+                let in_string_at_start = open_string.is_some();
+                advance_string_state(lines[idx], &mut open_string);
+                let code = comments.feed(lines[idx], idx);
+                let has_code = code.is_some();
                 if has_code && is_region_closer(lines[idx], indent) {
                     closed_at = Some(idx);
                     break;
                 }
+                if let Some(code) = code {
+                    if !in_string_at_start
+                        && at_exact_indent(lines[idx], indent)
+                        && starts_item(code.trim())
+                    {
+                        siblings.push((start, idx));
+                    }
+                }
                 idx += 1;
+            }
+            // Only a CLOSED region can be silent; an unclosed one already
+            // fails loudly through `unclosed_regions`.
+            if closed_at.is_some() {
+                swallowed_siblings.extend(siblings);
             }
             match closed_at {
                 Some(end) => {
@@ -1224,12 +1513,214 @@ pub fn scan_production(src: &str) -> ProductionScan {
         skipped_regions,
         unclosed_regions,
         unterminated_block_comment: comments.opened_at,
+        swallowed_siblings,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{is_cfg_test_attr, is_test_attr, scan_production};
+
+    /// One named case of `cfg_test_region_cases.txt`.
+    struct RegionCase {
+        name: String,
+        source: String,
+        present: Vec<String>,
+        absent: Vec<String>,
+    }
+
+    fn symbol_list(rest: &str) -> Vec<String> {
+        rest.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Parse the shared case table (format in its header). Panics on an
+    /// unknown directive or a case with no source.
+    fn parse_region_cases(table: &str) -> Vec<RegionCase> {
+        let mut cases: Vec<RegionCase> = Vec::new();
+        let mut current: Option<RegionCase> = None;
+        let mut in_directives = false;
+        for line in table.lines() {
+            if let Some(name) = line.strip_prefix("=== case ") {
+                if let Some(done) = current.take() {
+                    cases.push(done);
+                }
+                current = Some(RegionCase {
+                    name: name.trim().to_string(),
+                    source: String::new(),
+                    present: Vec::new(),
+                    absent: Vec::new(),
+                });
+                in_directives = false;
+                continue;
+            }
+            // Everything above the first case is the header.
+            let Some(case) = current.as_mut() else {
+                continue;
+            };
+            if let Some(directive) = line.strip_prefix("--- ") {
+                in_directives = true;
+                if let Some(rest) = directive.strip_prefix("present:") {
+                    case.present.extend(symbol_list(rest));
+                } else if let Some(rest) = directive.strip_prefix("absent:") {
+                    case.absent.extend(symbol_list(rest));
+                } else {
+                    panic!("case {}: unknown directive `{line}`", case.name);
+                }
+                continue;
+            }
+            if in_directives {
+                assert!(
+                    line.trim().is_empty(),
+                    "case {}: source line after a directive: `{line}`",
+                    case.name
+                );
+                continue;
+            }
+            case.source.push_str(line);
+            case.source.push('\n');
+        }
+        if let Some(done) = current.take() {
+            cases.push(done);
+        }
+        for case in &cases {
+            assert!(
+                !case.source.trim().is_empty(),
+                "case {} has no source",
+                case.name
+            );
+        }
+        cases
+    }
+
+    /// Plan 126.1-82 (R6-C-WR-03): the classification rule as DATA. Every case
+    /// in the shared table goes through `scan_production` and
+    /// `assert_no_misclassification`; its present symbols must reach the
+    /// production text and its absent ones must not. The proxy's scanners
+    /// read the same file (plan 126.1-83).
+    #[test]
+    fn cfg_test_region_cases() {
+        let table = include_str!("cfg_test_region_cases.txt");
+        assert!(
+            !table.contains('\r'),
+            "cfg_test_region_cases.txt must be LF-only"
+        );
+        let cases = parse_region_cases(table);
+        assert!(
+            cases.len() >= 12,
+            "anti-vacuity: only {} cases parsed from cfg_test_region_cases.txt",
+            cases.len()
+        );
+        for case in &cases {
+            let scan = scan_production(&case.source);
+            scan.assert_no_misclassification(&format!("case {}", case.name));
+            let code = scan.code();
+            for sym in &case.present {
+                assert!(
+                    code.contains(sym.as_str()),
+                    "case {}: present symbol `{sym}` is missing from the production text:\n{code}",
+                    case.name
+                );
+            }
+            for sym in &case.absent {
+                assert!(
+                    !code.contains(sym.as_str()),
+                    "case {}: absent symbol `{sym}` reached the production text:\n{code}",
+                    case.name
+                );
+            }
+        }
+        println!("cfg_test_region_cases: {} cases passed", cases.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown directive")]
+    fn cfg_test_region_cases_reject_an_unknown_directive() {
+        let _ = parse_region_cases("=== case x\nfn a() {}\n--- presnt: a\n");
+    }
+
+    /// R6-C-WR-03 second detector: a gated item whose body closer is not at
+    /// its own indent (a source that defeats the closer rule without any
+    /// literal) makes its region run to the NEXT item's closer. The region is
+    /// "closed" and nothing leaks, so only the sibling-item invariant sees it.
+    #[test]
+    #[should_panic(expected = "swallowed a sibling item")]
+    fn sibling_item_invariant_fires() {
+        let src = concat!(
+            "#[cfg(test)]\n",
+            "fn helper() {\n",
+            "  inner(); \x7d\n",
+            "fn swallowed_middle() {\n",
+            "  real_call();\n",
+            "\x7d\n",
+            "fn tail_item() {}\n",
+        );
+        let scan = scan_production(src);
+        assert!(
+            scan.unclosed_regions.is_empty(),
+            "the region must be closed"
+        );
+        assert!(scan.leaked_test_attributes().is_empty());
+        assert_eq!(scan.swallowed_siblings, vec![(1, 3)]);
+        assert!(!scan.code().contains("swallowed_middle"));
+        scan.assert_no_misclassification("sibling fixture");
+    }
+
+    /// The sibling check is keyword-aware: a statement or a deeper line at the
+    /// item's indent is not a sibling item.
+    #[test]
+    fn starts_item_recognises_item_lines_only() {
+        use super::starts_item;
+        for yes in [
+            "fn a() {",
+            "pub fn a() {",
+            "pub(crate) fn a(",
+            "pub(in crate::x) struct S;",
+            "unsafe impl Send for S {}",
+            "async fn a() {",
+            "const X: u8 = 1;",
+            "const fn a() {",
+            "impl<T> S<T> {",
+            "macro_rules! m {",
+            "extern \"C\" {",
+            "use a::b;",
+            "static S: u8 = 0;",
+        ] {
+            assert!(starts_item(yes), "{yes}");
+        }
+        for no in [
+            "let x = 1;",
+            "fnord();",
+            "unsafe {",
+            "real_call();",
+            "} else {",
+            "user.call();",
+        ] {
+            assert!(!starts_item(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn blank_literals_keeps_delimiters_and_drops_contents() {
+        use super::blank_literals;
+        assert_eq!(
+            blank_literals(r#"const OPEN: &str = "{";"#),
+            r#"const OPEN: &str = " ";"#
+        );
+        assert_eq!(blank_literals("let c = '{';"), "let c = ' ';");
+        assert_eq!(
+            blank_literals(r###"let r = r#"{"#;"###),
+            r###"let r = r#" "#;"###
+        );
+        // A lifetime is not a literal.
+        assert_eq!(
+            blank_literals("fn f<'a>(x: &'a str) {"),
+            "fn f<'a>(x: &'a str) {"
+        );
+    }
 
     /// The classification rule itself, asserted directly rather than through a
     /// consumer. WR-01's whole mechanism was two consumers disagreeing about

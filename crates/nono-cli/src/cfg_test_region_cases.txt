@@ -1,0 +1,254 @@
+cfg_test_region_cases.txt: the `#[cfg(test)]`-region classification RULE as
+data (plan 126.1-82, review finding R6-C-WR-03).
+
+Every classifier that splits a source file into its production text must pass
+every case below:
+  - nono-cli: cfg_test_regions::scan_production (the reference implementation,
+    test cfg_test_regions::tests::cfg_test_region_cases);
+  - nono-proxy: the reverse.rs / payload scanners (plan 126.1-83 makes them
+    read this same file).
+One rule, many implementations, one table: a mirror that disagrees with the
+reference on any case fails its own test.
+
+Format (everything above the first case line is this header and is ignored):
+
+  === case <name>
+  <source lines, verbatim, up to the first directive>
+  --- present: <symbol>, <symbol>, ...
+  --- absent: <symbol>, ...
+
+  - A case ends at the next `=== case` line or at end of file.
+  - `present`: each symbol must be a substring of the production text.
+  - `absent`: each symbol must NOT be a substring of the production text.
+  - Symbols are comma-separated and trimmed; either list may be empty.
+  - Any other `--- ` directive is an error, as is a case with no source.
+  - LF line endings only.
+
+=== case brace_in_string_header
+#[cfg(test)]
+const OPEN: &str = "{";
+fn after() {
+    real_call();
+}
+fn tail_item() {}
+--- present: fn after(, real_call(, fn tail_item(
+--- absent: OPEN
+
+=== case statement_level_brace_string
+fn checks(s: &str, x: bool) {
+    #[cfg(test)]
+    assert!(s.contains("{"));
+    prod_call();
+    if x {
+        prod_branch();
+    }
+    prod_tail();
+}
+--- present: fn checks(, prod_call(, prod_branch(, prod_tail(
+--- absent: s.contains(
+
+=== case one_line_braced_fn
+#[cfg(test)]
+fn hook() {}
+fn after(b: &[u8]) -> Value { serde_json::from_slice(b) }
+--- present: fn after(, from_slice
+--- absent: fn hook(
+
+=== case same_line_attr_fn
+#[cfg(test)] fn hook() {}
+fn after() {
+    real_call();
+}
+--- present: fn after(, real_call(
+--- absent: fn hook(
+
+=== case one_line_struct
+#[cfg(test)]
+struct Probe { a: u8 }
+fn after() {
+    real_call();
+}
+--- present: fn after(, real_call(
+--- absent: struct Probe
+
+=== case one_line_impl
+#[cfg(test)]
+impl Probe { fn probe_only() {} }
+fn after() {
+    real_call();
+}
+--- present: fn after(, real_call(
+--- absent: probe_only
+
+=== case raw_string_brace_header
+#[cfg(test)]
+const RAW: &str = r#"{"#;
+fn after() {
+    raw_call();
+}
+--- present: fn after(, raw_call(
+--- absent: RAW
+
+=== case raw_string_hashes_brace_header
+#[cfg(test)]
+const RAW2: &str = r##"{ "# {"##;
+fn after() {
+    raw2_call();
+}
+--- present: fn after(, raw2_call(
+--- absent: RAW2
+
+=== case byte_string_brace_header
+#[cfg(test)]
+const BYTES: &[u8] = b"{";
+fn after() {
+    bytes_call();
+}
+--- present: fn after(, bytes_call(
+--- absent: BYTES
+
+=== case char_literal_brace
+#[cfg(test)]
+const C: char = '{';
+fn after() {
+    char_call();
+}
+--- present: fn after(, char_call(
+--- absent: const C
+
+=== case brace_in_string_middle_item
+fn first() {}
+#[cfg(test)]
+static LOCK: &str = "{{";
+fn middle() {
+    middle_call();
+}
+fn last() {}
+--- present: fn first(, fn middle(, middle_call(, fn last(
+--- absent: LOCK
+
+=== case nested_test_module
+mod outer {
+    #[cfg(test)]
+    mod inner_tests {
+        fn inner_only() {}
+    }
+    fn production_sibling() {}
+}
+--- present: mod outer, fn production_sibling(
+--- absent: inner_only, inner_tests
+
+=== case multi_line_header
+#[cfg(test)]
+pub(crate) fn multi_line_header(
+    a: u32,
+) -> bool {
+    a > 0
+}
+fn after() {}
+--- present: fn after(
+--- absent: multi_line_header, a > 0
+
+=== case bare_mod_decl
+#[cfg(test)]
+mod test_env;
+fn after() {}
+--- present: fn after(
+--- absent: test_env
+
+=== case cfg_not_test_twin
+#[cfg(not(test))]
+fn shipped_twin() {}
+fn after() {}
+--- present: fn shipped_twin(, fn after(
+--- absent:
+
+=== case cfg_any_test_is_production
+#[cfg(any(test, feature = "x"))]
+mod platform_helpers {
+    fn format_bytes_human() {}
+}
+fn production_after() {}
+--- present: format_bytes_human, fn production_after(
+--- absent:
+
+=== case intervening_attributes
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod some_tests {
+    fn inside_a_test() {}
+}
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_a_test
+
+=== case blank_line_before_mod
+#[cfg(test)]
+
+mod some_tests {
+    fn inside_blank() {}
+}
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_blank
+
+=== case line_comment_before_mod
+#[cfg(test)]
+// rationale for the allow below
+#[allow(clippy::unwrap_used)]
+mod some_tests {
+    fn inside_commented() {}
+}
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_commented
+
+=== case unaligned_block_comment_before_mod
+#[cfg(test)]
+/* hello
+   world */
+mod t { fn inside_block_commented() {} }
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_block_commented, world
+
+=== case multi_line_cfg_attribute
+#[cfg(all(
+    test,
+    target_os = "windows"
+))]
+mod some_tests {
+    fn inside_multi_line_cfg() {}
+}
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_multi_line_cfg
+
+=== case closer_with_trailing_comment
+#[cfg(test)]
+mod tests {
+    fn inside_trailing() {}
+} // end of tests
+fn production_b() {}
+--- present: fn production_b(
+--- absent: inside_trailing, end of tests
+
+=== case comments_are_not_production
+fn real() {} // NeedleInLineComment
+/* NeedleInBlockComment */
+let x = 1; /* NeedleMidLine
+   NeedleContinuation */
+--- present: fn real(, let x = 1;
+--- absent: NeedleInLineComment, NeedleInBlockComment, NeedleMidLine, NeedleContinuation
+
+=== case fixture_string_lines_are_not_siblings
+#[cfg(test)]
+mod tests {
+    const FIXTURE: &str = r#"
+fn fixture_only() {}
+"#;
+    fn inside_fixture_module() {}
+}
+fn production_b() {}
+--- present: fn production_b(
+--- absent: fixture_only, inside_fixture_module
