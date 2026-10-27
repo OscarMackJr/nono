@@ -38,10 +38,20 @@
 //! string and char literal contents are blanked before matching and before
 //! brace counting (plan 126.1-64, R5-A-IN-03), so a quoted brace or a
 //! pattern named in a doc comment neither shifts a `#[cfg(test)]` region
-//! nor adds a site. A region opens only on an ITEM-level `#[cfg(test)]`; a
-//! statement-level one inside a production function opens none. Secondary
-//! guard (structural): the scan supports the BOUND-01 wording; it is not a
-//! runtime enforcement.
+//! nor adds a site. The region rule ([`classify`]) is the one the shared
+//! case table `crates/nono-cli/src/cfg_test_region_cases.txt` pins for
+//! every classifier in the workspace (plans 126.1-82/83, R6-A-IN-01): a
+//! gate (`cfg(test)`, `cfg(all(test, ..))`, on one line or several) removes
+//! its target item or statement and nothing else; a region whose depth
+//! rose on a line closes when the depth is back, so a one-line braced item
+//! closes on its own line; a brace-less one closes at its `;` or `,`. A
+//! region may not reach an item start at its own target's indent (the
+//! sibling-item invariant): if it does, the scan panics with "swallowed a
+//! sibling item" instead of silently hiding production code. The table is
+//! read at test time from `CARGO_MANIFEST_DIR/../nono-cli/src`; this crate
+//! is published, and in a packaged copy (no sibling `nono-cli`) the table
+//! test fails loudly with the path. Secondary guard (structural): the scan
+//! supports the BOUND-01 wording; it is not a runtime enforcement.
 //!
 //! Tests:
 //! 1. Positive — the five real files discover exactly [`KNOWN_SITES`].
@@ -54,9 +64,10 @@
 //!    shapes under 5 differently-spelled function names scans to exactly 5.
 //! 4. Discovery-failure guard — the scanner panics loudly on a source with
 //!    zero `"fn "` occurrences.
-//! 5. Region rule — a statement-level `#[cfg(test)]` hides nothing; item
-//!    -level regions (mod, fn, thread_local!, a brace-less `use`/`const`)
-//!    still exclude exactly their own item.
+//! 5. Region rule — a statement-level `#[cfg(test)]` hides only its own
+//!    statement; item-level regions (mod, fn, thread_local!, a brace-less
+//!    `use`/`const`, a one-line braced item) end at their own item; every
+//!    case of the shared table passes; a planted swallow panics.
 //! 6. Lexing — braces in string/char literals and comments do not shift
 //!    regions; a pattern inside a comment or a string is not a site.
 //! 7. Class — the `Deserializer::from_*` forms and a `use serde_json::`
@@ -226,7 +237,9 @@ fn code_only(line: &str, state: &mut Lex) -> String {
                     // A char literal (`'x'`, `'\n'`, `'\u{..}'`) or a
                     // lifetime (`'a`). Only a literal is blanked.
                     if next == Some('\\') {
-                        let close = (i + 2..chars.len()).find(|&k| chars[k] == '\'');
+                        // Skip the escaped char, so `'\''` closes at its
+                        // own quote.
+                        let close = (i + 3..chars.len()).find(|&k| chars[k] == '\'');
                         if let Some(k) = close {
                             out.push_str("' '");
                             i = k + 1;
@@ -274,8 +287,9 @@ fn extract_fn_name(code: &str) -> Option<String> {
 }
 
 /// Whether `code` (trimmed) begins an item, after any visibility and
-/// `async`/`unsafe` qualifiers: only then does a preceding `#[cfg(test)]`
-/// open a test region. A statement (`let`, an expression, a block) does not.
+/// `async`/`unsafe`/`default` qualifiers. The sibling-item invariant in
+/// [`classify`] uses it: an item start at a gated target's own indent,
+/// inside its region, is a swallowed sibling.
 fn is_item_start(code: &str) -> bool {
     let mut s = code.trim_start();
     loop {
@@ -288,6 +302,7 @@ fn is_item_start(code: &str) -> bool {
             .strip_prefix("pub ")
             .or_else(|| s.strip_prefix("async "))
             .or_else(|| s.strip_prefix("unsafe "))
+            .or_else(|| s.strip_prefix("default "))
         {
             s = rest.trim_start();
         } else {
@@ -301,6 +316,8 @@ fn is_item_start(code: &str) -> bool {
         "impl<",
         "struct ",
         "enum ",
+        "union ",
+        "extern ",
         "static ",
         "const ",
         "thread_local!",
@@ -313,44 +330,313 @@ fn is_item_start(code: &str) -> bool {
     .any(|k| s.starts_with(k))
 }
 
-/// An open `#[cfg(test)]` item region.
+/// Three-valued `cfg` truth in a NON-test build: `test` is false, every
+/// other predicate is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tri {
+    True,
+    False,
+    Unknown,
+}
+
+/// Parses one `cfg` predicate from compacted (whitespace-free) `s`,
+/// returning its truth and the rest; `None` when unparseable.
+fn cfg_pred(s: &str) -> Option<(Tri, &str)> {
+    let name_len = s.find(|c: char| !is_ident_char(c)).unwrap_or(s.len());
+    let (name, rest) = s.split_at(name_len);
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(mut rest) = rest.strip_prefix('(') {
+        let mut ops = Vec::new();
+        if let Some(r) = rest.strip_prefix(')') {
+            rest = r;
+        } else {
+            loop {
+                let (v, r) = cfg_pred(rest)?;
+                ops.push(v);
+                if let Some(r) = r.strip_prefix(',') {
+                    if let Some(r) = r.strip_prefix(')') {
+                        rest = r;
+                        break;
+                    }
+                    rest = r;
+                } else {
+                    rest = r.strip_prefix(')')?;
+                    break;
+                }
+            }
+        }
+        let v = match name {
+            "all" if ops.contains(&Tri::False) => Tri::False,
+            "all" if ops.iter().all(|o| *o == Tri::True) => Tri::True,
+            "all" => Tri::Unknown,
+            "any" if ops.contains(&Tri::True) => Tri::True,
+            "any" if ops.iter().all(|o| *o == Tri::False) => Tri::False,
+            "any" => Tri::Unknown,
+            "not" => match ops.as_slice() {
+                [Tri::True] => Tri::False,
+                [Tri::False] => Tri::True,
+                [Tri::Unknown] => Tri::Unknown,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        return Some((v, rest));
+    }
+    if let Some(rest) = rest.strip_prefix('=') {
+        let rest = rest.strip_prefix('"')?;
+        let close = rest.find('"')?;
+        return Some((Tri::Unknown, &rest[close + 1..]));
+    }
+    let v = if name == "test" {
+        Tri::False
+    } else {
+        Tri::Unknown
+    };
+    Some((v, rest))
+}
+
+/// Whether the attribute `attr` (code text, literal contents blanked)
+/// removes its target from a non-test build: a `cfg` predicate that is
+/// FALSE when `test` is false. `cfg(all(test, ..))` is a gate;
+/// `cfg(any(test, ..))` and `cfg(not(test))` are production.
+fn is_test_gate(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(inner) = compact
+        .strip_prefix("#[cfg(")
+        .and_then(|s| s.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    matches!(cfg_pred(inner), Some((Tri::False, "")))
+}
+
+/// Byte length of the attribute starting `s` (`#[` .. its matching `]`),
+/// or `None` when it continues past the end of `s`.
+fn attr_len(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An open `#[cfg(test)]` region.
 #[derive(Clone, Copy, Debug)]
 struct Region {
+    /// First excluded line (the attribute run's first line).
+    start: usize,
+    /// The gated target's own line.
+    item_line: usize,
     /// Brace depth at the attribute.
     depth: i32,
     /// Paren/bracket depth at the attribute.
     nest: i32,
-    /// The item's own block has opened.
+    /// Indent of the gated target's line.
+    indent: usize,
+    /// The target's own block has opened.
     entered: bool,
 }
 
+/// Every line of `source` as `(code, excluded)`: `code` is [`code_only`]'s
+/// text, `excluded` is true inside a `#[cfg(test)]` region. The ONE region
+/// state machine: [`payload_touching_sites`] and [`production_lines`] both
+/// read it.
+///
+/// Region rule (plans 126.1-64 and 126.1-83; the rule the shared table
+/// `crates/nono-cli/src/cfg_test_region_cases.txt` pins):
+/// - a gate is an attribute whose `cfg` predicate is false in a non-test
+///   build ([`is_test_gate`]), on one line or several;
+/// - its target is the code after it on the same line, or on the next line
+///   that is not blank, a comment or another attribute; an item OR a
+///   statement (a gated statement is test-only code too). The attribute
+///   lines belong to the region;
+/// - braces and parens are counted over code with literal contents blanked
+///   (R6-A-IN-01: `const OPEN: &str = "{";` opens nothing);
+/// - a region whose depth ROSE at any point on a line has opened its block,
+///   and closes when the depth is back at the attribute's; so a one-line
+///   `fn hook() {}` opens and closes on its own line (R6-A-IN-01: the old
+///   net-change rule left it open, and the next production fn was skipped
+///   whole);
+/// - a region that never opened a block closes at the first line ending in
+///   `;` or `,` with braces and parens back at the attribute's depth
+///   (`use`, `const X: T = ..;`, `mod m;`, a statement, a match arm);
+/// - sibling-item invariant: a line inside an open region, at the target's
+///   own indent and starting in plain code, that begins an item
+///   ([`is_item_start`]) panics with "swallowed a sibling item".
+///
+/// # Panics
+///
+/// On the sibling invariant, on a region that runs out of its enclosing
+/// scope, on a gate with no target, and if the source does not end in
+/// plain code at brace and paren depth 0 with no region open (an
+/// unterminated literal or comment, or unbalanced braces, would mean every
+/// region decision is suspect).
+fn classify(source: &str) -> Vec<(String, bool)> {
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut lex = Lex::Code;
+    let mut depth: i32 = 0;
+    let mut nest: i32 = 0;
+    let mut attr_buf: Option<String> = None;
+    // (first line, depth, nest) of the current attribute run.
+    let mut run: Option<(usize, i32, i32)> = None;
+    // A gate whose target has not been seen yet.
+    let mut pending: Option<(usize, i32, i32)> = None;
+    let mut region: Option<Region> = None;
+
+    for (idx, raw_line) in source.lines().enumerate() {
+        let in_code = lex == Lex::Code;
+        let code = code_only(raw_line, &mut lex);
+        let trimmed = code.trim().to_string();
+        out.push((code.clone(), false));
+
+        let mut opened_here = false;
+        if region.is_none() {
+            let mut rest = match attr_buf.take() {
+                Some(mut b) => {
+                    b.push(' ');
+                    b.push_str(&trimmed);
+                    b
+                }
+                None => trimmed.clone(),
+            };
+            if rest.starts_with("#[") && run.is_none() {
+                run = Some((idx, depth, nest));
+            }
+            while rest.starts_with("#[") {
+                match attr_len(&rest) {
+                    Some(n) => {
+                        if is_test_gate(&rest[..n]) && pending.is_none() {
+                            pending = run;
+                        }
+                        rest = rest[n..].trim_start().to_string();
+                    }
+                    None => {
+                        attr_buf = Some(rest.clone());
+                        break;
+                    }
+                }
+            }
+            if attr_buf.is_none() && !rest.is_empty() {
+                if let Some((start, d, n)) = pending.take() {
+                    assert!(
+                        !rest.starts_with(['\x7d', ')', ']']),
+                        "classify: the #[cfg(test)] at line {} has no target",
+                        start + 1
+                    );
+                    region = Some(Region {
+                        start,
+                        item_line: idx,
+                        depth: d,
+                        nest: n,
+                        indent: indent_of(raw_line),
+                        entered: false,
+                    });
+                    opened_here = true;
+                }
+                run = None;
+            }
+        }
+
+        let mut max_depth = depth;
+        for ch in code.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    max_depth = max_depth.max(depth);
+                }
+                '}' => depth -= 1,
+                '(' | '[' => nest += 1,
+                ')' | ']' => nest -= 1,
+                _ => {}
+            }
+        }
+
+        if let Some(mut r) = region.take() {
+            if !opened_here && in_code && indent_of(raw_line) == r.indent && is_item_start(&trimmed)
+            {
+                panic!(
+                    "classify: the #[cfg(test)] region of line {} swallowed a sibling item at \
+                     its own indent on line {}",
+                    r.item_line + 1,
+                    idx + 1
+                );
+            }
+            let from = if opened_here { r.start } else { idx };
+            for line in &mut out[from..=idx] {
+                line.1 = true;
+            }
+            if max_depth > r.depth {
+                r.entered = true;
+            }
+            let closes = (r.entered && depth <= r.depth)
+                || (!r.entered
+                    && depth == r.depth
+                    && nest == r.nest
+                    && (trimmed.ends_with(';') || trimmed.ends_with(',')));
+            assert!(
+                closes || depth >= r.depth,
+                "classify: the #[cfg(test)] target at line {} ran out of its enclosing scope",
+                r.item_line + 1
+            );
+            if !closes {
+                region = Some(r);
+            }
+        }
+    }
+
+    assert!(
+        lex == Lex::Code
+            && depth == 0
+            && nest == 0
+            && region.is_none()
+            && pending.is_none()
+            && attr_buf.is_none(),
+        "payload_touching_sites: source ended inside {lex:?} at brace depth {depth}, \
+         paren depth {nest} (region open: {}, gate pending: {}) -- the lexer is out of step \
+         with this source, so its #[cfg(test)] regions cannot be trusted",
+        region.is_some(),
+        pending.is_some()
+    );
+    out
+}
+
+/// The production text of `source` as the payload scan sees it: the code
+/// ([`code_only`]) of every line outside a `#[cfg(test)]` region, from the
+/// same state machine [`payload_touching_sites`] uses ([`classify`]).
+fn production_lines(source: &str) -> String {
+    let mut text = String::new();
+    for (code, excluded) in classify(source) {
+        if !excluded {
+            text.push_str(&code);
+            text.push('\n');
+        }
+    }
+    text
+}
+
 /// Discovers every payload-touching call site in `source`, outside
-/// `#[cfg(test)]` items, returning `(enclosing_fn_name, 1-based line_no,
-/// call_kind)` triples.
-///
-/// Mechanism: walks `source.lines()`, reducing each line to its code
-/// ([`code_only`]: comments dropped, literal contents blanked). It tracks
-/// (a) the most recently seen enclosing `fn` name, and (b) whether the
-/// line falls inside a `#[cfg(test)]` item region.
-///
-/// Region rule (plan 126.1-64, R5-A-IN-03): a `#[cfg(test)]` attribute
-/// marks a region only when the next code line that is neither blank nor
-/// another attribute begins an item ([`is_item_start`]). The region starts
-/// at the brace depth of the attribute. It closes when the item's block
-/// has opened (depth went above the start) and depth returns to the start,
-/// or, for a brace-less item (`use`, `const X: T = ..;`, `mod m;`), at the
-/// first line ending in `;` with braces and parens/brackets back at their
-/// start. A statement-level `#[cfg(test)]` inside a production function
-/// opens no region, so it can hide nothing.
+/// `#[cfg(test)]` regions ([`classify`]), returning `(enclosing_fn_name,
+/// 1-based line_no, call_kind)` triples. The enclosing `fn` is the most
+/// recently seen `fn` on any line.
 ///
 /// # Panics
 ///
 /// Panics if `source` contains zero `"fn "` occurrences anywhere (the
 /// discovery-failure floor `panics_loudly_when_fed_a_function_free_source`
 /// proves), if a call pattern is matched before any enclosing `fn` has been
-/// tracked, or if the source does not end in plain code at brace and paren
-/// depth 0 (an unterminated literal or comment, or unbalanced braces, would
-/// mean every region decision is suspect).
+/// tracked, and on every [`classify`] panic.
 fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
     if !source.contains("fn ") {
         panic!(
@@ -361,47 +647,10 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
 
     let mut sites = Vec::new();
     let mut current_fn: Option<String> = None;
-    let mut lex = Lex::Code;
-    let mut depth: i32 = 0;
-    let mut nest: i32 = 0;
-    // `Some((depth, nest))` after a `#[cfg(test)]` whose item has not been
-    // classified yet.
-    let mut pending: Option<(i32, i32)> = None;
-    let mut region: Option<Region> = None;
 
-    for (idx, raw_line) in source.lines().enumerate() {
+    for (idx, (code, inside_cfg_test)) in classify(source).into_iter().enumerate() {
         let line_no = idx + 1;
-        let code = code_only(raw_line, &mut lex);
         let trimmed = code.trim();
-
-        if region.is_none() {
-            if let Some((d, n)) = pending {
-                if trimmed.is_empty() || trimmed.starts_with("#[") {
-                    // Still between the attribute and its target.
-                } else {
-                    if is_item_start(trimmed) {
-                        region = Some(Region {
-                            depth: d,
-                            nest: n,
-                            entered: false,
-                        });
-                    }
-                    pending = None;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("#[cfg(test)]") {
-                let rest = rest.trim();
-                if rest.is_empty() || rest.starts_with("#[") {
-                    pending = Some((depth, nest));
-                } else if is_item_start(rest) {
-                    region = Some(Region {
-                        depth,
-                        nest,
-                        entered: false,
-                    });
-                }
-            }
-        }
-        let inside_cfg_test = region.is_some();
 
         if let Some(name) = extract_fn_name(&code) {
             current_fn = Some(name);
@@ -439,40 +688,7 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
                 sites.push((fn_name, line_no, kind));
             }
         }
-
-        for ch in code.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => depth -= 1,
-                '(' | '[' => nest += 1,
-                ')' | ']' => nest -= 1,
-                _ => {}
-            }
-        }
-
-        if let Some(mut r) = region {
-            if depth > r.depth {
-                r.entered = true;
-            }
-            let closes_braced = r.entered && depth <= r.depth;
-            let closes_braceless =
-                !r.entered && depth == r.depth && nest == r.nest && trimmed.ends_with(';');
-            // The enclosing block ended: no item can still be open.
-            let left_scope = depth < r.depth;
-            region = if closes_braced || closes_braceless || left_scope {
-                None
-            } else {
-                Some(r)
-            };
-        }
     }
-
-    assert!(
-        lex == Lex::Code && depth == 0 && nest == 0,
-        "payload_touching_sites: source ended inside {lex:?} at brace depth {depth}, \
-         paren depth {nest} -- the lexer is out of step with this source, so its \
-         #[cfg(test)] regions cannot be trusted"
-    );
 
     sites
 }
@@ -648,13 +864,13 @@ fn panics_loudly_when_fed_a_function_free_source() {
 }
 
 /// R5-A-IN-03: a statement-level `#[cfg(test)]` inside a production
-/// function opens no region. Both shapes that desynced the old brace-depth
-/// rule are covered: the bare statement before more code at the same depth
-/// (the `zeroize_json_strings` shape) and the bare statement before a
-/// `\x7d else \x7b` line (the plan 126.1-63 `visit_map` shape). So is a
-/// `#[cfg(test)]` on a match arm, whose target ends in `,` (neither a block
-/// nor a `;`), so only the item rule keeps it from opening a region that
-/// would swallow the next arm. A site after each is discovered.
+/// function hides only its own statement. Both shapes that desynced the old
+/// brace-depth rule are covered: the bare statement before more code at the
+/// same depth (the `zeroize_json_strings` shape) and the bare statement
+/// before a `\x7d else \x7b` line (the plan 126.1-63 `visit_map` shape). So
+/// is a `#[cfg(test)]` on a match arm, whose target ends in `,`: its region
+/// closes there and does not swallow the next arm. A site after each is
+/// discovered.
 #[test]
 fn statement_level_cfg_test_hides_no_site() {
     let synthetic = "\
@@ -809,6 +1025,162 @@ fn plain_reader(r: impl std::io::Read) -> Value {
         ],
         "{sites:?}"
     );
+}
+
+/// The shared case table, read at test time (never `include_str!`: this
+/// crate is published, and a packaged copy has no sibling `nono-cli`).
+/// A missing file panics with its path (plan 126.1-81's
+/// `compare_forms_parity` precedent), never a vacuous pass.
+fn read_case_table_at(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        panic!(
+            "{}: the shared cfg-test case table is missing ({e}); the payload scan's \
+             region tests need the workspace checkout",
+            path.display()
+        )
+    })
+}
+
+/// One case of the shared table: `(name, source, present, absent)`.
+type RegionCase = (String, String, Vec<String>, Vec<String>);
+
+/// Parses the shared table (format in its header).
+fn parse_region_cases(text: &str) -> Vec<RegionCase> {
+    assert!(!text.contains('\r'), "the case table must be LF-only");
+    let mut cases: Vec<RegionCase> = Vec::new();
+    let mut directives = false;
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("=== case ") {
+            cases.push((name.trim().to_string(), String::new(), vec![], vec![]));
+            directives = false;
+            continue;
+        }
+        let Some(case) = cases.last_mut() else {
+            continue;
+        };
+        if let Some(d) = line.strip_prefix("--- ") {
+            let (key, list) = d
+                .split_once(':')
+                .unwrap_or_else(|| panic!("case {}: malformed directive {line}", case.0));
+            let syms: Vec<String> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            match key {
+                "present" => case.2 = syms,
+                "absent" => case.3 = syms,
+                other => panic!("case {}: unknown directive {other}", case.0),
+            }
+            directives = true;
+        } else if !directives {
+            case.1.push_str(line);
+            case.1.push('\n');
+        } else {
+            assert!(
+                line.trim().is_empty(),
+                "case {}: stray line after the directives: {line}",
+                case.0
+            );
+        }
+    }
+    for case in &cases {
+        assert!(!case.1.trim().is_empty(), "case {} has no source", case.0);
+    }
+    cases
+}
+
+/// Plan 126.1-83 (R6-A-IN-01): the region rule, run over every case of the
+/// shared table through [`production_lines`] (the same state machine the
+/// site scan uses), keeps every present symbol and drops every absent one.
+/// "No misclassification" semantics: several cases have no gated region.
+#[test]
+fn payload_scan_passes_case_table() {
+    let path = manifest_dir()
+        .join("..")
+        .join("nono-cli")
+        .join("src")
+        .join("cfg_test_region_cases.txt");
+    let cases = parse_region_cases(&read_case_table_at(&path));
+    assert!(cases.len() >= 24, "only {} cases", cases.len());
+    for (name, src, present, absent) in &cases {
+        let prod = production_lines(src);
+        for p in present {
+            assert!(
+                prod.contains(p.as_str()),
+                "case {name}: present symbol {p} is missing from the production text:\n{prod}"
+            );
+        }
+        for a in absent {
+            assert!(
+                !prod.contains(a.as_str()),
+                "case {name}: absent symbol {a} is in the production text:\n{prod}"
+            );
+        }
+    }
+    println!("payload_scan_passes_case_table: {} cases", cases.len());
+}
+
+/// A missing case table fails loudly with its path.
+#[test]
+#[should_panic(expected = "the shared cfg-test case table is missing")]
+fn payload_case_table_missing_fails_loudly() {
+    let _ = read_case_table_at(std::path::Path::new(
+        "no_such_dir/cfg_test_region_cases.txt",
+    ));
+}
+
+/// R6-A-IN-01, the review's fixture: a one-line braced gated fn closes on
+/// its own line, so the next production fn's site is found.
+#[test]
+fn payload_scan_one_line_braced_item() {
+    let synthetic = "\
+#[cfg(test)]
+fn hook() {\x7d
+fn after(b: &[u8]) -> Value {
+    serde_json::from_slice(b).unwrap_or_default()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(kinds, vec![("after", "from_slice")], "{sites:?}");
+}
+
+/// The sibling-item invariant fires: a gated fn whose body closer is not at
+/// its own indent runs past the next item at that indent.
+#[test]
+#[should_panic(expected = "swallowed a sibling item")]
+fn payload_scan_sibling_invariant_fires() {
+    let synthetic = "\
+#[cfg(test)]
+fn gated() {
+fn sibling(b: &[u8]) -> Value { serde_json::from_slice(b).unwrap_or_default() \x7d
+  \x7d
+";
+    let _ = payload_touching_sites(synthetic);
+}
+
+/// The `cfg` predicate rule: false-without-test is a gate.
+#[test]
+fn payload_is_test_gate_follows_cfg_truth() {
+    for gate in [
+        "#[cfg(test)]",
+        "#[cfg( test )]",
+        "#[cfg(all(test, target_os = \"\"))]",
+        "#[cfg(any(all(test, unix), all(test, windows)))]",
+    ] {
+        assert!(is_test_gate(gate), "{gate} must be a gate");
+    }
+    for prod in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"\"))]",
+        "#[cfg(target_os = \"\")]",
+        "#[cfg(all(test)",
+        "#[cfg_attr(test, allow(x))]",
+    ] {
+        assert!(!is_test_gate(prod), "{prod} must not be a gate");
+    }
 }
 
 /// The scan covers the five files, and each is read and holds production

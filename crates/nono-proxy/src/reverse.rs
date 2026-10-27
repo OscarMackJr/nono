@@ -12051,77 +12051,612 @@ pub(crate) mod reverse_close_tests {
         production_text_of("reverse.rs")
     }
 
-    /// Production source of `src/<file>`: every top-level (column-0)
-    /// `#[cfg(test)]` ITEM is removed, wherever it sits in the file. The cut
-    /// is item-aware, not "everything before the first `#[cfg(test)]`
-    /// substring" (a doc comment can hold that substring; 126.1-64 deferred
-    /// item 1). After the attribute lines, the item is:
-    /// - one line when it ends with `;` or holds a balanced `{ .. }`;
-    /// - otherwise everything up to the next column-0 line that starts with
-    ///   a closing brace, or with `]` / `)` and ends with `;` (a multi-line
-    ///   `const` or macro call).
-    ///
-    /// An item whose end is never found panics, so a source the stripper is
-    /// out of step with fails loudly instead of losing its tail. A statement-
-    /// level (indented) `#[cfg(test)]` is kept as production text, which only
-    /// makes the structural tests stricter. Closing braces are spelled `\x7d`
-    /// so the payload surface scan's brace counter stays balanced.
+    /// Production source of `src/<file>` (see [`production_text_of_source`]).
     pub(crate) fn production_text_of(file: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join(file);
         let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
-        let lines: Vec<&str> = text.lines().collect();
-        let close = '\x7d';
-        let mut out = String::new();
+        production_text_of_source(&text, file)
+    }
+
+    /// Lexer state carried from one line to the next by [`split_code_line`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Lx {
+        Code,
+        /// Inside a `"..."` (or `b"..."`) string literal.
+        Str,
+        /// Inside a raw string literal closed by `"` and this many `#`.
+        RawStr(usize),
+        /// Inside a block comment of this nesting depth.
+        Block(usize),
+    }
+
+    /// One source line as `(kept, blank)`: `kept` is the line with comments
+    /// removed and literals intact (the production text); `blank` is the
+    /// same with the CONTENTS of string, raw string, byte string and char
+    /// literals removed (the quotes stay), so a quoted brace, bracket or
+    /// `;` can never move a region decision (R6-A-IN-01).
+    fn split_code_line(line: &str, st: &mut Lx) -> (String, String) {
+        let chars: Vec<char> = line.chars().collect();
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut kept = String::with_capacity(line.len());
+        let mut blank = String::with_capacity(line.len());
         let mut i = 0;
-        while i < lines.len() {
-            if lines[i] != "#[cfg(test)]" {
-                out.push_str(lines[i]);
-                out.push('\n');
-                i += 1;
-                continue;
-            }
-            let attr = i;
-            i += 1;
-            while i < lines.len() && lines[i].starts_with("#[") {
-                i += 1;
-            }
-            assert!(i < lines.len(), "{file}:{}: #[cfg(test)] at EOF", attr + 1);
-            let item = lines[i];
-            let opens = item.matches('\x7b').count();
-            let closes = item.matches(close).count();
-            if item.ends_with(';') || (opens > 0 && opens == closes) {
-                i += 1;
-                continue;
-            }
-            i += 1;
-            loop {
-                let l = lines.get(i).unwrap_or_else(|| {
-                    panic!("{file}:{}: #[cfg(test)] item never closes", attr + 1)
-                });
-                i += 1;
-                if l.starts_with(close)
-                    || ((l.starts_with(']') || l.starts_with(')')) && l.ends_with(';'))
-                {
-                    break;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match *st {
+                Lx::Str => {
+                    kept.push(c);
+                    if c == '\\' {
+                        if let Some(n) = next {
+                            kept.push(n);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        blank.push('"');
+                        *st = Lx::Code;
+                    }
+                    i += 1;
+                }
+                Lx::RawStr(hashes) => {
+                    if c == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                        kept.extend(&chars[i..=i + hashes]);
+                        blank.push('"');
+                        *st = Lx::Code;
+                        i += 1 + hashes;
+                    } else {
+                        kept.push(c);
+                        i += 1;
+                    }
+                }
+                Lx::Block(d) => {
+                    if c == '/' && next == Some('*') {
+                        *st = Lx::Block(d + 1);
+                        i += 2;
+                    } else if c == '*' && next == Some('/') {
+                        *st = if d <= 1 { Lx::Code } else { Lx::Block(d - 1) };
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                Lx::Code => {
+                    if c == '/' && next == Some('/') {
+                        break;
+                    }
+                    if c == '/' && next == Some('*') {
+                        *st = Lx::Block(1);
+                        i += 2;
+                        continue;
+                    }
+                    if c == '"' {
+                        kept.push('"');
+                        blank.push('"');
+                        *st = Lx::Str;
+                        i += 1;
+                        continue;
+                    }
+                    if c == 'r' {
+                        let prev = i.checked_sub(1).map(|p| chars[p]);
+                        let prev2 = i.checked_sub(2).map(|p| chars[p]);
+                        let starts_token = match prev {
+                            None => true,
+                            Some('b') => !prev2.is_some_and(ident),
+                            Some(p) => !ident(p),
+                        };
+                        if starts_token {
+                            let mut j = i + 1;
+                            while chars.get(j) == Some(&'#') {
+                                j += 1;
+                            }
+                            if chars.get(j) == Some(&'"') {
+                                kept.extend(&chars[i..=j]);
+                                blank.push('"');
+                                *st = Lx::RawStr(j - i - 1);
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if c == '\x27' {
+                        // A char literal (`'x'`, `'\n'`, `'\x27'`) or a
+                        // lifetime (`'a`). Only a literal is blanked.
+                        let close = if next == Some('\\') {
+                            (i + 3..chars.len()).find(|&k| chars[k] == '\x27')
+                        } else if chars.get(i + 2) == Some(&'\x27') {
+                            Some(i + 2)
+                        } else {
+                            None
+                        };
+                        if let Some(k) = close {
+                            kept.extend(&chars[i..=k]);
+                            blank.push_str("' '");
+                            i = k + 1;
+                            continue;
+                        }
+                    }
+                    kept.push(c);
+                    blank.push(c);
+                    i += 1;
                 }
             }
         }
+        (kept, blank)
+    }
+
+    /// Three-valued `cfg` truth in a NON-test build: `test` is false, every
+    /// other predicate is unknown.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Tri {
+        True,
+        False,
+        Unknown,
+    }
+
+    /// Parses one `cfg` predicate from compacted (whitespace-free) `s`,
+    /// returning its truth and the rest. `None` when unparseable.
+    fn cfg_pred(s: &str) -> Option<(Tri, &str)> {
+        let name_len = s
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        let (name, rest) = s.split_at(name_len);
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(mut rest) = rest.strip_prefix('(') {
+            let mut ops = Vec::new();
+            if let Some(r) = rest.strip_prefix(')') {
+                rest = r;
+            } else {
+                loop {
+                    let (v, r) = cfg_pred(rest)?;
+                    ops.push(v);
+                    if let Some(r) = r.strip_prefix(',') {
+                        if let Some(r) = r.strip_prefix(')') {
+                            rest = r;
+                            break;
+                        }
+                        rest = r;
+                    } else {
+                        rest = r.strip_prefix(')')?;
+                        break;
+                    }
+                }
+            }
+            let v = match name {
+                "all" if ops.contains(&Tri::False) => Tri::False,
+                "all" if ops.iter().all(|o| *o == Tri::True) => Tri::True,
+                "all" => Tri::Unknown,
+                "any" if ops.contains(&Tri::True) => Tri::True,
+                "any" if ops.iter().all(|o| *o == Tri::False) => Tri::False,
+                "any" => Tri::Unknown,
+                "not" => match ops.as_slice() {
+                    [Tri::True] => Tri::False,
+                    [Tri::False] => Tri::True,
+                    [Tri::Unknown] => Tri::Unknown,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            return Some((v, rest));
+        }
+        if let Some(rest) = rest.strip_prefix('=') {
+            let rest = rest.strip_prefix('"')?;
+            let close = rest.find('"')?;
+            return Some((Tri::Unknown, &rest[close + 1..]));
+        }
+        let v = if name == "test" {
+            Tri::False
+        } else {
+            Tri::Unknown
+        };
+        Some((v, rest))
+    }
+
+    /// Whether the attribute `attr` (`#[..]`, literal contents blanked)
+    /// removes its item from a non-test build: a `cfg` predicate that is
+    /// FALSE when `test` is false. `cfg(any(test, feature = ".."))` and
+    /// `cfg(not(test))` are production; `cfg(all(test, ..))` is a gate.
+    fn is_test_gate(attr: &str) -> bool {
+        let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+        let Some(inner) = compact
+            .strip_prefix("#[cfg(")
+            .and_then(|s| s.strip_suffix(")]"))
+        else {
+            return false;
+        };
+        matches!(cfg_pred(inner), Some((Tri::False, "")))
+    }
+
+    /// Byte length of the attribute starting `s` (`#[` .. its matching
+    /// `]`), or `None` when it continues past the end of `s`.
+    fn attr_len(s: &str) -> Option<usize> {
+        let mut depth = 0i32;
+        for (i, c) in s.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `code` (trimmed) starts an item, after visibility and
+    /// qualifiers. Used by the sibling-item invariant.
+    fn starts_item(code: &str) -> bool {
+        let mut s = code.trim_start();
+        loop {
+            if let Some(rest) = s.strip_prefix("pub(") {
+                match rest.find(')') {
+                    Some(close) => s = rest[close + 1..].trim_start(),
+                    None => return false,
+                }
+            } else if let Some(rest) = ["pub ", "async ", "unsafe ", "default "]
+                .iter()
+                .find_map(|q| s.strip_prefix(q))
+            {
+                s = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+        [
+            "fn ",
+            "struct ",
+            "enum ",
+            "union ",
+            "impl ",
+            "impl<",
+            "mod ",
+            "trait ",
+            "type ",
+            "const ",
+            "static ",
+            "use ",
+            "extern ",
+            "macro_rules!",
+            "thread_local!",
+        ]
+        .iter()
+        .any(|k| s.starts_with(k))
+    }
+
+    /// An open `#[cfg(test)]` region.
+    struct GateRegion {
+        /// First excluded line (the attribute run's first line).
+        start: usize,
+        /// The gated item's (or statement's) own line.
+        item_line: usize,
+        /// Brace and paren/bracket depth at the attribute.
+        depth: i32,
+        nest: i32,
+        /// Indent of the gated item's line.
+        indent: usize,
+        /// The item's own block has opened.
+        entered: bool,
+    }
+
+    /// Production text of `text` (`label` names it in panics). Comments are
+    /// removed; literals are kept. Every `#[cfg(..)]`-gated item or
+    /// statement whose predicate is false in a non-test build (see
+    /// [`is_test_gate`]) is removed together with its attribute lines, at
+    /// any indent: the attribute's target is the code after it on the same
+    /// line or on the next line that is not blank, a comment or another
+    /// attribute. The rule is the one the shared table
+    /// `crates/nono-cli/src/cfg_test_region_cases.txt` pins (plans 126.1-82
+    /// and 126.1-83):
+    /// - braces, brackets and the trailing `;`/`,` are read over code with
+    ///   literal CONTENTS blanked (R6-A-IN-01: `const OPEN: &str = "{";`);
+    /// - a region whose depth ROSE anywhere on a line has opened its block,
+    ///   and closes when the depth is back at the attribute's (so a one-line
+    ///   `fn hook() {}` closes on its own line);
+    /// - a region that never opened a block closes at the first line ending
+    ///   in `;` or `,` at the attribute's brace and paren depth;
+    /// - sibling-item invariant: a line inside an open region, at the gated
+    ///   item's own indent, that starts an item panics ("swallowed a sibling
+    ///   item"), as do a region that runs out of its enclosing scope, an
+    ///   attribute with no target, and a source that does not end in plain
+    ///   code at depth 0.
+    ///
+    /// A test attribute surviving into the output panics too (the
+    /// under-claim direction, plan 126.1-69).
+    pub(crate) fn production_text_of_source(text: &str, label: &str) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let indent_of = |l: &str| l.len() - l.trim_start().len();
+        let mut st = Lx::Code;
+        let mut kept_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut excluded = vec![false; lines.len()];
+        let (mut depth, mut nest) = (0i32, 0i32);
+        let mut attr_buf: Option<String> = None;
+        // (first line, depth, nest) of the current attribute run.
+        let mut run: Option<(usize, i32, i32)> = None;
+        // A gate whose target has not been seen: (first line, depth, nest).
+        let mut pending: Option<(usize, i32, i32)> = None;
+        let mut region: Option<GateRegion> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let in_code = st == Lx::Code;
+            let (kept, blank) = split_code_line(line, &mut st);
+            kept_lines.push(kept);
+            let t = blank.trim();
+            let mut opened_here = false;
+            if region.is_none() {
+                let mut rest = match attr_buf.take() {
+                    Some(mut b) => {
+                        b.push(' ');
+                        b.push_str(t);
+                        b
+                    }
+                    None => t.to_string(),
+                };
+                if rest.starts_with("#[") && run.is_none() {
+                    run = Some((idx, depth, nest));
+                }
+                while rest.starts_with("#[") {
+                    match attr_len(&rest) {
+                        Some(n) => {
+                            if is_test_gate(&rest[..n]) && pending.is_none() {
+                                pending = run;
+                            }
+                            rest = rest[n..].trim_start().to_string();
+                        }
+                        None => {
+                            attr_buf = Some(rest.clone());
+                            break;
+                        }
+                    }
+                }
+                if attr_buf.is_none() && !rest.is_empty() {
+                    if let Some((start, d, n)) = pending.take() {
+                        assert!(
+                            !rest.starts_with(['\x7d', ')', ']']),
+                            "{label}:{}: #[cfg(test)] attribute has no item",
+                            start + 1
+                        );
+                        region = Some(GateRegion {
+                            start,
+                            item_line: idx,
+                            depth: d,
+                            nest: n,
+                            indent: indent_of(line),
+                            entered: false,
+                        });
+                        opened_here = true;
+                    }
+                    run = None;
+                }
+            }
+            let mut max_depth = depth;
+            for ch in blank.chars() {
+                match ch {
+                    '\x7b' => {
+                        depth += 1;
+                        max_depth = max_depth.max(depth);
+                    }
+                    '\x7d' => depth -= 1,
+                    '(' | '[' => nest += 1,
+                    ')' | ']' => nest -= 1,
+                    _ => {}
+                }
+            }
+            if let Some(mut r) = region.take() {
+                if !opened_here && in_code && indent_of(line) == r.indent && starts_item(t) {
+                    panic!(
+                        "{label}: the #[cfg(test)] region of line {} swallowed a sibling item \
+                         at its own indent on line {}",
+                        r.item_line + 1,
+                        idx + 1
+                    );
+                }
+                let from = if opened_here { r.start } else { idx };
+                for e in &mut excluded[from..=idx] {
+                    *e = true;
+                }
+                if max_depth > r.depth {
+                    r.entered = true;
+                }
+                let closes = (r.entered && depth <= r.depth)
+                    || (!r.entered
+                        && depth == r.depth
+                        && nest == r.nest
+                        && (t.ends_with(';') || t.ends_with(',')));
+                assert!(
+                    closes || depth >= r.depth,
+                    "{label}:{}: #[cfg(test)] item ran out of its enclosing scope",
+                    r.item_line + 1
+                );
+                if !closes {
+                    region = Some(r);
+                }
+            }
+        }
+        if let Some(r) = &region {
+            panic!(
+                "{label}:{}: #[cfg(test)] item never closes",
+                r.item_line + 1
+            );
+        }
+        if let Some((start, _, _)) = pending {
+            panic!("{label}:{}: #[cfg(test)] at EOF", start + 1);
+        }
+        assert!(
+            st == Lx::Code && depth == 0 && nest == 0 && attr_buf.is_none(),
+            "{label}: source ended inside {st:?} at brace depth {depth}, paren depth {nest}: \
+             the stripper is out of step with this source"
+        );
+        let mut out = String::new();
+        for (kept, skip) in kept_lines.iter().zip(&excluded) {
+            if !skip {
+                out.push_str(kept.trim_end());
+                out.push('\n');
+            }
+        }
         // Plan 126.1-69: the under-claim direction fails loudly too. A test
-        // module the stripper did not remove (an indented one inside a
-        // production module, say) brings its test attributes with it.
+        // module the stripper did not remove brings its test attributes
+        // with it.
         if let Some(leak) = out.lines().position(|l| {
             let t = l.trim_start();
             t.starts_with("#[test]") || t.starts_with("#[tokio::test")
         }) {
             panic!(
-                "{file}: a test attribute survived into the production text (output line {}): \
+                "{label}: a test attribute survived into the production text (output line {}): \
                  a #[cfg(test)] module was not removed",
                 leak + 1
             );
         }
         out
+    }
+
+    /// The shared case table, read at test time from the CLI crate's source
+    /// (`CARGO_MANIFEST_DIR/../nono-cli/src`). Not `include_str!`: this crate
+    /// is published, and a packaged copy has no sibling `nono-cli`; there
+    /// the table tests fail loudly with the path (plan 126.1-81's
+    /// `compare_forms_parity` precedent), never pass vacuously.
+    pub(crate) fn read_case_table_at(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| {
+            panic!(
+                "{}: the shared cfg-test case table is missing ({e}); the proxy's \
+                 classifier tests need the workspace checkout",
+                path.display()
+            )
+        })
+    }
+
+    /// One case of the shared table: `(name, source, present, absent)`.
+    type RegionCase = (String, String, Vec<String>, Vec<String>);
+
+    /// Parses the shared table (format in its header).
+    pub(crate) fn parse_region_cases(text: &str) -> Vec<RegionCase> {
+        assert!(!text.contains('\r'), "the case table must be LF-only");
+        let mut cases: Vec<RegionCase> = Vec::new();
+        let mut directives = false;
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("=== case ") {
+                cases.push((name.trim().to_string(), String::new(), vec![], vec![]));
+                directives = false;
+                continue;
+            }
+            let Some(case) = cases.last_mut() else {
+                continue;
+            };
+            if let Some(d) = line.strip_prefix("--- ") {
+                let (key, list) = d
+                    .split_once(':')
+                    .unwrap_or_else(|| panic!("case {}: malformed directive {line}", case.0));
+                let syms: Vec<String> = list
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                match key {
+                    "present" => case.2 = syms,
+                    "absent" => case.3 = syms,
+                    other => panic!("case {}: unknown directive {other}", case.0),
+                }
+                directives = true;
+            } else if !directives {
+                case.1.push_str(line);
+                case.1.push('\n');
+            } else {
+                assert!(
+                    line.trim().is_empty(),
+                    "case {}: stray line after the directives: {line}",
+                    case.0
+                );
+            }
+        }
+        for case in &cases {
+            assert!(!case.1.trim().is_empty(), "case {} has no source", case.0);
+        }
+        cases
+    }
+
+    /// Plan 126.1-83 (R6-A-IN-01): this stripper passes every case of the
+    /// shared table, with "no misclassification" semantics (several cases
+    /// have no gated region): each present symbol is in the production
+    /// text, each absent one is not.
+    #[test]
+    fn production_text_of_passes_case_table() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("nono-cli")
+            .join("src")
+            .join("cfg_test_region_cases.txt");
+        let cases = parse_region_cases(&read_case_table_at(&path));
+        assert!(cases.len() >= 24, "only {} cases", cases.len());
+        for (name, src, present, absent) in &cases {
+            let prod = production_text_of_source(src, &format!("case {name}"));
+            for p in present {
+                assert!(
+                    prod.contains(p.as_str()),
+                    "case {name}: present symbol {p} is missing from the production text:\n{prod}"
+                );
+            }
+            for a in absent {
+                assert!(
+                    !prod.contains(a.as_str()),
+                    "case {name}: absent symbol {a} is in the production text:\n{prod}"
+                );
+            }
+        }
+        println!(
+            "production_text_of_passes_case_table: {} cases",
+            cases.len()
+        );
+    }
+
+    /// A missing case table fails loudly with its path (the packaged-crate
+    /// shape), never as a vacuous pass.
+    #[test]
+    #[should_panic(expected = "the shared cfg-test case table is missing")]
+    fn case_table_missing_fails_loudly() {
+        let _ = read_case_table_at(std::path::Path::new(
+            "no_such_dir/cfg_test_region_cases.txt",
+        ));
+    }
+
+    /// The sibling-item invariant fires: a gated fn whose body closer is
+    /// not at its own indent runs past the next item at that indent.
+    #[test]
+    #[should_panic(expected = "swallowed a sibling item")]
+    fn production_text_of_sibling_invariant_fires() {
+        let src =
+            "#[cfg(test)]\nfn gated() \x7b\nfn sibling() \x7b\x7d\n  \x7d\nfn tail() \x7b\x7d\n";
+        let _ = production_text_of_source(src, "planted swallow");
+    }
+
+    /// The `cfg` predicate rule: false-without-test is a gate.
+    #[test]
+    fn is_test_gate_follows_cfg_truth() {
+        for gate in [
+            "#[cfg(test)]",
+            "#[cfg( test )]",
+            "#[cfg(all(test, target_os = \"\"))]",
+            "#[cfg(any(all(test, unix), all(test, windows)))]",
+            "#[cfg(not(not(test)))]",
+        ] {
+            assert!(is_test_gate(gate), "{gate} must be a gate");
+        }
+        for prod in [
+            "#[cfg(not(test))]",
+            "#[cfg(any(test, feature = \"\"))]",
+            "#[cfg(target_os = \"\")]",
+            "#[cfg(all(test)",
+            "#[cfg_attr(test, allow(x))]",
+            "#[allow(dead_code)]",
+        ] {
+            assert!(!is_test_gate(prod), "{prod} must not be a gate");
+        }
     }
 
     /// The text of the top-level fn whose signature starts with `sig`, from
@@ -12182,12 +12717,26 @@ pub(crate) mod reverse_close_tests {
         .unwrap()
         .replace("\r\n", "\n");
         let old_prefix = raw.split("#[cfg(test)]").next().unwrap();
+        // The output drops comments, so compare against the old prefix's
+        // own production text (whole lines: the cut sits in a doc comment).
+        let prefix_lines = old_prefix.lines().count().saturating_sub(1);
+        let old_prefix_text: String = old_prefix
+            .lines()
+            .take(prefix_lines)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let old_prefix_prod = production_text_of_source(&old_prefix_text, "old prefix");
         assert!(
-            prod.starts_with(old_prefix),
+            old_prefix_prod.contains("pub fn find_header_end(")
+                || old_prefix_prod.lines().count() > 100,
+            "non-vacuity: the old prefix holds production code"
+        );
+        assert!(
+            prod.starts_with(&old_prefix_prod),
             "the old prefix is production text"
         );
         assert!(
-            prod.len() > old_prefix.len() + 10_000,
+            prod.len() > old_prefix_prod.len() + 10_000,
             "production code below the old cut is scanned"
         );
         // The test-only items between production code are removed.
