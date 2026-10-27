@@ -1,13 +1,27 @@
 //! D-15 (BOUND-01's per-path payload claim tether): a discovery-based,
 //! class-based source scan over five files of `crates/nono-proxy/src/`:
 //! `reverse.rs`, `capture.rs`, `oauth2.rs`, `agent_key.rs` and `auth.rs`
-//! ([`SCANNED_FILES`]). It finds every call site that parses or
-//! re-serializes a body as JSON through `serde_json` (the
-//! [`CALL_PATTERNS`] class: `from_slice` / `from_str` / `from_reader`,
-//! `to_vec` / `to_string` / `to_writer`, the streaming
-//! `Deserializer::from_slice` / `from_str` / `from_reader`, and a
-//! `use serde_json::..` import of one of those functions), outside
-//! `#[cfg(test)]` items.
+//! ([`SCANNED_FILES`]). It finds every call site, outside `#[cfg(test)]`
+//! regions, spelled as one of the [`CALL_PATTERNS`] class, which is exactly
+//! this list:
+//! - `serde_json::from_slice` / `from_str` / `from_reader`, and the same
+//!   through the module path `serde_json::de::from_*`;
+//! - `serde_json::to_vec` / `to_string` / `to_writer` (so also `to_vec_pretty`
+//!   / `to_string_pretty`), and `serde_json::ser::to_*`;
+//! - the streaming `Deserializer::from_*` and `Deserializer::new(`, with or
+//!   without the `serde_json::` prefix (so also inside
+//!   `Value::deserialize(&mut Deserializer::..)`);
+//! - a turbofish `FromStr` parse into a `Value` (`.parse::<Value>()`,
+//!   `.parse::<serde_json::Value>()`) and `Value::from_str(`;
+//! - a `use serde_json::..` import of one of those functions or of the `de`
+//!   / `ser` modules.
+//!
+//! OUTSIDE the class, because a lexical scan cannot decide them without
+//! types: `Display` / `.to_string()` / `format!("{value}")` on a `Value`
+//! (a re-serialization through `Display`), a type-inferred
+//! `let v: Value = s.parse()?`, a call through a renaming alias, and any
+//! non-`serde_json` mechanism. The behaviour tests and code reading carry
+//! those.
 //!
 //! **This is a class-based scan, never a by-name allow-list.** The scanner
 //! (`payload_touching_sites`) discovers matches by the literal call-pattern
@@ -71,7 +85,8 @@
 //! 6. Lexing — braces in string/char literals and comments do not shift
 //!    regions; a pattern inside a comment or a string is not a site.
 //! 7. Class — the `Deserializer::from_*` forms and a `use serde_json::`
-//!    function import are discovered.
+//!    function import are discovered; so is every module-path and trait
+//!    spelling of the list above (`payload_scan_module_path_spellings`).
 //! 8. Scope — the scanned file set is the five files, each read and
 //!    non-vacuous.
 
@@ -125,6 +140,25 @@ const CALL_PATTERNS: &[(&str, &str)] = &[
     ("Deserializer::from_slice", "Deserializer::from_slice"),
     ("Deserializer::from_str", "Deserializer::from_str"),
     ("Deserializer::from_reader", "Deserializer::from_reader"),
+    // Plan 126.1-83 (R6-A-IN-02): the module-path and trait spellings of
+    // the same calls. A specific pattern comes before its generic fallback;
+    // a match is counted once per start position (see
+    // `payload_touching_sites`), so the fallback only names a spelling no
+    // specific pattern covers.
+    ("serde_json::de::from_slice", "from_slice"),
+    ("serde_json::de::from_str", "from_str"),
+    ("serde_json::de::from_reader", "from_reader"),
+    ("serde_json::de::from_", "de::from_"),
+    ("serde_json::ser::to_vec", "to_vec"),
+    ("serde_json::ser::to_string", "to_string"),
+    ("serde_json::ser::to_writer", "to_writer"),
+    ("serde_json::ser::to_", "ser::to_"),
+    ("Deserializer::new(", "Deserializer::new"),
+    ("Deserializer::from_", "Deserializer::from_"),
+    // `str::parse` into a `Value` (`FromStr`), turbofish-spelled.
+    ("::<Value>()", "parse::<Value>"),
+    ("::<serde_json::Value>()", "parse::<Value>"),
+    ("Value::from_str(", "Value::from_str"),
 ];
 
 /// Function names whose `use serde_json::..` import would let a call site
@@ -137,6 +171,10 @@ const IMPORTABLE_FNS: &[&str] = &[
     "to_vec",
     "to_string",
     "to_writer",
+    // Plan 126.1-83: a `use serde_json::de;` / `use serde_json::ser;`
+    // module import would let `de::from_slice(` drop the prefix too.
+    "de",
+    "ser",
 ];
 
 /// Lexer state carried from one line to the next.
@@ -658,9 +696,15 @@ fn payload_touching_sites(source: &str) -> Vec<(String, usize, &'static str)> {
 
         if !inside_cfg_test {
             let mut hits: Vec<&'static str> = Vec::new();
+            // One hit per start position: `serde_json::de::from_slice` is
+            // found by its specific pattern, not again by the fallback.
+            let mut starts: Vec<usize> = Vec::new();
             for (pattern, kind) in CALL_PATTERNS {
-                for _ in code.matches(pattern) {
-                    hits.push(kind);
+                for (at, _) in code.match_indices(pattern) {
+                    if !starts.contains(&at) {
+                        starts.push(at);
+                        hits.push(kind);
+                    }
                 }
             }
             if trimmed.contains("use serde_json")
@@ -1022,6 +1066,65 @@ fn plain_reader(r: impl std::io::Read) -> Value {
             ("streaming_b", "Deserializer::from_str"),
             ("streaming_c", "Deserializer::from_reader"),
             ("plain_reader", "from_reader"),
+        ],
+        "{sites:?}"
+    );
+}
+
+/// R6-A-IN-02: each module-path and trait spelling in the class is a site,
+/// one fn per spelling, under the label of its unqualified twin. A fn that
+/// only `Display`s a `Value` is not (outside the lexical class, stated in
+/// the module doc).
+#[test]
+fn payload_scan_module_path_spellings() {
+    let synthetic = "\
+use serde_json::de;
+fn de_slice(b: &[u8]) -> Value {
+    serde_json::de::from_slice(b).unwrap_or_default()
+\x7d
+fn de_str(s: &str) -> Value {
+    serde_json::de::from_str(s).unwrap_or_default()
+\x7d
+fn ser_vec(v: &Value) -> Vec<u8> {
+    serde_json::ser::to_vec(&v).unwrap_or_default()
+\x7d
+fn ser_writer(w: &mut Vec<u8>, v: &Value) {
+    serde_json::ser::to_writer(w, &v).unwrap_or_default()
+\x7d
+fn parse_turbofish(s: &str) -> Value {
+    s.parse::<Value>().unwrap_or_default()
+\x7d
+fn parse_turbofish_qualified(s: &str) -> Value {
+    s.parse::<serde_json::Value>().unwrap_or_default()
+\x7d
+fn from_str_trait(s: &str) -> Value {
+    Value::from_str(s).unwrap_or_default()
+\x7d
+fn streaming_deserialize(b: &[u8]) -> Value {
+    Value::deserialize(&mut serde_json::Deserializer::from_slice(b)).unwrap_or_default()
+\x7d
+fn streaming_new(r: serde_json::de::IoRead<std::io::Empty>) -> Value {
+    Value::deserialize(&mut Deserializer::new(r)).unwrap_or_default()
+\x7d
+fn display_only(v: &Value) -> String {
+    v.to_string()
+\x7d
+";
+    let sites = payload_touching_sites(synthetic);
+    let kinds: Vec<(&str, &str)> = sites.iter().map(|(f, _, k)| (f.as_str(), *k)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("<module>", "use_import"),
+            ("de_slice", "from_slice"),
+            ("de_str", "from_str"),
+            ("ser_vec", "to_vec"),
+            ("ser_writer", "to_writer"),
+            ("parse_turbofish", "parse::<Value>"),
+            ("parse_turbofish_qualified", "parse::<Value>"),
+            ("from_str_trait", "Value::from_str"),
+            ("streaming_deserialize", "Deserializer::from_slice"),
+            ("streaming_new", "Deserializer::new"),
         ],
         "{sites:?}"
     );

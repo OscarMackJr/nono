@@ -52,12 +52,21 @@ document, as a content-control or DLP claim. nono was never designed to be one.
 ### How this claim stays tied to code
 
 This per-path split is not just prose. `crates/nono-proxy/tests/payload_surface_scan.rs` is a
-discovery-based scan — built by *class* (any `serde_json` parse/mutate/reserialize call site
-touching a request or response body, including serde_json's streaming `Deserializer`), never
-by naming known functions — over five files of `crates/nono-proxy/src/`: `reverse.rs`,
-`capture.rs`, `oauth2.rs`, `agent_key.rs` and `auth.rs`. It reads code only (comments and
-string contents are ignored), and only an item-level `#[cfg(test)]` excludes code from it. It
-pins today's 6-site payload-touching set and is perturbation-proved: a synthetic new
+discovery-based scan — built by *class*, never by naming known functions — over five files of
+`crates/nono-proxy/src/`: `reverse.rs`, `capture.rs`, `oauth2.rs`, `agent_key.rs` and
+`auth.rs`. The class is the `serde_json` parse/reserialize call sites spelled as one of this
+list: `serde_json::from_slice` / `from_str` / `from_reader` and their `serde_json::de::`
+module-path forms; `serde_json::to_vec` / `to_string` / `to_writer` and their
+`serde_json::ser::` forms; the streaming `Deserializer::from_*` and `Deserializer::new`; a
+turbofish parse into a `Value` (`.parse::<Value>()`) and `Value::from_str`; and a
+`use serde_json::..` import of one of those functions or of the `de` / `ser` modules.
+Outside the lexical scan, because they cannot be decided without types: `Display` /
+`.to_string()` / `format!("{value}")` on a `Value`, a type-inferred `s.parse()` into a `Value`,
+a call through a renaming alias, and any non-`serde_json` mechanism; the behaviour tests and
+code reading carry those. It reads code only (comments and string contents are ignored), and
+a `#[cfg(test)]`-gated item or statement excludes exactly its own code, by the same rule the
+CLI's classifier follows (the shared case table `crates/nono-cli/src/cfg_test_region_cases.txt`).
+It pins today's 6-site payload-touching set and is perturbation-proved: a synthetic new
 payload-touching call site makes the scan fail. If a future change adds a body-touching call site outside this
 documented set, the test goes red before this page's claim becomes stale — not after.
 
