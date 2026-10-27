@@ -117,7 +117,6 @@ fn numeric_cites(text: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
-#[ignore = "un-ignored by Task 3"]
 fn contract_has_no_numeric_code_cites() {
     let path = workspace_root()
         .join("proj")
