@@ -1771,7 +1771,10 @@ mod tests {
             ("a.into_iter().position(|v| v != 0)", ".position("),
         ] {
             let found = short_circuit_compare_forms(probe);
-            assert!(found.contains(&form), "{form:?} not found in {probe:?}: {found:?}");
+            assert!(
+                found.contains(&form),
+                "{form:?} not found in {probe:?}: {found:?}"
+            );
         }
         // Split across lines and spaces, still the same form.
         assert!(!short_circuit_compare_forms("d.iter()\n    .zip(x)").is_empty());

@@ -91,7 +91,10 @@ fn parse_list(src: &str, decl: &str, file: &str) -> Vec<String> {
             item[1..item.len() - 1].to_string()
         })
         .collect();
-    assert!(!list.is_empty(), "{file}: non-vacuity: `{decl}` list is empty");
+    assert!(
+        !list.is_empty(),
+        "{file}: non-vacuity: `{decl}` list is empty"
+    );
     list
 }
 
