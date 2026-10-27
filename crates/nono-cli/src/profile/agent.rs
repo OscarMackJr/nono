@@ -2447,10 +2447,58 @@ mod tests {
 
     use crate::profile::SINK_ENV_NAMES;
 
+    /// R6-C-IN-03: every `env::var(` / `env::var_os(` call in `code`, with
+    /// any argument. `Ok` holds the names; a call whose argument is not a
+    /// string literal is an `Err` naming its line, because its name cannot
+    /// be derived.
+    fn env_reads_strict(code: &str) -> std::result::Result<BTreeSet<String>, String> {
+        let mut out = BTreeSet::new();
+        for needle in ["env::var(", "env::var_os("] {
+            let mut rest = code;
+            while let Some(at) = rest.find(needle) {
+                let line_start = rest[..at].rfind('\n').map_or(0, |i| i + 1);
+                let line_end = rest[at..].find('\n').map_or(rest.len(), |i| at + i);
+                let line = rest[line_start..line_end].trim().to_string();
+                let after = rest[at + needle.len()..].trim_start();
+                let Some(lit) = after.strip_prefix('"') else {
+                    return Err(format!("non-literal env read: {line}"));
+                };
+                let name: String = lit.chars().take_while(|c| *c != '"').collect();
+                out.insert(name);
+                rest = &rest[at + needle.len()..];
+            }
+        }
+        Ok(out)
+    }
+
+    /// The strict matcher refuses a non-literal argument and collects a
+    /// literal one, with the argument on the same or the next line.
+    #[test]
+    fn sink_env_names_strict_matcher_probe() {
+        let err = env_reads_strict("let v = std::env::var(SOME_CONST);\n")
+            .expect_err("a non-literal env read must be refused");
+        assert!(err.contains("env::var(SOME_CONST)"), "{err}");
+        let err = env_reads_strict("let v = env::var_os(\n  name,\n);\n")
+            .expect_err("a non-literal env read must be refused");
+        assert!(err.contains("non-literal"), "{err}");
+        let names = env_reads_strict("let v = std::env::var_os(\"PROGRAMDATA\");\n")
+            .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert!(names.contains("PROGRAMDATA"), "{names:?}");
+        let names = env_reads_strict("let v = env::var(\n  \"PUBLIC\",\n);\n")
+            .unwrap_or_else(|e| panic!("literal read refused: {e}"));
+        assert!(names.contains("PUBLIC"), "{names:?}");
+    }
+
     /// Every environment variable the receipt-sink resolution reads is a
-    /// refused user-key source. Scans the named bodies AND every `env::var`
-    /// in the production part of `receipt_sink.rs`; fails on a blind scan
-    /// and on a body that is no longer found (stale test).
+    /// refused user-key source. Derived from exactly one file,
+    /// `receipt_sink.rs`, over its item-aware production code
+    /// (`cfg_test_regions::production_code`, so production placed after the
+    /// test module is still seen): every `env::var(` / `env::var_os(` call
+    /// must take a string literal listed in `SINK_ENV_NAMES`, and
+    /// `GetEnvironmentVariableW` must not appear. A sink env read moved to
+    /// another file must have that file added here. Also scans the named
+    /// bodies; fails on a blind scan and on a body that is no longer found
+    /// (stale test).
     #[test]
     fn sink_env_names_cover_resolve_sink_base() {
         let sink_src = include_str!("../receipt_sink.rs");
@@ -2481,13 +2529,20 @@ mod tests {
             found.extend(names);
         }
         assert!(!found.is_empty(), "scan found no names (blind scan)");
-        // The whole production part of the file, so a read moved into a new
-        // helper is still seen.
-        let tests_at = sink_src
-            .find("\nmod tests {")
-            .unwrap_or_else(|| panic!("receipt_sink.rs test module not found (stale test)"));
-        let production = &sink_src[..tests_at];
-        let file_names = env_var_names(production);
+        // The whole production code of the file (item-aware, R6-C-IN-03), so
+        // a read moved into a new helper, or placed after the test module,
+        // is still seen.
+        let production = crate::cfg_test_regions::production_code(sink_src, "receipt_sink.rs");
+        assert!(
+            production.contains("fn sddl_rights_to_mask("),
+            "late production symbol of receipt_sink.rs missing (vacuous scan)"
+        );
+        assert!(
+            !production.contains("GetEnvironmentVariableW"),
+            "receipt_sink.rs calls GetEnvironmentVariableW, which this derivation cannot see"
+        );
+        let file_names = env_reads_strict(&production).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!file_names.is_empty(), "no env read found (blind scan)");
         println!("receipt_sink.rs (production): {file_names:?}");
         assert!(
             file_names.is_superset(&found),
