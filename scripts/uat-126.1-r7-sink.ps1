@@ -3,14 +3,45 @@
 # Every phase runs NON-elevated and refuses an elevated shell (exit 2). Between the phases the
 # operator pastes the printed ELEVATED BLOCKs into an ELEVATED Windows PowerShell, in order:
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uat-126.1-r7-sink.ps1 -Phase prepare
-#   (elevated) BLOCK R7-A, BLOCK R7-P, BLOCK R7-B, BLOCK R7-S
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uat-126.1-r7-sink.ps1 -Phase verify
+#   powershell -NoProfile -File scripts/uat-126.1-r7-sink.ps1 -Phase prepare
+#   powershell -NoProfile -File scripts/uat-126.1-req-end-25.ps1      (prints BLOCK R25-Z)
+#   (elevated) BLOCK R7-A, BLOCK R7-P, BLOCK R7-B, BLOCK R7-S, BLOCK R25-Z
+#   powershell -NoProfile -File scripts/uat-126.1-r7-sink.ps1 -Phase verify
 #   (elevated) BLOCK R7-Z (cleanup)
-#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uat-126.1-r7-sink.ps1 -Phase cleanup
+#   powershell -NoProfile -File scripts/uat-126.1-r7-sink.ps1 -Phase cleanup
+#
+# Add -ExecutionPolicy Bypass only if your policy refuses the script.
 #
 # -Phase prepare -WhatIfPaths prints the resolved roots, the path guards' verdicts and each
-# block's line count, and creates nothing (no scratch root, no log, no block file).
+# block's line count, and creates nothing (no scratch root, no log, no block file, no state, no
+# pinned snapshot, and no earlier artifact is cleared).
+# -SelfTestSpan (no -Phase) proves the pinned spanning row can FAIL: it builds a fake tree under
+# %TEMP%\uat-126.1-r7-span-selftest-<rand> (never the real nono), pins it, changes one ACL on it
+# between a simulated prepare and verify, and runs the production Invoke-UatSpanCheck, the
+# positive control and the transcript rule over it. Exit 0 only when every row comes out as named.
+#
+# Round 8 (plan 126.1-96; R7-C-CR-01, R7-C-WR-01, R7-C-IN-01, R7-C-IN-02). This harness is
+# amended in place and stays the live harness (no r8 file):
+#   - prepare PINS the real-tree snapshot it takes at its start (Save-UatPinnedSnapshot) and
+#     prints `real tree pinned at prepare: sha256=<hex>`; verify and cleanup re-read the pin by
+#     that hash and add the row real_tree_untouched_since_prepare, a STRICT compare that spans
+#     every elevated block pasted since prepare (R7-A, R7-P, R7-B, R7-S, R25-Z, and R7-Z for
+#     cleanup). The per-phase real_tree_untouched row stays as a second row. Each such phase
+#     also runs span_positive_control: the same compare over the pin with one synthetic field
+#     changed and with one synthetic entry added must FAIL both times;
+#   - every delete in BLOCK R7-Z is the library's Format-LinkSafeDelete line (re-checked at
+#     paste time, refused on a reparse point, never traversing a link); no recursive Remove-Item;
+#   - prepare clears this harness's earlier block files, transcripts and pin, and binds every
+#     block to a fresh per-run nonce; every transcript row requires that nonce AND a shell stamp
+#     naming an exercised shell (Test-UatShellExercised). verify also checks R25-Z's transcript
+#     against the nonce req-end-25 wrote to %TEMP%\uat-126.1-req-end-25-state.json;
+#   - row (2) no longer claims 8.3; row (2a) reports the 8.3 row as refused (PASS), SKIPPED
+#     (WARN) or absent (FAIL);
+#   - every check row, WARN row and the RESULT line is also written to the phase log.
+# Do NOT run any real-sink writer from prepare until cleanup ends: nono-agentd, any `nono run`
+# (every supervised run writes a chain file into the real sink), and in particular a Claude Code
+# session with the sandbox-the-tools PreToolUse hook active (it wraps each tool call in
+# `nono run`). Any of them FAILs the strict spanning row.
 #
 # Built on scripts/lib/uat-126.1-common.ps1 (plan 86): the deep read-only snapshot, the scratch
 # base resolved by FINAL path, validated and quoted elevated text, and the deferred block writer.
@@ -67,7 +98,8 @@
 param(
     [string]$Phase = '',
     [string]$ScratchBase = '',
-    [switch]$WhatIfPaths
+    [switch]$WhatIfPaths,
+    [switch]$SelfTestSpan
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,8 +108,13 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 . (Join-Path $PSScriptRoot 'lib\uat-126.1-common.ps1')
 
-if (@('prepare', 'verify', 'cleanup') -notcontains $Phase) {
-    Write-Host 'Usage: uat-126.1-r7-sink.ps1 -Phase prepare|verify|cleanup [-ScratchBase <dir>] [-WhatIfPaths]'
+if ($SelfTestSpan) {
+    if ($Phase -or $WhatIfPaths) {
+        Write-Host 'FAIL: -SelfTestSpan takes no -Phase and no -WhatIfPaths.'
+        exit 1
+    }
+} elseif (@('prepare', 'verify', 'cleanup') -notcontains $Phase) {
+    Write-Host 'Usage: uat-126.1-r7-sink.ps1 -Phase prepare|verify|cleanup [-ScratchBase <dir>] [-WhatIfPaths] | -SelfTestSpan'
     exit 1
 }
 if ($WhatIfPaths -and ($Phase -ne 'prepare')) {
@@ -92,7 +129,7 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-Write-Host ("Round-7 receipt-sink UAT (phase 126.1, plan 87), phase: {0}{1}" -f $Phase, $(if ($WhatIfPaths) { ' -WhatIfPaths' } else { '' }))
+Write-Host ("Round-7 receipt-sink UAT (phase 126.1, plan 87; round 8, plan 96), phase: {0}{1}" -f $(if ($SelfTestSpan) { '-SelfTestSpan' } else { $Phase }), $(if ($WhatIfPaths) { ' -WhatIfPaths' } else { '' }))
 Write-Host ("whoami:   {0}" -f (& whoami))
 Write-Host ("Elevated: {0}" -f $isAdmin)
 Write-Host ("PowerShell {0}" -f $PSVersionTable.PSVersion)
@@ -152,17 +189,21 @@ $logPath = Join-Path $tempRoot ("uat-126.1-r7-sink-{0}-{1}.log" -f $Phase, (Get-
 $templatePath = Join-Path $repoRoot 'crates\nono-cli\src\sink_setup_block.txt'
 $Harness = 'r7-sink'
 $PreMigrationSession = 'fd4be8f26f567495'
+$r25StatePath = Join-Path $tempRoot 'uat-126.1-req-end-25-state.json'
+$LogsRows = (-not $WhatIfPaths) -and (-not $SelfTestSpan)
+# Plan 126.1-96: every check row, WARN row and RESULT line also goes to the phase log.
+if ($LogsRows) { Set-UatCheckLog $logPath }
 
 Write-Host ("Repo:     {0} (HEAD {1})" -f $repoRoot, (& git rev-parse --short HEAD 2>$null))
 Write-Host ("Real:     {0} (read only)" -f $realNono)
 Write-Host ("Scratch:  {0} (nono-r7-uat, nono-r7-foreign, nono-r7-fresh)" -f $base)
 Write-Host ("Temp:     {0}" -f $tempRoot)
-if (-not $WhatIfPaths) { Write-Host ("Log:      {0}" -f $logPath) }
+if ($LogsRows) { Write-Host ("Log:      {0}" -f $logPath) }
 Write-Host ''
 
 function Add-Log {
     param([string[]]$Lines)
-    if ($WhatIfPaths) { return }
+    if (-not $LogsRows) { return }
     $Lines | Add-Content -LiteralPath $logPath -Encoding UTF8
 }
 
@@ -452,6 +493,198 @@ $ProbeMod = 'exec_strategy::sink_acl_probe_tests::probe::'
 $R7 = 'exec_strategy::sink_acl_probe_tests::probe::r7::'
 
 # ---------------------------------------------------------------------------------------------
+# Round 8 (plan 126.1-96): the pinned spanning compare, its positive control, the transcript
+# rule and the real-sink writer notice. verify, cleanup and -SelfTestSpan all call these, so the
+# self-test exercises the production code path.
+# ---------------------------------------------------------------------------------------------
+
+# The real-sink writers that FAIL the strict spanning row (W4). Printed and logged as WARN rows.
+function Write-UatWriterNotice {
+    param([switch]$Repeat)
+    $lead = if ($Repeat) { 'the spanning row FAILED only on new receipts\*.jsonl entries, which is the shape a real-sink WRITER leaves, not a pasted block' } else { 'do not run during the window, from prepare until cleanup ends' }
+    Write-UatWarn 'real-sink writers' ("{0}: nono-agentd (records for daemon sessions), ANY ``nono run`` on this host (every supervised run writes a primary chain file into the real sink), and the Claude Code PreToolUse hook (sandbox-the-tools), which wraps each tool call in ``nono run``. Close every Claude Code session with that hook, or disable the hook, from prepare until cleanup ends; each of these writes into the real sink and FAILs the strict spanning row" -f $lead)
+}
+
+# One spanning compare. Reads the pin by its hash, snapshots $Root now, and compares the baseline
+# -Baseline names against it: Pinned (every phase) or PhaseStart (only -SelfTestSpan's
+# swapped-baseline row: the round-7 window, the phase's own start snapshot). Returns Ok, Text,
+# PinnedText, Cmp and OnlyNewReceipts (the FAIL is only new receipts\*.jsonl entries plus the
+# receipts directory's own mtime: the writer shape the notice names).
+function Invoke-UatSpanCheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$PinnedHarness,
+        [AllowEmptyString()][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][ValidateSet('Pinned', 'PhaseStart')][string]$Baseline,
+        [AllowEmptyString()][string]$PhaseBefore = ''
+    )
+    $pin = Read-UatPinnedSnapshot -Harness $PinnedHarness -ExpectedSha256 $ExpectedSha256
+    if (-not $pin.Ok) {
+        return (New-Object PSObject -Property @{ Ok = $false; Text = ("the pinned prepare snapshot is refused: {0}" -f $pin.Reason); PinnedText = $null; Cmp = $null; OnlyNewReceipts = $false })
+    }
+    $now = Get-SinkSnapshot $Root
+    if ($Baseline -eq 'Pinned') { $before = $pin.Snapshot } else { $before = $PhaseBefore }
+    $cmp = Compare-SinkSnapshot $before $now $Root
+    $onlyNew = $false
+    if (($cmp.Verdict -eq 'FAIL') -and ($cmp.Diff.Count -gt 0) -and ($before -ne 'absent') -and ($now -ne 'absent')) {
+        $headSame = ((@($before -split "`n") | Select-Object -First 2) -join "`n") -eq ((@($now -split "`n") | Select-Object -First 2) -join "`n")
+        $beforeMap = ConvertFrom-UatSnapshot $before
+        $onlyNew = $headSame
+        foreach ($k in $cmp.Diff.Keys) {
+            $fields = @($cmp.Diff[$k])
+            if (($k -ceq 'receipts') -and ($fields.Count -eq 1) -and ($fields[0] -ceq 'mtime')) { continue }
+            if (($k -match '^receipts\\[^\\]+\.jsonl$') -and ($fields.Count -eq 1) -and ($fields[0] -ceq 'presence') -and (-not $beforeMap.ContainsKey($k))) { continue }
+            $onlyNew = $false
+        }
+    }
+    $text = ("baseline {0}: {1}" -f $Baseline, $cmp.Text)
+    return (New-Object PSObject -Property @{ Ok = ($cmp.Verdict -eq 'PASS'); Text = $text; PinnedText = $pin.Snapshot; Cmp = $cmp; OnlyNewReceipts = $onlyNew })
+}
+
+# The spanning row's positive control, in memory only: the pinned text against itself must PASS,
+# and against (i) a copy whose first entry's sddl= value is altered and (ii) a copy with one
+# synthetic new entry line added must FAIL both times. Otherwise the spanning row could not fail.
+function Invoke-UatSpanPositiveControl {
+    param([AllowNull()][AllowEmptyString()][string]$Pinned)
+    if ([string]::IsNullOrEmpty($Pinned) -or ($Pinned -eq 'absent')) {
+        return (New-Object PSObject -Property @{ Ok = $false; Text = 'no pinned text to perturb (the pin was refused or the tree is absent)' })
+    }
+    $lines = @($Pinned -split "`n")
+    $idx = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith('entry|') -and ($lines[$i] -match '\|sddl=[^|]*\|')) { $idx = $i; break } }
+    if ($idx -lt 0) {
+        return (New-Object PSObject -Property @{ Ok = $false; Text = 'the pinned text has no entry line with an sddl= field' })
+    }
+    $changed = @($lines)
+    $changed[$idx] = [regex]::Replace($lines[$idx], '\|sddl=[^|]*\|', '|sddl=uat-positive-control-altered|')
+    $changedText = $changed -join "`n"
+    $addedText = $Pinned + "`n" + 'entry|uat-span-positive-control.jsonl|attrs=32|len=0|mtime=0|links=1|sddl=uat-positive-control|sacl=uat-positive-control|streams=uat-positive-control|reparse=none|missing='
+    $c0 = Compare-SinkSnapshot $Pinned $Pinned 'pinned vs itself'
+    $c1 = Compare-SinkSnapshot $Pinned $changedText 'pinned vs (i) one field changed'
+    $c2 = Compare-SinkSnapshot $Pinned $addedText 'pinned vs (ii) one entry added'
+    $ok = ($c0.Verdict -eq 'PASS') -and ($c1.Verdict -eq 'FAIL') -and ($c2.Verdict -eq 'FAIL')
+    $first = ($lines[$idx].Split('|'))[1]
+    return (New-Object PSObject -Property @{ Ok = $ok; Text = ("identity {0} (must be PASS); (i) the sddl= of entry '{1}' altered: {2} (must be FAIL); (ii) one synthetic new entry added: {3} (must be FAIL); in memory only, no file written" -f $c0.Verdict, $first, $c1.Verdict, $c2.Verdict) })
+}
+
+# One transcript row's verdict: the transcript exists, holds no error record, holds THIS run's
+# nonce line, and its ps_version/edition stamp names an exercised shell. Returns Ok, Detail, T.
+function Test-UatTranscriptRow {
+    param([string]$TranscriptHarness, [string]$Id, [AllowEmptyString()][string]$Nonce)
+    if ($Nonce -cnotmatch '^[0-9a-f]{32}$') {
+        return (New-Object PSObject -Property @{ Ok = $false; Detail = 'no valid run nonce in the state (32 lowercase hex digits); re-run the phase that writes it'; T = $null })
+    }
+    $t = Read-BlockTranscript -Harness $TranscriptHarness -Id $Id -Nonce $Nonce
+    $shellOk = Test-UatShellExercised $t.Edition $t.PsVersion
+    $shell = if ($t.Edition -or $t.PsVersion) { "{0} {1}" -f $t.Edition, $t.PsVersion } else { '<no ps_version/edition line>' }
+    $ok = $t.Exists -and (-not $t.HasError) -and $t.HasNonce -and $shellOk
+    $detail = "{0}; exists {1}; error {2}; nonce present {3}; shell {4} (exercised {5}; accepted: {6})" -f $t.Path, $t.Exists, $t.HasError, $t.HasNonce, $shell, $shellOk, ($script:UatExercisedShells -join ', ')
+    if ($t.Exists -and (-not $shellOk)) { $detail += ('; FAIL: the block ran in a shell the link-safe delete was not exercised under, or the stamp is missing ({0})' -f $shell) }
+    return (New-Object PSObject -Property @{ Ok = $ok; Detail = $detail; T = $t })
+}
+
+# Run one Format-LinkSafeDelete line IN-PROCESS (non-elevated scratch cleanup). Returns Ok and
+# Error; a throw is returned, never swallowed, so the caller reports the path as residue.
+function Invoke-UatLinkSafeDeleteInProcess {
+    param($Validated)
+    $line = Format-LinkSafeDelete $Validated
+    try {
+        & ([scriptblock]::Create($line))
+        return (New-Object PSObject -Property @{ Ok = $true; Error = '' })
+    } catch {
+        return (New-Object PSObject -Property @{ Ok = $false; Error = $_.Exception.Message })
+    }
+}
+
+# ---------------------------------------------------------------------------------------------
+# -SelfTestSpan: the in-run RED proof of the spanning row, over a fake tree under %TEMP%
+# ---------------------------------------------------------------------------------------------
+if ($SelfTestSpan) {
+    $stOk = $true
+    $stRand = -join ((48..57) + (97..122) | Get-Random -Count 10 | ForEach-Object { [char]$_ })
+    $stHarness = 'r7span-' + $stRand
+    $stCheck = Resolve-UatBase (Join-Path $tempRoot ('uat-126.1-r7-span-selftest-' + $stRand))
+    $stUnder = $stCheck.Ok -and (Test-UatUnder $stCheck.Path $tempRoot) -and (-not (Test-UatUnder $stCheck.Path $realNono))
+    if ((-not $stUnder) -or ($null -ne (Get-UatAttributes $stCheck.Path))) {
+        Write-Host ("FAIL: the self-test root is refused or already exists: {0}" -f $(if ($stCheck.Ok) { $stCheck.Path } else { $stCheck.Reason }))
+        exit 1
+    }
+    $stRoot = $stCheck.Path
+    Write-Host ("Self-test root (fake tree, never the real nono): {0}" -f $stRoot)
+    $stNonce = New-UatNonce
+    try {
+        New-Item -ItemType Directory -Force -Path (Join-Path $stRoot 'receipts') | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $stRoot 'receipts\s1.jsonl'), "{`"seq`":1}`n")
+        [System.IO.File]::WriteAllText((Join-Path $stRoot 'acl-target.txt'), "self-test`n")
+
+        # Simulated prepare: pin the fake tree.
+        $stPin = Save-UatPinnedSnapshot -Harness $stHarness -Snapshot (Get-SinkSnapshot $stRoot)
+        Write-Host ("simulated prepare: fake tree pinned: sha256={0}" -f $stPin.Sha256)
+        # Simulated elevated block between the phases: ONE ACL change on the fake tree.
+        $stAclTarget = Join-Path $stRoot 'acl-target.txt'
+        $stGrant = Invoke-Native 'icacls' @($stAclTarget, '/grant', '*S-1-5-32-546:(R)')
+        $stOk = (Write-Check 'span_selftest acl_changed' ($stGrant.Exit -eq 0) ("icacls {0} /grant Guests:(R) exit {1}" -f $stAclTarget, $stGrant.Exit)) -and $stOk
+        # Simulated verify: the phase's own start snapshot is taken AFTER the block ran (the
+        # round-7 window).
+        $stPhaseBefore = Get-SinkSnapshot $stRoot
+
+        $stPinned = Invoke-UatSpanCheck -Root $stRoot -PinnedHarness $stHarness -ExpectedSha256 $stPin.Sha256 -Baseline Pinned -PhaseBefore $stPhaseBefore
+        $stPinnedVerdict = if ($stPinned.Ok) { 'PASS' } else { 'FAIL' }
+        $stSddlNamed = ($null -ne $stPinned.Cmp) -and $stPinned.Cmp.Diff.ContainsKey('acl-target.txt') -and (@($stPinned.Cmp.Diff['acl-target.txt']) -contains 'sddl')
+        $stOk = (Write-Check ("span_selftest pinned={0}" -f $stPinnedVerdict) ((-not $stPinned.Ok) -and $stSddlNamed) ("expected FAIL naming acl-target.txt sddl (named: {0}); {1}" -f $stSddlNamed, $stPinned.Text)) -and $stOk
+
+        $stPerPhase = Compare-SinkSnapshot $stPhaseBefore (Get-SinkSnapshot $stRoot) $stRoot
+        $stOk = (Write-Check ("span_selftest per_phase={0}" -f $stPerPhase.Verdict) ($stPerPhase.Verdict -eq 'PASS') ("expected PASS: the round-7 per-phase pair cannot see the between-phase change; {0}" -f $stPerPhase.Text)) -and $stOk
+
+        $stSwapped = Invoke-UatSpanCheck -Root $stRoot -PinnedHarness $stHarness -ExpectedSha256 $stPin.Sha256 -Baseline PhaseStart -PhaseBefore $stPhaseBefore
+        $stSwappedVerdict = if ($stSwapped.Ok) { 'PASS' } else { 'FAIL' }
+        $stOk = (Write-Check ("span_selftest swapped_baseline={0}" -f $stSwappedVerdict) $stSwapped.Ok ("expected PASS: the same function with the baseline swapped to the phase's own start snapshot is the old, vacuous row; {0}" -f $stSwapped.Text)) -and $stOk
+
+        $stPc = Invoke-UatSpanPositiveControl $stPinned.PinnedText
+        $stOk = (Write-Check ("span_selftest positive_control={0}" -f $(if ($stPc.Ok) { 'PASS' } else { 'FAIL' })) $stPc.Ok ("expected PASS (both synthetic changes FAIL the compare); {0}" -f $stPc.Text)) -and $stOk
+
+        # The transcript rule, over fake transcripts in %TEMP% (this self-test's harness name).
+        $stOtherNonce = New-UatNonce
+        $stTranscripts = [ordered]@{
+            'T1' = @{ Expect = 'PASS'; Name = 'transcript_good'; Text = ("**********************`nWindows PowerShell transcript start`nuat_nonce={0}`nps_version=5.1.26100.9711 edition=Desktop`nself-test`n" -f $stNonce) }
+            'T2' = @{ Expect = 'FAIL'; Name = 'transcript_no_shell'; Text = ("**********************`nWindows PowerShell transcript start`nuat_nonce={0}`nself-test`n" -f $stNonce) }
+            'T3' = @{ Expect = 'FAIL'; Name = 'transcript_stale_nonce'; Text = ("**********************`nWindows PowerShell transcript start`nuat_nonce={0}`nps_version=5.1.26100.9711 edition=Desktop`nself-test`n" -f $stOtherNonce) }
+            'T4' = @{ Expect = 'FAIL'; Name = 'transcript_unexercised_shell'; Text = ("**********************`nWindows PowerShell transcript start`nuat_nonce={0}`nps_version=7.4.1 edition=Core`nself-test`n" -f $stNonce) }
+        }
+        foreach ($id in $stTranscripts.Keys) {
+            $spec = $stTranscripts[$id]
+            $tp = Join-Path $tempRoot ('uat-126.1-{0}-block-{1}.transcript.txt' -f $stHarness, $id)
+            [System.IO.File]::WriteAllText($tp, $spec.Text)
+            $tr = Test-UatTranscriptRow -TranscriptHarness $stHarness -Id $id -Nonce $stNonce
+            $got = if ($tr.Ok) { 'PASS' } else { 'FAIL' }
+            $stOk = (Write-Check ("span_selftest {0}={1}" -f $spec.Name, $got) ($got -eq $spec.Expect) ("expected {0}; {1}" -f $spec.Expect, $tr.Detail)) -and $stOk
+        }
+    } catch {
+        $stOk = (Write-Check 'span_selftest ran' $false $_.Exception.Message) -and $stOk
+    } finally {
+        $stCleared = Clear-UatBlockArtifacts -Harness $stHarness
+        Write-Host ("self-test artifacts deleted: {0}" -f $(if (@($stCleared).Count -gt 0) { @($stCleared) -join ', ' } else { 'none' }))
+        if ($null -ne (Get-UatAttributes $stRoot)) {
+            $stV = Test-UatResiduePath $stRoot
+            if ($stV.Ok) {
+                $stDel = Invoke-UatLinkSafeDeleteInProcess $stV
+                if (-not $stDel.Ok) { Write-Host ("self-test root not removed: {0}; residue_path='{1}'" -f $stDel.Error, $stRoot); $stOk = $false }
+            } else {
+                Write-Host ("self-test root refused for deletion: {0}; residue_path='{1}'" -f $stV.Reason, $stRoot)
+                $stOk = $false
+            }
+        }
+        $stLeft = ($null -ne (Get-UatAttributes $stRoot))
+        Write-Host ("self-test root left: {0}" -f $stLeft)
+        if ($stLeft) { $stOk = $false }
+    }
+    Write-Host ''
+    Write-UatResult $stOk
+    if ($stOk) { exit 0 }
+    exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
 # -WhatIfPaths: resolve and count, create nothing
 # ---------------------------------------------------------------------------------------------
 if ($WhatIfPaths) {
@@ -477,25 +710,54 @@ if ($WhatIfPaths) {
     $wfSinkLit = Format-ElevatedLiteral $wfSink
     $blockB = New-BlockB (Format-ElevatedLiteral $roots['foreign']) $wfSinkLit
     $ownerFirst = Test-OwnerFirst $blockB $wfSinkLit
-    Write-Host ("Block line counts (commands; each block adds Start-Transcript and Stop-Transcript):")
+    Write-Host ("Block line counts (commands; each block adds Start-Transcript, the uat_nonce and ps_version stamp lines, and Stop-Transcript):")
     Write-Host ("  R7-A setup block: {0} (template {1}; system parent {2}, so {3} parent lines {4})" -f $countA, $template.Count, $sysParent, $templateParentLines.Count, $(if ($sysParent) { 'dropped' } else { 'kept' }))
     Write-Host '  R7-P profile-object remedy: 4 (plan 79; taken from agent_acl_live_profile_dir at run time and checked)'
     Write-Host ("  R7-B fixture B: {0} (owner first: {1}, setowner line {2}, first DACL line {3})" -f $blockB.Count, $ownerFirst.Ok, ($ownerFirst.Owner + 1), ($ownerFirst.FirstDacl + 1))
     Write-Host '  R7-S file symlink: 1'
-    Write-Host '  R7-Z cleanup (verify): 4 roots plus every validated residue path'
+    $zExisting = @(@($roots.Keys) | Where-Object { $null -ne (Get-UatAttributes $roots[$_].Path) }).Count
+    Write-Host ("  R7-Z cleanup (verify): one Format-LinkSafeDelete line (link-safe, paste-time re-checked, never a recursive Remove-Item) per existing scratch root ({0} of {1} exist now), plus one for the symlink root and each validated residue path" -f $zExisting, $roots.Count)
+    Write-Host '  R25-Z (req-end-25): one Format-LinkSafeDelete line per validated residue path'
+    Write-Host 'Paste order: r7 -Phase prepare (note its pinned hash); req-end-25; R7-A, R7-P, R7-B, R7-S and R25-Z (elevated); r7 -Phase verify; R7-Z (elevated); r7 -Phase cleanup.'
     $allOk = (Write-Check 'R7-B sets the owner before the DACL' $ownerFirst.Ok ("setowner line {0}, first DACL line {1}" -f ($ownerFirst.Owner + 1), ($ownerFirst.FirstDacl + 1))) -and $allOk
     Write-Host ''
-    if ($allOk) { Write-Host 'RESULT: PASS (all checks). Nothing was created.'; exit 0 }
-    Write-Host 'RESULT: FAIL (see FAIL rows above). Nothing was created; paste no block from this run.'
+    Write-UatResult $allOk
+    if ($allOk) { Write-Host 'Nothing was created (no state, no pin, no log, no block file; nothing cleared).'; exit 0 }
+    Write-Host 'Nothing was created; paste no block from this run.'
     exit 1
 }
 
 # ---------------------------------------------------------------------------------------------
 # Every phase: elevation row, real-tree snapshot before
 # ---------------------------------------------------------------------------------------------
-Initialize-UatBlocks -Harness $Harness
+$state = $null
+$cleared = @()
+if ($Phase -eq 'prepare') {
+    # R7-C-IN-02: before anything else writes, delete this harness's earlier block files, block
+    # transcripts and pinned snapshot, so nothing from an earlier run can satisfy a row; then bind
+    # this run's blocks to a fresh nonce.
+    $cleared = Clear-UatBlockArtifacts -Harness $Harness
+    $nonce = New-UatNonce
+} else {
+    # verify / cleanup: the prepare state, every value re-validated before use
+    if (-not (Test-Path -LiteralPath $statePath)) {
+        Write-Host "FAIL: no prepare state at $statePath; run -Phase prepare first."
+        exit 1
+    }
+    $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    $nonce = "$($state.nonce)"
+}
+$nonceValid = ($nonce -cmatch '^[0-9a-f]{32}$')
+if ($nonceValid) { Initialize-UatBlocks -Harness $Harness -Nonce $nonce } else { Initialize-UatBlocks -Harness $Harness }
 $allOk = $true
 $allOk = (Write-Check 'Elevation' (-not $isAdmin) 'shell is non-elevated; an elevated shell is refused with exit 2') -and $allOk
+if ($Phase -eq 'prepare') {
+    Add-Log (@('----- earlier block artifacts cleared (Clear-UatBlockArtifacts) -----') + @($cleared))
+    $allOk = (Write-Check 'Earlier block files, transcripts and pin of this harness cleared' $true $(if (@($cleared).Count -gt 0) { @($cleared) -join ', ' } else { 'none were present' })) -and $allOk
+    $allOk = (Write-Check 'Run nonce generated' $nonceValid ("uat_nonce={0} (every block of this run prints it into its transcript)" -f $nonce)) -and $allOk
+} else {
+    $allOk = (Write-Check 'Prepare state carries a valid run nonce' $nonceValid ("uat_nonce={0}" -f $nonce)) -and $allOk
+}
 $allOk = (Write-Check 'Setup-block template' (($template.Count -gt 0) -and ($templateParentLines.Count -gt 0) -and ($templateSinkDacl.Count -eq 1)) ("{0}: {1} lines, {2} parent lines, {3} sink DACL line" -f $templatePath, $template.Count, $templateParentLines.Count, $templateSinkDacl.Count)) -and $allOk
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     $allOk = (Write-Check 'cargo on PATH' $false 'cargo is not on PATH') -and $allOk
@@ -503,9 +765,28 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 $realBefore = Get-SinkSnapshot $realNono
 Add-Log @("===== real tree before (read only): $realNono =====", $realBefore)
 Write-Host ("Real tree (read only): {0} [{1}]" -f $realNono, (Get-SinkSnapshotSummary $realBefore))
+$pinnedSha = ''
+$agentdSeen = $false
+if ($Phase -eq 'prepare') {
+    # R7-C-CR-01: pin the snapshot this phase took at its start; verify and cleanup compare
+    # against it, so the compare spans every block pasted between the phases.
+    $pin = Save-UatPinnedSnapshot -Harness $Harness -Snapshot $realBefore
+    $pinnedSha = $pin.Sha256
+    $pinLine = "real tree pinned at prepare: sha256=$pinnedSha"
+    Write-Host $pinLine
+    Write-Host 'Note this hash; verify and cleanup print it again.'
+    Add-Log @($pinLine, "pinned snapshot file: $($pin.Path)")
+    $agentdSeen = (@(Get-Process -Name nono-agentd -ErrorAction SilentlyContinue).Count -gt 0)
+    Write-UatWriterNotice
+    if ($agentdSeen) {
+        Write-UatWarn 'nono-agentd is running' 'any record nono-agentd writes into the real sink between prepare and cleanup FAILs the strict spanning row real_tree_untouched_since_prepare; stopping it needs the elevated liam/scripts/nono-reinstall.ps1 -Stop'
+    }
+} else {
+    $pinnedSha = "$($state.real_pinned_sha256)"
+    $agentdSeen = [bool]$state.agentd_seen
+}
 $residue = New-Object System.Collections.Generic.List[string]
 $next = ''
-$state = $null
 
 # =============================================================================================
 # prepare
@@ -539,15 +820,26 @@ if ($Phase -eq 'prepare') {
         try { $j = (($v.Out -join "`n") | ConvertFrom-Json) } catch { $j = $null }
         $shape = if ($j) { "$($j.sink_shape)" } else { '' }
         $prov = if ($j) { "$($j.provenance)" } else { '' }
-        $ok = ($null -ne $j) -and ($shape -eq 'Hardened') -and ($prov -eq $row[1]) -and ($prov -ne 'legacy-sink')
-        $allOk = (Write-Check ("(1) nono receipt verify {0} ({1}): sink_shape Hardened, provenance {2}" -f $sid, $row[2], $row[1]) $ok ("exit {0}; sink_shape={1} provenance={2} verified={3}" -f $v.Exit, $shape, $prov, $(if ($j) { $j.verified } else { '?' }))) -and $allOk
+        # W1 (plan 126.1-96): exit 0 AND sink_hardened true, never `verified` alone.
+        $hardened = if ($j) { $j.sink_hardened } else { $null }
+        $ok = ($null -ne $j) -and ($v.Exit -eq 0) -and ($hardened -eq $true) -and ($shape -eq 'Hardened') -and ($prov -eq $row[1]) -and ($prov -ne 'legacy-sink')
+        $allOk = (Write-Check ("(1) nono receipt verify {0} ({1}): exit 0, sink_hardened true, sink_shape Hardened, provenance {2}" -f $sid, $row[2], $row[1]) $ok ("exit {0}; sink_hardened={1} sink_shape={2} provenance={3} verified={4}" -f $v.Exit, $(if ($null -ne $hardened) { $hardened } else { '<absent>' }), $shape, $prov, $(if ($j) { $j.verified } else { '?' }))) -and $allOk
     }
     [Environment]::SetEnvironmentVariable('NONO_NO_UPDATE_CHECK', $savedUpdate, 'Process')
 
     # (2) the live probes (non-elevated, %TEMP% only) and the r7 path guard
     $g = Invoke-CargoRow $Cli ($R7 + 'r7_path_guards_refuse_real_nono')
     $gLine = Get-FirstLine $g.Output '^r7_path_guard '
-    $allOk = (Write-Check '(2) r7 path guards refuse the real nono (8.3, .., missing tail, symlink root, fresh host)' $g.Ok (Format-RowDetail $g $gLine)) -and $allOk
+    $allOk = (Write-Check '(2) r7 path guards refuse the real nono (.., missing tail, symlink root, fresh host)' $g.Ok (Format-RowDetail $g $gLine)) -and $allOk
+    # (2a) R7-C-IN-01: the 8.3 row is reported as what it was, never claimed by row (2).
+    $g83 = Get-FirstLine $g.Output '^r7_path_guard 8\.3 row (refused|SKIPPED)'
+    if ("$g83" -match '^r7_path_guard 8\.3 row refused') {
+        $allOk = (Write-Check '(2a) 8.3 spelling refused' $g.Ok (Format-RowDetail $g $g83)) -and $allOk
+    } elseif ("$g83" -match '^r7_path_guard 8\.3 row SKIPPED') {
+        Write-UatWarn '(2a) 8.3 spelling refused' ("SKIPPED: the 8.3 row of r7_path_guards_refuse_real_nono did not run on this host, so the 8.3 spelling is NOT proven here; {0}" -f $g83)
+    } else {
+        $allOk = (Write-Check '(2a) 8.3 spelling refused' $false ("neither 'r7_path_guard 8.3 row refused' nor 'r7_path_guard 8.3 row SKIPPED' in the output; {0}" -f (Format-RowDetail $g ''))) -and $allOk
+    }
 
     $r = Invoke-CargoRow $Cli 'exec_strategy::launch::low_il_arm_sink_tests::low_il_arm_real_sink_readonly' -Ignored
     $arms = @($r.Output | Where-Object { $_ -match '^low_il_arm_real_sink arm=(BrokerLaunch|LowIlPrimary) ' })
@@ -600,7 +892,13 @@ if ($Phase -eq 'prepare') {
     $allOk = (Write-Check '(2) verify_e2e_low_il_planted_broker_segment (plan 78): the Low-IL forgery is planted and verify rejects it' $e2Ok (Format-RowDetail $e2 $e2Line)) -and $allOk
     $ec = Invoke-CargoRow $Cli 'exec_strategy::sink_acl_probe_tests::verify_e2e::verify_e2e_control_unlabelled' -Ignored
     $ecLine = Get-FirstLine $ec.Output '^verify_e2e_control '
-    $allOk = (Write-Check '(2) verify_e2e_control_unlabelled (plan 78): the Medium control verifies' ($ec.Ok -and ("$ecLine" -match 'broker_verdict=verified verified=true')) (Format-RowDetail $ec $ecLine)) -and $allOk
+    # W1 (plan 126.1-96): the control's measured sink_hardened and exit decision, not `verified`
+    # alone. Plan 97 adds `sink_hardened=<bool> exit=<n>` to this line (expected on the control's
+    # user-owned scratch sink: sink_hardened=false exit=2); until it lands this row FAILs.
+    $ecHardened = Get-Field $ecLine 'sink_hardened'
+    $ecExit = Get-Field $ecLine 'exit'
+    $ecOk = $ec.Ok -and ("$ecLine" -match 'broker_verdict=verified verified=true') -and ($ecHardened -ceq 'false') -and ($ecExit -ceq '2')
+    $allOk = (Write-Check '(2) verify_e2e_control_unlabelled (plan 78, W1): the Medium control verifies; sink_hardened=false and exit=2 as measured' $ecOk (Format-RowDetail $ec ("sink_hardened={0} exit={1}; {2}" -f $(if ($null -ne $ecHardened) { $ecHardened } else { '<absent>' }), $(if ($null -ne $ecExit) { $ecExit } else { '<absent>' }), $ecLine))) -and $allOk
 
     $junction = @(
         @($Cli, 'receipt_sink::tests::resume_refuses_junction_segment'),
@@ -742,7 +1040,7 @@ if ($Phase -eq 'prepare') {
     $realAfter = Get-SinkSnapshot $realNono
     Add-Log @("===== real tree after (read only): $realNono =====", $realAfter)
     $cmp = Compare-SinkSnapshot $realBefore $realAfter $realNono
-    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') $cmp.Text) -and $allOk
+    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') ("per-phase, STRICT (any field of any entry, including a new or removed entry, FAILs); nono-agentd seen at prepare: {0}; {1}" -f $agentdSeen, $cmp.Text)) -and $allOk
 
     # The blocks: printed only now, and only if every check above passed (the library refuses
     # after the first FAIL row).
@@ -760,17 +1058,14 @@ if ($Phase -eq 'prepare') {
         projection_acl = $(if ($projectionAcl) { $projectionAcl.Normalized } else { '' })
         symlink_root = $(if ($symRoot) { $symRoot } else { '' })
         residue = @($residue)
+        nonce = $nonce
+        real_pinned_sha256 = $pinnedSha
+        agentd_seen = $agentdSeen
     }
     $state | ConvertTo-Json | Set-Content -LiteralPath $statePath -Encoding UTF8
     Add-Log @("state written: $statePath")
-    $next = 'Next: paste BLOCK R7-A, R7-P, R7-B and R7-S, in that order, each into an ELEVATED Windows PowerShell, then run -Phase verify'
+    $next = 'Next: run scripts/uat-126.1-req-end-25.ps1 (non-elevated), then paste BLOCK R7-A, R7-P, R7-B, R7-S and R25-Z, in that order, each into an ELEVATED Windows PowerShell, then run -Phase verify. Run no real-sink writer (nono-agentd, nono run, the Claude Code PreToolUse hook) until cleanup ends.'
 } else {
-    # verify / cleanup: the prepare state, every value re-validated before use
-    if (-not (Test-Path -LiteralPath $statePath)) {
-        Write-Host "FAIL: no prepare state at $statePath; run -Phase prepare first."
-        exit 1
-    }
-    $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
     $allOk = (Write-Check 'Prepare state matches this scratch base' ([string]::Equals("$($state.base)", $base, [StringComparison]::OrdinalIgnoreCase)) ("state base {0}" -f $state.base)) -and $allOk
     foreach ($p in @($state.residue)) { if ($p) { $residue.Add("$p") } }
 }
@@ -786,14 +1081,47 @@ function Get-StateSymlinkRoot {
     return $r.Path
 }
 
+# The two real-tree span rows of verify and cleanup, from one Invoke-UatSpanCheck result.
+function Write-UatSpanRows {
+    param($Span, [string]$Spans)
+    $pinLine = "real tree pinned at prepare: sha256=$pinnedSha"
+    Write-Host $pinLine
+    Add-Log @($pinLine)
+    $rowOk = Write-Check 'real_tree_untouched_since_prepare' $Span.Ok ("STRICT compare against the snapshot pinned at prepare (any field of any entry, including a new or removed entry, FAILs); spans {0}; nono-agentd seen at prepare: {1}; pinned sha256={2} (compare it with the hash prepare printed: a same-user rewrite of both the state and the pin is not detected by this row); {3}" -f $Spans, $agentdSeen, $pinnedSha, $Span.Text)
+    if ((-not $Span.Ok) -and $Span.OnlyNewReceipts) { Write-UatWriterNotice -Repeat }
+    $pc = Invoke-UatSpanPositiveControl $Span.PinnedText
+    $pcOk = Write-Check 'span_positive_control' $pc.Ok $pc.Text
+    return ($rowOk -and $pcOk)
+}
+
 # =============================================================================================
 # verify
 # =============================================================================================
 if ($Phase -eq 'verify') {
     foreach ($id in @('R7-A', 'R7-P', 'R7-B', 'R7-S')) {
-        $t = Read-BlockTranscript -Harness $Harness -Id $id
-        Add-Log (@("===== transcript of BLOCK $id ($($t.Path), exists $($t.Exists)) =====") + @($t.Text))
-        $allOk = (Write-Check ("Transcript of BLOCK {0} present, no error record" -f $id) ($t.Exists -and -not $t.HasError) ("{0}; exists {1}; error {2}" -f $t.Path, $t.Exists, $t.HasError)) -and $allOk
+        # Read-BlockTranscript -Nonce (R7-C-IN-02) inside Test-UatTranscriptRow: this run's nonce
+        # and an exercised shell are required.
+        $tr = Test-UatTranscriptRow -TranscriptHarness $Harness -Id $id -Nonce $nonce
+        if ($tr.T) { Add-Log (@("===== transcript of BLOCK $id ($($tr.T.Path), exists $($tr.T.Exists)) =====") + @($tr.T.Text)) }
+        $allOk = (Write-Check ("Transcript of BLOCK {0} present, no error record, nonce, shell" -f $id) $tr.Ok $tr.Detail) -and $allOk
+    }
+    # BLOCK R25-Z (req-end-25), pasted after prepare with R7-A..R7-S: its own nonce, from the
+    # state req-end-25 wrote (W4: no checking by eye).
+    $r25Nonce = ''
+    $r25Detail = ''
+    if (Test-Path -LiteralPath $r25StatePath -PathType Leaf) {
+        try {
+            $r25State = Get-Content -LiteralPath $r25StatePath -Raw | ConvertFrom-Json
+            $r25Nonce = "$($r25State.nonce)"
+            $r25Detail = ("state {0}: log {1}, req-end-25 exit {2}, R25-Z printed {3}" -f $r25StatePath, $r25State.log, $r25State.exit_code, $r25State.r25z_printed)
+        } catch {
+            $r25Detail = ("state {0} unreadable: {1}" -f $r25StatePath, $_.Exception.Message)
+        }
+        $r25 = Test-UatTranscriptRow -TranscriptHarness 'req-end-25' -Id 'R25-Z' -Nonce $r25Nonce
+        if ($r25.T) { Add-Log (@("===== transcript of BLOCK R25-Z ($($r25.T.Path), exists $($r25.T.Exists)) =====") + @($r25.T.Text)) }
+        $allOk = (Write-Check 'Transcript of BLOCK R25-Z (req-end-25) present, nonce, shell' $r25.Ok ("{0}; {1}" -f $r25Detail, $r25.Detail)) -and $allOk
+    } else {
+        $allOk = (Write-Check 'Transcript of BLOCK R25-Z (req-end-25) present, nonce, shell' $false ("no req-end-25 state at {0}: run scripts/uat-126.1-req-end-25.ps1 after -Phase prepare, paste its BLOCK R25-Z with R7-A..R7-S, then re-run -Phase verify" -f $r25StatePath)) -and $allOk
     }
 
     # (a) the scratch sink Hardened with no seam; no Guests ACE left on its parent or the profiles
@@ -868,22 +1196,26 @@ if ($Phase -eq 'verify') {
     $realAfter = Get-SinkSnapshot $realNono
     Add-Log @("===== real tree after (read only): $realNono =====", $realAfter)
     $cmp = Compare-SinkSnapshot $realBefore $realAfter $realNono
-    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') $cmp.Text) -and $allOk
+    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') ("per-phase, STRICT (any field of any entry, including a new or removed entry, FAILs); this phase's own start and end only: {0}" -f $cmp.Text)) -and $allOk
+    $span = Invoke-UatSpanCheck -Root $realNono -PinnedHarness $Harness -ExpectedSha256 $pinnedSha -Baseline Pinned -PhaseBefore $realBefore
+    $allOk = (Write-UatSpanRows $span 'every elevated block pasted between prepare and verify: R7-A, R7-P, R7-B, R7-S, and R25-Z when pasted') -and $allOk
 
-    # BLOCK R7-Z: every path validated now (never the state file's text).
+    # BLOCK R7-Z: every path validated now (never the state file's text). Every line is the
+    # link-safe delete (R7-C-WR-01): re-checked at paste time, refused on a reparse point, never
+    # traversing a link.
     $blockZ = New-Object System.Collections.Generic.List[string]
     $refusedZ = New-Object System.Collections.Generic.List[string]
     foreach ($k in $roots.Keys) {
         if ($null -eq (Get-UatAttributes $roots[$k].Path)) { continue }
         $vz = Test-UatResiduePath $roots[$k].Path -ScratchBase $base -Residue
-        if ($vz.Ok) { $blockZ.Add(("Remove-Item -Recurse -Force -LiteralPath {0} -ErrorAction Continue" -f (Format-ElevatedLiteral $vz))) } else { $refusedZ.Add(("{0}: {1}" -f $roots[$k].Path, $vz.Reason)) }
+        if ($vz.Ok) { $blockZ.Add((Format-LinkSafeDelete $vz)) } else { $refusedZ.Add(("{0}: {1}" -f $roots[$k].Path, $vz.Reason)) }
     }
     $zPaths = @($residue)
     if ($symRoot) { $zPaths = @($symRoot) + $zPaths }
     foreach ($p in $zPaths) {
         if ($null -eq (Get-UatAttributes $p)) { continue }
         $vz = Test-UatResiduePath $p -Residue
-        if ($vz.Ok) { $blockZ.Add(("Remove-Item -Recurse -Force -LiteralPath {0} -ErrorAction Continue" -f (Format-ElevatedLiteral $vz))) } else { $refusedZ.Add(("{0}: {1}" -f $p, $vz.Reason)) }
+        if ($vz.Ok) { $blockZ.Add((Format-LinkSafeDelete $vz)) } else { $refusedZ.Add(("{0}: {1}" -f $p, $vz.Reason)) }
     }
     foreach ($rz in $refusedZ) { Write-Host ("  not in BLOCK R7-Z (refused by validation): {0}" -f $rz) }
     Add-Log (@('----- R7-Z candidates refused by validation -----') + @($refusedZ))
@@ -897,9 +1229,10 @@ if ($Phase -eq 'verify') {
 # cleanup
 # =============================================================================================
 if ($Phase -eq 'cleanup') {
-    $t = Read-BlockTranscript -Harness $Harness -Id 'R7-Z'
-    Add-Log (@("===== transcript of BLOCK R7-Z ($($t.Path), exists $($t.Exists)) =====") + @($t.Text))
-    $allOk = (Write-Check 'Transcript of BLOCK R7-Z present, no error record' ($t.Exists -and -not $t.HasError) ("{0}; exists {1}; error {2}" -f $t.Path, $t.Exists, $t.HasError)) -and $allOk
+    # Read-BlockTranscript -Nonce (R7-C-IN-02) inside Test-UatTranscriptRow.
+    $tr = Test-UatTranscriptRow -TranscriptHarness $Harness -Id 'R7-Z' -Nonce $nonce
+    if ($tr.T) { Add-Log (@("===== transcript of BLOCK R7-Z ($($tr.T.Path), exists $($tr.T.Exists)) =====") + @($tr.T.Text)) }
+    $allOk = (Write-Check 'Transcript of BLOCK R7-Z present, no error record, nonce, shell' $tr.Ok $tr.Detail) -and $allOk
     $symRoot = Get-StateSymlinkRoot
     $check = @($uatRoot, $foreignRoot, $freshRoot)
     if ($symRoot) { $check += $symRoot }
@@ -916,7 +1249,9 @@ if ($Phase -eq 'cleanup') {
     }
     $realAfter = Get-SinkSnapshot $realNono
     $cmp = Compare-SinkSnapshot $realBefore $realAfter $realNono
-    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') $cmp.Text) -and $allOk
+    $allOk = (Write-Check 'real_tree_untouched' ($cmp.Verdict -eq 'PASS') ("per-phase, STRICT (any field of any entry, including a new or removed entry, FAILs); this phase's own start and end only: {0}" -f $cmp.Text)) -and $allOk
+    $span = Invoke-UatSpanCheck -Root $realNono -PinnedHarness $Harness -ExpectedSha256 $pinnedSha -Baseline Pinned -PhaseBefore $realBefore
+    $allOk = (Write-UatSpanRows $span 'every elevated block pasted since prepare: R7-A, R7-P, R7-B, R7-S, R25-Z when pasted, and R7-Z') -and $allOk
 }
 
 if ($residue.Count -gt 0) {
@@ -927,10 +1262,10 @@ Write-Host ('Cargo rows run ({0}):' -f $script:CargoRuns.Count)
 foreach ($cr in $script:CargoRuns) { Write-Host ("  {0}" -f $cr) }
 Add-Log (@('----- cargo rows -----') + @($script:CargoRuns))
 $written = Complete-ElevatedBlocks -Passed $allOk
-if ($allOk) {
-    Write-Host "RESULT: PASS (all checks). Log: $logPath"
-} else {
-    Write-Host "RESULT: FAIL (see FAIL rows above). Log: $logPath"
+Write-UatResult $allOk
+Write-Host "Log: $logPath"
+if (-not $allOk) {
+    Write-Host '(see FAIL rows above)'
     # Fail secure: a failed phase never directs the operator to an elevated paste.
     $next = 'Next: this phase FAILED; paste no block from this run. Report the FAIL rows and the log path.'
 }
