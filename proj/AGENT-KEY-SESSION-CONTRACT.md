@@ -2,9 +2,9 @@
 
 **Status:** Implemented on Windows; live real-popeye run outstanding (Liam gate 1)
 **Phase:** 126.1 - Agent-Key Session Contract (NONO v0.4.1 sections 3-4, v0.4.2 sections 2-3, v0.4.3 sections 3-9)
-**Date:** 2026-10-27 (corrected by plan 126.1-88 after plans 126.1-72 through 126.1-87, the round-7 gap closure of the round-6 review; corrected on 2026-10-26 after plans 126.1-54 through 126.1-70, the round-6 gap closure of the round-5 review; earlier corrections on 2026-10-25 after plans 126.1-45 through 126.1-52, on 2026-10-24 after plans 126.1-35 through 126.1-43, after plans 126.1-24 through 126.1-33 and, on 2026-10-23, 126.1-15 through 126.1-21; the first version was 2026-10-22)
+**Date:** 2026-10-27 (corrected by plan 126.1-98 after plans 126.1-90 through 126.1-97, the round-8 gap closure of the round-7 review; corrected by plan 126.1-88 after plans 126.1-72 through 126.1-87, the round-7 gap closure of the round-6 review; corrected on 2026-10-26 after plans 126.1-54 through 126.1-70, the round-6 gap closure of the round-5 review; earlier corrections on 2026-10-25 after plans 126.1-45 through 126.1-52, on 2026-10-24 after plans 126.1-35 through 126.1-43, after plans 126.1-24 through 126.1-33 and, on 2026-10-23, 126.1-15 through 126.1-21; the first version was 2026-10-22)
 **Audience:** the Liam owner (consumer, gate 1) and the spec owner (NONO v0.4.x)
-**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `a4554a40` (the tree plan 126.1-88 corrects; it contains plans 126.1-72 through 126.1-87). Code cites were converted to symbols by plan 126.1-94 against `fbc0312a`, with each named symbol confirmed present at `ff034bda` (after plans 126.1-90 through 126.1-93); claims are corrected by plan 126.1-98. Text written by plan 126.1-71 was verified against `36a51111`, and text written by plan 126.1-53 against `1d83acea`.
+**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `7466ad82` (the tree plan 126.1-98 corrects; it contains plans 126.1-90 through 126.1-97, the round-8 gap closure of the round-7 review). Text written by plan 126.1-88 was verified against `a4554a40` (plans 126.1-72 through 126.1-87). Code cites were converted to symbols by plan 126.1-94 against `fbc0312a`, with each named symbol confirmed present at `ff034bda`; plan 126.1-98 re-checked every cited symbol at `7466ad82`. Text written by plan 126.1-71 was verified against `36a51111`, and text written by plan 126.1-53 against `1d83acea`.
 
 Every statement below was checked against the code of the cited symbol or against the named
 test. Paths are relative to the repo root. `crates/nono-proxy` is the package `nono-sandbox-proxy`,
@@ -30,6 +30,14 @@ Hardened since the operator ran the setup block on it on 2026-10-26 (`126.1-UAT.
 Every statement below that calls this host's real sink Legacy describes the state BEFORE 2026-10-26 and
 says so; round 7 does not change the real sink's descriptor or label, and its sessions do not read
 `legacy-sink`.
+
+Plan 126.1-98 (round 8) states what plans 126.1-90 through 126.1-97 changed, by symbol only, from those
+plans' SUMMARY measurements. The consumer-visible change is `nono receipt verify` (section 4, section 5):
+it exits 0 only on a Hardened sink, 2 on a Legacy one and 1 on a failure, and its sink verdict no longer
+depends on who runs it. So **a user-owned sink never verifies Hardened**, for any verifier, its owner
+included. The real sink still verifies Hardened, because the setup block's `takeown /A` makes
+Administrators its owner. Consumers key on the JSON `sink_hardened` field and the exit code, never on
+`verified` alone. The round-8 compatibility notes and residuals are in section 8.
 
 **Structural tests are secondary guards, never proof (R4-A-IN-07).** Several claims below also name a
 structural (source-scanning) test: for example `session_key_zeroize_no_format_with_secret`,
@@ -57,17 +65,38 @@ scan (`classify`). Since round 7 all three:
   scanners panic at once). This is a second, independent detector: plan 82's perturbation P1 (braces
   counted over unblanked text) was reported by the sibling invariant, and P2 (sibling recording also
   disabled) by the present-symbol check;
-- pass the **shared case table** `crates/nono-cli/src/cfg_test_region_cases.txt` (24 named cases, the
-  rule as data, LF only); the proxy tests read it at test time from `CARGO_MANIFEST_DIR/../nono-cli/src`.
+- pass the **shared case table** `crates/nono-cli/src/cfg_test_region_cases.txt` (29 named cases since
+  plan 126.1-95, the rule as data, LF only); the proxy tests read it at test time from
+  `CARGO_MANIFEST_DIR/../nono-cli/src`.
 Building the table also found and fixed a same-line gated item (`#[cfg(test)] fn hook() {}`) that made
 the NEXT item the gated one (CLI, plan 82), and both proxy scanners were rebuilt on the CLI's rule
 (gated statements and `cfg(all(test, ..))` items are excluded; reverse.rs production text drops
-comments). `agent_hold_job_single_owner` runs the invariant on every one of the 20 files it scans
-(`hold_scan_file`; `agent_hold_job_scan_catches_swallow`). **Limits:** the CLI does not handle a
-MULTI-line attribute whose last line also carries the item (`))] fn x() {}`; rustfmt never produces it;
-the proxy scanners do handle it); a proxy statement region closes at `;` or `,`, so a gated multi-line
-statement whose first line balances without `;` closes early and leaks its continuation into production
-text (the over-inclusive, safe direction). **Packaged crates:** `compare_forms_parity`
+comments). **Round 8 (plan 126.1-95; R7-C-WR-02, R7-A-IN-03).** The table gained five cases:
+`closer_with_suffix_statement`, `closer_with_suffix_let`, `closer_with_suffix_match_arm`,
+`where_clause_fn` and `where_clause_impl`. The CLI reference (`scan_production`) now closes a gated
+block region by brace depth (end-of-line depth at most 0, over `blank_literals` code), so a suffixed
+closer (`});`, `};`, `},`) can no longer swallow the production statements after it. The widened indent
+closer is kept as a cross-check: a disagreement is recorded in `ProductionScan::closer_disagreements`,
+which `assert_no_misclassification` asserts empty. Any code line at a gated block item's own indent is
+a swallowed sibling (`is_swallowed_sibling`), statements included, not only item starts; a line whose
+code starts with `}` continues the item's block and is not a sibling. Both proxy mirrors close an ITEM
+target's brace-less region at `;` only (`GateRegion.item` in reverse.rs, `Region.item` in the payload
+scan), so a multi-line `where` clause's `T: Clone,` no longer ends the region and leaks the gated body
+into production text. Tests `region_closer_accepts_suffixed_braces_only`,
+`depth_and_indent_disagreement_fires`, `swallowed_sibling_recorder_sees_statements`,
+`sibling_item_invariant_fires`, `payload_scan_passes_case_table`, `production_text_of_passes_case_table`;
+perturbations P1 to P3b of plan 95 each went RED. `agent_hold_job_single_owner` scans every `.rs` file
+under `crates/nono-cli/src` since plan 126.1-97 (146 files measured, floor 136) and runs the invariant
+on each (`hold_scan_file`; `agent_hold_job_scan_catches_swallow`); three files that make
+`production_code_of_any` panic are scanned as raw text instead (`RAW_SCANNED`, section 1). **Limits:**
+the CLI does not handle a MULTI-line attribute whose last line also carries the item (`))] fn x() {}`;
+rustfmt never produces it; the proxy scanners do handle it); a proxy STATEMENT region (not an item)
+closes at `;` or `,`, so a gated multi-line statement whose first line balances without `;` closes early
+and leaks its continuation into production text (the over-inclusive, safe direction); the line lexers
+carry no string state through a block comment (the `/* " */` shape the sibling fixture uses), and the
+CLI scanner carries no string state across a trailing `\` continuation, so a `/*` inside a continued
+string literal reads as an unterminated comment and `production_code_of_any` panics (deferred item 42,
+fail-closed through `RAW_SCANNED`). **Packaged crates:** `compare_forms_parity`
 (`crates/nono-proxy/tests/`) and the two proxy case-table tests read sibling-directory files at test time,
 so in a packaged proxy crate (`cargo package`) without the sibling they FAIL loudly, naming the path, by
 design (`case_table_missing_fails_loudly`, `payload_case_table_missing_fails_loudly`); the release graph
@@ -464,7 +493,18 @@ classified Hardened). Since round 6 the verdict is read from the actual object o
   Every value is denied, so the skip was kept, not narrowed. (A Low-IL row was also denied but carries a
   measured `%TEMP%`-inherited-DACL caveat and does not enter the decision; the Low-IL arms are refused on
   such a sink anyway.) What remains on an unguarded sink: whoever owns the sink or controls an ancestor of
-  it can rename or delete its records (the owner-rename control succeeded). The ForeignOwner shape is
+  it can rename or delete its records (the owner-rename control succeeded). **The `Unguarded` decision is
+  a time-of-check premise (plan 126.1-90, R7-B-IN-01).** The sink was judged to deny every confined child
+  only when nono read its descriptor. `ForeignOwner` is Legacy precisely because its owner may hold a
+  WRITE_DAC handle from before the OWNER RIGHTS cap (plan 54 premise 3), so that owner can add an allow
+  ACE afterwards, and `Unguarded` writes no per-session DENY ACE that would override it. The
+  `legacy_guard_action` doc, the `receipt_sink.rs` module doc and `LEGACY_UNGUARDED_CONSEQUENCE` (so
+  the LegacyUnguarded hint, section 5, and the broker's `MIRROR_LEGACY_UNGUARDED_CONSEQUENCE`) say so.
+  (Plan 90's SUMMARY also lists the `LegacyReason::ForeignOwner` doc; at `7466ad82` that doc states
+  the account-independent verify reason, not the time-of-check premise.) A re-read of the DACL
+  after the receipt is written is NOT implemented (deferred, section 8). No end-to-end plant was
+  confirmed: such an ACE would have to match the child's per-session restricting SID, and an
+  AppContainer or Low-IL plant carries a Low label, which verify rejects. The ForeignOwner shape is
   covered by the forced-verdict seam and the leaf-identical capped DACL; no confined child can be run
   against a foreign-owned sink without elevation, so the confined-child evidence for the unguarded shape
   is the WriteRestricted and AppContainer probes above. The foreign-owner write (UAT row (d), which runs
@@ -775,7 +815,16 @@ Tests (plan 126.1-29): `agent_hold_job_drain_order`, `agent_hold_job_drain_timeo
 extends `agent_hold_job_single_owner`: it scans for both `RecordHold` and `SinkSidGuard`, asserts that
 neither appears in `supervisor.rs` and that both are in the `ProcessContainment` declaration, and
 lists the `agent_daemon` tenant (`reap.rs`, `launch.rs`) as the only other `SinkSidGuard` owner (daemon
-tenants are not agent-key sessions). Live: `agent_files_acl_live_grandchild` (a delete-looping `cmd`
+tenants are not agent-key sessions). **Since plan 126.1-97 (R7-C-IN-04) the scan reads the whole
+crate:** a sorted std-only walk of every `.rs` file under `crates/nono-cli/src` (`rs_files_under`; 146
+files measured, floor 136), with the owners named by path in `HOLD_GUARDS` (the daemon's `SinkSidGuard`
+owners folded in) and `ALLOWED_DEFINERS` (`agent_session_files.rs`, `receipt_sink.rs`), each definer
+allowed only the guard whose `struct` it defines. The three files on which `production_code_of_any`
+panics (`cfg_test_regions.rs`, `dynamic_tokens.rs`, `proxy_runtime.rs`; deferred item 42) are listed in
+`RAW_SCANNED` and scanned as raw text, a superset of their production code, so they fail closed; a stale
+row in either table fails. In-memory probe `single_owner_scan_sees_outside_files`; perturbations P4, P4b
+and P5 of plan 97 went RED (P4b on the floor: `the src walk covered only 25 files (floor 136)`).
+Live: `agent_files_acl_live_grandchild` (a delete-looping `cmd`
 grandchild started by the child; `heartbeats>=3 grandchild_delete_denied=true records_intact=true
 last_chain_outcome=Ran`), run by `scripts/uat-126.1-req-end-25.ps1`. Since plan 126.1-42 (R3-B-IN-04)
 the probe also has to show that the grandchild OUTLIVED the main child: the main child's last step
@@ -1140,7 +1189,13 @@ derives the read set from `receipt_sink.rs` itself: the bodies of `resolve_sink_
 (`cfg_test_regions::production_code`, with the late production symbol `fn sddl_rights_to_mask(` asserted,
 replacing the `\nmod tests {` cut), matches every `env::var(` / `env::var_os(` with any argument and
 FAILS on a non-literal one (`env_reads_strict`: `non-literal env read: <line>`), and refuses
-`GetEnvironmentVariableW` (test `sink_env_names_strict_matcher_probe`; perturbation P5 of plan 85). Its
+`GetEnvironmentVariableW` (test `sink_env_names_strict_matcher_probe`; perturbation P5 of plan 85).
+**Since plan 126.1-97 (R7-C-IN-03)** `env_reads_strict` also sees a bare read through an import
+(`env_imports`): a single, multi-line, nested-group (`use std::{env::{..}}`), `as`-aliased or glob
+`use std::env` import makes a word-bounded bare `var(` / `var_os(` a read. It refuses (as `Err`)
+`vars` / `vars_os` in any spelling, a reader named but not called (`.map(env::var)`) and an aliased
+`std::env` module (`use std::env as e;`). Tests `env_reads_strict_bare_imported`,
+`env_reads_strict_refuses_vars`; perturbation P3 of plan 97. Its
 scope is one file by design: a read moved to another file needs that file added. **Watch items, not covered:** `SystemRoot` and `windir` are read on the agent
 `nono run` path (`append_windows_runtime_env`, `system32_exe`, several core paths) and are in neither
 list; whether any of their values reaches printed text was not audited.
@@ -1169,8 +1224,8 @@ the loopback seed in `server.rs` made it fail), `test_proxy_env_vars` (`server.r
 
 **(b) `NO_PROXY` is NOT empty.** It is seeded with `localhost,127.0.0.1` (`ProxyHandle::env_vars`), then
 any bypass hosts are appended (`ProxyHandle::env_vars`). The seed is cleared only when
-`managed_loopback_upstream` is true (`ProxyHandle::env_vars`), and `start` always sets it false in this
-fork; session routes target `https://<fqdn>` upstreams, never loopback. An injected FQDN is never a
+`managed_loopback_upstream` is true (`ProxyHandle::env_vars`), and `start_inner` (`server.rs`; reached
+from `start` and from `start_with_session_routes`, `session_route.rs`) always sets it false in this fork; session routes target `https://<fqdn>` upstreams, never loopback. An injected FQDN is never a
 `NO_PROXY` entry (asserted by the test above). Tests:
 `test_no_proxy_empty_when_no_non_credential_hosts` (asserts exactly `localhost,127.0.0.1`),
 `no_proxy_pipeline_preserves_localhost_and_loopback_bypass`, `test_no_proxy_excludes_credential_upstreams`.
@@ -1313,8 +1368,9 @@ wire path are exact-capacity `Zeroizing` strings; percent-encoding is done in pl
 equal to `urlencoding` for every printable ASCII byte); the `credential.rs` header values (`Bearer`,
 basic-auth, formatted) are built in place by `copy_secret_exact` (`credential.rs`),
 `build_bearer_value`, `build_header_value` and `build_basic_auth_value`, each
-reserving its final length first. Tests: `session_key_zeroize_capacity_stable` (and the
-`url_path_and_query_param` and `spiffe_builder` variants), `session_key_zeroize_bytes_identical`,
+reserving its final length first. Tests: `session_key_zeroize_capacity_stable`,
+`session_key_zeroize_capacity_stable_url_path_and_query_param`,
+`session_key_zeroize_capacity_stable_spiffe_builder`, `session_key_zeroize_bytes_identical`,
 `session_key_zeroize_length_overflow_is_a_refusal`,
 `session_key_zeroize_percent_encoding_matches_urlencoding`, `session_key_zeroize_bearer_in_place`.
 
@@ -1519,7 +1575,9 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
   runs past an item at its target's indent panics `swallowed a sibling item`. **Withdrawn (R6-A-IN-01):**
   "only an ITEM-level `#[cfg(test)]` excludes code ... (a statement-level or match-arm `#[cfg(test)]` hides
   nothing)" and the module doc's "exactly their own item": the round-6 rule desynced on a one-line braced
-  gated item and hid the NEXT production item. The scanner passes the shared 24-case table
+  gated item and hid the NEXT production item. Since plan 126.1-95 an ITEM target's brace-less region
+  closes at `;` only (a statement's at `;` or `,`). The scanner passes the shared table (29 cases since
+  plan 95)
   (`payload_scan_passes_case_table`, `payload_scan_one_line_braced_item`,
   `payload_scan_sibling_invariant_fires`; perturbations P1 and P1b of plan 83 fail two independent
   detectors). **The class, as an exact list (plan 126.1-83, R6-A-IN-02):** `serde_json::from_slice` /
@@ -1531,7 +1589,18 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
   `IMPORTABLE_FNS`; one hit per match start, so a fallback never double-counts; test
   `payload_scan_module_path_spellings`, perturbation P3 of plan 83). `KNOWN_SITES` has 6 entries, including
   `("parse_json_zeroizing", "Deserializer::from_slice")` and `("parse_mint", "from_slice")`, unchanged by
-  the widening. **Outside the lexical scan (stated, not scanned):** `Display` / `.to_string()` /
+  the widening. **Imports and spellings (plan 126.1-95, R7-A-IN-01, R7-A-IN-02):** a multi-line
+  `use serde_json::{..}` statement is joined before it is matched, so rustfmt's wrapped groups are seen;
+  a glob anywhere in a `use serde_json..` statement counts as an import (conservative: it can only add a
+  site, and an unknown site fails the `KNOWN_SITES` comparison); the import site is reported at the
+  statement's first line, under the fn that encloses it. Patterns are matched on a whitespace-collapsed
+  copy of the line, so spaced spellings (`serde_json :: from_slice(b)`, `s.parse::< Value >()`) match; the UFCS
+  forms (`<Value as FromStr>::from_str(`, `<serde_json::Value as std::str::FromStr>::from_str(`) match
+  through the pattern `FromStr>::from_str(`; and a turbofish is a site when its path's LAST segment is
+  `Value` (`value_turbofish_starts`), so deep paths match and `.parse::<HeaderValue>()` does not. Tests
+  `payload_scan_multiline_use_group`, `payload_scan_glob_use`, `payload_scan_spaced_spellings`,
+  `payload_scan_negatives_unchanged`; perturbations P4 and P5 of plan 95. `KNOWN_SITES` over the five
+  files is unchanged. **Outside the lexical scan (stated, not scanned):** `Display` / `.to_string()` /
   `format!("{value}")` on a `Value` (serde_json's `Display` serialises), a type-inferred `parse()`,
   a renaming alias (`use serde_json as sj;`), non-serde_json mechanisms, and files outside the five; the
   behaviour tests and code reading carry those (the module doc and
@@ -1663,12 +1732,12 @@ production value `ReverseBounds::PRODUCTION` is set in one line in `handle_conne
 |---|---|---|
 | DNS resolution of the upstream host, then the TCP connect | **outside the exchange deadline (R4-A-IN-05, deferred).** `check_host` resolves with `tokio::net::lookup_host`, which has no timeout of its own (only the OS resolver's), and `connect_to_resolved` tries each resolved address in turn with the 30 s connect timeout per address. A name that resolves to N black-holed addresses holds a request for up to N x 30 s plus resolver time, then up to 30 s of TLS handshake, on the forward, reverse and session paths alike. Key safety does not depend on it: the session deadline is re-checked with `deadline_passed` immediately before the key is injected, so a slow connect cannot carry an expired key; shutdown cancels the task | `check_host` `crates/nono-proxy/src/filter.rs` (`lookup_host`), `connect_to_resolved` `reverse.rs`, `connect_upstream`, re-check `deadline_passed` (`credential.rs`) in `handle_reverse_proxy` (`reverse.rs`) |
 | Upstream TLS handshake | the connect timeout, 30 s; expiry is a 502 with the fixed text "TLS handshake timed out" | `UPSTREAM_CONNECT_TIMEOUT` `reverse.rs`, `connect_upstream_tls` |
-| Upstream request write (head, then body in 64 KiB chunks) | the exchange deadline. Since plan 126.1-51 (R4-A-WR-01) `send_upstream_request` returns a `WriteOutcome` (`Written`, `Failed`, `TimedOut`) and never propagates a write error; the single send path of all three reverse handlers, `write_upstream_or_deny`, closes the upstream and turns `Failed` or `TimedOut` into a 502 and ONE `UpstreamConnectFailed` audit event with the fixed reason "upstream request write failed" or "upstream request write timed out". The upstream's early response to a failed write is not read or relayed (T-126.1-222, accepted). **Since plan 126.1-64 (R5-A-IN-01) the 502 itself is written under `DENY_WRITE_BOUND` = 5 s**, the forward path's bound, so a client that never reads cannot pin the task on the denial; `deny_upstream_write` audits first, then writes the 502 under the bound and always returns `Ok` (a write error logs only its `io::ErrorKind`). Test `reverse_upstream_write_denial_bounded` (against a stalled client: returns after at least the bound, exactly one `UpstreamConnectFailed`; without the bound it ran 6.34 s and failed). **Evidence, by handler:** `handle_reverse_proxy` is driven end to end (`reverse_upstream_write_error_audited`); for the two SPIFFE handlers, which cannot be driven end to end, the write-failure audit is backed by **code reading + structural secondary guard**: `reverse_every_upstream_send_goes_through_helper` (since plan 126.1-64 it also discovers every binding derived from `connect_upstream(` and fails on a direct `write_all`/`write`/`flush`/`write_buf`/`write_all_buf`/`write_vectored` or a `(&mut <binding>` call on it; two in-memory probes per handler prove it can fail). It cannot see a write made through another function that takes `&mut tls_stream` | `send_upstream_request`, `write_upstream_or_deny`, `deny_upstream_write`, `WriteOutcome`, `UPSTREAM_WRITE_FAILED_REASON` / `UPSTREAM_WRITE_TIMED_OUT_REASON`, `server::DENY_WRITE_BOUND` |
+| Upstream request write (head, then body in 64 KiB chunks) | the exchange deadline. Since plan 126.1-51 (R4-A-WR-01) `send_upstream_request` returns a `WriteOutcome` (`Written`, `Failed`, `TimedOut`) and never propagates a write error; the single send path of all three reverse handlers, `write_upstream_or_deny`, closes the upstream and turns `Failed` or `TimedOut` into a 502 and ONE `UpstreamConnectFailed` audit event (since plan 126.1-91 it is handed the site's exchange guard and disarms it first, so the denial is the only record; row "Every other upstream-contacted exchange record" below) with the fixed reason "upstream request write failed" or "upstream request write timed out". The upstream's early response to a failed write is not read or relayed (T-126.1-222, accepted). **Since plan 126.1-64 (R5-A-IN-01) the 502 itself is written under `DENY_WRITE_BOUND` = 5 s**, the forward path's bound, so a client that never reads cannot pin the task on the denial; `deny_upstream_write` audits first, then writes the 502 under the bound and always returns `Ok` (a write error logs only its `io::ErrorKind`). Test `reverse_upstream_write_denial_bounded` (against a stalled client: returns after at least the bound, exactly one `UpstreamConnectFailed`; without the bound it ran 6.34 s and failed). **Evidence, by handler:** `handle_reverse_proxy` is driven end to end (`reverse_upstream_write_error_audited`); for the two SPIFFE handlers, which cannot be driven end to end, the write-failure audit is backed by **code reading + structural secondary guard**: `reverse_every_upstream_send_goes_through_helper` (since plan 126.1-64 it also discovers every binding derived from `connect_upstream(` and fails on a direct `write_all`/`write`/`flush`/`write_buf`/`write_all_buf`/`write_vectored` or a `(&mut <binding>` call on it; two in-memory probes per handler prove it can fail). It cannot see a write made through another function that takes `&mut tls_stream` | `send_upstream_request`, `write_upstream_or_deny`, `deny_upstream_write`, `WriteOutcome`, `UPSTREAM_WRITE_FAILED_REASON` / `UPSTREAM_WRITE_TIMED_OUT_REASON`, `server::DENY_WRITE_BOUND` |
 | Each upstream read | idle timeout 300 s | `REVERSE_UPSTREAM_IDLE_TIMEOUT` |
 | The whole exchange, and each client write | one absolute deadline, 3600 s, and on a session route no later than the agent key's remaining TTL | `REVERSE_RESPONSE_DEADLINE`, `ReverseBounds::start_exchange`, `relay_response_streaming` |
 | Capture route (buffered response) | min(30 s `CAPTURE_READ_TIMEOUT`, idle) per read, and the overall deadline; denial is 502 `CaptureBufferOrRewriteFailed` | `read_capped_response` |
 | Capture route: the client write of the rewritten body (plan 126.1-64, R5-A-WR-03; plan 126.1-80, R6-A-WR-01) | the exchange deadline. The audit records that the upstream was contacted and a token captured, not that the client received the response. **Since plan 126.1-80 the single `log_allowed` with the route's `capture_context` is EMITTED BEFORE the release** (record-first), so every outcome of the client write, including CANCELLATION by a proxy shutdown that drops the handler future mid-write, leaves exactly one record; the `timeout_at` match only notes the arm (`ClientWriteArm`) and debug-logs. **Withdrawn (R6-A-WR-01):** the plan-64 placement, which built the record before the write but emitted it after, so a shutdown during a stalled client write dropped the only record of an exchange that used the credential | `relay_response_with_capture`, `ClientWriteArm`; tests `capture_relay_client_reset_audited_once`, `capture_relay_client_deadline_audited_once`, `capture_audit_survives_shutdown` (stalled client, `select!` against a shutdown fired at 500 ms: the shutdown branch wins, arm delta `[0, 0, 0]`, exactly one Allow with `capture_context`, no real token in the record), `capture_audit_exactly_once_on_written` |
-| Every other upstream-contacted exchange record (plan 126.1-80, R6-A-WR-01) | **record-first or drop guard, at every site.** CONNECT (`handle_connect`) and the external tunnel (`handle_external_proxy`) emit `log_allowed` BEFORE `send_response(stream, 200, ..)`. The three reverse streaming handlers (`handle_reverse_proxy`, `handle_spiffe_route`, `handle_spiffe_assertion_credential`) and forward HTTP (`server::handle_forward_http`), whose status is known only at the first chunk, record through `AuditOnDrop` (`reverse.rs`): the guard is built right after the upstream contact, holds that site's own audit call unchanged (the SPIFFE sites keep `log_l7_request` with their `spiffe_context`; the reverse site keeps `log_reverse_proxy` with the redacted session-route path), and emits exactly once from `Drop` with the status `relay_response_streaming` wrote at the first chunk (`STREAMING_STATUS_UNSEEN` = 502 if no first chunk arrived): on completion, on every early return and on cancellation | `AuditOnDrop`, `STREAMING_STATUS_UNSEEN`, `EXCHANGE_RECORD_SITES` (7 sites: 4 `DropGuard`, 3 `RecordFirst`); tests `streaming_audit_on_cancel` (the real `handle_reverse_proxy` against a trickling TLS upstream, cancelled at 1.5 s: one Allow, status 200), `streaming_audit_exactly_once_on_complete`, `spiffe_streaming_audit_keeps_context` (the guard plus the real relay with `handle_spiffe_route`'s closure shape, and a structural read of BOTH production SPIFFE handlers: they cannot be driven end to end without SPIRE), `forward_http_audit_on_cancel` (a real proxy and `ProxyHandle::shutdown`), `connect_audit_when_200_fails` / `_cancelled`, `external_audit_when_200_fails` / `_cancelled`; secondary discovery guard `every_exchange_record_is_classified` (every word-bounded `log_allowed(` / `log_reverse_proxy(` / `log_l7_request(` in the four proxy files must be a classified row obeying its class rule; three in-memory probes). Perturbations P1 to P6 of plan 80. **Remaining cancel windows, outside this class (deferred):** a cancellation during the forward upstream request WRITE (the head may have reached the origin; no allow and no deny record: the guard is built after the write because the write-failure paths emit their own `log_denied`), the same inside `write_upstream_or_deny` and the capture relay's upstream read before its record, and the external path while draining the enterprise proxy's response headers (after its 200, before the record). The discovery test scans four files and does not follow an aliased import (`use audit::log_allowed as la;`) |
+| Every other upstream-contacted exchange record (plan 126.1-80, R6-A-WR-01; re-anchored by plan 126.1-91, R7-A-WR-01) | **record-first or drop guard, at every site.** CONNECT (`handle_connect`) and the external tunnel (`handle_external_proxy`) emit `log_allowed` BEFORE `send_response(stream, 200, ..)`. The three reverse streaming handlers (`handle_reverse_proxy`, `handle_spiffe_route`, `handle_spiffe_assertion_credential`) and forward HTTP (`server::handle_forward_http`), whose status is known only at the first chunk, record through `AuditOnDrop` (`reverse.rs`), which holds that site's own audit call (the SPIFFE sites keep `log_l7_request` with their `spiffe_context`; the reverse site keeps `log_reverse_proxy` with its `audit_path`, `None` on a session route, section 4) and emits exactly once from `Drop` with the status `relay_response_streaming` wrote at the first chunk (`STREAMING_STATUS_UNSEEN` = 502 if no first chunk arrived): on completion, on every early return and on cancellation. **Since plan 126.1-91 the guard is built BEFORE the site's first upstream request write** (after `start_exchange` in the reverse relays; just before the timed `write_upstream_request` in forward HTTP) and is handed to that write, so a cancellation at any await from the credential-bearing head write onward records the exchange once, with 502 if no first chunk was seen. **Withdrawn (R7-A-WR-01):** the plan-80 placement "the guard is built right after the upstream contact", which in fact came after the upstream write, so a cancellation during the write left no record. **Denials disarm the guard:** `AuditOnDrop::disarm` is the only way to suppress its record and is called only immediately before a site emits its own record. `write_upstream_or_deny` takes `&mut AuditOnDrop<F>` and disarms before `deny_upstream_write`; `handle_forward_http` disarms before `deny_forward_upstream`. So a failed or timed-out write is ONE `UpstreamConnectFailed` denial and no allow. **The capture relay** (`relay_response_with_capture`, now `pub(crate)`) takes the caller's guard: every step-1-to-8 deny disarms it before `log_denied`, and step 10 disarms it, then emits the full `log_allowed` with `capture_context` before the release. A capture exchange cancelled during the buffered upstream read therefore records once: on the reverse route the guard's `log_allowed` with the route id and no `capture_context`; on a SPIFFE route the site's `log_l7_request` with its `spiffe_context` and status 502 (the SPIFFE relays hand their own guard to `relay_capture_if_declared`) | `AuditOnDrop`, `AuditOnDrop::disarm`, `STREAMING_STATUS_UNSEEN`, `EXCHANGE_RECORD_SITES` (8 rows since plan 91: plan 80's 7 plus `handle_reverse_proxy` / `log_allowed(`; 5 `DropGuard`, 1 `GuardHandoff`, 2 `RecordFirst`); tests `streaming_audit_on_cancel` (the real `handle_reverse_proxy` against a trickling TLS upstream, cancelled at 1.5 s: one Allow, status 200), `streaming_audit_exactly_once_on_complete`, `spiffe_streaming_audit_keeps_context` (the guard plus the real relay with `handle_spiffe_route`'s closure shape, and a structural read of BOTH production SPIFFE handlers: they cannot be driven end to end without SPIRE), `forward_http_audit_on_cancel` (a real proxy and `ProxyHandle::shutdown`), `connect_audit_when_200_fails`, `connect_audit_when_200_cancelled`, `external_audit_when_200_fails`, `external_audit_when_200_cancelled`; since plan 91 `cancel_during_upstream_write` (a TLS upstream that never reads, a 16 MiB body, cancelled at 300 ms: exactly one Allow, status 502), `cancel_during_upstream_write_forward` (`server.rs`; exactly one Allow, status 502), `capture_cancel_during_upstream_read` (one Allow, route `svc`, no `capture_context`), `failed_write_records_once` (one denial, no allow), `capture_deny_records_once` (one `CaptureBufferOrRewriteFailed`); secondary discovery guard `every_exchange_record_is_classified` (every word-bounded `log_allowed(` / `log_reverse_proxy(` / `log_l7_request(` in the four proxy files must be a classified row obeying its class rule). Since plan 91 its `DropGuard` rule requires the guard, then its audit call, then the end of its closure, then the site's FIRST `upstream_write` anchor (`write_upstream_or_deny(` in the three reverse relays, `write_upstream_request(&mut upstream` in forward HTTP), then the relay, in that order, and a `write_upstream_or_deny(` call must be handed `&mut audit_guard,`; the `GuardHandoff` rule requires the relay's `guard: &mut AuditOnDrop<F>` parameter, `read_capped_response(` before the record before the release, and its own `guard.disarm();` before each `log_denied(` and the record (`classifier_guard_before_upstream_write`; `classifier_red_on_round7_ordering`, in which the round-7 ordering is rejected by the new rule and accepted by the old; `classifier_capture_guard_before_read`). Perturbations P1 to P6 of plan 80; P1 to P5 of plan 91, each RED. **Remaining cancel windows, outside this class:** the external path while draining the enterprise proxy's response headers (before its `log_allowed`; unchanged by plan 91), and the token-endpoint contacts that precede an exchange (`managed_auth.acquire`, `spiffe_assertion.cache.get_or_refresh()`), which are not exchange records (section 8). The discovery test scans four files and does not follow an aliased import (`use audit::log_allowed as la;`) |
 
 `start_exchange` computes the deadline with `checked_add` (an overflow refuses the exchange) and takes
 the key's remaining TTL from `credential_store.seconds_until`, the same source the body-read deadline
@@ -1896,17 +1965,100 @@ gives the measured effect on this host's history). The verdicts are fixed texts 
   (`record_rule_violation`, `SegmentState::ForeignRecord`; tests `verify_record_names_other_session`,
   `verify_broker_record_entry_path`). Consequence: a segment written under the broker's `unknown-session`
   filename fallback now FAILS (its records carry the raw session id), fail-closed and consumer-visible.
-- **The sink's own verdict** (`SinkStatus::of`, through `held_sink_verdict_unhinted`, holds dropped
-  before the segments are read): the human output prints a `sink:` line (`sink: Hardened`,
-  `sink: Legacy (<LegacyReason text>)` or `sink: unclassified (<detail>)`), and the JSON carries
-  `sink_shape` (`Hardened` | `Legacy` | `unclassified`) and `sink_reason` (the reason text; on a Hardened
-  sink `the sink is in the hardened shape`). On a sink that is NOT Hardened (Legacy or unclassified)
-  every verified segment's provenance, per segment and top level, is `legacy-sink`, never `protected`,
-  legacy segments included; `legacy-unprotected` and `protected` occur only on a Hardened sink. The
-  human Result line for `legacy-sink` reads `Result: chain intact (keyless hash chain, D-25; this does not
-  prove who wrote it); the sink is not Hardened, so <reason> — a principal it names could have replaced
-  or removed segments.` Tests `verify_reports_sink_hardened`, `verify_reports_sink_legacy`,
-  `verify_sink_unclassified`; perturbation P4 of plan 78.
+- **The sink's own verdict** (plan 78; reworked by plan 126.1-90, below): the human output prints a
+  `sink:` line (`sink: Hardened`, `sink: Legacy (<LegacyReason text>)` or
+  `sink: unclassified (<detail>)`), and the JSON carries `sink_shape` (`Hardened` | `Legacy` |
+  `unclassified`) and `sink_reason` (the reason text; on a Hardened sink `the sink is in the hardened
+  shape`). On a Legacy sink every verified segment's provenance, per segment and top level, is
+  `legacy-sink`, never `protected`, legacy segments included; `legacy-unprotected` and `protected` occur
+  only on a Hardened sink. Tests `verify_reports_sink_hardened`, `verify_reports_sink_legacy`,
+  `verify_sink_unclassified`; perturbation P4 of plan 78. **Withdrawn (plan 126.1-90, R7-B-WR-01):** the
+  plan-78 wording "`SinkStatus::of`, through `held_sink_verdict_unhinted`, holds dropped before the
+  segments are read", and the claim that on a sink that is NOT Hardened "(Legacy or unclassified)" every
+  verified segment is `legacy-sink`: an unclassified sink now FAILS and no segment is read from it, and
+  the holds are kept across every read.
+
+**Round 8: what verify's exit code and sink verdict mean (plan 126.1-90, R7-B-WR-01, R7-B-WR-02,
+R7-B-IN-04; plan 126.1-97, R7-C-IN-06; Windows).**
+- **Reads through the held sink.** `build_verify_report` holds the sink and its parent
+  (`held_sink_status`, through `held_sink_verdict_unhinted`) and keeps the holds alive across every
+  segment read; each segment path is joined onto the held, verified long-form path. Each segment name
+  is probed WITHOUT following a link (`probe_session_segments`, `probe_segment_path`:
+  `nono::open_file_no_follow` with `FILE_READ_ATTRIBUTES`; NotFound means absent). A reparse point is
+  `FAILED (foreign: the segment is a reparse point)` and a directory is
+  `FAILED (foreign: the segment is a directory, not a regular file)`; neither is read. A planted link
+  inside a hardened sink inherits only SYSTEM and Administrators, so the probe is denied; its reason is
+  then taken from the held sink's LISTING (`entry_is_reparse_point`, which never opens the entry), and the
+  segment is FAILED either way. Any other probe error is `FAILED` with the error. `Path::is_file`, which
+  follows links, is not used on Windows.
+- **An unclassified sink FAILS and nothing is read from it.** When the sink cannot be held and
+  classified (a reparse point at any component, an unreadable descriptor, ...), `unclassified_sink_report`
+  reports one primary line, `FAILED (not read: the sink could not be held and classified)`, with the
+  detail `no segment was opened: a path whose sink verdict could not be read is never read through`, and
+  the Result line `Result: FAILED — the sink could not be held and classified (<detail>); no segment was
+  read.` Tests `verify_sink_unclassified`, `verify_intermediate_junction_unclassified` (perturbation P2
+  of plan 90: with the probe following the junction, the segment behind it read `verified`).
+- **The exit code** (`verify_exit_decision`, through `SinkVerdict::verify_exit_code`):
+  - **0** only when every expected segment verified (a `LEGACY` segment counts as verified) AND the sink
+    is Hardened;
+  - **2** when every segment verified but the sink is Legacy: `NonoError::ActionRequired` with expected
+    `a Hardened receipt sink`, actual `Legacy (<reason>)` and `resolve_via` the sink-hint pointer
+    (`SINK_HINT_POINTER`, which points at section 6.4 "Receipt sink"). The JSON reads `verified: true`,
+    `sink_hardened: false`, `provenance: legacy-sink`, and the human Result line reads
+    `Result: verified, but the sink is not hardened (exit 2): chain intact (keyless hash chain, D-25;
+    this does not prove who wrote it); the sink is not Hardened, so <reason> — a principal it names could
+    have replaced or removed segments.`;
+  - **1** for anything that did not verify, an unclassified sink included (`NonoError::Snapshot`,
+    `receipt verification failed for session <id>`).
+
+  The report is printed first in every case. `nono receipt verify -h` / `--help` documents the codes in
+  an `EXIT CODES` block (`RECEIPT_VERIFY_AFTER_HELP`, `cli.rs`; test `verify_help_documents_exit_codes`,
+  perturbation P6 of plan 97), verbatim: `0  verified on a Hardened receipt sink`,
+  `1  verification failed, or the receipt sink could not be classified`,
+  `2  the chain verified, but the receipt sink is not Hardened`, and then "2 is also clap's usage-error
+  code, so automation must key on the JSON `sink_hardened` field (--json), not on the exit code alone."
+  **Consumers key on `sink_hardened` plus the exit code, never on `verified` alone, and never on the
+  exit code alone** (2 is also what clap returns for a usage error). Tests `verify_legacy_sink_exit_two`,
+  `verify_hardened_exit_zero`, `segments_probe_no_follow`; perturbations P1 to P3 of plan 90 (P3:
+  `return Ok(())` on a Legacy pass gave `expected ActionRequired (exit 2), got Ok(())`). The rejected
+  alternative was a `--allow-legacy-sink` flag.
+- **The verify-time sink verdict is ACCOUNT-INDEPENDENT** (`HeldVerdict::verify_verdict`, one pure path
+  `verify_verdict_of`, the leaf rule `classify_sink_sddl_for` with reference `None`). No account passes
+  the owner rule, so **a user-owned sink never verifies Hardened, whoever runs verify, its owner
+  included:** any OWNER-RIGHTS-capped sink whose owner is not SYSTEM, Administrators or TrustedInstaller
+  is `Legacy(ForeignOwner)` for every verifier. The reason is plan 54's premise 3: the owner may hold a
+  WRITE_DAC handle from before the cap, so a user B who owns a capped sink can replace a victim's
+  segment with a chain-valid one of B's, which a writer-relative rule would call Hardened. A failing
+  ancestor takes priority over a ForeignOwner leaf (`UntrustedAncestor`); a `Descriptor` or `Label` leaf
+  keeps its own reason. The writer and guard path's verdict (`HeldVerdict::verdict`) is unchanged and
+  stays relative to the current user (section 1, section 6.4). Only a sink owned by SYSTEM,
+  Administrators or TrustedInstaller can verify Hardened. **This host's real sink verifies Hardened**
+  because the setup block's `takeown /A` made Administrators its owner (read-only `icacls` of 2026-10-27,
+  plan 90: `O:BAD:PAI(A;;0x1200af;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`, label Medium `NW`); the
+  read-only operator row `verify_real_sink_hardened_readonly` (`#[ignore]`) checks it and was not run by
+  the executor. Tests `verify_user_owned_sink_is_legacy_for_every_verifier` (perturbations P4 and P4b of
+  plan 90: passing the injected verifier's SID or the writer's SID instead of `None` made the user-owned
+  sink read `Hardened`), `verify_user_owned_sink_untrusted_chain`,
+  `verify_admin_owned_sink_hardened_for_every_verifier`, `writer_path_unchanged`,
+  `verify_owner_seam_scoped_to_verify`. The two test seams (`verifier_sid_seam`,
+  `verify_trusted_owner_seam`) are `#[cfg(test)]` and thread-local, with no feature flag or environment
+  switch; the second changes only the verify verdict.
+- **New JSON fields:** `sink_hardened` (the verify-time verdict is Hardened), `sink_owner_sid` (the held
+  sink's owner SID, `null` when the sink was not held) and `session_writer_sid` (the primary segment's
+  protected writer or legacy owner, else the broker segment's, else `null`). `sink_owner_sid` and
+  `session_writer_sid` are **information only**: neither affects the verdict.
+- **`show` and `list` (plan 126.1-90, R7-B-IN-04).** On Windows `nono receipt show` holds the sink,
+  probes each segment name no-follow under the held path (`shown_segments`) and loads it through
+  `read_segment_with_provenance`, the reader verify uses. The human output (`show_lines`) prints
+  `provenance: protected (writer <sid>)` or `provenance: legacy (owner <sid>)` before a segment's
+  records, or `FOREIGN: not shown (<reason>)` INSTEAD of them; in `--json` (`show_json`) each segment has
+  a `provenance` of `protected`, `legacy` or `foreign`, and a foreign segment has a `reason` and no
+  `records`. A sink that cannot be held and classified shows nothing (an error). `list` uses the same
+  no-follow probe, and each row is read through `read_listed_segment`; a link, a directory or a foreign
+  descriptor is a `FOREIGN: not shown (<reason>)` row and is never read. `show` prints each segment's
+  provenance, not the sink's verdict, which is `verify`'s. Tests `show_prints_provenance`,
+  `show_hides_foreign_segment` (perturbation P5 of plan 90: a foreign segment's record line was printed),
+  `show_refuses_link`. Off Windows `show` and `list` are unchanged.
 - **Frozen pre-plan-45 segments (orchestrator addendum).** The operator's setup block freezes each
   existing record (`icacls <record> /inheritance:d`), which gives it a PROTECTED DACL of explicit copies
   of the inherited ACEs: neither the plan-62 legacy shape (unprotected, all inherited) nor the protected
@@ -1929,8 +2081,9 @@ gives the measured effect on this host's history). The verdicts are fixed texts 
   printed `legacy-sink`, because the real sink is Hardened.
 
 The JSON output (`--json`) carries `verified`, a top-level `provenance` (`protected` |
-`legacy-unprotected` | `legacy-sink` | `failed`), `sink_shape`, `sink_reason`, the `claim` and
-`provenance_note`; the note (`PROVENANCE_NOTE`) reads `provenance is checked against each segment
+`legacy-unprotected` | `legacy-sink` | `failed`), `sink_hardened`, `sink_shape`, `sink_reason`,
+`sink_owner_sid`, `session_writer_sid` (the last two information only, since plan 126.1-90), the `claim`
+and `provenance_note`; the note (`PROVENANCE_NOTE`) reads `provenance is checked against each segment
 file's protected owner/DACL, its mandatory label and the session's writer, not against an identity
 outside the sink; and it is only as strong as the sink's own verdict (on a sink that is not Hardened
 every verified segment is legacy-sink)`. **What it does not prove:** a whole session planted by another
@@ -2001,8 +2154,12 @@ agent key in tracing output, any file under the sink, the child env block or the
 
 **Session audit events carry no request path on session routes (A-WR-07, plan 126.1-17).** The
 structured network audit event store records no path for a request served by an agent session route
-(`log_reverse_proxy` is passed `None` for `is_session_route`, `crates/nono-proxy/src/audit.rs`;
-test `session_route_c4_audit_events_path_free`). This is **not** a global claim: events for other
+(`handle_reverse_proxy`, `reverse.rs`, sets `audit_path` to `None` when `RouteStore::is_session_route`
+(`route.rs`) holds for the service, and passes it as the `path` argument of `log_reverse_proxy`
+(`crates/nono-proxy/src/audit.rs`); test `session_route_c4_audit_events_path_free`). **Corrected (plan
+126.1-98, from plan 94's re-check list):** the earlier wording "`log_reverse_proxy` is passed `None` for
+`is_session_route`, `audit.rs`" implied a parameter of `log_reverse_proxy`; `is_session_route` is a
+`RouteStore` method that the caller in `reverse.rs` evaluates. This is **not** a global claim: events for other
 traffic of the same session still record the request path. Forward HTTP to a non-injected host
 (`log_l7_request`, `audit.rs`) records the inbound path, with the
 phantom-token redaction and the query redacted, and a profile route that is not a session route does
@@ -2041,7 +2198,7 @@ substring match on any phrase quoted below works (plan 126.1-22; tests `agent_ms
 | Unknown `agent_id` (only `liam` is known, A12) | `agent profile: agent.agent_id is not a known agent` | `validate_agent_config`, `profile/agent.rs` |
 | `purpose_source` other than `launch_arg` | `agent profile: agent.purpose_source must be "launch_arg" (no other source is supported)` | `validate_agent_config`, `profile/agent.rs` |
 | `key_ttl_seconds` 0 or above 86400 | `agent profile: agent.key_ttl_seconds must be between 1 and 86400` | `validate_agent_config`, `profile/agent.rs` |
-| `user_key` empty, malformed, not an `env://NAME` URI, or any other scheme, including a pasted key and `keyring://`; or an `env://NAME` whose name is in `TEMPLATE_ENV_NAMES` (plan 126.1-47, R4-B-IN-05) or in `SINK_ENV_NAMES` (plan 126.1-68, R5-C-IN-08), compared ASCII case-insensitively (section 2); the value is never shown, nor the name | `agent profile: agent.user_key must be a credential URI using one of: env:// (the value is not shown)` | `user_key_refusal`, `validate_user_key`, `TEMPLATE_ENV_NAMES`, `SINK_ENV_NAMES` (`profile/mod.rs`); tests `agent_user_key_scheme_allowlist`, `agent_user_key_template_env_refused`, `agent_user_key_sink_env_refused` |
+| `user_key` empty, malformed, not an `env://NAME` URI, or any other scheme, including a pasted key and `keyring://`; or an `env://NAME` whose name is in `TEMPLATE_ENV_NAMES` (plan 126.1-47, R4-B-IN-05) or in `SINK_ENV_NAMES` (plan 126.1-68, R5-C-IN-08), compared ASCII case-insensitively (section 2); the value is never shown, nor the name | `agent profile: agent.user_key must be a credential URI using one of: env:// (the value is not shown)` | `user_key_refusal`, `validate_user_key` (`profile/agent.rs`), `TEMPLATE_ENV_NAMES`, `SINK_ENV_NAMES` (`profile/mod.rs`; the file of the first two corrected by plan 126.1-98); tests `agent_user_key_scheme_allowlist`, `agent_user_key_template_env_refused`, `agent_user_key_sink_env_refused` |
 | Empty `inject_on` | `agent profile: agent.inject_on must name at least one service` | `validate_agent_config`, `profile/agent.rs` |
 | `inject_on` or `services` key outside gateway/hometown/olive | `agent profile: agent.inject_on contains a service outside {gateway, hometown, olive}` / `agent profile: agent.services contains a key outside {gateway, hometown, olive}` | `validate_agent_config`, `profile/agent.rs` |
 | Services value is a wildcard, IP literal or not a plain domain | `agent profile: agent.services.<svc> must be a concrete domain, not a wildcard` / `... must be a plain domain name, not an IP literal` / `... is not a plain domain name (<class>)` | `normalize_service_fqdn` (called from `validate_agent_config`), `profile/agent.rs` |
@@ -2086,20 +2243,26 @@ substring match on any phrase quoted below works (plan 126.1-22; tests `agent_ms
 | Condition | Text | Source |
 |---|---|---|
 | A process meets a Legacy receipt sink (non-agent session, daemon, broker; plan 126.1-57, R5-B-WR-04) | One `nono_security` warning, `receipt_sink: the receipt sink is in the legacy (pre-hardening) shape; applying the phase-118 guard. An administrator can bring it to the hardened shape with the setup commands`, with the fields `sink` (the held long-form path) and `reason` (the `LegacyReason` text), no record contents. **Once per sink path per process:** a short-lived `nono run` warns at most once per run; the long-lived `nono-agentd` warns once per sink path for its WHOLE lifetime, so a daemon that started before a sink became Legacy gives one line when it first meets it, and a later daemon restart gives another (plan-checker warning 5); each broker process serves one launch, so the broker warns once per launch that meets a Legacy sink. **Stale on an unguarded sink (plan 126.1-75 deviation 3, deferred):** the text still says "applying the phase-118 guard", which is false where the guard makes no write (the LegacyUnguarded row below); the LegacyUnguarded warning beside it says what happens. The text lives in code (`LEGACY_SINK_WARNING` and the broker's `MIRROR_LEGACY_SINK_WARNING`), so it is recorded in `deferred-items.md`, not changed here | `warn_legacy_sink_once`, `LEGACY_SINK_WARNING` (`receipt_sink.rs`), broker `broker_warn_legacy_sink_once`; tests `legacy_sink_warns_once_per_path`, `broker_legacy_warns_once_per_path` (seen to fail once in 9 full broker runs, plan 73; a tracing callsite-interest race; deferred) |
-| A non-agent session, the daemon or the broker writes a receipt to a `Legacy(ForeignOwner)` or `Legacy(UntrustedAncestor)` sink whose labels pass the label rule, with NO guard write (plan 126.1-75, R6-B-WR-01, the measured W13 decision) | Beside the `nono_security` line above, once per sink path per process, one plain warning `receipt_sink: the receipt sink is not in the hardened shape and the phase-118 guard adds nothing there; writing the receipt unguarded` (`LEGACY_UNGUARDED_WARNING`) with the field `remedy` LAST, so the logged line ends on the terminator. The remedy (`SinkHintCause::LegacyUnguarded`, the fifth hint cause) reads, verbatim from `sink_hint_texts.txt`: `the receipt sink <sink> is not in the hardened shape (<LegacyReason text>); receipts are still written to it, but whoever owns the sink or controls an ancestor of it can rename or delete them.`, then the pointer, the notes, the header, the setup block and the terminator. The receipt IS written | `legacy_guard_action`, `warn_legacy_unguarded_once`, `LEGACY_UNGUARDED_CONSEQUENCE`, `LEGACY_UNGUARDED_WARNING`, broker `broker_legacy_guard_action`, `MIRROR_LEGACY_UNGUARDED_*`; tests `guard_rows_cli`, `unguarded_sink_no_descriptor_write`, `unguarded_revoke_writes_nothing`, `unguarded_hint_once_per_path`, `fresh_host_sink_unseamed`, broker `broker_guard_rows`, `broker_unguarded_sink_no_descriptor_write` |
+| A non-agent session, the daemon or the broker writes a receipt to a `Legacy(ForeignOwner)` or `Legacy(UntrustedAncestor)` sink whose labels pass the label rule, with NO guard write (plan 126.1-75, R6-B-WR-01, the measured W13 decision) | Beside the `nono_security` line above, once per sink path per process, one plain warning `receipt_sink: the receipt sink is not in the hardened shape and the phase-118 guard adds nothing there; writing the receipt unguarded` (`LEGACY_UNGUARDED_WARNING`) with the field `remedy` LAST, so the logged line ends on the terminator. The remedy (`SinkHintCause::LegacyUnguarded`, the fifth hint cause) reads, verbatim from `sink_hint_texts.txt`: `the receipt sink <sink> is not in the hardened shape (<LegacyReason text>); receipts are still written to it, but whoever owns the sink or controls an ancestor of it can rename or delete them, and the sink was judged to deny every confined child only when nono read it: its owner can add an access entry afterwards, and no per-session deny entry is written to override it.` (the clause after "rename or delete them" since plan 126.1-90, R7-B-IN-01: the time-of-check premise, section 1), then the pointer, the notes, the header, the setup block and the terminator. The receipt IS written | `legacy_guard_action`, `warn_legacy_unguarded_once`, `LEGACY_UNGUARDED_CONSEQUENCE`, `LEGACY_UNGUARDED_WARNING`, broker `broker_legacy_guard_action`, `MIRROR_LEGACY_UNGUARDED_*`; tests `guard_rows_cli`, `unguarded_sink_no_descriptor_write`, `unguarded_revoke_writes_nothing`, `unguarded_hint_once_per_path`, `fresh_host_sink_unseamed`, broker `broker_guard_rows`, `broker_unguarded_sink_no_descriptor_write` |
 | The broker cannot hold its live segment (plan 126.1-61) | `broker: could not hold the live receipt segment — degrading visibly (D-04); the child may be able to delete or rename it`, with the error as a field; the launch continues | `broker_hold_segment_or_warn`; test `broker_segment_hold_refuses_substitute` |
 | The session job does not empty within the drain bound (plan 126.1-67 fixed text) | `nono_security`: `the session job did not empty within the drain bound; held session files stay held until supervisor exit` | `JOB_DRAIN_TIMEOUT_WARNING` (`launch.rs`) |
 | A stale projection at reconcile / at finish (plan 126.1-66) | the two fixed texts quoted in section 4 | `STALE_PROJECTION_WARNING`, `STALE_AT_FINISH_WARNING` |
 
-**`nono receipt verify` verdicts (Windows, plan 126.1-62).** Per segment, one fixed text; any FAILED or
-MISSING line makes the command exit non-zero and print `Result: FAILED — a segment failed its chain or
-provenance check.` (JSON: `verified: false`, `provenance: failed`, the reason under `error`).
+**`nono receipt verify` verdicts (Windows, plan 126.1-62; exit codes since plan 126.1-90).** Per segment,
+one fixed text; any FAILED or MISSING line makes the command exit 1 and print `Result: FAILED — a segment
+failed its chain or provenance check.` (JSON: `verified: false`, `provenance: failed`, the reason under
+`error`), or, on a sink that could not be held and classified, `Result: FAILED — the sink could not be
+held and classified (<detail>); no segment was read.` A session whose segments all verify exits 0 on a
+Hardened sink and 2 (`ActionRequired`) on a Legacy one (section 4; `nono receipt verify --help`, EXIT
+CODES).
 
 | Verdict | When |
 |---|---|
 | `verified` | protected segment, chain intact, consistent with the session |
 | `LEGACY (unprotected segment: chain checked, provenance limited to the owner)` | a pre-plan-45 segment (passes; provenance is only its owner) |
 | `FAILED (foreign: <reason>)` | a reparse point, an unparseable or unexpected descriptor, or a protected-style file that is not the exact chain-file shape; its records are not read. A frozen pre-plan-45 record (plan 126.1-78) is LEGACY, not foreign |
+| `FAILED (foreign: the segment is a reparse point)` / `FAILED (foreign: the segment is a directory, not a regular file)` (plan 126.1-90) | the no-follow probe of the segment NAME found a junction, a symbolic link or a directory (`SEGMENT_REPARSE_REASON`, `SEGMENT_DIRECTORY_REASON`); it is never followed or read |
+| `FAILED (not read: the sink could not be held and classified)` (plan 126.1-90) | the sink could not be held and classified; one primary line, detail `no segment was opened: a path whose sink verdict could not be read is never read through` (`SINK_UNCLASSIFIED_SEGMENT_VERDICT`); exit 1 |
 | `FAILED (foreign: the segment carries a mandatory label below Medium (written by a low-integrity process))` (plan 126.1-78) | any label ACE of the segment is below Medium; checked through the same no-follow handle before the owner/DACL; its records are not read |
 | `FAILED (foreign record: a record names another session)` (plan 126.1-78) | after the chain verifies, a record's `receipt.session_id` is not the segment's session (includes the broker's `unknown-session` fallback segments); detail `<n> of <m> record(s) break this rule; the chain itself is intact, and no record content is printed` |
 | `FAILED (foreign record: a record's entry path does not match the segment kind)` (plan 126.1-78) | a record in `<sid>.broker.jsonl` that is not `EntryPath::Broker`, or a `Broker` record in `<sid>.jsonl`; same detail |
@@ -2363,15 +2526,21 @@ resolver-set `agent_source` stay `_`"; six struct-typed `CustomCredentialDef` fi
 `OAuth2Config` (a `token_command`) or in `SpiffeAuthConfig::Jwt` (a helper) compiled cleanly. **Since
 plan 126.1-85 the destructure goes variant by variant to the leaves, under a stop rule** written once
 in the comment above the `custom_credentials` loop of `check_self_contained`: a LEAF is a scalar, a
-`String`, a collection (`Option`, `Vec`, `HashMap`) of those, or a unit-only enum; every struct is
-destructured field by field with no `..`, and every enum whose variants carry fields is matched variant
-by variant with no wildcard arm. Under `CustomCredentialDef` that is: `OAuth2Config` (`token_url`,
+`String` or a collection (`Option`, `Vec`, `HashMap`) of those; every struct is destructured field by
+field with no `..`, and every enum is matched variant by variant with no wildcard arm. **Since plan
+126.1-97 (R7-C-IN-06) an enum is NEVER a leaf, not even a unit-only one.** `inject_mode` (`InjectMode`)
+is matched as `Header` / `UrlPath` / `QueryParam` / `BasicAuth` and `kind` (`CaptureResponseFieldKind`)
+as `Opaque` / `Jwt`, each arm with a one-line classification, so a new variant fails to compile (E0004)
+until it is classified; neither enum is `#[non_exhaustive]`, so the cross-crate match is exhaustive
+(perturbation P1 of plan 97: `error[E0004]: non-exhaustive patterns: &nono_proxy::config::InjectMode::Probe
+{ .. } not covered`). **Withdrawn (R7-C-IN-06):** the plan-85 wording "or a unit-only enum" as a leaf,
+under which `inject_mode` and `kind` were bound `_`. Under `CustomCredentialDef` that is: `OAuth2Config` (`token_url`,
 `client_id`, `client_secret`, `scope`, `client_assertion`, `extra_params`), `ClientAssertionConfig::SpiffeJwt`
 (`workload_api_socket`, `audience`, `svid_hint`; matched `Some(..) => {}, None => {}`), `EndpointRule`
 (`method`, `path`), `AwsAuthConfig` (`profile`, `region`, `service`), `SpiffeAuthConfig::Jwt`
 (`workload_api_socket`, `audience`, `inject_header`, `credential_format`, `svid_hint`), `CaptureConfig`
 (`response_fields`, `request_nonce_fields`, `max_response_bytes`), `CaptureResponseField` (`path`,
-`kind`; `CaptureResponseFieldKind` is unit-only) and `RouteRateLimitConfig` (`requests_per_minute`,
+`kind`, matched variant by variant since plan 97) and `RouteRateLimitConfig` (`requests_per_minute`,
 `burst`). No field reachable from a credential route names a program or a path that runs:
 `workload_api_socket` is a socket the proxy connects to as a client, `token_url` is a URL, and
 `client_secret` is a credential reference resolved by `load_secret`. `agent` itself and the resolver-set
@@ -2379,7 +2548,7 @@ by variant with no wildcard arm. Under `CustomCredentialDef` that is: `OAuth2Con
 `CustomCredentialDef` fails to compile with E0027 at its destructure (plan 68 P1-P3), as it did for the
 14 structs of plan 47, and dropping one field from each of the eight leaf patterns gives one E0027 per
 struct or variant (plan 85 P1-P8); the secondary structural guard
-`agent_self_contained_destructures_have_no_rest_pattern` (28 types since plan 85, over the
+`agent_self_contained_destructures_have_no_rest_pattern` (28 types since plan 85; since plan 97 it also requires `InjectMode::` and `CaptureResponseFieldKind::` in the body and rejects `inject_mode: _` and `kind: _`, perturbation P2 of plan 97; over the
 `let T {`, `Some(T {`, `for T {` and `T::Variant {` forms of the comment-free production code; a type
 not found fails the test) catches the case E0027 cannot, a `..` added later (plan 68 P1b; plan 85 Pr). `CustomCredentialDef` stays class (d): no
 field names a program; `credential_key` and `auth.client_secret` are credential references resolved by
@@ -2401,9 +2570,10 @@ reach it, against reasoned allowlists that fail when stale:
 `agent_self_contained_hook_sites_allowlisted` and `agent_self_contained_parse_sites_covered` (they
 reuse the plan 24 production-region splitter). Other tests: `agent_self_contained_both_entry_points`
 (a table of more than 25 rows through both entry points, every hook-shaped field in each OS block
-included), `agent_self_contained_extends_refused`, `_session_hooks_refused`, `_hooks_map_refused`,
-`_packs_refused`, `_dynamic_token_refused`, `_liam_shape_parses`, `_non_agent_unchanged`,
-`_no_value_in_message`. The built binary refuses the three shapes, and the operator script
+included), `agent_self_contained_extends_refused`, `agent_self_contained_session_hooks_refused`,
+`agent_self_contained_hooks_map_refused`, `agent_self_contained_packs_refused`,
+`agent_self_contained_dynamic_token_refused`, `agent_self_contained_liam_shape_parses`,
+`agent_self_contained_non_agent_unchanged`, `agent_self_contained_no_value_in_message`. The built binary refuses the three shapes, and the operator script
 `scripts/uat-126.1-r3-profile-controls.ps1` runs them against the real binary with a sentinel.
 
 **The mechanism behind "pack content cannot choose where the user key is sent" (R3-B-CR-02).** That
@@ -2624,7 +2794,10 @@ EVERY label ACE read through a holding handle; the verdict also covers the whole
   `ForeignOwner`; R5-B-CR-01 fix 2). **An owner change disables the cap** (R6-B-IN-01, R6-C-IN-05):
   Windows makes the explicit OWNER RIGHTS ACE inherit-only, so a re-owned writer-created sink reads
   `Legacy(Descriptor)` until the block below runs; the block, and every fixture that builds a sink, sets
-  the owner BEFORE the DACL;
+  the owner BEFORE the DACL. **That "current user" clause is the writer and guard path's rule only.**
+  `nono receipt verify` uses no reference account (plan 126.1-90, R7-B-WR-02; section 4): there a capped
+  sink whose owner is not SYSTEM, Administrators or TrustedInstaller is `Legacy(ForeignOwner)` for every
+  verifier, its owner included, so a user-owned sink never verifies Hardened;
 - there is no CREATOR OWNER ACE, and every label ACE, whatever its flags, is at least Medium and carries
   `NO_WRITE_UP` (R5-B-IN-01; since plan 126.1-73, R6-B-WR-03, no inherit-only or inheritable exemption);
 - every ancestor passes the Ancestor rule: owned by SYSTEM, Administrators or TrustedInstaller, and no
@@ -2650,9 +2823,12 @@ administrator-built sink below (owner Administrators, three protected ACEs: SYST
 full and inheritable, Users `0x001200AF` not inheritable; measured as `hardened_ba` by the operator
 UAT), and the sink the writer creates itself (owner the creating user, four protected ACEs: the same
 three plus OWNER RIGHTS read/traverse, so the creating user holds no WRITE_DAC; measured as
-`hardened_ow`, section 1). **The writer-created form passes the leaf rule for its creator only:** for
-any other user it is `Legacy(ForeignOwner)`, so on a multi-user host an administrator should still bring
-the sink to the administrator-built form. **Corrected (R6-B-WR-01):** the plan-71 wording "Hardened for
+`hardened_ow`, section 1). **The writer-created form passes the leaf rule for its creator only, and
+only on the writer path:** for any other user's writer it is `Legacy(ForeignOwner)`, and for `nono
+receipt verify` it is `Legacy(ForeignOwner)` for EVERY verifier, the creator included (plan 126.1-90), so
+its creator's verified sessions exit 2 with `provenance: legacy-sink`. Only the administrator-built form
+verifies Hardened; on any host whose receipts are verified, an administrator should bring the sink to
+that form. **Corrected (R6-B-WR-01):** the plan-71 wording "Hardened for
 its creator" holds only under an already-trusted parent. A writer-created sink under a writer-created
 parent (a fresh host) is `Legacy(UntrustedAncestor)` for its creator too, and the second user's case is
 `Legacy(ForeignOwner)`; on both, since plan 126.1-75, non-agent sessions write unguarded with the
@@ -2729,7 +2905,14 @@ What each does, in order (plan 126.1-58, R5-B-IN-05, R5-C-IN-01; plan 126.1-79, 
    not change when any ACL above it changes. **Since plan 126.1-79 (R6-B-IN-05) the filter tests the
    `ReparsePoint` attribute, so HARD-LINKED records are frozen too;** only reparse-point children
    (junctions, symbolic links) are skipped (an elevated `icacls` without `/L` would act on a link's
-   target). **Withdrawn:** the `-not $_.LinkType` filter, which in PowerShell 5.1 also skipped every
+   target). **Side effect (plan 126.1-90, R7-B-IN-02):** a DACL belongs to the file, not the name, so
+   freezing a hard-linked record also freezes the same file under its other names, wherever they are;
+   on a pre-hardening sink an unprivileged planter can therefore choose a file outside the sink that the
+   elevated freeze converts (its effective access does not change at that moment). The block's note
+   says so, verbatim: `hard-linked records are frozen too, and freezing one also freezes the same file
+   under its other names, wherever they are (a DACL belongs to the file, not the name); only
+   reparse-point children (junctions, symbolic links) are skipped and listed, never frozen.` No command
+   line changed (`sink_setup_block.txt` is unchanged since `fbc0312a`). **Withdrawn:** the `-not $_.LinkType` filter, which in PowerShell 5.1 also skipped every
    hard-linked record (`LinkType = HardLink`), measured live (perturbation P3 of plan 79: the hard-linked
    record stayed `D:AI(...;ID;...)`).
 5. List each skipped reparse point (`skipped link (not frozen): <path>`).
@@ -2776,7 +2959,7 @@ sink in question, followed by the terminator line (section 5). The block's NOTES
 printed before the header, never on a command line:
 - `If a line stops with an error, run none of the remaining lines; inspect the path it names first.`
   (a `throw` stops only its own pasted line);
-- the freeze-first effect;
+- the freeze-first effect, including the hard-link side effect above (since plan 126.1-90);
 - `These commands cannot revoke a handle another user opened on the sink or a record before they ran;
   end those sessions before relying on the hardened shape.`;
 - a sink an administrator did not create may instead be replaced by a fresh one (rename the old sink,
@@ -2797,6 +2980,74 @@ block from three sources). The round-5 and round-6 harnesses `scripts/uat-126.1-
 `sink_setup_block_order`, `sink_setup_system_parent_omitted`, `ancestor_hint_no_duplicate_commands`,
 `sink_setup_commands_shape`, `agent_acl_remedy_parses_in_powershell` and `sink_hint_parses_in_powershell`
 (PowerShell 5.1's own parser, with a command allow-list widened only by `Get-Item` and `Where-Object`).
+
+**Round 8: the r7 harness is amended in place, not retired (plans 126.1-92, -93, -96; R7-C-CR-01,
+R7-C-WR-01, R7-C-WR-03, R7-C-IN-01, R7-C-IN-02, R7-C-IN-07).** `scripts/uat-126.1-r7-sink.ps1` stays the
+live harness (no r8 file); its header carries a round-8 paragraph and the paste order. What changed,
+each with what proves it:
+- **The real tree is pinned at prepare and the check spans every block.** prepare saves its start
+  snapshot (`Save-UatPinnedSnapshot`, `%TEMP%\uat-126.1-<h>-real-pinned.txt`, UTF-8 without BOM, keyed by
+  the SHA-256 of its text; `Read-UatPinnedSnapshot` refuses a missing, unreadable, mis-keyed or altered
+  pin), stores `real_pinned_sha256` in its state and prints `real tree pinned at prepare: sha256=<hex>`
+  with `Note this hash; verify and cleanup print it again.` verify and cleanup add the row
+  `real_tree_untouched_since_prepare`, a STRICT compare against that pin (any field of any entry, a new or
+  removed entry included, FAILs) that spans every elevated block pasted since prepare (R7-A, R7-P, R7-B,
+  R7-S, R25-Z, and R7-Z for cleanup), through one function, `Invoke-UatSpanCheck`; the per-phase row
+  stays as a second row. Each phase also runs `span_positive_control` (`Invoke-UatSpanPositiveControl`):
+  the pin compared with itself must PASS, and with one synthetic field changed and with one synthetic
+  entry added must FAIL. The row records whether nono-agentd was seen at prepare, and the harness
+  forbids any real-sink writer (nono-agentd, any `nono run`, the sandbox-the-tools PreToolUse hook) from
+  prepare until cleanup ends. Proof, on a fake `%TEMP%` tree only (`-SelfTestSpan`, Windows PowerShell
+  5.1): the pinned row FAILs naming `acl-target.txt: sddl` while the round-7 per-phase pair and the
+  swapped-baseline variant both PASS (perturbations P1 to P3 of plan 96 each RED). **The real-tree rows
+  have no live run yet; plan 99's operator UAT is their first.**
+- **Every delete is link-safe.** Every delete in blocks R7-Z and R25-Z, and req-end-25's non-elevated
+  scratch delete, is the library's `Format-LinkSafeDelete` line: a `Get-Item` re-read at paste time, a
+  refusal on a reparse point or a non-directory, a non-descending walk that re-checks each directory
+  before it enumerates it and UNLINKS every nested reparse point, then `Directory.Delete(p, true)` and a
+  still-exists check; no `try`/`catch`, no `SilentlyContinue`, no `cmd`, and no recursive `Remove-Item`
+  anywhere in the two harnesses. The pre-unlink walk was added because `Directory.Delete(p, true)` alone
+  fails non-elevated on a nested junction (`Access to the path 'j' is denied.`, measured on 5.1 and pwsh
+  7.6; plan 93 decision). `-WhatIfPaths` prints R7-Z as `one Format-LinkSafeDelete line (link-safe,
+  paste-time re-checked, never a recursive Remove-Item) per existing scratch root (0 of 3 exist now), plus
+  one for the symlink root and each validated residue path` (plan 96).
+- **Every transcript is bound to this run.** prepare clears this harness's earlier block files,
+  transcripts and pin (`Clear-UatBlockArtifacts`) and draws a per-run nonce (`New-UatNonce`); each block
+  writes the nonce and a `ps_version`/`edition` stamp after `Start-Transcript` (`Write-ElevatedBlock`), and
+  every transcript row (`Test-UatTranscriptRow`) requires the file, no error record, THIS run's nonce and a
+  stamp naming an exercised shell (`Test-UatShellExercised`; `UatExercisedShells` = `Desktop 5.1`,
+  `Core 7.6`). R25-Z's transcript is checked against the nonce req-end-25 wrote to
+  `%TEMP%\uat-126.1-req-end-25-state.json`.
+- **Every check row is logged.** Both harnesses write every check row, WARN row and RESULT line to the
+  phase log (`Set-UatCheckLog`, `Write-UatWarn`, `Write-UatResult`).
+- **The 8.3 row is honest.** Row (2) no longer claims the 8.3 spelling; row (2a), `(2a) 8.3 spelling
+  refused`, PASSes when the 8.3 row was refused, WARNs when it was SKIPPED (the 8.3 spelling is then NOT
+  proven on that host) and FAILs when absent. Row (1) requires exit 0 and `sink_hardened` true; the
+  `verify_e2e_control` row requires `sink_hardened=false` and `exit=2` (plan 97 prints both, on the
+  control's user-owned scratch sink).
+- **req-end-25's rows measure what they name.** The write-class row requires `write_dac_denied`,
+  `delete_denied`, `rename_denied` and `end_create_denied` each exactly `true`, and the token-arm row
+  requires exactly `Some(WriteRestricted)`. req-end-25 was not run live by plan 96; plan 99's operator
+  run is its live proof.
+- **The round-5 live helpers are refused under the real nono (plan 126.1-92, R7-C-WR-03).**
+  `sink_acl_probe_live_root` and `sink_acl_seed_legacy` both start with `r5_root_from_env`, which refuses
+  an elevated token and runs `NONO_R5_SINK_ROOT` through the same decision as the r6/r7 helpers,
+  `r6_sink_decision` (now with the variable name as its first parameter), before any verdict read or
+  chain-file write. `r5_root_decision_refuses_real_nono` (non-ignored) refuses 8 spellings on this host,
+  verbatim rows `real`, `receipts`, `dotdot`, `verbatim`, `mixed_case`, `verbatim_unborn_tail`, `short`
+  (`C:\PROGRA~3\nono`) and `verbatim_short`, and accepts a fresh tempdir; the verbatim (`\\?\`) rows are
+  refused through `nearest_existing_form` (an existing ancestor is canonicalized), not the as-written
+  compare. `under_by_component_ci_folds_case` pins the comparator. The class is covered by a self-scan,
+  `env_roots_routed_through_decision`: every `NONO_*` env root read in `sink_acl_probe_tests.rs` (6 found:
+  `NONO_R5_SINK_ROOT`, `NONO_R6_SINK`, `NONO_R7_SYMLINK_ROOT`, `NONO_R7_SINK`, `NONO_R7_EXPECT`,
+  `NONO_R7_ALLOW_TEMP`) must be an `ENV_ROOTS` row whose validator reaches `r6_sink_decision`, or a
+  `DYNAMIC_ENV_READERS` row for a non-literal name; a stale row fails. Perturbations P0 to P2 of plan 92
+  each RED.
+- **The shared library's self-test** (`scripts/uat-126.1-common-selftest.ps1`) has 46 rows since plan 93
+  (P1, P2, D1, D1b, D2, D2-nocheck, R1-readonly, E1, E1b, N1, L1, C1, G3-cleanup among them). Measured:
+  Windows PowerShell 5.1.26100.9711 Desktop, full run, exit 0; pwsh 7.6.7 Core and 5.1, `-Only D`, exit 0
+  (D1, D1b, D2, D2-nocheck). Its own cleanup asserts every link's final target is under the run's
+  `%TEMP%` root before any delete and never deletes recursively through a link. Limits are in section 8.
 
 **Residuals of the migration (accepted):**
 - Records written BEFORE plan 126.1-45 keep their creation ACL after the freeze. On a user-owned
@@ -2877,8 +3128,8 @@ its attributes, every data stream (name and SHA-256, so an alternate data stream
 count, owner + group + DACL + mandatory label, the SACL where readable, and the reparse tag, buffer and
 target, all through read-only no-follow handles; an entry the user cannot read is listed and a change in
 the unreadable set fails the comparison. It is self-tested non-elevated by
-`scripts/uat-126.1-common-selftest.ps1` (33 rows, each DIFFERENT row also asserting WHICH field
-differed). The round-5 and round-6 harnesses, whose snapshot missed those classes
+`scripts/uat-126.1-common-selftest.ps1` (33 rows at plan 86, 46 since plan 93, section 6.4; each
+DIFFERENT row also asserting WHICH field differed). The round-5 and round-6 harnesses, whose snapshot missed those classes
 (`scripts/uat-126.1-r5-sink.ps1 -SelfTest` was its self-test), are RETIRED stubs (exit 3, pointing at
 `scripts/uat-126.1-r7-sink.ps1`). Measured read-only, non-elevated: the real tree had 682 entries (plan
 87; 679 at plan 86, the difference being the gate binaries' writes), 0 unreadable, the SACL
@@ -2942,7 +3193,7 @@ measurement.
 | Template-rule side effects (plan 126.1-36) | A literal `%NAME%` anywhere in an agent profile is refused; the capability banner of a non-agent profile still shows the expanded path of a granted environment-sourced path; CLI-flag paths are not shielded (6.4). |
 | Legacy receipt sink: a non-agent session's child can delete OTHER sessions' closed chain files (plans 126.1-46, -47, -52; operator decision 2026-10-25; 53 #3, split by plan 126.1-88) | **For the Low-IL arms: RESOLVED.** `BrokerLaunch` and `LowIlPrimary` are refused on every sink that is not Hardened (W6, plan 126.1-76), so their child never runs beside a Legacy sink; and under the Medium `NO_WRITE_UP` guard such a child was measured unable to create, rename OR delete an unheld segment on `legacy_real` (plan 74, `test_delete_denied=true`, the hold probe's `guard` row `foreign_delete_succeeded=false`). **For the `WriteRestricted` arm: stays, as measured.** On `legacy_real` the `WriteRestricted` child deletes chain files because the user holds FILE_DELETE_CHILD on a user-owned legacy sink and the restricted pass does not check DELETE or FILE_DELETE_CHILD; no DENY ACE on the session SID can stop it (measured, plan 47), and the Medium label does not apply to a Medium-IL child. Each session's OWN live CLI segment is held without FILE_SHARE_DELETE from the gate until the job is EMPTY, for non-agent sessions too since plan 126.1-67 (`ChainFileHold`, `release_session_guards`; measured `own_delete_denied=true`, and on a real launch `own_chain_survived=true`), but other sessions' segments that are no longer held stay deletable by that child (operator decision "legacy non-agent delete of closed files" kept). On the UNGUARDED Legacy shapes of plan 75 (`ForeignOwner`, `UntrustedAncestor`) the WriteRestricted and AppContainer children were measured denied the delete of a chain file; there the owner of the sink or of the failing ancestor can rename or delete records. Migrating the sink with the setup block (section 6.4 "Receipt sink") closes this. Agent sessions are not affected: they refuse a legacy sink. A hard kill of the supervisor releases the hold; a launch with no session id, or a non-agent launch whose gate wrote no chain record, has no hold (silently, since plan 126.1-76). |
 | Pre-migration chain records keep their creation ACL (plan 126.1-45) | The setup block freezes existing records (inherited ACEs copied to explicit) and never moves, rewrites or deletes them, so their effective access is unchanged. A record written before plan 126.1-45 on a user-owned legacy sink gave the writing user full control, including DELETE, so a same-user `WriteRestricted` child may still delete it after the migration. Records written since plan 126.1-45 are protected. |
-| Operator-side migration of this host's real sink | **RESOLVED on 2026-10-26 by the operator (`ae3aca3b`).** The operator ran the then 12-line setup block on `C:\ProgramData\nono\receipts` from an elevated PowerShell; read-only `sink_acl_shape_live_readonly` then printed `real_sink_verdict=Hardened(None)` (before: `Legacy(Descriptor)`), and plans 74 to 87 re-read it Hardened (`icacls`: `BUILTIN\Users:(RX,WD,AD)`, `BUILTIN\Administrators:(OI)(CI)(F)`, `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, `Mandatory Label\Medium Mandatory Level:(NW)`). Agent sessions on this host are no longer refused for the sink. Residual: a handle opened before the migration keeps its old rights until it closes (`126.1-UAT.md` "Operator action 2026-10-26": restart `nono-agentd`, which was running, for a clean state). The 13-line block of plan 126.1-79 adds the parent `/reset`; the pre-check of that run found no explicit foreign ACE on the real parent (its CREATOR OWNER ACE is inherit-only, which the Ancestor rule skips), so the real sink did not need it. No test or UAT writes under `C:\ProgramData\nono`; from plan 89 on a change to the real tree's descriptors is a FAIL, not a footprint. |
+| Operator-side migration of this host's real sink | **RESOLVED on 2026-10-26 by the operator (`ae3aca3b`).** The operator ran the then 12-line setup block on `C:\ProgramData\nono\receipts` from an elevated PowerShell; read-only `sink_acl_shape_live_readonly` then printed `real_sink_verdict=Hardened(None)` (before: `Legacy(Descriptor)`), and plans 74 to 87 re-read it Hardened (`icacls`: `BUILTIN\Users:(RX,WD,AD)`, `BUILTIN\Administrators:(OI)(CI)(F)`, `NT AUTHORITY\SYSTEM:(OI)(CI)(F)`, `Mandatory Label\Medium Mandatory Level:(NW)`). Agent sessions on this host are no longer refused for the sink. Residual: a handle opened before the migration keeps its old rights until it closes (`126.1-UAT.md` "Operator action 2026-10-26": restart `nono-agentd`, which was running, for a clean state). The 13-line block of plan 126.1-79 adds the parent `/reset`; the pre-check of that run found no explicit foreign ACE on the real parent (its CREATOR OWNER ACE is inherit-only, which the Ancestor rule skips), so the real sink did not need it. **Withdrawn as false (plan 126.1-98, deferred item 39):** the plan-88 sentence "No test or UAT writes under `C:\ProgramData\nono`". The gate's NON-ignored test binaries do write there: the plan-89 gate added 18 top-level `receipts\<sid>.jsonl` chain files and 1 session directory with its `DirectCli` `Refused` projection (the control run of `agent_cli_dry_run_exits_zero_and_never_loads_the_user_key`), measured by a read-only deep snapshot before and after (685 then 705 entries). **Restated:** no UAT step and no ignored live helper writes under `C:\ProgramData\nono` by design (plans 92 and 96: the live helpers refuse the real nono, and the r7 harness's spanning row FAILs on any change from its prepare pin; plan 99's operator run is the live check). The non-ignored test suite writes new entries only, a documented footprint (`resolve_sink_dir` refuses relocation in a non-test build); the real sink's own owner, group, DACL, label, attributes and streams, the root's SDDL, and every existing entry stayed unchanged in that measurement (deferred item 39), and plan 99's snapshot re-measures it. A change to the real tree's descriptors or to any existing entry is a FAIL, not a footprint. |
 | Squatting and planting segments in a hardened sink (plans 126.1-46, 126.1-62; rewritten for R5-B-WR-03) | **Withdrawn:** the plan-53 row "if they learn the unpredictable session id ... Denial of service only, not tampering". Session ids are LISTABLE by every local user (Users hold `FILE_LIST_DIRECTORY` on the sink), and by design another local user may CREATE there (Users hold FILE_ADD_FILE). What remains: (1) **planting is detected:** a planted `<sid>.broker.jsonl` or any other segment of another account fails `nono receipt verify` as `FAILED (foreign: ...)`, `FAILED (foreign writer)` or `FAILED (not produced by this session's launch)` (section 4), so another user can no longer add verified records to a victim's session; (2) **denial of service remains:** another user can pre-create `<victim>.jsonl` or `<victim>.broker.jsonl` as soon as they see the victim's id, the victim's writer then refuses the foreign owner/DACL and degrades visibly (D-04), refuses (agent session), or the broker degrades; and the victim's verify then fails; (3) a WHOLE session planted by another account under an unused id verifies as protected with that account's writer SID, which verify prints (provenance is not identity outside the sink). |
 | Retained handles on a sink not created by an administrator (plans 126.1-54, -55; R5-B-CR-01 fix 2 residual) | Premise 3 is measured: a handle opened with WRITE_DAC before a lock-down DACL keeps WRITE_DAC after it (`retained_handle_reacl_succeeded=true`), and no DACL change, `takeown` or `/reset` revokes it. So a process that opened the sink, its parent or a record with WRITE_DAC, WRITE_OWNER or DELETE BEFORE the sink reached the hardened shape can still re-ACL or delete through that handle. The setup block's note says so; for a sink an administrator did not create, the operator may replace it with a fresh one instead (6.4). Not detectable from the descriptor. |
 | Same-user retained handles on a current-user-capped sink (plan 126.1-55, T-126.1-239; plan-checker info 10) | A sink capped by OWNER RIGHTS and owned by the CURRENT user is Hardened for that user even if one of that user's own processes kept a WRITE_DAC handle from before the cap. The owner rule is deliberately wider than review fix 2 ("owner == current user only for a sink this process has just created"): only same-user processes that ran BEFORE the cap can hold such a handle, the user is trusted by definition, and the sandboxed child's token cannot open WRITE_DAC there. Another user's capped sink is Legacy(ForeignOwner). |
@@ -2953,7 +3204,7 @@ measurement.
 | Hold identity is shape plus session tail, not a file index (plan 126.1-67; plan 126.1-77) | The held CLI segment must be the protected chain-file shape for the current user and its last record must name the session; since plan 126.1-77 the broker checks the tail too, every chain-file open is no-follow, and resume is session-bound in both mirrors. A file-index compare was not used (`MetadataExt::file_index` is unstable on Rust 1.82). A same-user UNSANDBOXED process that deletes the gate's file and recreates a protected-shape file with a matching tail is out of the threat model. **Corrected (R6-B-CR-01, 71 #16's premise):** the earlier reason "the sandboxed child cannot create in the sink (`sink_create_denied=true`)" was measured for the `WriteRestricted` child only; the PTY arm's Low-IL child could create under the old Low label. The premise now rests on: Low-IL arms refused beside a non-Hardened sink (W6); the Medium `NO_WRITE_UP` guard (Low-IL create measured denied, plan 74); WriteRestricted and AppContainer create measured denied on the guarded and unguarded Legacy shapes (plans 46, 75); and verify failing a Low-labelled segment (plan 78). Follow-up: a file-ID compare once `file_index` is stable. |
 | Long-form paths (plans 126.1-54, -57) | The ancestor walk fails closed on an 8.3 component. Every sink path is converted with `GetLongPathNameW` (`nono::long_path_name`) before the walk, and the base is the known folder in long form, so an 8.3 `%PROGRAMDATA%` or `%TEMP%` no longer fails the verdict; a path that cannot be converted (missing, unreadable) is `Err`. Not yet observed on a real 8.3 CI runner. |
 | Expected-broker-segment rule (plan 126.1-62; operator default) | A session whose LAST primary record is `Ran` with a broker arm and that has no broker segment FAILS verify (`MISSING (expected for token arm ...)`). Measured read-only on this host's real sink: 25 historical sessions fail this way (compatibility notes). Kept fail-closed. |
-| Shared `unknown-session.broker.jsonl` (T-126.1-202, accepted) | The broker writes to this shared segment only when it has no safe session id. With per-file DACLs a second user's broker refuses to resume the first user's segment (foreign owner/ACE) and the write degrades visibly. Safe session ids are the normal case. |
+| Shared `unknown-session.broker.jsonl` (T-126.1-202, accepted; R7-B-IN-03 DEFERRED by plan 126.1-98) | The broker writes to this shared segment only when `NONO_SESSION_ID` is empty or not filename-safe (`BrokerReceiptWriter`, `crates/nono-shell-broker/src/main.rs`), and each record carries the RAW id, while the resume (`broker_resume_point`), the hold and verify compare against the raw id. Every path fails closed: a second such session with a different raw id is refused on resume ("does not name this session"), so D-04 degrades and no broker receipt is written; `nono receipt verify unknown-session` FAILS (`FAILED (foreign record: a record names another session)`, section 5); and the real session's primary then reports `MISSING (expected for token arm ...)`. With per-file DACLs a second user's broker also refuses to resume the first user's segment. The input is CLI-controlled, and the finding is in a different crate and class from every round-8 fix. Follow-up: write NO broker receipt for an id that is not filename-safe (warn, D-04) instead of sharing a fallback segment (`deferred-items.md` "From plan 126.1-98"). Safe session ids are the normal case. |
 | `nono-agentd` tenant chain files on a legacy sink | Not covered and not measured. Daemon tenants are not agent sessions (D-14 refusal in `handle_launch`); the daemon binary has no chain-file hold and keeps the legacy-tolerant `ensure_sink_guarded`; its child is an AppContainer, whose delete reach on a legacy sink was not probed. |
 | Stale projection held open past finish (plan 126.1-52, T-126.1-224 accepted) | If a third party (AV/EDR scanner, same-user reader) holds `.receipt.json` past the bounded retries at reconcile and at finish, the stale `Ran` projection stays on disk. It fails the projection-validity rule (its hash is not the last chain record's `leaf_hash`), two fixed `nono_security` warnings mark it, and `.end.json` is written (section 4). |
 | Early upstream response on a failed write is discarded (plan 126.1-51, T-126.1-222 accepted) | When the upstream request write fails or times out, any response the upstream already sent is not read or relayed: the client gets a 502 and the one `UpstreamConnectFailed` denial is audited (section 3 (e), section 5). |
@@ -2962,20 +3213,25 @@ measurement.
 | No-copy scanner limits (plans 126.1-48 to -50) | The interprocedural scanner does not follow closures, trait-object or generic dispatch, turbofish calls, `for` or `match`-arm bindings, struct fields or non-view method results; macros are text; capture bytes are terms only through their declared types; propagation is narrowed to credential-valued terms (operator-accepted). It is a secondary guard (section 3 (e)). |
 | Sink hint paste caveat (plan 126.1-45) | **Resolved by plan 126.1-58 (withdrawn as a residual).** Every printed block ends on the prose terminator line, so the ` (HRESULT: 0x<code>)` suffix and the `RequireReceipts` wrapping land on prose, never on a command; 30 rendered forms parse in PowerShell 5.1 with no `HRESULT` on any command line (section 5; `deferred-items.md` 53 #10 RESOLVED). |
 | Decisions taken unattended in round 6 (operator said "run unattended", 2026-10-25) | (1) **Broad-grant refusal ON**: a Legacy sink that any broad principal can re-ACL, re-own, rename or delete is refused for every session, because records written there could be removed by any local user and would look authoritative. (2) **Owner rule = current user only**: a capped sink is Hardened only for the user who owns it, because a foreign owner's retained handle cannot be ruled out from the descriptor. (3) **Verify FAILS a missing expected broker segment**, expected only when the LAST primary record is a `Ran` broker arm, because the broker segment writer has existed since 2026-08-16 (`70ebe6ee`), so a missing segment means a writer bug or a deletion, not "never produced". (4) **Pre-plan-45 segments get the LEGACY verdict** (pass, provenance limited to the owner), because failing all history would make verify useless on every upgraded host, while their unprotected DACL makes a stronger claim false. (5) **The test gate's writes to the real sink are a recorded footprint**: the gate's integration binaries write receipts to `C:\ProgramData\nono\receipts` by design (`resolve_sink_dir` refuses relocation in a non-test build), and each round records the before and after snapshot (`deferred-items.md` "From plan 126.1-71"). |
-| Hard links to chain files (T-126.1-305, accepted; plans 126.1-77, -78, -79) | A hard link is not a reparse point: the no-follow chain-file opens and verify do not refuse it, and verify does not count links. Creating one to a protected chain file needs `FILE_WRITE_ATTRIBUTES` on the target, which the chain-file DACL (`0x0012008D` for the user, OWNER RIGHTS read) grants to no non-trusted principal; on a pre-plan-45 legacy record the owner's full control does grant it. Not probed live. The setup block's freeze now covers hard-linked records (plan 79, measured `hard_link_frozen=true`). Deferred 71 #20 is RESOLVED except this item. |
+| Hard links to chain files (T-126.1-305, accepted; plans 126.1-77, -78, -79) | A hard link is not a reparse point: the no-follow chain-file opens and verify do not refuse it, and verify does not count links. Creating one to a protected chain file needs `FILE_WRITE_ATTRIBUTES` on the target, which the chain-file DACL (`0x0012008D` for the user, OWNER RIGHTS read) grants to no non-trusted principal; on a pre-plan-45 legacy record the owner's full control does grant it. Not probed live. The setup block's freeze now covers hard-linked records (plan 79, measured `hard_link_frozen=true`); since plan 126.1-90 (R7-B-IN-02) its note states that freezing one also freezes the same file under its other names, wherever they are, so an unprivileged planter on a pre-hardening sink can choose a file the elevated freeze converts (no effective-access change at that moment; section 6.4). Deferred 71 #20 is RESOLVED except this item. |
 | Broker segment hold ends at the broker's DIRECT child (R5-B-WR-02 PARTIAL; W3) | The broker releases its segment hold when its direct child's wait returns; that child's descendants keep running in the job until the CLI drains it. Since W6 a Low-IL broker child runs only beside a Hardened sink. Measured on `legacy_real` under the Medium `NO_WRITE_UP` guard (plan 74, hold probe `guard` row): a Low-IL child could not delete even an UNHELD segment (`foreign_delete_succeeded=false`), so on a sink where descendants can run they can at most delete a closed segment where the label does not apply, and verify then FAILS the session's missing expected broker segment (`MISSING (expected for token arm ...)`). Follow-up: hold the broker segment until the job is empty, if ever needed. |
 | An unguarded Legacy sink (plan 126.1-75, the measured W13 decision) | On `Legacy(ForeignOwner)` and `Legacy(UntrustedAncestor)` sinks whose labels pass, non-agent receipts are written with no guard write. Every confined WriteRestricted and AppContainer attempt was measured denied there (plan 75). What remains: whoever owns the sink, or controls the failing ancestor, can rename or delete those records (the owner-rename control succeeded), which the LegacyUnguarded hint states. The ForeignOwner write on a real foreign-owned sink and the fresh-host ProgramData write are proven by the sixth UAT run (2026-10-27) (rows (d) and (e): `Legacy(ForeignOwner)` and `Legacy(UntrustedAncestor(...))`, each `guard=Ok receipt_written=true descriptor_unchanged=true unguarded_hint_seen=true`); row (d) runs no confined child. |
 | A single other user owning an UNCAPPED Legacy sink (R6-B-IN-02, second half) | Not refused, only warned (`Legacy(Descriptor)`, guarded): that one user can re-ACL and delete every user's records there. Not a broad principal, so the broad rule does not cover it; nono never prints such an owner. Follow-up: optionally refuse a non-current-user uncapped owner for other users' sessions. |
 | `create_dir_all` through a link ABOVE the parent (plan 126.1-74) | The parent is held no-follow and final-path checked before the sink is created, so no sink is created through a link; but `create_dir_all` can still create a missing PARENT through a junction above it before the check refuses. A victim-created empty directory in an attacker-chosen place remains possible; no record is written there. |
 | Ordering operators between digests (T-126.1-314, accepted; plan 126.1-81) | The two constant-time guards forbid 16 spellings (both lists equal on every platform, `compare_forms_parity`), but not `<`, `>`, `<=` or `>=`, which cannot be told apart lexically from the scanned bodies' legitimate comparisons. The behaviour tests are primary. |
-| Payload-scan class limits (plan 126.1-83) | `Display` / `.to_string()` / `format!("{value}")` on a `Value`, a type-inferred `parse()`, renaming aliases and non-serde mechanisms are outside the lexical scan (section 3 (e)); behaviour tests and code reading carry them. |
-| `#[cfg(test)]` classifier limits (plans 126.1-82, -83) | The CLI classifier does not handle a multi-line attribute whose last line also carries the item (rustfmt never produces it); the proxy scanners close a gated statement at `;` or `,`, so a gated multi-line statement whose first line balances without `;` leaks its continuation into production text (the safe direction). The line-anchored cuts of 71 #19 are unchanged. The proxy case-table tests and `compare_forms_parity` read sibling-directory files and FAIL loudly in a packaged proxy crate, by design. |
+| Payload-scan class limits (plans 126.1-83, -95) | `Display` / `.to_string()` / `format!("{value}")` on a `Value`, a type-inferred `parse()`, renaming aliases (`use serde_json as sj;`) and non-serde mechanisms are outside the lexical scan (section 3 (e)); behaviour tests and code reading carry them. Since plan 126.1-95 multi-line `use` groups, globs, spaced spellings, deep paths and the UFCS `FromStr` forms ARE in the scan (section 3 (e)). |
+| `#[cfg(test)]` classifier limits (plans 126.1-82, -83, -95, -97) | The CLI classifier does not handle a multi-line attribute whose last line also carries the item (rustfmt never produces it); the proxy scanners close a gated STATEMENT at `;` or `,` (an item at `;` only since plan 95), so a gated multi-line statement whose first line balances without `;` leaks its continuation into production text (the safe direction); the line lexers carry no string state through a block comment (`/* " */`); the CLI scanner carries no string state across a trailing `\` continuation, so `production_code_of_any` panics on a `/*` inside a continued string literal (deferred item 42; the single-owner scan reads those three files raw, `RAW_SCANNED`). The line-anchored cuts of 71 #19 are unchanged. A future live `#[cfg(test)]` block written with its body at the item's own indent fails the CLI sibling rule loudly, by design (plan 95). The proxy case-table tests and `compare_forms_parity` read sibling-directory files and FAIL loudly in a packaged proxy crate, by design. |
 | Time-arithmetic spelling guard limits (plan 126.1-81) | `time_arithmetic_checked_structurally` follows only `let` bindings initialised directly from `Instant::now()`; a helper returning an `Instant`, a struct field or a parameter followed by `+` is outside it. The behaviour tests are primary. |
-| Exchange-record cancel windows outside the `AuditOnDrop` class (plan 126.1-80) | A cancellation during the forward upstream request write, inside `write_upstream_or_deny`, during the capture relay's upstream read before its record, or while draining the enterprise proxy's response headers on the external path leaves neither an allow nor a deny record. Every other upstream-contacted exchange is recorded before or across the client write (section 3 (e)). The discovery test scans four files and does not follow an aliased import. |
+| Exchange-record cancel windows outside the `AuditOnDrop` class (plan 126.1-80; narrowed by plan 126.1-91, R7-A-WR-01) | **Closed by plan 126.1-91:** a cancellation during the forward upstream request write, inside `write_upstream_or_deny`, and during the capture relay's buffered upstream read now records the exchange exactly once (the guard is built before the first upstream write; section 3 (e)). **Remaining:** (1) the external path while draining the enterprise proxy's response headers, before its `log_allowed` (unchanged by plan 91); (2) the token-endpoint contacts that precede an exchange, `managed_auth.acquire` (the OAuth2 client-credentials fetch in `handle_reverse_proxy`'s credential step) and `spiffe_assertion.cache.get_or_refresh()` (in `handle_spiffe_assertion_credential`), are not exchange records, so a cancelled token acquisition is not recorded as an exchange (plan 91 scope statement; declared out of class). Follow-up for (2): decide whether the acquisition itself needs its own audit event. Also stated: a SPIFFE-route capture exchange cancelled during the buffered read records the site's `log_l7_request` (status 502, with `spiffe_context`), not `log_allowed`; a non-SPIFFE capture exchange records `log_allowed` with no `capture_context`; each is exactly one record. The discovery test scans four files and does not follow an aliased import. |
 | Close-path emitter and `.end.json` I/O (T-126.1-321, accepted; plan 126.1-84) | The only close-path steps with no bound of their own; the 500 ms slack in both counted lock orders is for them. If they overrun it, the handler returns at 4.5 s without revoking and the process ends mid-write; the key TTL is the backstop. |
 | Retained handles from before the real-sink migration | As `126.1-UAT.md` states for the operator's 2026-10-26 migration: a handle opened on the real sink or a record before the migration keeps its old rights until it closes (premise 3); restart long-lived processes (`nono-agentd`) for a clean state. |
 | The `nono_security` Legacy warning text on an unguarded sink (plan 126.1-75 deviation 3) | It still reads "applying the phase-118 guard" where the guard makes no write; the LegacyUnguarded warning beside it says what happens. The text is code (`LEGACY_SINK_WARNING`, broker mirror), deferred. |
 | Decisions taken in round 7 (plans 126.1-72 to 126.1-87) | (1) **W6 (operator):** the Low-IL arms run only beside a Hardened sink, fail-closed, whatever `RequireReceipts` says; the broker decides from its held verdict before the `Ran` write and writes `Refused`, never `Ran`; no corrective record for a Gate-stage refusal of a non-agent session. (2) **The Medium `NO_WRITE_UP` label is kept as depth** on Legacy sinks for the arms that still run there. (3) **W13 (measured):** the unguarded write on `ForeignOwner`/`UntrustedAncestor` sinks was KEPT, not narrowed, because every WriteRestricted and AppContainer attempt was denied. (4) **The stricter label rule:** no inherit-only or inheritable exemption. (5) **One shared case table** for the three `#[cfg(test)]` classifiers instead of one shared lexer (the CLI and proxy are separate crates; the table is data both can read). (6) **The drop-guard design** (`AuditOnDrop`, Drop the single emit point) where the status is known only at the first chunk, record-first elsewhere. (7) **The frozen-legacy shape** is recognised narrowly as legacy (orchestrator addendum to plan 78). (8) **The r5 and r6 UAT harnesses are retired** (exit 3) in favour of the shared library and `scripts/uat-126.1-r7-sink.ps1`. |
+| Decisions taken in round 8 (plans 126.1-90 to 126.1-97) | (1) **A verified session on a Legacy sink exits 2** (`ActionRequired`), not 0 and not 1, so a consumer that tests the exit code cannot mistake it for a Hardened pass and a failure stays distinct; an unclassified sink exits 1 with no segment read. A `--allow-legacy-sink` flag was rejected (plan 90). (2) **The verify verdict is account-independent** (reference `None`; the orchestrator's more restrictive option after plan check 1): a user-owned sink is never Hardened for any verifier, because the owner may hold a pre-cap WRITE_DAC handle (plan 54 premise 3) and owner == writer is exactly that case. (3) **The r7 harness is amended in place**, not replaced by an r8 file (plan 96, planner decision), so the operator keeps one live harness. (4) **The spanning real-tree compare is strict**, and nono-agentd's presence at prepare is recorded in the row rather than excused, so any real-sink writer between prepare and cleanup FAILs the row (plan 96). (5) **`Directory.Delete` over `cmd rd`** in the link-safe delete line, because the path validator `Test-UatMetachar` refuses only `'`, `;`, backtick, `$`, CR and LF, so under `cmd /c` the characters `&`, `|`, `%`, `^` and `"` would be live; with a pre-unlink walk because `Directory.Delete(p, true)` alone fails non-elevated on a nested junction (plan 93). (6) **The exchange guard is built before the first upstream write and denials disarm it**, one guard per reverse site (plan 91). (7) **An enum is never a leaf** in the agent-profile destructure (plan 97). (8) **The single-owner scan reads the whole crate**, with unscannable files read raw (`RAW_SCANNED`, fail-closed) rather than skipped (plan 97). (9) **Exit codes are documented in an `after_help` block** shown by `-h` and `--help` (plan 97). |
+| Time-of-check premise of the unguarded write (R7-B-IN-01; plan 126.1-90) | On a `Legacy(ForeignOwner)` sink the premise that the leaf denies every confined child holds when nono reads the descriptor; the owner can add an allow ACE afterwards, and `Unguarded` writes no per-session DENY ACE to override it (section 1; stated in the LegacyUnguarded hint). No end-to-end plant was confirmed. Follow-up (deferred, optional): re-read the sink DACL after the receipt is written and warn if it changed. |
+| Creator of an auto-created sink now sees `legacy-sink` (plan 126.1-90) | A sink the writer created itself is owned by the creating user, so `nono receipt verify` reports it `Legacy(ForeignOwner)` for every verifier, the creator included: its verified sessions exit 2 with `provenance: legacy-sink`, where they read `protected` and exited 0 before. The writer path is unchanged (agent sessions still run on it under a trusted parent). Remedy: the administrator-built form (section 6.4). |
+| Same-user rewrite of the r7 state and the pinned snapshot (plan 126.1-96, T-126.1-358, accepted) | Both live in `%TEMP%`, so a same-user process can rewrite them together and `real_tree_untouched_since_prepare` would not see it; the row text says so. Mitigation: prepare prints the pinned hash (`Note this hash; verify and cleanup print it again.`) and the operator compares it across phases (plan 99). |
+| UAT mechanisms not proven on this host (plans 126.1-92, -93, -96) | (1) **8.3 row:** on a host with short names disabled the r7 row (2a) is SKIPPED (a WARN) and the 8.3 spelling is not proven there; this host has short names, and `r5_root_decision_refuses_real_nono` refused `C:\PROGRA~3\nono`. (2) **Perturbation P-a of plan 93** (the round-7 recursive `Remove-Item`) did NOT make D1 or D1b RED on 5.1 or pwsh on this host (that `Remove-Item` did not traverse); the traversal proof is P-a2, a hand-written traversing delete, which made D1 and D1b RED on both shells. P-b went RED on the message only, because the walk's second reparse check still refused. (3) Elevated `DeleteVolumeMountPoint` behaviour was not measured (the unlink walk makes the line independent of it); elevated D rows stay an operator check. (4) The symlink half of D1b ran only under pwsh (5.1 cannot create a directory symlink non-elevated here, `symlink_privilege=false`). (5) The full self-test under pwsh was never run (the permission classifier denied it; `-Only D` ran on both shells), and `-SelfTestSpan` ran only under Windows PowerShell 5.1. (6) The real-tree pin, span and positive-control rows have no live run yet; plan 99 is their first. |
 
 ### Compatibility notes
 
@@ -3104,6 +3360,34 @@ The same items are recorded in `deferred-items.md` ("From plan 126.1-71").
   drop guard, so a shutdown that cancels a stalled client write still leaves exactly one record (with
   status 502 if no first chunk arrived).
 The same items are recorded in `deferred-items.md` ("From plan 126.1-88").
+
+**Added by the round-8 gap closure (plans 126.1-90 to 126.1-97), consumer-visible:**
+- **`nono receipt verify` (Windows) exit codes:** 0 only when every segment verified on a Hardened sink;
+  **2** (`ActionRequired`) when every segment verified on a Legacy sink; 1 for any failure, an unclassified
+  sink included (it reads no segment: `FAILED (not read: the sink could not be held and classified)`).
+  **A consumer that tested exit 0 alone on a Legacy or user-owned sink now sees 2.** Key on the JSON
+  `sink_hardened` field plus the exit code: 2 is also clap's usage-error code (`nono receipt verify
+  --help`, EXIT CODES). The legacy-sink Result line now starts `Result: verified, but the sink is not
+  hardened (exit 2):`.
+- **New JSON fields:** `sink_hardened`, `sink_owner_sid`, `session_writer_sid` (the last two information
+  only).
+- **The verify verdict no longer depends on who runs verify:** a user-owned sink is
+  `Legacy(ForeignOwner)` for every verifier. **The creator of an auto-created (user-owned) sink now sees
+  `legacy-sink`** (exit 2) for sessions that read `protected` before. This host's real sink is owned by
+  Administrators and still verifies Hardened.
+- **Segment names are probed without following links,** through the held sink: a segment name that is a
+  junction, symbolic link or directory is `FAILED (foreign: ...)`, never read.
+- **`show` and `list` (Windows):** `show` prints `provenance: protected (writer <sid>)` or `provenance:
+  legacy (owner <sid>)` before each segment's records, or `FOREIGN: not shown (<reason>)` instead of them,
+  and `show --json` carries a per-segment `provenance` (`protected` | `legacy` | `foreign`); `list` shows a
+  link, a directory or a foreign segment as a `FOREIGN: not shown (<reason>)` row. A sink that cannot be
+  held and classified shows nothing.
+- **The LegacyUnguarded hint** gains the time-of-check clause, and every printed setup block's freeze
+  note gains the hard-link side effect (no command line changed).
+- **Proxy audit:** a cancellation during an upstream request write or during the capture relay's
+  buffered read now leaves exactly one record (502 if no first chunk arrived), and a failed write is one
+  denial with no allow (section 3 (e)).
+The same items are recorded in `deferred-items.md` ("From plan 126.1-98").
 
 ### [ASSUMED] ledger
 
