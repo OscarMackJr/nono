@@ -2996,6 +2996,155 @@ pub(crate) fn session_file_path(session_id: &str, sink_dir: &Path) -> Result<Pat
 /// only) and the writer's own opens coexist.
 const CHAIN_FILE_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
+/// Mirrored by the broker (`MIRROR_CHAIN_FILE_DESCRIPTOR_READ_PREFIX`).
+const CHAIN_FILE_DESCRIPTOR_READ_PREFIX: &str = "cannot read the descriptor of chain file";
+/// Mirrored by the broker (`MIRROR_CHAIN_FILE_CONTENTS_READ_PREFIX`).
+const CHAIN_FILE_CONTENTS_READ_PREFIX: &str = "cannot read the contents of chain file";
+/// Mirrored by the broker (`MIRROR_CHAIN_FILE_CREATE_PREFIX`).
+const CHAIN_FILE_CREATE_PREFIX: &str = "cannot create chain file";
+
+/// The sink a chain file lives in (its parent), for the remedy block.
+fn chain_file_sink(path: &Path) -> &Path {
+    path.parent().unwrap_or(path)
+}
+
+/// Plan 126.1-77 (R6-B-IN-03): a chain-file READ failure as `Snapshot`.
+/// `prefix` names what was read (the descriptor or the contents). The text
+/// names the file and says "read", never "apply" (the core reports a
+/// descriptor read failure as `DaclApplyFailed`, whose Display says "Failed
+/// to apply"), and carries the sink remedy: [`SINK_HINT_POINTER`], then the
+/// setup block of the sink the file lives in, ending on [`REMEDY_TERMINATOR`]
+/// (so the pointer's "commands below" are below).
+fn chain_file_read_error(err: NonoError, path: &Path, prefix: &str) -> NonoError {
+    let detail = verdict_read_detail(&err).unwrap_or_else(|| err.to_string());
+    NonoError::Snapshot(render_sink_hint(
+        chain_file_sink(path),
+        format!("receipt_sink: {prefix} {} ({detail}).", path.display()),
+        None,
+    ))
+}
+
+/// Plan 126.1-77 (R6-B-IN-03): a chain-file CREATE failure other than
+/// "already exists" as `Snapshot`, naming the file and the OS code, with the
+/// sink remedy as in [`chain_file_read_error`].
+fn chain_file_create_error(err: NonoError, path: &Path) -> NonoError {
+    let detail = match &err {
+        NonoError::DaclApplyFailed { hresult, .. }
+        | NonoError::LabelApplyFailed { hresult, .. } => {
+            format!("OS error 0x{hresult:08X}")
+        }
+        other => other.to_string(),
+    };
+    NonoError::Snapshot(render_sink_hint(
+        chain_file_sink(path),
+        format!(
+            "receipt_sink: {CHAIN_FILE_CREATE_PREFIX} {} ({detail}).",
+            path.display()
+        ),
+        None,
+    ))
+}
+
+/// Test-only fault injection for the chain-file descriptor read and create
+/// (plan 126.1-77): neither a descriptor-read failure on a file the caller
+/// has just opened nor a non-EXISTS create failure in a writable scratch
+/// sink can be produced non-elevated. Thread-local, so a parallel test never
+/// sees another test's fault; the returned guard clears it.
+#[cfg(test)]
+pub(crate) mod chain_file_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DESCRIPTOR_READ: Cell<Option<u32>> = const { Cell::new(None) };
+        static CREATE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Clears both faults on drop.
+    pub(crate) struct Injected;
+
+    impl Drop for Injected {
+        fn drop(&mut self) {
+            DESCRIPTOR_READ.with(|c| c.set(None));
+            CREATE.with(|c| c.set(None));
+        }
+    }
+
+    /// The next chain-file descriptor reads on this thread fail with `code`.
+    pub(crate) fn descriptor_read(code: u32) -> Injected {
+        DESCRIPTOR_READ.with(|c| c.set(Some(code)));
+        Injected
+    }
+
+    /// The next chain-file creates on this thread fail with `code`.
+    pub(crate) fn create(code: u32) -> Injected {
+        CREATE.with(|c| c.set(Some(code)));
+        Injected
+    }
+
+    pub(super) fn descriptor_read_code() -> Option<u32> {
+        DESCRIPTOR_READ.with(Cell::get)
+    }
+
+    pub(super) fn create_code() -> Option<u32> {
+        CREATE.with(Cell::get)
+    }
+}
+
+/// An injected fault in the shape the core reports (`DaclApplyFailed`).
+#[cfg(test)]
+fn injected_chain_file_fault(code: Option<u32>, path: &Path) -> Result<()> {
+    match code {
+        Some(hresult) => Err(NonoError::DaclApplyFailed {
+            path: path.to_path_buf(),
+            hresult,
+            hint: "injected chain-file fault".to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The production twin: no fault.
+#[cfg(not(test))]
+fn injected_chain_file_fault(_code: Option<u32>, _path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+fn injected_descriptor_read_code() -> Option<u32> {
+    chain_file_fault::descriptor_read_code()
+}
+
+#[cfg(not(test))]
+fn injected_descriptor_read_code() -> Option<u32> {
+    None
+}
+
+#[cfg(test)]
+fn injected_create_code() -> Option<u32> {
+    chain_file_fault::create_code()
+}
+
+#[cfg(not(test))]
+fn injected_create_code() -> Option<u32> {
+    None
+}
+
+/// The owner and DACL of an open chain file, read through its handle.
+fn chain_file_descriptor(file: &std::fs::File, path: &Path) -> Result<String> {
+    injected_chain_file_fault(injected_descriptor_read_code(), path)?;
+    owner_dacl_sddl_of_file(file, path)
+}
+
+/// Create a chain file atomically with its protected DACL (`CREATE_NEW`).
+fn create_chain_file(path: &Path, user_sid: &str) -> Result<std::fs::File> {
+    injected_chain_file_fault(injected_create_code(), path)?;
+    create_file_with_protected_dacl(
+        path,
+        &chain_file_entries(user_sid),
+        CHAIN_FILE_APPEND_ACCESS,
+    )
+}
+
 /// Open an existing segment for READ, verify its owner and exact protected
 /// DACL through THAT handle, then read it through the same handle (no
 /// check-then-reopen window). `Ok(None)` when it does not exist.
@@ -3024,7 +3173,8 @@ fn read_existing_segment(file_path: &Path, user_sid: &str) -> Result<Option<Stri
             )))
         }
     };
-    let sddl = owner_dacl_sddl_of_file(&file, file_path)?;
+    let sddl = chain_file_descriptor(&file, file_path)
+        .map_err(|e| chain_file_read_error(e, file_path, CHAIN_FILE_DESCRIPTOR_READ_PREFIX))?;
     check_chain_file_shape(&sddl, user_sid).map_err(|reason| {
         NonoError::Snapshot(format!(
             "receipt_sink: refusing to resume {}: its owner/DACL is not the protected chain-file \
@@ -3034,10 +3184,7 @@ fn read_existing_segment(file_path: &Path, user_sid: &str) -> Result<Option<Stri
     })?;
     let mut existing = String::new();
     file.read_to_string(&mut existing).map_err(|e| {
-        NonoError::Snapshot(format!(
-            "receipt_sink: failed to read existing sink file {} to resume its chain: {e}",
-            file_path.display()
-        ))
+        chain_file_read_error(NonoError::Io(e), file_path, CHAIN_FILE_CONTENTS_READ_PREFIX)
     })?;
     Ok(Some(existing))
 }
@@ -3153,11 +3300,7 @@ impl ReceiptWriter {
             Some(existing) => resume_point(&existing, &file_path, &session_id)?,
             // CREATE_NEW: fails on any existing name, a link included, and
             // the race branch then reads it through the no-follow open.
-            None => match create_file_with_protected_dacl(
-                &file_path,
-                &chain_file_entries(&user_sid),
-                CHAIN_FILE_APPEND_ACCESS,
-            ) {
+            None => match create_chain_file(&file_path, &user_sid) {
                 // The creating handle is not retained (see above).
                 Ok(_file) => ([0u8; 32], 0),
                 // A concurrent writer created it first: resume through the
@@ -3175,7 +3318,7 @@ impl ReceiptWriter {
                         }
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(chain_file_create_error(e, &file_path)),
             },
         };
 
@@ -4199,6 +4342,74 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
     }
 
+    // ── Plan 126.1-77 (R6-B-IN-03): chain-file read and create errors ──
+
+    /// A descriptor-read failure on an existing segment is a `Snapshot` that
+    /// says "read" (never "apply"), names the file and carries the sink
+    /// remedy ending on the terminator.
+    #[test]
+    fn chain_file_read_error_says_read() {
+        let sink = tempdir().unwrap();
+        let path = protected_segment(sink.path(), "chain-read-1");
+        let err = {
+            let _fault = chain_file_fault::descriptor_read(5);
+            ReceiptWriter::new("chain-read-1".to_string(), sink.path()).unwrap_err()
+        };
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{text}");
+        assert!(text.contains(CHAIN_FILE_DESCRIPTOR_READ_PREFIX), "{text}");
+        assert!(
+            text.contains(&format!(
+                "cannot read the descriptor of chain file {}",
+                path.display()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("OS error 0x00000005"), "{text}");
+        assert!(text.contains(SINK_HINT_POINTER), "{text}");
+        assert!(text.trim_end().ends_with(REMEDY_TERMINATOR), "{text}");
+        assert!(!text.to_lowercase().contains("apply"), "{text}");
+
+        // The contents-read form names the contents.
+        let contents = chain_file_read_error(
+            NonoError::Io(std::io::Error::from_raw_os_error(33)),
+            &path,
+            CHAIN_FILE_CONTENTS_READ_PREFIX,
+        )
+        .to_string();
+        assert!(
+            contents.contains("cannot read the contents of chain file"),
+            "{contents}"
+        );
+        assert!(contents.contains(SINK_HINT_POINTER), "{contents}");
+
+        // The guard cleared the fault: the same segment now resumes.
+        assert!(ReceiptWriter::new("chain-read-1".to_string(), sink.path()).is_ok());
+    }
+
+    /// A create failure other than "already exists" is a `Snapshot` naming
+    /// the file and the OS code, with the sink remedy; never "apply".
+    #[test]
+    fn chain_file_create_error_says_create() {
+        let sink = tempdir().unwrap();
+        let path = sink.path().join("chain-create-1.jsonl");
+        let err = {
+            let _fault = chain_file_fault::create(5);
+            ReceiptWriter::new("chain-create-1".to_string(), sink.path()).unwrap_err()
+        };
+        let text = err.to_string();
+        assert!(matches!(err, NonoError::Snapshot(_)), "{text}");
+        assert!(
+            text.contains(&format!("cannot create chain file {}", path.display())),
+            "{text}"
+        );
+        assert!(text.contains("OS error 0x00000005"), "{text}");
+        assert!(text.contains(SINK_HINT_POINTER), "{text}");
+        assert!(text.trim_end().ends_with(REMEDY_TERMINATOR), "{text}");
+        assert!(!text.to_lowercase().contains("apply"), "{text}");
+        assert!(!path.exists(), "nothing was created");
+    }
+
     // ── Phase 126.1 plan 45: hardened sink shape, protected chain files ──
 
     const FAKE_USER: &str = "S-1-5-21-1-2-3-1001";
@@ -5082,6 +5293,7 @@ mod tests {
             ("MIRROR_CHAIN_FILE_USER_RIGHTS", CHAIN_FILE_USER_RIGHTS),
             ("MIRROR_CHAIN_FILE_OWNER_RIGHTS", CHAIN_FILE_OWNER_RIGHTS),
             ("MIRROR_CHAIN_FILE_APPEND_ACCESS", CHAIN_FILE_APPEND_ACCESS),
+            ("MIRROR_CHAIN_FILE_SHARE", CHAIN_FILE_SHARE),
             ("MIRROR_MEDIUM_INTEGRITY_RID", MEDIUM_INTEGRITY_RID),
         ] {
             assert_eq!(
@@ -5209,6 +5421,16 @@ mod tests {
                 "MIRROR_ANCESTOR_USERS_CREATE_ICACLS",
                 ANCESTOR_USERS_CREATE_ICACLS,
             ),
+            // Plan 126.1-77: the chain-file read and create texts.
+            (
+                "MIRROR_CHAIN_FILE_DESCRIPTOR_READ_PREFIX",
+                CHAIN_FILE_DESCRIPTOR_READ_PREFIX,
+            ),
+            (
+                "MIRROR_CHAIN_FILE_CONTENTS_READ_PREFIX",
+                CHAIN_FILE_CONTENTS_READ_PREFIX,
+            ),
+            ("MIRROR_CHAIN_FILE_CREATE_PREFIX", CHAIN_FILE_CREATE_PREFIX),
         ] {
             assert_eq!(
                 mirrored_text(broker, name),

@@ -1687,7 +1687,9 @@ mod broker {
                 )))
             }
         };
-        let sddl = nono::owner_dacl_sddl_of_file(&file, file_path)?;
+        let sddl = broker_chain_file_descriptor(&file, file_path).map_err(|e| {
+            broker_chain_file_read_error(e, file_path, MIRROR_CHAIN_FILE_DESCRIPTOR_READ_PREFIX)
+        })?;
         broker_check_chain_file_shape(&sddl, user_sid).map_err(|reason| {
             NonoError::Snapshot(format!(
                 "broker receipt sink: refusing to resume {}: its owner/DACL is not the \
@@ -1697,13 +1699,169 @@ mod broker {
         })?;
         let mut existing = String::new();
         file.read_to_string(&mut existing).map_err(|e| {
-            NonoError::Snapshot(format!(
-                "broker receipt sink: failed to read existing sink file {} to resume its \
-                 chain: {e}",
-                file_path.display()
-            ))
+            broker_chain_file_read_error(
+                NonoError::Io(e),
+                file_path,
+                MIRROR_CHAIN_FILE_CONTENTS_READ_PREFIX,
+            )
         })?;
         Ok(Some(existing))
+    }
+
+    /// Mirror of `CHAIN_FILE_DESCRIPTOR_READ_PREFIX` (plan 126.1-77).
+    const MIRROR_CHAIN_FILE_DESCRIPTOR_READ_PREFIX: &str =
+        "cannot read the descriptor of chain file";
+    /// Mirror of `CHAIN_FILE_CONTENTS_READ_PREFIX`.
+    const MIRROR_CHAIN_FILE_CONTENTS_READ_PREFIX: &str = "cannot read the contents of chain file";
+    /// Mirror of `CHAIN_FILE_CREATE_PREFIX`.
+    const MIRROR_CHAIN_FILE_CREATE_PREFIX: &str = "cannot create chain file";
+
+    /// The sink a chain file lives in (its parent), for the remedy block.
+    fn broker_chain_file_sink(path: &std::path::Path) -> &std::path::Path {
+        path.parent().unwrap_or(path)
+    }
+
+    /// Mirror of `chain_file_read_error` (plan 126.1-77, R6-B-IN-03): a
+    /// chain-file READ failure as `Snapshot` that says "read", never "apply",
+    /// names the file, and carries the sink remedy (pointer, setup block,
+    /// terminator).
+    fn broker_chain_file_read_error(
+        err: NonoError,
+        path: &std::path::Path,
+        prefix: &str,
+    ) -> NonoError {
+        let detail = broker_verdict_read_detail(&err).unwrap_or_else(|| err.to_string());
+        NonoError::Snapshot(broker_render_sink_hint(
+            broker_chain_file_sink(path),
+            format!(
+                "broker receipt sink: {prefix} {} ({detail}).",
+                path.display()
+            ),
+            None,
+        ))
+    }
+
+    /// Mirror of `chain_file_create_error`: a chain-file CREATE failure
+    /// other than "already exists" as `Snapshot`, naming the file and the OS
+    /// code, with the sink remedy.
+    fn broker_chain_file_create_error(err: NonoError, path: &std::path::Path) -> NonoError {
+        let detail = match &err {
+            NonoError::DaclApplyFailed { hresult, .. }
+            | NonoError::LabelApplyFailed { hresult, .. } => format!("OS error 0x{hresult:08X}"),
+            other => other.to_string(),
+        };
+        NonoError::Snapshot(broker_render_sink_hint(
+            broker_chain_file_sink(path),
+            format!(
+                "broker receipt sink: {MIRROR_CHAIN_FILE_CREATE_PREFIX} {} ({detail}).",
+                path.display()
+            ),
+            None,
+        ))
+    }
+
+    /// Test-only fault injection (mirror of the CLI's `chain_file_fault`).
+    #[cfg(test)]
+    mod broker_chain_file_fault {
+        use std::cell::Cell;
+
+        thread_local! {
+            static DESCRIPTOR_READ: Cell<Option<u32>> = const { Cell::new(None) };
+            static CREATE: Cell<Option<u32>> = const { Cell::new(None) };
+        }
+
+        /// Clears both faults on drop.
+        pub(super) struct Injected;
+
+        impl Drop for Injected {
+            fn drop(&mut self) {
+                DESCRIPTOR_READ.with(|c| c.set(None));
+                CREATE.with(|c| c.set(None));
+            }
+        }
+
+        pub(super) fn descriptor_read(code: u32) -> Injected {
+            DESCRIPTOR_READ.with(|c| c.set(Some(code)));
+            Injected
+        }
+
+        pub(super) fn create(code: u32) -> Injected {
+            CREATE.with(|c| c.set(Some(code)));
+            Injected
+        }
+
+        pub(super) fn descriptor_read_code() -> Option<u32> {
+            DESCRIPTOR_READ.with(Cell::get)
+        }
+
+        pub(super) fn create_code() -> Option<u32> {
+            CREATE.with(Cell::get)
+        }
+    }
+
+    #[cfg(test)]
+    fn broker_injected_chain_file_fault(
+        code: Option<u32>,
+        path: &std::path::Path,
+    ) -> NonoResult<()> {
+        match code {
+            Some(hresult) => Err(NonoError::DaclApplyFailed {
+                path: path.to_path_buf(),
+                hresult,
+                hint: "injected chain-file fault".to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn broker_injected_chain_file_fault(
+        _code: Option<u32>,
+        _path: &std::path::Path,
+    ) -> NonoResult<()> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn broker_injected_descriptor_read_code() -> Option<u32> {
+        broker_chain_file_fault::descriptor_read_code()
+    }
+
+    #[cfg(not(test))]
+    fn broker_injected_descriptor_read_code() -> Option<u32> {
+        None
+    }
+
+    #[cfg(test)]
+    fn broker_injected_create_code() -> Option<u32> {
+        broker_chain_file_fault::create_code()
+    }
+
+    #[cfg(not(test))]
+    fn broker_injected_create_code() -> Option<u32> {
+        None
+    }
+
+    /// The owner and DACL of an open chain file, read through its handle.
+    fn broker_chain_file_descriptor(
+        file: &std::fs::File,
+        path: &std::path::Path,
+    ) -> NonoResult<String> {
+        broker_injected_chain_file_fault(broker_injected_descriptor_read_code(), path)?;
+        nono::owner_dacl_sddl_of_file(file, path)
+    }
+
+    /// Create a chain file atomically with its protected DACL (`CREATE_NEW`).
+    fn broker_create_chain_file(
+        path: &std::path::Path,
+        user_sid: &str,
+    ) -> NonoResult<std::fs::File> {
+        broker_injected_chain_file_fault(broker_injected_create_code(), path)?;
+        nono::create_file_with_protected_dacl(
+            path,
+            &broker_chain_file_entries(user_sid),
+            MIRROR_CHAIN_FILE_APPEND_ACCESS,
+        )
     }
 
     /// The `(head, next sequence)` to resume from (Phase 118 review CR-02).
@@ -2963,11 +3121,7 @@ mod broker {
             let user_sid = nono::current_user_sid_string()?;
             let (head, sequence) = match broker_read_existing_segment(&file_path, &user_sid)? {
                 Some(existing) => broker_resume_point(&existing, &file_path, session_id)?,
-                None => match nono::create_file_with_protected_dacl(
-                    &file_path,
-                    &broker_chain_file_entries(&user_sid),
-                    MIRROR_CHAIN_FILE_APPEND_ACCESS,
-                ) {
+                None => match broker_create_chain_file(&file_path, &user_sid) {
                     Ok(_file) => ([0u8; 32], 0),
                     Err(NonoError::DaclApplyFailed { hresult, .. })
                         if hresult == ERROR_FILE_EXISTS || hresult == ERROR_ALREADY_EXISTS =>
@@ -2985,7 +3139,7 @@ mod broker {
                             }
                         }
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(broker_chain_file_create_error(e, &file_path)),
                 },
             };
             Ok(Self {
@@ -6920,6 +7074,76 @@ mod broker {
                     "{header}: {body}"
                 );
             }
+        }
+
+        /// Plan 126.1-77 (R6-B-IN-03, mirror of
+        /// `chain_file_read_error_says_read`): a descriptor-read failure says
+        /// "read", never "apply", names the file, and carries the remedy.
+        #[test]
+        fn broker_chain_file_read_error_says_read() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let path = protected_broker_segment(&sink, "broker-chain-read");
+            let err = {
+                let _fault = broker_chain_file_fault::descriptor_read(5);
+                BrokerReceiptWriter::new("broker-chain-read", &sink).unwrap_err()
+            };
+            let text = err.to_string();
+            assert!(matches!(err, NonoError::Snapshot(_)), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{MIRROR_CHAIN_FILE_DESCRIPTOR_READ_PREFIX} {}",
+                    path.display()
+                )),
+                "{text}"
+            );
+            assert!(text.contains("OS error 0x00000005"), "{text}");
+            assert!(text.contains(MIRROR_SINK_HINT_POINTER), "{text}");
+            assert!(
+                text.trim_end().ends_with(MIRROR_REMEDY_TERMINATOR),
+                "{text}"
+            );
+            assert!(!text.to_lowercase().contains("apply"), "{text}");
+            let contents = broker_chain_file_read_error(
+                NonoError::Io(std::io::Error::from_raw_os_error(33)),
+                &path,
+                MIRROR_CHAIN_FILE_CONTENTS_READ_PREFIX,
+            )
+            .to_string();
+            assert!(
+                contents.contains("cannot read the contents of chain file"),
+                "{contents}"
+            );
+            assert!(BrokerReceiptWriter::new("broker-chain-read", &sink).is_ok());
+        }
+
+        /// Plan 126.1-77 (mirror of `chain_file_create_error_says_create`).
+        #[test]
+        fn broker_chain_file_create_error_says_create() {
+            let scratch = tempfile::tempdir().unwrap();
+            let sink = long_form(scratch.path());
+            let path = sink.join("broker-chain-create.broker.jsonl");
+            let err = {
+                let _fault = broker_chain_file_fault::create(5);
+                BrokerReceiptWriter::new("broker-chain-create", &sink).unwrap_err()
+            };
+            let text = err.to_string();
+            assert!(matches!(err, NonoError::Snapshot(_)), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "{MIRROR_CHAIN_FILE_CREATE_PREFIX} {}",
+                    path.display()
+                )),
+                "{text}"
+            );
+            assert!(text.contains("OS error 0x00000005"), "{text}");
+            assert!(text.contains(MIRROR_SINK_HINT_POINTER), "{text}");
+            assert!(
+                text.trim_end().ends_with(MIRROR_REMEDY_TERMINATOR),
+                "{text}"
+            );
+            assert!(!text.to_lowercase().contains("apply"), "{text}");
+            assert!(!path.exists(), "nothing was created");
         }
 
         /// A fake suspended child that records what the broker did to it.
