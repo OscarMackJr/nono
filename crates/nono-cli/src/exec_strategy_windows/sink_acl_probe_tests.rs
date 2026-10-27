@@ -1856,6 +1856,656 @@ mod probe {
             }
         }
     }
+
+    /// Plan 126.1-87: the round-7 UAT's env-driven live tests
+    /// (`scripts/uat-126.1-r7-sink.ps1`). Every one refuses an elevated
+    /// token and any path under the real `<ProgramData>\nono` through
+    /// plan 86's [`r6_sink_decision`] (as written, in nearest-existing form,
+    /// and against the real nono's own nearest-existing form, so an 8.3
+    /// spelling, a `..` component or a missing tail cannot aim them there).
+    /// Each prints one result line; chain files go only into the scratch
+    /// sink the environment names.
+    mod r7 {
+        use super::{
+            nearest_existing_form, quiet, r6_sink_decision, sample_receipt, short_spelling,
+            under_by_component_ci,
+        };
+        use crate::receipt_commands::{build_verify_report, verify_report_json};
+        use crate::receipt_sink::{
+            create_missing_sink, ensure_sink_guarded, held_sink_verdict_unhinted, test_sink_root,
+            LegacyReason, ReceiptWriter, SinkShape, SinkVerdict,
+        };
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// The LegacyUnguarded warning's fixed tail (receipt_sink.rs
+        /// `LEGACY_UNGUARDED_WARNING`, plan 126.1-75).
+        const UNGUARDED_WARNING_TAIL: &str = "writing the receipt unguarded";
+
+        static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+
+        /// A test session id unique in this process: `r7-<tag>-<pid>-<n>`
+        /// (filename-safe; the receipt names the same session).
+        fn session_id(tag: &str) -> String {
+            format!(
+                "r7-{tag}-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            )
+        }
+
+        fn real_nono() -> PathBuf {
+            nono::known_folder_program_data().unwrap().join("nono")
+        }
+
+        fn long_temp() -> PathBuf {
+            nono::long_path_name(&std::env::temp_dir()).unwrap()
+        }
+
+        fn assert_not_elevated() {
+            assert!(
+                !super::super::super::is_admin_process(),
+                "run NON-elevated: the round-7 tests measure what a standard user can do"
+            );
+        }
+
+        /// The round-7 sink guard: plan 86's pure decision, unchanged. A
+        /// relative path, a `..` component, and a path under the real nono
+        /// (as written or resolved through its nearest existing ancestor)
+        /// are refused.
+        fn r7_sink_decision(sink: &Path, real_nono: &Path) -> Result<PathBuf, String> {
+            r6_sink_decision(sink, real_nono)
+        }
+
+        /// `child` is exactly one component below `parent` (by component,
+        /// case folded).
+        fn is_direct_child_of(child: &Path, parent: &Path) -> bool {
+            child.components().count() == parent.components().count().saturating_add(1)
+                && under_by_component_ci(child, parent)
+        }
+
+        /// The R7-S fixture root: [`r7_sink_decision`], then its leaf is
+        /// `nono-r7-symlink-<1..32 ASCII alphanumerics>` and its
+        /// nearest-existing form is a DIRECT child of `temp`'s (the library's
+        /// `Test-UatSymlinkFixture` rule), so it can never sit outside %TEMP%.
+        fn r7_symlink_root_decision(
+            root: &Path,
+            temp: &Path,
+            real_nono: &Path,
+        ) -> Result<PathBuf, String> {
+            let root = r7_sink_decision(root, real_nono)?;
+            let leaf = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let rand = leaf.strip_prefix("nono-r7-symlink-").unwrap_or_default();
+            if rand.is_empty()
+                || rand.len() > 32
+                || !rand.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Err(format!(
+                    "refusing {}: the leaf must be nono-r7-symlink-<1 to 32 alphanumerics>",
+                    root.display()
+                ));
+            }
+            let resolved = nearest_existing_form(&root);
+            let temp = nearest_existing_form(temp);
+            if !is_direct_child_of(&resolved, &temp) {
+                return Err(format!(
+                    "refusing {} (resolved {}): it must be a direct child of {}",
+                    root.display(),
+                    resolved.display(),
+                    temp.display()
+                ));
+            }
+            Ok(root)
+        }
+
+        /// The fresh-host sink: [`r7_sink_decision`], then the sink must NOT
+        /// exist (not even as a dangling link), and its parent must be a
+        /// direct child of `base` (the OS ProgramData, or %TEMP% under the
+        /// `NONO_R7_ALLOW_TEMP=1` test switch) whose leaf is not `nono`.
+        fn r7_fresh_decision(
+            sink: &Path,
+            base: &Path,
+            real_nono: &Path,
+        ) -> Result<PathBuf, String> {
+            let sink = r7_sink_decision(sink, real_nono)?;
+            if std::fs::symlink_metadata(&sink).is_ok() {
+                return Err(format!(
+                    "refusing {}: the fresh-host sink must not exist yet",
+                    sink.display()
+                ));
+            }
+            let Some(parent) = sink.parent() else {
+                return Err(format!("refusing {}: no parent", sink.display()));
+            };
+            let resolved_parent = nearest_existing_form(parent);
+            for p in [parent, resolved_parent.as_path()] {
+                let leaf = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if leaf.is_empty() || leaf.eq_ignore_ascii_case("nono") {
+                    return Err(format!(
+                        "refusing {}: its parent must be a sibling of nono, not nono",
+                        sink.display()
+                    ));
+                }
+            }
+            if !is_direct_child_of(&resolved_parent, &nearest_existing_form(base)) {
+                return Err(format!(
+                    "refusing {} (parent resolved {}): its parent must be a direct child of {}",
+                    sink.display(),
+                    resolved_parent.display(),
+                    base.display()
+                ));
+            }
+            Ok(sink)
+        }
+
+        /// `var` from the environment, through [`r7_sink_decision`]; refuses
+        /// an elevated token first.
+        fn env_sink(var: &str) -> PathBuf {
+            assert_not_elevated();
+            let raw =
+                PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("{var} must be set")));
+            r7_sink_decision(&raw, &real_nono()).unwrap_or_else(|why| panic!("{var}: {why}"))
+        }
+
+        fn symlink_root_from_env() -> PathBuf {
+            assert_not_elevated();
+            let raw = PathBuf::from(
+                std::env::var_os("NONO_R7_SYMLINK_ROOT")
+                    .unwrap_or_else(|| panic!("NONO_R7_SYMLINK_ROOT must be set")),
+            );
+            r7_symlink_root_decision(&raw, &long_temp(), &real_nono())
+                .unwrap_or_else(|why| panic!("NONO_R7_SYMLINK_ROOT: {why}"))
+        }
+
+        /// `NONO_R7_EXPECT`: `unguarded`, `degraded` or `refused`.
+        fn expect_from_env() -> String {
+            let expect = std::env::var("NONO_R7_EXPECT").unwrap_or_default();
+            assert!(
+                ["unguarded", "degraded", "refused"].contains(&expect.as_str()),
+                "NONO_R7_EXPECT must be unguarded, degraded or refused, got {expect:?}"
+            );
+            expect
+        }
+
+        /// Owner+DACL SDDL and the mandatory label of `dir`, read only.
+        fn descriptor(dir: &Path) -> (Option<String>, Option<Option<(u32, u32, u8)>>) {
+            (
+                nono::owner_dacl_sddl(dir).ok(),
+                nono::read_mandatory_label_ace(dir).ok(),
+            )
+        }
+
+        fn verdict_text(verdict: &nono::Result<SinkVerdict>) -> String {
+            match verdict {
+                Ok(v) => format!("{:?}({:?})", v.shape, v.reason),
+                Err(e) => format!(
+                    "<unreadable: {}>",
+                    e.to_string().lines().next().unwrap_or_default()
+                ),
+            }
+        }
+
+        fn held_verdict(sink: &Path) -> nono::Result<SinkVerdict> {
+            held_sink_verdict_unhinted(sink).map(|held| held.verdict.clone())
+        }
+
+        fn first_line(result: &nono::Result<()>) -> String {
+            match result {
+                Ok(()) => "Ok".to_string(),
+                Err(e) => e.to_string().lines().next().unwrap_or_default().to_string(),
+            }
+        }
+
+        /// Assert one row's outcome against `NONO_R7_EXPECT` (plan 75's
+        /// recorded W13 decision: a ForeignOwner or UntrustedAncestor sink
+        /// whose labels pass is written UNGUARDED).
+        fn assert_expected(
+            expect: &str,
+            guard_ok: bool,
+            written: bool,
+            unchanged: bool,
+            hint: bool,
+        ) {
+            match expect {
+                "unguarded" => assert!(
+                    guard_ok && written && unchanged && hint,
+                    "expected unguarded (guard Ok, receipt written, descriptor unchanged, the \
+                     LegacyUnguarded warning logged)"
+                ),
+                "degraded" => assert!(
+                    !guard_ok && written,
+                    "expected degraded (guard Err, receipt still written)"
+                ),
+                _ => assert!(
+                    !guard_ok && !written,
+                    "expected refused (guard Err, no receipt)"
+                ),
+            }
+        }
+
+        /// Plan 126.1-87: every round-7 path guard refuses the real nono.
+        /// The 8.3 row comes first. No env is read and nothing is created.
+        #[test]
+        fn r7_path_guards_refuse_real_nono() {
+            let program_data = nono::known_folder_program_data().unwrap();
+            let real = program_data.join("nono");
+            let temp = long_temp();
+
+            // Sink guard: the 8.3 spelling of ProgramData plus nono\<missing>.
+            match short_spelling(&program_data) {
+                Some(short) => {
+                    let sink = short.join("nono").join("nono-r7-missing").join("receipts");
+                    assert!(
+                        !under_by_component_ci(&sink, &real),
+                        "precondition: as written, {} is not under {}",
+                        sink.display(),
+                        real.display()
+                    );
+                    let err = r7_sink_decision(&sink, &real).unwrap_err();
+                    assert!(err.contains("under the real"), "8.3 row: {err}");
+                    println!("r7_path_guard 8.3 row refused: {err}");
+                }
+                None => println!(
+                    "r7_path_guard 8.3 row SKIPPED (no 8.3 name for {})",
+                    program_data.display()
+                ),
+            }
+            // `..`, a missing tail as written, the real sink, a relative path.
+            let dotdot = real.join("..").join("nono").join("receipts");
+            assert!(r7_sink_decision(&dotdot, &real)
+                .unwrap_err()
+                .contains("'..'"));
+            let missing_tail = real.join("nono-r7-missing-tail").join("receipts");
+            assert!(
+                !missing_tail.exists(),
+                "precondition: {}",
+                missing_tail.display()
+            );
+            assert!(r7_sink_decision(&missing_tail, &real).is_err());
+            assert!(r7_sink_decision(&real.join("receipts"), &real).is_err());
+            assert!(r7_sink_decision(Path::new(r"nono-r7-uat\receipts"), &real).is_err());
+            let ok_sink = temp.join("nono-r7-live-guardtest").join("receipts");
+            assert_eq!(
+                r7_sink_decision(&ok_sink, &real).as_deref(),
+                Ok(ok_sink.as_path())
+            );
+
+            // Symlink root guard: never outside %TEMP%, never nested, a fixed leaf.
+            for refused in [
+                program_data.join("nono-r7-symlink-abc"),
+                real.join("nono-r7-symlink-abc"),
+                temp.join("sub").join("nono-r7-symlink-abc"),
+                temp.join("nono-r7-symlink-"),
+                temp.join("nono-r7-symlink-a b"),
+                temp.join("other-root"),
+                temp.join("..").join("nono-r7-symlink-abc"),
+            ] {
+                assert!(
+                    r7_symlink_root_decision(&refused, &temp, &real).is_err(),
+                    "symlink root accepted: {}",
+                    refused.display()
+                );
+            }
+            let ok_root = temp.join("nono-r7-symlink-Ab12");
+            assert_eq!(
+                r7_symlink_root_decision(&ok_root, &temp, &real).as_deref(),
+                Ok(ok_root.as_path())
+            );
+
+            // Fresh-host guard: under ProgramData's direct child, never nono, absent.
+            assert!(r7_fresh_decision(&real.join("receipts"), &program_data, &real).is_err());
+            let nested = program_data
+                .join("nono-r7-fresh-guardtest")
+                .join("sub")
+                .join("receipts");
+            assert!(r7_fresh_decision(&nested, &program_data, &real).is_err());
+            let in_temp = temp.join("nono-r7-live-guardtest").join("receipts");
+            assert!(r7_fresh_decision(&in_temp, &program_data, &real).is_err());
+            let existing = tempfile::tempdir().unwrap();
+            let existing_sink = nono::long_path_name(existing.path())
+                .unwrap()
+                .join("receipts");
+            std::fs::create_dir(&existing_sink).unwrap();
+            let err = r7_fresh_decision(&existing_sink, &temp, &real).unwrap_err();
+            assert!(err.contains("must not exist"), "{err}");
+            let unborn = program_data
+                .join("nono-r7-fresh-guardtest")
+                .join("receipts");
+            assert_eq!(
+                r7_fresh_decision(&unborn, &program_data, &real).as_deref(),
+                Ok(unborn.as_path())
+            );
+            assert!(!unborn.exists() && !ok_sink.exists() && !ok_root.exists());
+            existing.close().unwrap();
+        }
+
+        /// Operator (plan 126.1-87): the held verdict of `NONO_R7_SINK`, read
+        /// only, through production `held_sink_verdict_unhinted` with no seam:
+        /// `sink_verdict=<shape>(<reason>)`.
+        #[test]
+        #[ignore = "operator: reads the verdict of NONO_R7_SINK (plan 126.1-87 UAT, \
+                    scripts/uat-126.1-r7-sink.ps1)"]
+        fn r7_sink_verdict() {
+            let sink = env_sink("NONO_R7_SINK");
+            let _serial = test_sink_root::serial();
+            let before = descriptor(&sink);
+            let verdict = held_verdict(&sink);
+            let reason_text = verdict
+                .as_ref()
+                .map_or_else(|_| String::new(), |v| v.reason.to_string());
+            println!(
+                "sink_verdict={} reason_text={reason_text} sink={}",
+                verdict_text(&verdict),
+                sink.display()
+            );
+            assert_eq!(
+                descriptor(&sink),
+                before,
+                "the read-only verdict changed the sink"
+            );
+        }
+
+        /// Operator (plan 126.1-87, UAT row (d)): on an EXISTING
+        /// `NONO_R7_SINK`, under `capture_logs`, the production guard
+        /// (`ensure_sink_guarded(sink, None, None)`) then the real
+        /// `ReceiptWriter` with a fresh session. Compares the owner+DACL SDDL
+        /// and the label before and after. This tests the unguarded WRITE
+        /// path only: no confined child runs against the sink.
+        #[test]
+        #[ignore = "operator: writes one receipt into an existing NONO_R7_SINK (plan 126.1-87 \
+                    UAT row (d))"]
+        fn r7_unguarded_sink_write() {
+            let sink = env_sink("NONO_R7_SINK");
+            let expect = expect_from_env();
+            let meta = std::fs::symlink_metadata(&sink).unwrap_or_else(|e| {
+                panic!(
+                    "{} must exist (this row never creates it): {e}",
+                    sink.display()
+                )
+            });
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{} must be a plain directory",
+                sink.display()
+            );
+            let _serial = test_sink_root::serial();
+            let verdict = held_verdict(&sink);
+            let before = descriptor(&sink);
+            let id = session_id("unguarded");
+            let mut guard: nono::Result<()> = Ok(());
+            let mut written: nono::Result<()> = Ok(());
+            let logs = crate::test_links::capture_logs(|| {
+                guard = ensure_sink_guarded(&sink, None, None);
+                written = ReceiptWriter::new(id.clone(), &sink)
+                    .and_then(|writer| writer.write_receipt(&sample_receipt(&id)));
+            });
+            let unchanged = descriptor(&sink) == before;
+            let receipt_written = written.is_ok() && sink.join(format!("{id}.jsonl")).is_file();
+            let hint = logs.contains(UNGUARDED_WARNING_TAIL);
+            println!(
+                "r7_unguarded verdict={} guard={} receipt_written={receipt_written} \
+                 descriptor_unchanged={unchanged} unguarded_hint_seen={hint} session={id} sink={}",
+                verdict_text(&verdict),
+                if guard.is_ok() { "Ok" } else { "Err" },
+                sink.display()
+            );
+            println!("r7_unguarded guard_detail={}", first_line(&guard));
+            println!("r7_unguarded writer_detail={}", first_line(&written));
+            assert_expected(&expect, guard.is_ok(), receipt_written, unchanged, hint);
+            if expect == "unguarded" {
+                assert!(
+                    matches!(
+                        verdict,
+                        Ok(SinkVerdict {
+                            shape: SinkShape::Legacy,
+                            reason: LegacyReason::ForeignOwner | LegacyReason::UntrustedAncestor(_)
+                        })
+                    ),
+                    "unguarded needs a ForeignOwner or UntrustedAncestor verdict"
+                );
+            }
+        }
+
+        /// Operator (plan 126.1-87, UAT row (e)): a MISSING `NONO_R7_SINK`
+        /// whose parent is a user-created direct child of the OS ProgramData
+        /// (never `nono`). The production guard creates parent and sink (no
+        /// seam), then the real writer writes one receipt. The sink's
+        /// descriptor must equal a twin made by `create_missing_sink` alone
+        /// (the guard wrote nothing beyond the create) and must not change
+        /// with the write. `NONO_R7_ALLOW_TEMP=1` (a test switch the harness
+        /// never sets) admits a direct child of %TEMP% instead.
+        #[test]
+        #[ignore = "operator: creates NONO_R7_SINK under a ProgramData sibling (plan 126.1-87 \
+                    UAT row (e))"]
+        fn r7_fresh_host_programdata() {
+            assert_not_elevated();
+            let raw = PathBuf::from(
+                std::env::var_os("NONO_R7_SINK")
+                    .unwrap_or_else(|| panic!("NONO_R7_SINK must be set")),
+            );
+            let allow_temp = std::env::var("NONO_R7_ALLOW_TEMP").is_ok_and(|v| v == "1");
+            let temp = long_temp();
+            let base = if allow_temp {
+                temp.clone()
+            } else {
+                nono::known_folder_program_data().unwrap()
+            };
+            let sink = r7_fresh_decision(&raw, &base, &real_nono())
+                .unwrap_or_else(|why| panic!("NONO_R7_SINK: {why}"));
+            let expect = expect_from_env();
+            let parent = sink.parent().unwrap().to_path_buf();
+            let _serial = test_sink_root::serial();
+            let id = session_id("fresh");
+            let mut guard: nono::Result<()> = Ok(());
+            let mut written: nono::Result<()> = Ok(());
+            let mut after_guard = (None, None);
+            let logs = crate::test_links::capture_logs(|| {
+                guard = ensure_sink_guarded(&sink, None, None);
+                after_guard = descriptor(&sink);
+                written = ReceiptWriter::new(id.clone(), &sink)
+                    .and_then(|writer| writer.write_receipt(&sample_receipt(&id)));
+            });
+            let after_write = descriptor(&sink);
+            // The twin: the create path alone, in the same parent (an empty
+            // capped directory the parent's owner can remove).
+            let twin = parent.join(format!("receipts-twin-{}", std::process::id()));
+            let twin_descriptor = match create_missing_sink(&twin) {
+                Ok(()) => descriptor(&twin),
+                Err(_) => (None, None),
+            };
+            let twin_removed = std::fs::remove_dir(&twin).is_ok();
+            let unchanged = after_guard.0.is_some()
+                && after_guard == twin_descriptor
+                && after_write == after_guard;
+            let verdict = held_verdict(&sink);
+            let receipt_written = written.is_ok() && sink.join(format!("{id}.jsonl")).is_file();
+            let hint = logs.contains(UNGUARDED_WARNING_TAIL);
+            println!(
+                "r7_fresh verdict={} guard={} receipt_written={receipt_written} \
+                 descriptor_unchanged={unchanged} unguarded_hint_seen={hint} twin_removed=\
+                 {twin_removed} session={id} sink={}",
+                verdict_text(&verdict),
+                if guard.is_ok() { "Ok" } else { "Err" },
+                sink.display()
+            );
+            println!("r7_fresh guard_detail={}", first_line(&guard));
+            println!("r7_fresh writer_detail={}", first_line(&written));
+            if under_by_component_ci(&parent, &temp) {
+                // A capped sink holding a chain file needs elevation to remove.
+                println!("r7_fresh scratch kept: residue_path='{}'", parent.display());
+            }
+            assert_expected(&expect, guard.is_ok(), receipt_written, unchanged, hint);
+            if expect == "unguarded" {
+                assert!(
+                    matches!(
+                        verdict,
+                        Ok(SinkVerdict {
+                            shape: SinkShape::Legacy,
+                            reason: LegacyReason::UntrustedAncestor(_)
+                        })
+                    ),
+                    "a fresh host's sink is Legacy(UntrustedAncestor) (plan 75)"
+                );
+            }
+        }
+
+        /// Operator (plan 126.1-87, fixture S): under `NONO_R7_SYMLINK_ROOT`
+        /// (a direct child of %TEMP%), pre-creates `receipts` with its
+        /// inherited %TEMP% DACL (asserted: not protected), writes one
+        /// protected segment through the real `ReceiptWriter` (no seam), and
+        /// prints the fixture line. The link path does not exist; the
+        /// elevated BLOCK R7-S makes it a FILE symlink to the segment.
+        ///
+        /// Not `create_missing_sink`: in a capped sink the link an
+        /// administrator creates inherits only SYSTEM and Administrators, so
+        /// every open of it by this user fails "Access is denied" before the
+        /// no-follow code can see the reparse point (measured, plan 87). The
+        /// inherited DACL lets the user open the link object itself, so the
+        /// refusal below proves the reparse check, and the whole root stays
+        /// removable by its owner (plan 76 test hygiene).
+        #[test]
+        #[ignore = "operator: builds the R7-S symlink fixture under NONO_R7_SYMLINK_ROOT (plan \
+                    126.1-87)"]
+        fn r7_symlink_fixture_prepare() {
+            let root = symlink_root_from_env();
+            std::fs::create_dir_all(&root).unwrap();
+            let sink = root.join("receipts");
+            assert!(
+                std::fs::symlink_metadata(&sink).is_err(),
+                "{} already exists; use a fresh root",
+                sink.display()
+            );
+            let _serial = test_sink_root::serial();
+            std::fs::create_dir(&sink).unwrap();
+            let sink_sddl = nono::owner_dacl_sddl(&sink).unwrap();
+            let dacl = &sink_sddl[sink_sddl.find("D:").unwrap()..];
+            assert!(
+                !dacl.starts_with("D:P") && dacl.contains("ID;"),
+                "the fixture sink must carry an inherited, unprotected DACL: {sink_sddl}"
+            );
+            let id_b = session_id("symlink-b");
+            quiet(|| {
+                let writer = ReceiptWriter::new(id_b.clone(), &sink).unwrap();
+                writer.write_receipt(&sample_receipt(&id_b)).unwrap();
+            });
+            let target = sink.join(format!("{id_b}.jsonl"));
+            let link = sink.join(format!("{}.jsonl", session_id("symlink-a")));
+            assert!(target.is_file(), "{}", target.display());
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "{}",
+                link.display()
+            );
+            println!(
+                "r7_symlink_fixture sink={} target={} link={}",
+                sink.display(),
+                target.display(),
+                link.display()
+            );
+        }
+
+        /// Operator (plan 126.1-87, UAT row (f); R6-B-WR-02): the sink of
+        /// fixture S must hold exactly one regular segment and one FILE
+        /// symlink `<sidA>.jsonl` pointing at it (BLOCK R7-S). The writer
+        /// (`ReceiptWriter::new`), the chain hold (`hold_session_chain_file`)
+        /// and the verify report for sidA must each refuse it as a reparse
+        /// point, and the target's length and bytes must not change.
+        #[test]
+        #[ignore = "operator: needs BLOCK R7-S's file symlink under NONO_R7_SYMLINK_ROOT (plan \
+                    126.1-87 UAT row (f))"]
+        fn r7_symlink_segment_refused() {
+            use sha2::{Digest, Sha256};
+            use std::os::windows::fs::FileTypeExt;
+
+            let root = symlink_root_from_env();
+            let sink = root.join("receipts");
+            let mut links = Vec::new();
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(&sink).unwrap() {
+                let path = entry.unwrap().path();
+                let is_jsonl = path.extension().is_some_and(|e| e == "jsonl");
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                if is_jsonl && kind.is_symlink_file() {
+                    links.push(path);
+                } else if is_jsonl && kind.is_file() {
+                    files.push(path);
+                }
+            }
+            assert_eq!(
+                (links.len(), files.len()),
+                (1, 1),
+                "precondition: exactly one file symlink (made by BLOCK R7-S) and one segment in {}",
+                sink.display()
+            );
+            let (link, target) = (links.remove(0), files.remove(0));
+            assert_eq!(
+                std::fs::canonicalize(&link).unwrap(),
+                std::fs::canonicalize(&target).unwrap(),
+                "precondition: the link must point at the fixture's segment"
+            );
+            let id_a = link
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap()
+                .to_string();
+            let read_target = || {
+                let bytes = std::fs::read(&target).unwrap();
+                (bytes.len(), Sha256::digest(&bytes).to_vec())
+            };
+            let before = read_target();
+            // Positive control: a FOLLOWING open of the link reads the
+            // target's bytes, so the link is live and the attack is visible.
+            let follows = std::fs::read(&link)
+                .ok()
+                .map(|b| (b.len(), Sha256::digest(&b).to_vec()))
+                == Some(before.clone());
+            let _serial = test_sink_root::serial();
+
+            let writer = quiet(|| ReceiptWriter::new(id_a.clone(), &sink).map(|_| ()));
+            let hold =
+                super::super::super::launch::hold_session_chain_file(&sink, &id_a).map(|_| ());
+            let report = build_verify_report(&id_a, &sink).unwrap();
+            let json = verify_report_json(&report);
+            let primary_error = json["segments"]
+                .as_array()
+                .and_then(|s| s.iter().find(|seg| seg["segment"] == "primary"))
+                .and_then(|seg| seg["error"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let says_reparse = |r: &nono::Result<()>| {
+                r.as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("reparse point"))
+            };
+            let writer_refused = says_reparse(&writer);
+            let hold_refused = says_reparse(&hold);
+            let verify_failed =
+                json["verified"] == false && primary_error.contains("reparse point");
+            let target_unchanged = read_target() == before;
+            println!(
+                "r7_symlink writer_refused={writer_refused} hold_refused={hold_refused} \
+                 verify_failed={verify_failed} target_unchanged={target_unchanged} \
+                 link_follows_control={follows} link={} target={}",
+                link.display(),
+                target.display()
+            );
+            println!("r7_symlink writer_detail={}", first_line(&writer));
+            println!("r7_symlink hold_detail={}", first_line(&hold));
+            println!("r7_symlink verify_detail={primary_error}");
+            assert!(
+                follows,
+                "positive control failed: a following read of the link does not return the \
+                 target's bytes, so the fixture cannot show the attack"
+            );
+            assert!(
+                writer_refused && hold_refused && verify_failed && target_unchanged,
+                "the writer, the hold and verify must each refuse the file symlink"
+            );
+        }
+    }
 }
 
 /// Plan 126.1-78 Task 3 (R6-B-CR-01, plan check W2 / iteration 3 W-E): the

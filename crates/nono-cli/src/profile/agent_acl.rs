@@ -1633,6 +1633,42 @@ mod tests {
         let verdict = crate::receipt_sink::sink_verdict(&sink);
         println!("acl_scratch outcome={expect} sink_ok={sink_ok} sink_verdict={verdict:?}");
     }
+
+    /// Live, operator-driven (plan 126.1-87, the plan-79 profile-object
+    /// `/reset`). Creates, writes and deletes nothing: `NONO_R3_ACL_PROFILE_DIR`
+    /// is a profile directory, judged by the ProfileObject rule;
+    /// `NONO_R3_ACL_EXPECT` is `refused` or `accepted`. A refusal prints the
+    /// profile-object remedy (`setup_hint`, with `/reset`) for THIS directory
+    /// and an end marker.
+    #[test]
+    #[ignore = "operator-driven; needs NONO_R3_ACL_PROFILE_DIR and NONO_R3_ACL_EXPECT"]
+    fn agent_acl_live_profile_dir() {
+        let dir = PathBuf::from(std::env::var("NONO_R3_ACL_PROFILE_DIR").unwrap());
+        let expect = std::env::var("NONO_R3_ACL_EXPECT").unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        assert!(dir.is_dir(), "{} must be a directory", dir.display());
+        let sddl = nono::owner_dacl_sddl(&dir).unwrap();
+        match (
+            expect.as_str(),
+            classify_owner_dacl(&sddl, AclRole::ProfileObject),
+        ) {
+            ("refused", Err(why)) => {
+                let err = refuse(
+                    "live",
+                    &format!("the directory: {why}"),
+                    &dir,
+                    AclRole::ProfileObject,
+                )
+                .to_string();
+                println!("{err}");
+                println!("----- end of remedy block -----");
+                println!();
+            }
+            ("accepted", Ok(())) => {}
+            (e, other) => panic!("expected {e}, the ProfileObject rule gave {other:?}"),
+        }
+        println!("acl_profile_dir outcome={expect} dir={}", dir.display());
+    }
 }
 
 /// The Windows PowerShell 5.1 parser check shared by every printed-remedy
