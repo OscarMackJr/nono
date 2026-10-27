@@ -95,7 +95,8 @@ Residuals left by the round-3 gap closure (plans 126.1-35 to 126.1-43). Each is 
    `send_error` calls on capture-deny paths are small client writes with no bound of their own. No end-to-end test drives
    a started `ProxyHandle` with a shortened bound (the session FQDN cannot be loopback). Follow-up: measure with the real
    services during Liam gate 1.
-6. **Teardown residuals (plan 42; accepted).** The console handler waits on `run_lock` outside the 4 s close-event budget;
+6. **Teardown residuals (plan 42; accepted). The `run_lock` part is SUPERSEDED by plan 126.1-84** (bounded at 4.5 s after a
+   close event, both lock orders counted; "From plan 126.1-88"). Original: the console handler waits on `run_lock` outside the 4 s close-event budget;
    the refusal emitter on the console path has no bound of its own (it runs before `.end.json`, after the revoke); an
    abandoned revoke worker may still complete and `.end.json` then says `key_revoked: false`.
 7. **RESOLVED in plan 126.1-52 (R4-B-IN-01).** `UserKeyDigest::matches` now compares through `nono_proxy::token::constant_time_eq` over a `Zeroizing` candidate (test `user_key_digest_matches_constant_time`); the contract residual is withdrawn. Original text: **The supervisor-side user-key digest compare is not constant time (plan 40).** `UserKeyDigest::matches` uses `==` on
@@ -153,7 +154,8 @@ Residuals left by the round-4 gap closure (plans 126.1-45 to 126.1-52). Each is 
 7. **The shared `unknown-session.broker.jsonl` (T-126.1-202, accepted).** With per-file DACLs a second user's broker
    refuses to resume the first user's segment and degrades visibly. Safe session ids are the normal case. Follow-up:
    per-user names for the fallback segment, if this ever matters.
-8. **Operator-side, not code: migrate the real `C:\ProgramData\nono\receipts`.** The operator host's real sink is Legacy
+8. **RESOLVED by the operator on 2026-10-26 (ae3aca3b; see 71 #15 and "From plan 126.1-88").** Original text:
+   **Operator-side, not code: migrate the real `C:\ProgramData\nono\receipts`.** The operator host's real sink is Legacy
    (read-only check). Without the elevated setup block (contract section 6.4 "Receipt sink"), every agent session on
    that host is refused at the sink step (fail-secure). This is the operator's call and is not part of any UAT; no test
    writes under `C:\ProgramData\nono`.
@@ -165,7 +167,11 @@ Residuals left by the round-4 gap closure (plans 126.1-45 to 126.1-52). Each is 
    local user, and before plan 126.1-62 another user could plant a well-formed `<sid>.broker.jsonl` that
    `nono receipt verify` reported as verified, i.e. ADD records to a victim's session. Since plan 126.1-62 a planted
    segment fails verify as foreign, foreign writer or not-produced; what remains is denial of service plus a whole
-   session planted under an unused id, which verifies with the planter's writer SID); `nono-agentd` tenants are not agent sessions and their chain-file arm on a legacy sink is not covered and not
+   session planted under an unused id, which verifies with the planter's writer SID; **corrected again by plan
+   126.1-88 (R6-B-CR-01):** "a planted segment fails verify" was false for a SAME-USER Low-IL planter on a Legacy
+   sink under the old Low label, which could create a protected-shape segment that verified; since plan 126.1-78 verify
+   FAILS any segment carrying a label below Medium, proven end to end against a real Low-IL forgery, and since plan
+   126.1-76 the Low-IL arms never run beside a non-Hardened sink); `nono-agentd` tenants are not agent sessions and their chain-file arm on a legacy sink is not covered and not
    measured; a hard supervisor kill releases the chain hold; the non-quiet `revoke_blocking` still drops its runtime
    normally (plan 44 item 6 extends to a detached blocking-pool resolver thread on the quiet path).
 10. **RESOLVED in plan 126.1-58 (1f4d124e; R5-B-IN-03, R5-C-IN-12).** Every printed block ends on the prose line
@@ -265,7 +271,10 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
     `.receipt.json` keeps the stale `Ran` bytes (fails the validity rule) and a held `.agent.json` survives; two
     fixed `nono_security` warnings mark it, both now asserted. Every other held/released state ends with a correct
     `Refused` projection (plan 126.1-66). Follow-up: none; consumers apply the validity rule.
-11. **Legacy sink, non-agent sessions: other sessions' CLOSED segments are deletable (53 #3, unchanged; operator
+11. **RESOLVED for the Low-IL arms by plans 126.1-74 and 126.1-76; stays for the WriteRestricted arm as measured (see
+    "From plan 126.1-88").** The PTY arm is refused beside every non-Hardened sink (W6), and under the Medium
+    `NO_WRITE_UP` guard a Low-IL child's create, rename and delete were measured denied. Original text:
+    **Legacy sink, non-agent sessions: other sessions' CLOSED segments are deletable (53 #3, unchanged; operator
     decision 2026-10-25 kept).** Each session's own live CLI segment (until the job is empty, plan 126.1-67) and the
     broker's own live segment (until its child's wait returns, plan 126.1-61) are held; closed ones are not. Also:
     the PTY broker arm is still NOT refused on a Legacy sink (non-agent only), measured live: without the hold the
@@ -286,12 +295,20 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
     non-agent sessions that wrote a chain record now drain (terminate descendants) before release; the proxy's
     collision refusals, `expires_in` clamp, capture client-write audit and bounded reverse 502; `SINK_ENV_NAMES`
     refused as user-key sources.
-15. **Operator-side: migrate the real `C:\ProgramData\nono\receipts` (53 #8, unchanged).** The real sink is
+15. **RESOLVED by the operator on 2026-10-26 (ae3aca3b).** The operator ran the 12-line block on the real sink from an
+    elevated PowerShell; `real_sink_verdict=Hardened(None)` (`126.1-UAT.md` "Operator action 2026-10-26"). Original
+    text: **Operator-side: migrate the real `C:\ProgramData\nono\receipts` (53 #8, unchanged).** The real sink is
     `Legacy(Descriptor)` (read only). Until the operator runs the 12-line block on it, every agent session on this
     host is refused at step 2. The operator's call; no test or UAT writes there.
 16. **Hold identity is shape plus session tail, not a file index (plan 126.1-67).** `MetadataExt::file_index` is
     unstable on Rust 1.82, and threading the gate's creating handle out would touch about twelve gate test call sites.
     A same-user unsandboxed substitute is out of the threat model; the sandboxed child cannot create in the sink.
+    **Premise corrected by plan 126.1-88 (R6-B-CR-01):** "the sandboxed child cannot create in the sink" was measured
+    for the WriteRestricted child only; the PTY arm's Low-IL child COULD create on a Legacy sink under the old Low
+    label (plan 74 control `control_create=succeeded`). It now rests on: the Low-IL arms refused beside a non-Hardened
+    sink (W6, plan 76); the Medium `NO_WRITE_UP` guard (Low-IL create measured denied, plan 74); WriteRestricted and
+    AppContainer creates measured denied on the guarded and unguarded Legacy shapes (plans 46, 75); verify failing a
+    Low-labelled segment (plan 78); and, since plan 126.1-77, a session-bound resume and broker hold.
     Follow-up: a file-ID compare once `file_index` is stable (or via `GetFileInformationByHandle` on both handles).
 17. **`nono-agentd` tenant chain files are not covered (plan 52 carry-forward, unchanged).** No chain-file hold, the
     legacy-tolerant guard, an AppContainer child whose delete reach on a legacy sink was never probed. Reason: daemon
@@ -311,10 +328,14 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
     an EARLIER top-level `#[cfg(test)]` item ends the scan early (blind below it), and production code below the test
     module is not scanned. Follow-up: route them through `cfg_test_regions::production_code` (CLI) and one shared,
     lexer-based helper for the proxy.
-20. **Verify does not check** hard-link counts, `EntryPath::Broker` on broker records, or the in-record `session_id`
+20. **RESOLVED by plan 126.1-78 except hard links.** Verify now fails a record that names another session and a record
+    whose entry path does not match the segment kind; hard-link counts are still not checked (T-126.1-305, accepted;
+    "From plan 126.1-88"). Original text: **Verify does not check** hard-link counts, `EntryPath::Broker` on broker records, or the in-record `session_id`
     against the file name (plan 126.1-62). A whole session planted under an unused id by another account verifies as
     protected with that account's writer SID (printed). Follow-up: the in-record `session_id` check is cheap.
-21. **Gate footprint on the real sink (this round, plan 126.1-71 Task 2).** Read-only deep snapshot
+21. **Footprint statement SUPERSEDED by plan 126.1-88:** from plan 89 on, a change to the real tree's descriptors is a
+    FAIL, not a footprint (the real sink is Hardened since 2026-10-26; the gate binaries' chain-file writes remain the
+    known footprint). Original text: **Gate footprint on the real sink (this round, plan 126.1-71 Task 2).** Read-only deep snapshot
     (`Get-SinkSnapshot`, the r6 harness's own function) of `C:\ProgramData\nono\receipts`: BEFORE the gate
     `sha256=9098843b1e19f1a0f04f33f345f7267138aaa8df238f6aa820f5af6b0b32f490 entries=610` (identical to plan
     126.1-70's); AFTER three gate passes
@@ -364,7 +385,8 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
     `route_upstream` (not request input) and returns `false` (fail closed) on a parse error; its one production
     caller is `resolve_upstream_target`. The whole-file production scan exposed it; it is not a new ungated upstream
     parse.
-24. **Plans 126.1-66/67: the console-close budget.** `CLOSE_PATH_BOUNDED_WAITS_MILLIS` = 500 (drain) + 3000 (revoke
+24. **Plans 126.1-66/67: the console-close budget (SUPERSEDED by plan 126.1-84: HANDLER-FIRST 4000 ms and MAIN-FIRST 3560 ms,
+    each plus 500 ms slack; the constants below are gone).** `CLOSE_PATH_BOUNDED_WAITS_MILLIS` = 500 (drain) + 3000 (revoke
     cap) + 500 (join margin) + 400 (stale retry, 2 x 4 x 50 ms) = 4400 ms, and a compile-time assert requires
     4400 + `CLOSE_PATH_MIN_SLACK_MILLIS` (500) < 5000 (OS deadline); actual slack 600 ms. Hold identity = protected
     shape + session tail through the held handle. Drain-before-release: `release_session_guards` drains whenever a
@@ -387,3 +409,152 @@ stated, with the same reason, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 
     (timing) and `receipt_sink::tests::writer_holds_sink_and_parent` (post-drop rename denied once under full-suite
     load, likely the EDR; plan 126.1-69 added a bounded retry on the post-drop renames only). A failure of the
     latter now means the while-held check or 5 denials, both real signals.
+
+## From plan 126.1-88 (2026-10-27)
+
+Residuals and decisions left by the round-7 gap closure (plans 126.1-72 to 126.1-87) of the round-6 review. Each is
+stated, with the same reason and from its measurement, in `proj/AGENT-KEY-SESSION-CONTRACT.md` (sections 1, 3 (e),
+4, 5, 6.4 "Receipt sink", 8 and the compatibility notes). Each has a reason and a follow-up. Outcomes only the operator
+can show are left to the plan-89 UAT and worded that way. The real sink `C:\ProgramData\nono\receipts` is Hardened
+since the operator migrated it on 2026-10-26 (`ae3aca3b`); nothing below assumes it is Legacy.
+
+### Status changes to earlier items
+
+1. **71 #15 (migrate the real sink) RESOLVED by the operator, `ae3aca3b`.** `real_sink_verdict=Hardened(None)`,
+   re-read by plans 74 to 87. 53 #8 is resolved with it.
+2. **71 #11 RESOLVED for the Low-IL arms;** it stays for the WriteRestricted arm (item 12 below).
+3. **71 #16's premise corrected** (the Low-IL child could create under the old Low label; see 71 #16).
+4. **71 #20 RESOLVED except hard links** (plan 78: record-session and entry-path rules; item 13 below).
+5. **71 #21's footprint statement superseded:** from plan 89 on, a change to the real tree's descriptors is a FAIL, not
+   a footprint. The gate binaries' chain-file writes remain the known footprint.
+6. **53 #9's correction corrected again** (a same-user Low-IL planter; see 53 #9).
+7. **44 #6 and 71 #24 superseded for the close path** by plan 84 (item 17 below).
+8. **Correction to the fifth run's record (`126.1-UAT.md`, 2026-10-26, R6-C-WR-04):** its `real_sink_untouched` PASS
+   (`ecdc77c3...`, 627 entries) covered only the classes the plan-70 snapshot saw: owner and DACL, labels, length,
+   `LastWriteTimeUtc`, content and descriptor hashes of `nono\receipts`. It could not see alternate data streams,
+   attributes, the group SID, hard links, unreadable entries or link targets, and it did not cover `nono\` or
+   `nono\profiles`. The plan-86 library snapshots the whole `C:\ProgramData\nono` with those classes (682 entries, 0
+   unreadable at plan 87). Follow-up: none; the plan-89 UAT uses the library.
+
+### Decisions (each with its reason)
+
+9. **W6 (operator decision): the Low-IL arms (`BrokerLaunch` PTY, `LowIlPrimary`) are refused beside ANY sink that is
+   not Hardened** (plan 76), fail-closed and whatever `RequireReceipts` says, at the Gate stage before resume. The
+   broker decides from its held verdict BEFORE the `Ran` write and, beside a non-Hardened sink, writes `Refused`, never
+   `Ran`, then terminates the child. No corrective `Refused` record is written for a Gate-stage refusal of a non-agent
+   session (`post_spawn_refusal_owed` is false for the Gate stage; the refusal is the returned error). Reason: such a
+   child is an integrity-level subject only, so on a Legacy sink the label is its sole barrier, and an unclassifiable
+   sink gives no barrier the supervisor can state. It supersedes the unattended default "PTY arm refused only when the
+   sink guard fails". Cost on this host: none (`decision_ok=true` for both arms on the Hardened real sink). Follow-up:
+   none.
+10. **The Medium `NO_WRITE_UP` label kept as depth** on Legacy sinks (plan 74), with a read-back through the held
+    handle. Reason: it is the explicit form of the implicit label, it closes the Low-IL creator measured live (create,
+    rename and delete denied), and it costs nothing on the arms that still run there. Follow-up: none.
+11. **W13: the unguarded write KEPT, not narrowed** (plan 75). On `Legacy(ForeignOwner)` / `Legacy(UntrustedAncestor)`
+    sinks whose labels pass, non-agent receipts are written with no descriptor write and the LegacyUnguarded warning.
+    Reason: every WriteRestricted and AppContainer attempt (create, append, delete, sink DACL write, sink rename) was
+    measured denied on that shape with positive controls; the old guard always failed there and wrote no receipt.
+    Follow-up: the plan-89 UAT rows (d) foreign-owner and (e) fresh-host ProgramData prove the write path on real trees;
+    row (d) runs no confined child.
+12. **The stricter label rule** (plan 73): every label ACE, whatever its flags, must be at least Medium and carry
+    `NO_WRITE_UP`; no inherit-only or inheritable exemption. Reason: an inheritable label reaches every chain file as
+    an effective label (premise 4), and no legitimate sink label lacks `NO_WRITE_UP`. Follow-up: none.
+13. **A shared case table instead of one shared lexer** for the three `#[cfg(test)]` classifiers (plans 82, 83).
+    Reason: the CLI and the proxy are separate crates and the proxy cannot depend on CLI code; the rule as data
+    (`crates/nono-cli/src/cfg_test_region_cases.txt`, 24 cases) is enforced in all three. Follow-up: add a case for any
+    new shape.
+14. **The drop-guard design** (plan 80): `AuditOnDrop`, with `Drop` the single emit point, at the four sites whose
+    status is known only at the first chunk; record-first at the capture relay, CONNECT and external. Reason: it covers
+    completion, every early return and cancellation with one emit; a `finish()` would reintroduce a path that skips it.
+    Follow-up: none.
+15. **The frozen-legacy shape recognised narrowly** (plan 78 orchestrator addendum): exactly the operator's
+    `/inheritance:d` freeze shape is LEGACY, never protected. Reason: our own remedy had turned 379 of 421 real sessions
+    foreign; a superset rule would weaken the foreign class. Measured after: 0 foreign, 354 legacy-unprotected, 43
+    protected, 25 MISSING-broker (unchanged since plan 62). Follow-up: the 25 MISSING-broker sessions stay an operator
+    investigation (71 #3).
+16. **The r5 and r6 UAT harnesses retired** (plan 86): stubs that exit 3 and point at `scripts/uat-126.1-r7-sink.ps1`.
+    Reason: their snapshot was blind to whole classes, their base guard compared spellings, and their elevated text
+    used unvalidated paths (R6-C-WR-04/05/06); the shared library replaces all three. Follow-up: none.
+
+### Residuals (accepted unless stated)
+
+17. **Console close bounds (plan 84).** HANDLER-FIRST 4000 ms and MAIN-FIRST 3560 ms, each with 500 ms slack under the
+    5000 ms OS deadline, both compile-time asserts; the handler gives up on `run_lock` at 4.5 s after the event without
+    revoking. The four remaining plain lock waits (registration slot, `ctx.target`, `ctx.refusal_emitter`,
+    `ctx.refused_projection`) are brief by construction. Residual (T-126.1-321): the emitter's and `.end.json`'s I/O
+    have no bound of their own and are covered only by the slack; an overrun ends the process mid-write and the key TTL
+    is the backstop. Follow-up: none unless an overrun is observed.
+18. **WriteRestricted on a Legacy sink (53 #3 / 71 #11 remainder, as measured).** A WriteRestricted child can still
+    delete other sessions' CLOSED chain files on a guarded Legacy sink (FILE_DELETE_CHILD; the restricted pass does not
+    check DELETE; the Medium label does not apply to a Medium-IL child). Own live segments are held until the job is
+    empty. Follow-up: the operator migrates any Legacy sink.
+19. **Broker segment hold ends at the broker's DIRECT child (W3).** Descendants keep running in the job until the CLI
+    drains. Under the Medium guard a Low-IL child was measured unable to delete even an unheld segment
+    (`foreign_delete_succeeded=false`, plan 74); where a closed broker segment is deleted anyway, verify FAILS the
+    missing expected segment. Follow-up: hold until the job is empty, if ever needed.
+20. **Unguarded Legacy sinks:** the owner of the sink or of the failing ancestor can rename or delete records there
+    (owner-rename control measured). Stated in the LegacyUnguarded hint. Follow-up: the operator migrates the sink.
+21. **Hard links to chain files (T-126.1-305).** Not a reparse point, not refused, not counted by verify. Creating one
+    needs `FILE_WRITE_ATTRIBUTES` on the target, which the chain-file DACL grants to no non-trusted principal. Not
+    probed live. Follow-up: a link-count check in verify if it ever matters.
+22. **A single other user owning an uncapped Legacy sink** is warned, not refused (R6-B-IN-02 second half). Follow-up:
+    optionally refuse a non-current-user uncapped owner for other users' sessions.
+23. **`create_dir_all` can create a missing PARENT through a link above it** before the no-follow parent check refuses
+    the sink (plan 74). No sink or record is created there. Follow-up: a no-follow create of each missing component.
+24. **Ordering operators between digests (T-126.1-314, accepted, plan 81).** Not in the 16 forbidden forms; they cannot
+    be told apart lexically from legitimate comparisons. Behaviour tests are primary. Follow-up: none.
+25. **Payload-scan class limits (plan 83).** `Display` / `.to_string()` / `format!` on a `Value`, a type-inferred
+    `parse()`, aliases and non-serde mechanisms are outside the lexical scan. Follow-up: none; behaviour tests carry
+    them.
+26. **Classifier limits (plans 82, 83).** The CLI does not handle a multi-line attribute whose last line carries the
+    item (add a table case to drive it); a proxy gated multi-line statement whose first line balances without `;`
+    closes early (safe direction). The line-anchored cuts of 71 #19 are unchanged. Follow-up: 71 #19.
+27. **Sibling-directory reads in packaged crates (plans 81, 83).** `compare_forms_parity` and the two proxy case-table
+    tests read files from `../nono-cli/src` at test time and FAIL loudly in a packaged proxy crate, by design. The
+    release graph is unaffected. Follow-up: none.
+28. **Time-guard limits (plan 81).** `time_arithmetic_checked_structurally` sees only `let` bindings initialised
+    directly from `Instant::now()`; a helper, a field or a parameter is outside it. Follow-up: none; behaviour tests are
+    primary.
+29. **Exchange-record cancel windows outside the `AuditOnDrop` class (plan 80).** A cancellation during the forward
+    upstream request write, inside `write_upstream_or_deny`, during the capture relay's upstream read before its record,
+    or while draining the enterprise proxy's response headers leaves no allow and no deny record. The discovery test
+    scans four files and does not follow aliased imports. Follow-up: a later sweep (a guard built earlier would
+    double-log with the write-failure `log_denied`).
+30. **Profile remedies (plan 79).** `/reset` without `/T` does not clear explicit ACEs on the parent's OTHER children
+    (`profiles`, `nono-poc-root.pem`), and when the ProfileObject refusal is for the profile FILE the printed remedy is
+    still the directory's, which is not proven to clear an explicit ACE on the file. Follow-up: a per-file
+    `icacls '<file>' /reset` line in the next remedy plan. The profile-object remedy is now 4 lines with `/reset`; its
+    elevated half is the plan-89 UAT's (block R7-P).
+31. **Retained handles from before the real-sink migration.** As `126.1-UAT.md` states: a handle opened before
+    2026-10-26 keeps its old rights until it closes. Follow-up: restart `nono-agentd` for a clean state.
+32. **The `nono_security` Legacy warning text is stale on unguarded sinks.** `LEGACY_SINK_WARNING` (and the broker's
+    `MIRROR_LEGACY_SINK_WARNING`) still say "applying the phase-118 guard" where the guard makes no write. It lives in
+    code, so it is recorded here, not fixed (plan 88 changes no code). Follow-up: reword both mirrors and the
+    `legacy_sink_warns_once_per_path` tests together.
+
+### Deferred test and harness items
+
+33. **`fresh_host_sink_unseamed` leaves an undeletable `%TEMP%\.tmpfresh*` on EVERY run** of `--bin nono`,
+    `--bin nono-agentd` or a `receipt_sink::` selector (plan 75): its capped sink's chain file has no DELETE for the
+    user. Follow-up: move it to `#[ignore]` (or a UAT step), or pre-create its parent so the sink is removable.
+34. **`agent_hold_job_job_handle_owned` handle-reuse flake** (plan 84): it checks that a closed handle VALUE is
+    invalid, and Windows reuses freed values under the parallel full run (failed once, passed 5/5 alone). Follow-up:
+    compare with `CompareObjectHandles` (Windows 10+) against a second duplicate, or count the job's open handles.
+35. **`broker_legacy_warns_once_per_path` flake, seen once** (plan 73, 1 of 9 full broker runs). Likely the tracing
+    callsite-interest race; new Legacy-guard tests run under `capture_logs` (plan 74 hygiene). Follow-up: watch; apply
+    the same `capture_logs` wrapping if it recurs.
+36. **`template_env_names_cover_expand_vars` sees only literal names** (plan 85): a non-literal `env::var` in
+    `expand_vars` would go unseen. Follow-up: switch it to `env_reads_strict`, as the sink test did.
+37. **The r7 harness perturbation P1 was NOT run** (plan 87): the permission classifier blocked the Edit
+    (`r7_sink_decision` made to accept everything) as "Security Weaken", and it was not routed around. The guard is
+    covered by plan 86's P4 (the same decision as `r6_sink_decision`) and by the live refusal of the 8.3 spelling
+    `C:\PROGRA~3\nono\...`. Follow-up: plan 89's audit records it as unproven by perturbation; run it in a session that
+    permits the Edit if the operator wants it.
+
+### Operator UAT items (plan 89)
+
+38. To be proven by the plan-89 UAT, not yet measured: R7-S (FILE-symlink refusal on a host where only an administrator
+    creates symlinks; this host lets the user create them, and the non-elevated run was green), R7-A (the 13-line block
+    with the parent `/reset` from an explicit foreign ACE, owner Administrators), R7-P (profile-folder `/reset`), and
+    the plan-75 foreign-owner (d) and fresh-host (e) rows. Run order: prepare `-WhatIfPaths`, prepare, elevated
+    R7-A/R7-P/R7-B/R7-S, verify, elevated R7-Z, cleanup.
