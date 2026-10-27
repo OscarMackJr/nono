@@ -4,9 +4,9 @@
 **Phase:** 126.1 - Agent-Key Session Contract (NONO v0.4.1 sections 3-4, v0.4.2 sections 2-3, v0.4.3 sections 3-9)
 **Date:** 2026-10-27 (corrected by plan 126.1-88 after plans 126.1-72 through 126.1-87, the round-7 gap closure of the round-6 review; corrected on 2026-10-26 after plans 126.1-54 through 126.1-70, the round-6 gap closure of the round-5 review; earlier corrections on 2026-10-25 after plans 126.1-45 through 126.1-52, on 2026-10-24 after plans 126.1-35 through 126.1-43, after plans 126.1-24 through 126.1-33 and, on 2026-10-23, 126.1-15 through 126.1-21; the first version was 2026-10-22)
 **Audience:** the Liam owner (consumer, gate 1) and the spec owner (NONO v0.4.x)
-**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `a4554a40` (the tree plan 126.1-88 corrects; it contains plans 126.1-72 through 126.1-87). Text written by plan 126.1-71 was verified against `36a51111`, and text written by plan 126.1-53 against `1d83acea`.
+**Verified against:** branch `milestone/v2.13-carryforward-closeout`, commit `a4554a40` (the tree plan 126.1-88 corrects; it contains plans 126.1-72 through 126.1-87). Code cites were converted to symbols by plan 126.1-94 against `fbc0312a`, with each named symbol confirmed present at `ff034bda` (after plans 126.1-90 through 126.1-93); claims are corrected by plan 126.1-98. Text written by plan 126.1-71 was verified against `36a51111`, and text written by plan 126.1-53 against `1d83acea`.
 
-Every statement below was checked against the code at the cited `file:line` or against the named
+Every statement below was checked against the code of the cited symbol or against the named
 test. Paths are relative to the repo root. `crates/nono-proxy` is the package `nono-sandbox-proxy`,
 `crates/nono-cli` is `nono-sandbox-cli` (binary `nono`, no lib target), `crates/nono` is
 `nono-sandbox`. Items marked `[ASSUMED An]` are not confirmed by their owner; see section 8.
@@ -14,31 +14,10 @@ Plan numbers such as `126.1-19` refer to the SUMMARY files under
 `.planning/phases/126.1-agent-key-session-contract/`; each records the measurement or perturbation
 proof behind the claim it is cited for.
 
-**Line numbers.** Plans 126.1-24 through 126.1-33 changed `profile/mod.rs`, `profile/agent.rs`,
-`launch.rs`, `agent_session.rs`, `agent_session_files.rs`, `server.rs`, `reverse.rs` and others, which
-moved most `file:line` citations written before them. Citations introduced or re-checked by the
-round-2 corrections (marked "round 2" or carrying a plan number 24 to 33) were re-checked against the
-tree at the commit above. An older citation that does not land on the named symbol is stale: the
-function and test names are authoritative, and `rg -n "fn <name>"` finds the current line.
-
-Plan 126.1-44 (round 3) re-located every `file:line` citation in the files that plans 126.1-35 through
-126.1-43 changed (`server.rs`, `reverse.rs`, `credential.rs`, `http_headers.rs`, `launch.rs`,
-`agent_session.rs`, `profile/mod.rs`, `profile/agent_acl.rs`, `supervisor.rs`) by symbol name against
-the commit above. Citations in files those plans did not change were not re-opened. The same rule
-applies: the function and test names are authoritative.
-
-Plan 126.1-53 (round 4) cites the code that plans 126.1-45 through 126.1-52 added or changed
-(`receipt_sink.rs`, `agent_session_files.rs`, `profile/agent_acl.rs`, `profile/agent.rs`,
-`profile/mod.rs`, `exec_strategy_windows/launch.rs`, `agent_session.rs`, the broker's `main.rs`, and in
-`nono-proxy` `config.rs`, `credential.rs`, `reverse.rs`, `capture.rs`, `oauth2.rs`, `spiffe.rs`,
-`server.rs`, `agent_key.rs`) by symbol name, with the line at commit `1d83acea`. Older citations in those
-files that this plan did not rewrite may have moved; the symbol names stay authoritative.
-
-Plan 126.1-71 (round 6) cites the code that plans 126.1-54 through 126.1-70 added or changed BY SYMBOL
-ONLY (function, constant and test names, located with `rg -n` in the commit above). It deliberately
-adds no new line numbers, because those plans moved most of `receipt_sink.rs`, `launch.rs`,
-`agent_session.rs`, `reverse.rs` and the broker's `main.rs`. Where an older paragraph still carries
-a `file:line` in those files, the symbol next to it is authoritative.
+**Citations are by symbol only (plan 126.1-94; R7-C-IN-05, R6-C-IN-04).** Code is cited by
+the name of a function, constant, type, test or fixture, with its file. `rg -n "fn <name>"` (or the
+const, struct or test name) finds the current line. A numeric `file:line` cite is a defect: the test
+`contract_has_no_numeric_code_cites` (`crates/nono-cli/tests/contract_cites.rs`) fails on one.
 
 Plan 126.1-88 (round 7) states what plans 126.1-72 through 126.1-87 changed, again BY SYMBOL ONLY, each
 claim with the test that proves it and the measurement it rests on (the plan SUMMARY named). It also
@@ -101,31 +80,31 @@ is unaffected (`scripts/check-release-graph.sh` exit 0).
 Command: `nono run --profile <agent profile> --purpose <purpose> -- <agent command>`
 (`--purpose` is on `RunArgs`, `crates/nono-cli/src/cli.rs`). Windows only. The valid `--purpose`
 values are exactly `servicing`, `origination`, `collections`, `analytics`, `marketing`,
-`compliance-review` and `internal-support` (`PurposeId`, `crates/nono/src/receipt.rs:470-483`); the
+`compliance-review` and `internal-support` (`PurposeId`, `crates/nono/src/receipt.rs`); the
 match is exact and lowercase, so a wrong case or surrounding whitespace is refused (section 5).
 
-`prepare_agent_launch` (`crates/nono-cli/src/exec_strategy_windows/agent_session.rs:1338`) runs these
+`prepare_agent_launch` (`crates/nono-cli/src/exec_strategy_windows/agent_session.rs`) runs these
 steps in this order; no child process exists during any of them:
 
-1. **Validate.** The profile `agent` block (`validate_agent_config`, `crates/nono-cli/src/profile/agent.rs:528`)
+1. **Validate.** The profile `agent` block (`validate_agent_config`, `crates/nono-cli/src/profile/agent.rs`)
    and every `inject_on` FQDN, **including `gateway` when it is in `inject_on`**, against the final
-   proxy allowlist (`validate_inject_allowlist`, `profile/agent.rs:616`, using the proxy's own
+   proxy allowlist (`validate_inject_allowlist`, `profile/agent.rs`, using the proxy's own
    `HostFilter` matcher). An empty allowlist is refused first, then any allow-all entry (a bare `*`;
-   classifier `nono::net_filter::allow_entry_is_allow_all`, `crates/nono/src/net_filter.rs:418`;
+   classifier `nono::net_filter::allow_entry_is_allow_all`, `crates/nono/src/net_filter.rs`;
    plan 126.1-26), and a malformed entry is an error, never "not allow-all" (section 3 (c) 3 and
-   section 5). Before anything is minted both launch sites (`launch_runtime.rs:417`,
-   `command_runtime.rs:203`, the real launch and `--dry-run`) also run
+   section 5). Before anything is minted both launch sites (`prepare_run_launch_plan`, `launch_runtime.rs`, and
+   `run_sandbox`, `command_runtime.rs`, the real launch and `--dry-run`) also run
    `validate_agent_profile_location` (where the profile file may live, section 6.4) and
    `refuse_user_key_reuse` (section 2, plan 126.1-27). The agent block is honoured only from a local
    user profile, and only from the top level of the one file named (section 6.4). The file must also be
    self-contained: no `extends`, session hook, `hooks`, `packs`, dynamic token or non-built-in
    environment template. That is refused when the file is parsed, before anything else runs
-   (`validate_agent_profile_self_contained`, `crates/nono-cli/src/profile/mod.rs:3824`; section 6.4).
+   (`validate_agent_profile_self_contained`, `crates/nono-cli/src/profile/mod.rs`; section 6.4).
 2. **Create the per-session directory** `%PROGRAMDATA%\nono\receipts\<sid>\`. The sink directory is
    provisioned first (`provision_then_create`, test `agent_sink_provisioned_before_session_dir`, plan
    126.1-20), so the first session on a fresh host works. Since plan 126.1-46 that provisioning step is
-   `ensure_hardened_sink` (`crates/nono-cli/src/agent_session_files.rs:137`, called from
-   `ProductionSteps::create_session_dir`, `agent_session.rs:1591`): a missing sink is created in the
+   `ensure_hardened_sink` (`crates/nono-cli/src/agent_session_files.rs`, called from
+   `ProductionSteps::create_session_dir`, `agent_session.rs`): a missing sink is created in the
    hardened shape by the writer itself; an EXISTING sink is classified first and, if it is not hardened
    (legacy shape, unreadable descriptor, not a directory), the agent session is refused before the mint
    with no descriptor write at all (no DENY ACE, no label). **Since plan 126.1-57 (R5-B-IN-04) this
@@ -140,37 +119,37 @@ steps in this order; no child process exists during any of them:
    receipt-sink model is in the paragraph
    "The receipt sink and the child" below and in section 6.4 "Receipt sink"; the refusal text is in
    section 5. The directory is created atomically with a
-   protected DACL (`SessionDir::create_in`, `crates/nono-cli/src/agent_session_files.rs:186`, core
+   protected DACL (`SessionDir::create_in`, `crates/nono-cli/src/agent_session_files.rs`, core
    primitive `create_dir_with_protected_dacl`, `crates/nono/src/sandbox/windows.rs`); a pre-existing
    directory or junction is refused, and so is a directory that is not empty right after creation
    (`protected_dacl_create_dir_refuses_existing`).
 3. **Mint.** Load the user key from the profile's credential URI into `Zeroizing` memory
-   (`load_user_key`, `agent_session.rs:421`; only `env://` is accepted, section 6.4), derive the
+   (`load_user_key`, `agent_session.rs`; only `env://` is accepted, section 6.4), derive the
    exchange base URL `https://<agent.services.gateway>` or take the HKLM override
-   `HKLM\SOFTWARE\Policies\nono\AgentKeyExchangeUrl` (`exchange_base_url`, `agent_session.rs:270`,
-   `crates/nono/src/machine_policy.rs:325`), and make exactly one exchange call
-   (`AgentKeyClient::mint`, `crates/nono-proxy/src/agent_key.rs:434`: single attempt, no retry, no
-   cache, redirects refused, 10 s timeout `agent_key.rs:37`, 64 KiB response cap `agent_key.rs:36`).
+   `HKLM\SOFTWARE\Policies\nono\AgentKeyExchangeUrl` (`exchange_base_url`, `agent_session.rs`;
+   `MachineEgressPolicy::agent_key_exchange_url`, `crates/nono/src/machine_policy.rs`), and make exactly one exchange call
+   (`AgentKeyClient::mint`, `crates/nono-proxy/src/agent_key.rs`: single attempt, no retry, no
+   cache, redirects refused, 10 s timeout `DEFAULT_MINT_TIMEOUT`, 64 KiB response cap `MAX_RESPONSE_BYTES`, both `agent_key.rs`).
    The response is refused unless `principal_type == "agent"`, `agent_id` and `purpose` equal the
    request, and `on_behalf_of` is non-empty, is not the agent id (ASCII case-insensitive), and is not
    `agent` or `agent` followed by any non-alphanumeric byte after trimming and lower-casing
-   (`check_response`, `agent_key.rs:176`; tests `agent_key_obo_refuses_agent_shapes`,
+   (`check_response`, `agent_key.rs`; tests `agent_key_obo_refuses_agent_shapes`,
    `agent_key_obo_accepts_user_principals`); `key_id` must parse as a lowercase canonical UUID and
    `expires_at` must be RFC 3339, after now and no later than now + TTL + 60 s
-   (`validate_minted`, `agent_session.rs:387`, `EXPIRY_SLACK_SECS`) [ASSUMED A10]. The mint
+   (`validate_minted`, `agent_session.rs`, `EXPIRY_SLACK_SECS`) [ASSUMED A10]. The mint
    response body, the deserialized key and the Authorization value are held in zeroizing buffers
    (tests `agent_key_zeroize_*`); the `HeaderValue` copy inside hyper cannot be zeroized from this
    crate and is an accepted residual (module doc of `agent_key.rs`). On a refusal after popeye already
    minted a key, nono revokes that key best effort before returning the error. A SHA-256 digest of the
    user key is taken once, before the key moves into the client (`UserKeyDigest`,
-   `agent_session.rs:308`, `mint_agent_session`, `:447`; plan 126.1-28); it is kept in a `Zeroizing`
+   `mint_agent_session`, `agent_session.rs`; plan 126.1-28); it is kept in a `Zeroizing`
    buffer with a redacted `Debug` and is what the child-environment and proxy value checks compare
    against (section 2). The proxy's comparison is constant time (`token::constant_time_eq` in
-   `CredentialStore::any_loaded_credential_has_digest`, `credential.rs:638`; tests
+   `CredentialStore::any_loaded_credential_has_digest`, `credential.rs`; tests
    `user_key_digest_constant_time` and the secondary structural guard
    `user_key_digest_compare_is_constant_time_structurally` (property-keyed since plan 126.1-50, R4-A-IN-07), which exists because a behavioural test
    cannot observe timing). Since plan 126.1-52 (R4-B-IN-01) the supervisor's own comparison of a
-   child-environment value is constant time too: `UserKeyDigest::matches` (`agent_session.rs:319`)
+   child-environment value is constant time too: `UserKeyDigest::matches` (`agent_session.rs`)
    hashes the candidate into a `Zeroizing` buffer and compares with
    `nono_proxy::token::constant_time_eq` (test `user_key_digest_matches_constant_time`: behaviour
    rows, plus a secondary structural half that rejects `==`, `!=`, `.eq(`, `.ne(`, `.cmp(`,
@@ -181,27 +160,27 @@ forms: also `::cmp(`, `::partial_cmp(`, `.ends_with(`, `.contains(` and a bare `
 the proxy integration test `compare_forms_parity`; ordering operators (`<`, `>`, `<=`, `>=`) between digests are
 a stated spelling-guard residual, T-126.1-314 accepted: they cannot be told apart lexically from the bodies'
 legitimate loop and length comparisons, so the behaviour rows are primary). On success the console control handler and the panic hook are installed
-   (`install_ctrl_handler`, `agent_session.rs:1094`).
-4. **Arm the revoke guard** with the session directory (`attach_session`, `agent_session.rs:914`). From
+   (`install_ctrl_handler`, `agent_session.rs`).
+4. **Arm the revoke guard** with the session directory (`attach_session`, `agent_session.rs`). From
    here every early return drops the guard, which revokes, writes a `Refused` receipt if none exists
    yet (section 4), and writes `.end.json`.
 5. **Start the proxy** with one injecting reverse route per `inject_on` service
    (`start_proxy_runtime_with_session`, `crates/nono-cli/src/proxy_runtime.rs`;
-   `start_with_session_routes`, `crates/nono-proxy/src/session_route.rs:284`). The session proxy
+   `start_with_session_routes`, `crates/nono-proxy/src/session_route.rs`). The session proxy
    refuses an empty, allow-all or malformed allowlist (`validate_session_allowlist`,
-   `session_route.rs:236`, called first at `:291`) and always runs a strict host filter (test
+   `session_route.rs`, called first in `start_with_session_routes`) and always runs a strict host filter (test
    `session_reach_session_proxy_forces_strict`). After the credential store is loaded and before the
    session key is installed or the accept loop starts, it refuses to start when any static route
-   credential equals the user key (`refuse_user_key_credentials`, `session_route.rs:183`, called at
-   `server.rs:789`; section 2).
+   credential equals the user key (`refuse_user_key_credentials`, `session_route.rs`, called from
+   `start_inner`, `server.rs`; section 2).
 6. **Build the child env and context** from the proxy's actual bound port, and record how many
    session routes were actually installed (`ProxyHandle::session_route_count`,
-   `crates/nono-proxy/src/server.rs:136`).
+   `crates/nono-proxy/src/server.rs`).
 
 **Token arm.** An agent child runs only on the `WriteRestricted` token arm. `resolve_spawn_arm`
-(`crates/nono-cli/src/exec_strategy_windows/launch.rs:2008`), the only production caller of
+(`crates/nono-cli/src/exec_strategy_windows/launch.rs`), the only production caller of
 `select_windows_token_arm`, refuses every arm not in `AGENT_SESSION_MEASURED_ARMS`
-(`launch.rs:1971`, currently `[WriteRestricted]`, `arm_is_measured_for_agent` has no wildcard arm)
+(`launch.rs`, currently `[WriteRestricted]`, `arm_is_measured_for_agent` has no wildcard arm)
 before any token or process exists, so `AppContainer`, `BrokerLaunch`, `BrokerLaunchNoPty` and `Null`
 are refused for agent sessions (tests `agent_arm_*`, plan 126.1-18). Only the `WriteRestricted` arm
 has been measured (section 6.2, section 7).
@@ -246,9 +225,9 @@ and the same for `LowIlPrimary`; the Hardened real sink runs both arms.
 
 **Detached shapes.** `--detached`, the internal supervisor flag and the presence of
 `NONO_DETACHED_LAUNCH` (any value) are all refused for an agent session, in `nono run` at both
-resolution sites (`resolve_run_agent_launch`, `profile/agent.rs:216`) and in the foreground
+resolution sites (`resolve_run_agent_launch`, `profile/agent.rs`) and in the foreground
 before `run_detached_launch` spawns anything (`detach_preflight`,
-`crates/nono-cli/src/app_runtime.rs:287`; tests `agent_detached_*`, plan 126.1-18). A profile that
+`crates/nono-cli/src/app_runtime.rs`; tests `agent_detached_*`, plan 126.1-18). A profile that
 cannot be resolved counts as an agent profile for that check (`profile_agent_status`, fail closed),
 with ONE deferral (plan 126.1-24, R2-B-WR-03): a `ProfileNotFound` for a registry reference
 (`is_registry_ref`) while auto-pull is allowed is deferred to the inner supervisor instead of refused,
@@ -263,10 +242,10 @@ an explicit path, `--no-auto-pull` and every other error still fail closed (test
 Then the child is created suspended. Before `ResumeThread`, the attestation gate writes the chained
 receipt record, `<sid>.receipt.json`, `<sid>.agent.json`, grants the child read on those two files,
 seals the record set, runs the structural DACL check and takes the supervisor's record hold
-(`write_agent_projections`, `launch.rs:2816`, order: grants, receipt, agent, `seal`,
+(`write_agent_projections`, `launch.rs`, order: grants, receipt, agent, `seal`,
 `verify_record_dacls`, `hold_records`). Any failure there appends a corrective `Refused` chain record,
 deletes `.agent.json`, rewrites `.receipt.json` as `Refused` (`reconcile_agent_projections`,
-`launch.rs:2937`), and the suspended child is terminated. For an agent session a failed chain write
+`launch.rs`), and the suspended child is terminated. For an agent session a failed chain write
 is itself a refusal, whatever `RequireReceipts` says (section 4).
 
 **Every refusal after the process exists is one record with the real pid (R2-B-WR-02, plan
@@ -275,10 +254,10 @@ chain-file hold `ChainHold` (plan 126.1-52; R5-C-IN-05), record hold hand-off, `
 stages of `PostSpawnStage`: `Containment`, `Limits`, `Gate`, `ChainHold`, `HoldMissing`, `Resume`) run
 in `finish_spawned_child`, which returns
 `Err((stage, error))` and never emits or terminates by itself. The single `Err` arm,
-`refuse_spawned_child` (`launch.rs:4451`), records the child's real pid on the session (plan
+`refuse_spawned_child` (`launch.rs`), records the child's real pid on the session (plan
 126.1-41), releases the containment hold (the one release that precedes the terminate; see the
 lifetime paragraph below), chains one corrective `Refused` record carrying the child's real `pid`
-and `token_arm` (`emit_post_spawn_refusal_in`, `:4493`), and terminates the suspended process. `post_spawn_refusal_owed` (`:4479`) says an agent
+and `token_arm` (`emit_post_spawn_refusal_in`), and terminates the suspended process. `post_spawn_refusal_owed` says an agent
 session is owed that record at every stage unless one is already chained. `pid = 0` stays reserved for
 refusals before `CreateProcess`. A shared flag (`refused_chained`) tells the revoke guard a `Refused`
 record really exists, so the guard emits its never-spawned receipt only when no record was chained
@@ -290,10 +269,10 @@ and the receipt is absent: exactly one `Refused` record per session. Tests:
 state (granted and sealed flags) is one shared `Arc<Mutex<..>>` across all clones of `SessionDir`, so
 the reconcile after the seal rewrites a projection that still passes `verify_record_dacls`.
 **Residual (rewritten by plan 126.1-41, R3-B-WR-01):** if the corrective chain write itself fails
-(broken sink), the "chained" flag stays unset and `reconcile_agent_projections` (`launch.rs:2937`)
+(broken sink), the "chained" flag stays unset and `reconcile_agent_projections` (`launch.rs`)
 removes `.receipt.json`, so the `Ran` projection written before the failure does not outlive the
 refusal (`.agent.json` is deleted too). `refuse_spawned_child` and `emit_pre_gate_refusal_receipt_in`
-(`launch.rs:3137`) store the child's real pid on the session (`post_spawn_pid`, an `Arc<AtomicU32>`
+(`launch.rs`) store the child's real pid on the session (`post_spawn_pid`, an `Arc<AtomicU32>`
 shared by the revoke context and `AgentSessionContext`). The revoke guard's fallback emitter, which
 runs at finish when the directory has no receipt and no `Refused` record was chained, then writes a
 `Refused` record that carries that real pid, with null process and job handles (every live census
@@ -306,8 +285,8 @@ written; neither `.receipt.json` nor `.agent.json` exists (section 4 table). Tes
 secondary discovery guard `agent_refusal_truth_exit_discovery` (which now also asserts that
 `refuse_spawned_child` records the pid before it emits anything). **A projection that cannot be
 rewritten or removed at once (plan 126.1-52, R4-B-WR-04)** no longer outlives the refusal silently:
-`reconcile_agent_projections` (`launch.rs:2937`) falls through from a failed rewrite, and from the
-no-bytes arm, to a bounded removal (`remove_stale_projection_bounded`, `launch.rs:2913`: 5 attempts 50 ms
+`reconcile_agent_projections` (`launch.rs`) falls through from a failed rewrite, and from the
+no-bytes arm, to a bounded removal (`remove_stale_projection_bounded`, `launch.rs`: 5 attempts 50 ms
 apart); a projection that survives is flagged `projection_stale`, one fixed `nono_security` warning is
 logged, and the revoke guard retries the removal at finish without chaining a second `Refused` record.
 Since plan 126.1-66 (R5-C-WR-01, R5-C-IN-02) `.agent.json` goes through the same bounded removal, flag,
@@ -714,8 +693,8 @@ legacy-tolerant `ensure_sink_guarded` and have no chain-file hold; the AppContai
 legacy sink was not measured (section 8).
 
 **Revoke.** `finish_agent_session` runs after `execute_direct` and after `execute_supervised_runtime`
-return, before the after-hook and `std::process::exit` (`crates/nono-cli/src/execution_runtime.rs:39`,
-`:754`, `:856`; secondary source-scan guard `agent_wiring_every_exit_site_follows_a_finish_call`). The revoke runs
+return, before the after-hook and `std::process::exit` (`finish_agent_session` and its two call sites in `execute_sandboxed`,
+`crates/nono-cli/src/execution_runtime.rs`; secondary source-scan guard `agent_wiring_every_exit_site_follows_a_finish_call`). The revoke runs
 at most once across `finish`, `Drop`, the console handler and the panic hook (`run_revoke_once`,
 `agent_session.rs`), with the client's 4 s timeout (`DEFAULT_REVOKE_TIMEOUT`, `agent_key.rs`; lowered
 on a console close event, "Teardown bounds" below), and writes `<sid>.end.json` with `key_revoked` true
@@ -779,7 +758,7 @@ still suspended: its primary thread never executed an instruction and no other p
 job. The handler is deliberately not reordered; it is the wording that was wrong.
 
 **`KILL_ON_JOB_CLOSE` is a backstop, not the guarantee (R3-B-IN-02).** For an agent session the
-revoke context holds a duplicate of the job handle (`attach_job`, `agent_session.rs:611`) so that the
+revoke context holds a duplicate of the job handle (`attach_job`, `agent_session.rs`) so that the
 console handler and the panic hook can terminate and drain the job without taking a lock. Closing
 the containment's own handle is therefore not the last close of the job object, and kill-on-close
 does not fire at that point. What ends the processes is the explicit terminate that every drain path
@@ -831,13 +810,13 @@ and drain that job (`drain_registered_job`) and only then revoke and write `.end
 a writer lock on ANY thread they involve: the whole body, the refusal emitter included, runs under a
 no-op dispatcher (`silenced`); the revoke worker thread installs one inside its closure; and
 the revoke's tokio runtime installs one on every thread it starts, the blocking pool that DNS
-resolution uses included (`AgentKeyClient::revoke_blocking_quiet`, `crates/nono-proxy/src/agent_key.rs:531`,
-`quiet_runtime`, `:571`). This does not depend on the global subscriber. Since plan 126.1-51
+resolution uses included (`AgentKeyClient::revoke_blocking_quiet`, `crates/nono-proxy/src/agent_key.rs`,
+`quiet_runtime`). This does not depend on the global subscriber. Since plan 126.1-51
 (R4-A-IN-01) `revoke_blocking_quiet` honours its `cap` itself: it ends its runtime with
-`shutdown_background()` (`agent_key.rs:535`) instead of dropping it, so a blocking-pool task stuck in
+`shutdown_background()` (in `revoke_blocking_quiet`, `agent_key.rs`) instead of dropping it, so a blocking-pool task stuck in
 DNS resolution is detached rather than waited for (test
 `agent_key_quiet_revoke_returns_at_cap_with_stuck_blocking_task`: `Err(Timeout)` within 2 s with a 10 s
-stuck task and a 300 ms cap). The non-quiet `revoke_blocking` (`agent_key.rs:507`, the normal `finish`
+stuck task and a 300 ms cap). The non-quiet `revoke_blocking` (`agent_key.rs`, the normal `finish`
 path, not a console-close path) still drops its runtime normally (section 8). A foreign `.end.json` is
 quarantined silently, the `.foreign` file being the evidence. The wait for the revoke worker is a
 channel `recv_timeout`, never a `join` (`run_off_runtime_bounded`, `revoke_quiet_bounded`, and since
@@ -986,19 +965,19 @@ it returns without revoking), on Ctrl+C or Ctrl+Break with a plain lock ("Teardo
 ## 2. Child environment
 
 The child receives these variables (env block built by `build_child_env_from`,
-`launch.rs:1046`; pinned end to end by `agent_record_e2e_child_env_keeps_proxy_vars_and_loopback_no_proxy`,
+`launch.rs`; pinned end to end by `agent_record_e2e_child_env_keeps_proxy_vars_and_loopback_no_proxy`,
 `crates/nono-cli/src/exec_strategy_windows/agent_e2e_tests.rs`):
 
 | Variable | Value | Source |
 |---|---|---|
-| `NONO_RECEIPT_PATH` | `C:\ProgramData\nono\receipts\<sid>\<sid>.receipt.json`, plain drive form, absolute | `agent_session_files.rs:93` (`env_pairs`), `child_visible_path` (`agent_session.rs`) |
+| `NONO_RECEIPT_PATH` | `C:\ProgramData\nono\receipts\<sid>\<sid>.receipt.json`, plain drive form, absolute | `agent_session_files.rs` (`env_pairs`), `child_visible_path` (`agent_session.rs`) |
 | `NONO_AGENT_RECORD_PATH` | `C:\ProgramData\nono\receipts\<sid>\<sid>.agent.json`, plain drive form, absolute | same |
-| `NONO_SERVICE_<NAME>_URL` | `http://127.0.0.1:<port>/svc/<service_id>`, one per `inject_on` entry | `session_route.rs:90` |
-| `NONO_PROXY_TOKEN` | the per-run proxy session token (64 hex chars) | `crates/nono-proxy/src/server.rs:283`; `test_proxy_env_vars` |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://nono:<session token>@127.0.0.1:<port>` | `server.rs:250`, `:278-284` |
-| `NO_PROXY`, `no_proxy` | `localhost,127.0.0.1` plus any bypass hosts | `server.rs:252-274` |
-| `NONO_NO_PROXY` | canonical form of the same bypass list | `server.rs:282` |
-| `NODE_USE_ENV_PROXY` | `1` | `server.rs:297` |
+| `NONO_SERVICE_<NAME>_URL` | `http://127.0.0.1:<port>/svc/<service_id>`, one per `inject_on` entry | `session_service_env_vars` (`session_route.rs`) |
+| `NONO_PROXY_TOKEN` | the per-run proxy session token (64 hex chars) | `ProxyHandle::env_vars` (`crates/nono-proxy/src/server.rs`); `test_proxy_env_vars` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://nono:<session token>@127.0.0.1:<port>` | `ProxyHandle::env_vars` (`server.rs`) |
+| `NO_PROXY`, `no_proxy` | `localhost,127.0.0.1` plus any bypass hosts | `ProxyHandle::env_vars` (`server.rs`) |
+| `NONO_NO_PROXY` | canonical form of the same bypass list | `ProxyHandle::env_vars` (`server.rs`) |
+| `NODE_USE_ENV_PROXY` | `1` | `ProxyHandle::env_vars` (`server.rs`) |
 
 **Exact form of the two record paths (B-IN-04, plan 126.1-22).** The supervisor canonicalizes the
 session directory, which yields the verbatim form `\\?\C:\ProgramData\...`. The child is handed the
@@ -1012,8 +991,8 @@ known-folder ProgramData root (section 7), normally `C:\ProgramData`. Tests:
 `agent_record_e2e_*` (the real child env block carries the plain form).
 
 **`NONO_SERVICE_<NAME>_URL` form (D-04, C1/C3).** `<NAME>` is the service id upper-cased; the URL is
-`http://127.0.0.1:<port>` followed by `ServiceId::route_path()` (`crates/nono/src/receipt.rs:523-529`),
-which is also the path the route is registered under (`route_key`, `session_route.rs:57-59`). There is
+`http://127.0.0.1:<port>` followed by `ServiceId::route_path()` (`crates/nono/src/receipt.rs`),
+which is also the path the route is registered under (`route_key`, `session_route.rs`). There is
 no trailing slash, userinfo, query or fragment. `<port>` equals `AgentSessionRecord.proxy_port` (C2;
 `agent_record_e2e_c2_env_url_port_equals_record_proxy_port_and_c1_form`). For a proxy on port 50123:
 
@@ -1028,7 +1007,7 @@ example `GET http://127.0.0.1:<port>/svc/hometown/<upstream path>`, with
 `Authorization: Bearer <NONO_PROXY_TOKEN>` (the `Bearer ` prefix is optional, compared in constant
 time; `validate_phantom_token`, `crates/nono-proxy/src/reverse.rs`). Never send a service key.
 The proxy removes that header, injects `Authorization: Bearer <agent key>` [ASSUMED A2]
-(`INJECT_HEADER`, `session_route.rs:38`; route construction `:62-80`) and forwards to `https://<service FQDN><upstream path>` on port 443,
+(`INJECT_HEADER`, `session_route.rs`; route construction `session_route_config`) and forwards to `https://<service FQDN><upstream path>` on port 443,
 verified against the system/webpki roots with exact hostname matching (D-03;
 `session_route_upstream_hostname_mismatch_is_refused`). Proven at proxy-crate level by
 `session_route_injects_agent_key_on_hometown` and `session_route_olive_carries_the_same_session_key`.
@@ -1037,7 +1016,7 @@ Responses observed by tests:
 - wrong or missing session token: 401, nothing forwarded (`session_route_wrong_session_token_is_refused_and_not_forwarded`);
 - key past `expires_at`: 401 with an empty body, nothing forwarded, never re-minted. The deadline is
   checked at lookup and again immediately before the credential is injected, so a request that was
-  slow to arrive cannot carry an expired key (`deny_session_expired`, `reverse.rs:245`;
+  slow to arrive cannot carry an expired key (`deny_session_expired`, `reverse.rs`;
   `agent_key_injection_e2e_expired_key_is_401_and_never_reminted`,
   `session_route_expiry_recheck_at_injection`, plan 126.1-16);
 - `/svc/<service>` for a service not in `inject_on`: the connection is closed with no response and
@@ -1049,9 +1028,9 @@ Responses observed by tests:
 rather than through `HTTP_PROXY`.
 
 **Variables removed from the inherited environment** of an agent session's child, matched ASCII
-case-insensitively (`is_agent_scrubbed_env_name`, `launch.rs:1013`): `NONO_RECEIPT_PATH`,
+case-insensitively (`is_agent_scrubbed_env_name`, `launch.rs`): `NONO_RECEIPT_PATH`,
 `NONO_AGENT_RECORD_PATH`, every name starting with `NONO_SERVICE_`, and the variable named by an
-`env://NAME` user-key URI (`denied_env_for`, `agent_session.rs:286`). nono's own values are appended
+`env://NAME` user-key URI (`denied_env_for`, `agent_session.rs`). nono's own values are appended
 afterwards. Tests: `agent_record_e2e_spoofed_contract_variables_do_not_reach_the_child`,
 `agent_env_scrub_removes_spoofed_contract_variables`, `agent_sentinel_full_run_neither_key_in_log_files_env_or_argv`.
 
@@ -1061,9 +1040,10 @@ refusals cover the other ways the same secret could reach the child or a route. 
 (the launch stops before any process exists), not filters, and neither message shows a value or the
 variable name.
 
-1. *By reference (plan 126.1-27).* `refuse_user_key_reuse` (`profile/agent.rs:392`; classifier
-   `credential_ref_reads_user_key`, `:326`) runs at both launch sites right after
-   `validate_agent_profile_location` (`launch_runtime.rs:425`, `command_runtime.rs:212`), before any
+1. *By reference (plan 126.1-27).* `refuse_user_key_reuse` (`profile/agent.rs`; classifier
+   `credential_ref_reads_user_key`) runs at both launch sites right after
+   `validate_agent_profile_location` (`prepare_run_launch_plan`, `launch_runtime.rs`; `run_sandbox`,
+   `command_runtime.rs`), before any
    mint. It refuses when any credential reference of the session names the same `env://` variable as
    `agent.user_key`, compared ASCII case-insensitively (Windows environment names are
    case-insensitive; the `env://` scheme is matched case-insensitively, the name is the leading
@@ -1082,19 +1062,19 @@ variable name.
    `agent_user_key_reuse_controls`, `agent_user_key_reuse_both_sites`,
    `agent_user_key_reuse_loader_discovery` (the reviewed list of production secret-loader call sites).
 2. *By value (plan 126.1-28).* The digest taken at mint (section 1 step 3) is compared with every
-   environment pair. `check_agent_env_pair` (`launch.rs:965`) guards the three push sites of
+   environment pair. `check_agent_env_pair` (`launch.rs`) guards the three push sites of
    `build_child_env_from` (inherited, `NONO_CAP_FILE`, `config.env_vars`): it refuses on a digest match
    under any name, inherited or appended, and refuses an appended variable named like the user-key
    source (`denied_env`); an inherited denied name is still silently scrubbed. `check_agent_env_final`
-   (`launch.rs:995`) re-sweeps the COMPLETE vector at the tail of `build_child_env_from` and the broker
+   (`launch.rs`) re-sweeps the COMPLETE vector at the tail of `build_child_env_from` and the broker
    environment pairs just before the broker block is rebuilt, so a push anywhere else
    (`append_windows_runtime_env`, cwd finalisation) is still covered. `build_child_env` and
    `build_child_env_from` return `Result` for this reason; the refusal happens in
    `spawn_windows_child` before `CreateProcess`. Message: `agent session: a child environment variable
    carries the user key or names its source; refusing to start (the value is not shown)`. The proxy
-   half: `SessionSetup::refuse_user_key_credentials` (`session_route.rs:183`, called at
-   `server.rs:789`) compares the digest with every STATIC route credential
-   (`CredentialStore::any_loaded_credential_has_digest`, `credential.rs:638`, never the session-key
+   half: `SessionSetup::refuse_user_key_credentials` (`session_route.rs`, called from
+   `start_inner`, `server.rs`) compares the digest with every STATIC route credential
+   (`CredentialStore::any_loaded_credential_has_digest`, `credential.rs`, never the session-key
    map) and refuses to start the session proxy: `a route credential carries the agent session's user
    key; refusing to start the session proxy (the value is not shown)`. Tests:
    `agent_user_key_value_appended_refused`, `agent_user_key_value_inherited_refused`,
@@ -1116,8 +1096,8 @@ reference walk in item 1). Order: `prepare_sandbox` loads `env_credentials` befo
 `Zeroizing` and owned by the prepared sandbox, which is dropped (zeroized) when the refusal
 propagates (`agent_user_key_value_loaded_secrets_zeroized_on_refusal`). Both digest comparisons are
 constant time: the proxy's comparison with route credentials (`token::constant_time_eq`,
-`credential.rs:638`; plan 126.1-40) and, since plan 126.1-52 (R4-B-IN-01), the supervisor's comparison
-of a child-environment value (`UserKeyDigest::matches`, `agent_session.rs:319`, through
+`credential.rs`; plan 126.1-40) and, since plan 126.1-52 (R4-B-IN-01), the supervisor's comparison
+of a child-environment value (`UserKeyDigest::matches`, `agent_session.rs`, through
 `nono_proxy::token::constant_time_eq` over a `Zeroizing` candidate digest; test
 `user_key_digest_matches_constant_time`). **Withdrawn:** the earlier residual "the supervisor-side
 compare is a plain `[u8; 32]` equality and is NOT constant time" (former section 8 item; R4-B-IN-01 is
@@ -1127,8 +1107,8 @@ closed). The `nono-agentd` daemon launch path builds its own environment and has
 R4-B-IN-05).** `expand_vars` and its helpers read `HOME`, `XDG_*` and the Windows temp and app-data
 variables and print the expanded path in skip warnings and errors, so `user_key: "env://XDG_CONFIG_HOME"`
 plus `$XDG_CONFIG_HOME/x` in the same file would have printed the key. `validate_user_key`
-(`profile/agent.rs:79`) now refuses an `env://NAME` equal, ASCII case-insensitively, to any entry of
-`TEMPLATE_ENV_NAMES` (`profile/mod.rs:5489`: `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `TMPDIR`,
+(`profile/agent.rs`) now refuses an `env://NAME` equal, ASCII case-insensitively, to any entry of
+`TEMPLATE_ENV_NAMES` (`profile/mod.rs`: `HOME`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `TMPDIR`,
 `TEMP`, `TMP`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`,
 `XDG_RUNTIME_DIR`, `APPDATA`, `LOCALAPPDATA`, `NONO_TEST_HOME`), with the unchanged
 `user_key_refusal` text (section 5). Tests: `agent_user_key_template_env_refused` (behaviour, including
@@ -1180,16 +1160,16 @@ agent child env NO_PROXY="localhost,127.0.0.1"
 ```
 
 **(a) `HTTPS_PROXY` / `HTTP_PROXY` ARE set in agent sessions.** Value
-`http://nono:<session token>@127.0.0.1:<proxy port>` (`server.rs:250`). The lowercase `http_proxy` /
-`https_proxy` and `NODE_USE_ENV_PROXY=1` are also set (`server.rs:287-297`). The agent session path
+`http://nono:<session token>@127.0.0.1:<proxy port>` (`ProxyHandle::env_vars`, `server.rs`). The lowercase `http_proxy` /
+`https_proxy` and `NODE_USE_ENV_PROXY=1` are also set (`ProxyHandle::env_vars`). The agent session path
 reuses the ordinary proxy start, which copies `handle.env_vars()` into the child env
 (`proxy_runtime.rs`) and then appends the `NONO_SERVICE_*` variables. Tests:
 `agent_record_e2e_child_env_keeps_proxy_vars_and_loopback_no_proxy` (perturbation-checked: removing
 the loopback seed in `server.rs` made it fail), `test_proxy_env_vars` (`server.rs`).
 
-**(b) `NO_PROXY` is NOT empty.** It is seeded with `localhost,127.0.0.1` (`server.rs:261-262`), then
-any bypass hosts are appended (`server.rs:269-274`). The seed is cleared only when
-`managed_loopback_upstream` is true (`server.rs:265-268`), and `start` always sets it false in this
+**(b) `NO_PROXY` is NOT empty.** It is seeded with `localhost,127.0.0.1` (`ProxyHandle::env_vars`), then
+any bypass hosts are appended (`ProxyHandle::env_vars`). The seed is cleared only when
+`managed_loopback_upstream` is true (`ProxyHandle::env_vars`), and `start` always sets it false in this
 fork; session routes target `https://<fqdn>` upstreams, never loopback. An injected FQDN is never a
 `NO_PROXY` entry (asserted by the test above). Tests:
 `test_no_proxy_empty_when_no_non_credential_hosts` (asserts exactly `localhost,127.0.0.1`),
@@ -1199,12 +1179,12 @@ fork; session routes target `https://<fqdn>` upstreams, never loopback. An injec
 injecting route, in every way this proxy can see. Three rules, all in `nono-proxy`:
 
 1. **CONNECT and forward HTTP.** The host-only predicate `RouteStore::session_host_match`
-   (`crates/nono-proxy/src/route.rs:398`) is three-state. `Injected` (the host normalises to an
+   (`crates/nono-proxy/src/route.rs`) is three-state. `Injected` (the host normalises to an
    injected FQDN in any port, case, trailing-dot or IDNA spelling, or an un-normalisable host whose
    delimiter-separated pieces include one) is denied with audit category `SessionInjectedHostBypass`.
    `Unparseable` (a malformed host that names no injected service, for example `a%00b`) is also
    denied, audited as `HostDenied` with the reason "malformed host in an agent session: cannot be
-   proven not to be an injected service" (`session_gate_denial`, `server.rs:1049`). `NotInjected` hosts
+   proven not to be an injected service" (`session_gate_denial`, `server.rs`). `NotInjected` hosts
    follow the profile allowlist as before. An IP literal never matches. Applied to the CONNECT gate
    and to absolute-form forward HTTP. Tests: `session_route_connect_refusal_spelling_table`,
    `session_route_connect_refusal_idn_spelling`, `session_route_connect_refusal_forward_http_table`,
@@ -1214,16 +1194,16 @@ injecting route, in every way this proxy can see. Three rules, all in `nono-prox
    `agent_connect_e2e_non_injected_hosts_are_not_refused_by_the_session_gate`.
 2. **Profile routes.** A route from the profile (or any non-session route) whose upstream targets an
    injected FQDN, in any spelling, or a `*.zone` wildcard covering one, is refused when the session
-   routes are merged (`merge_session_routes`, `route.rs:353`); an upstream that cannot be parsed or
+   routes are merged (`merge_session_routes`, `route.rs`); an upstream that cannot be parsed or
    normalised is refused too (fail closed). Tests: `session_reach_profile_route_to_injected_host_refused`,
    `session_reach_unparseable_route_upstream_refused`, `session_reach_unrelated_route_kept`.
 3. **Allowlist (plan 126.1-26).** The session proxy refuses an empty allowlist, any allow-all entry
    and any malformed entry before it binds a port (`validate_session_allowlist`,
-   `session_route.rs:236`, called first in `start_with_session_routes`, `:291`), and then forces a
+   `session_route.rs`, called first in `start_with_session_routes`), and then forces a
    strict host filter. "Allow-all" is decided by ONE classifier,
-   `nono::net_filter::allow_entry_is_allow_all` (`crates/nono/src/net_filter.rs:418`): true exactly when
+   `nono::net_filter::allow_entry_is_allow_all` (`crates/nono/src/net_filter.rs`): true exactly when
    the entry parses to `HostPattern::Any` (a bare `*`); an entry that does not parse is an error, never
-   "not allow-all". The CLI mirror (`validate_inject_allowlist`, `profile/agent.rs:616`, Windows only)
+   "not allow-all". The CLI mirror (`validate_inject_allowlist`, `profile/agent.rs`, Windows only)
    calls the same classifier and refuses earlier (section 5). An agent session therefore cannot run as
    allow-all by any spelling the host-filter parser accepts. Tests: `allow_all_classify_table`,
    `session_reach_allow_all_refused`, `session_reach_start_refuses_allow_all_before_binding`,
@@ -1238,38 +1218,38 @@ is only the exchange endpoint, contacted by the supervisor's own client.
 
 **(d) No `NONO_SERVICE_*` variable exists for a service outside `inject_on`, and inherited
 `NONO_SERVICE_*` variables are scrubbed.** `session_service_env_vars` emits exactly one pair per
-`inject_on` service (`session_route.rs:90`); `ProxyHandle::env_vars` emits none and no `*_BASE_URL`
+`inject_on` service (`session_service_env_vars`, `session_route.rs`); `ProxyHandle::env_vars` emits none and no `*_BASE_URL`
 for session routes (`session_route_handle_env_has_only_d04_vars_no_base_url`). Inherited names with
-the `NONO_SERVICE_` prefix are dropped case-insensitively (`launch.rs:1013`). Tests:
+the `NONO_SERVICE_` prefix are dropped case-insensitively (`is_agent_scrubbed_env_name`, `launch.rs`). Tests:
 `agent_record_e2e_service_not_in_inject_on_has_no_env_var_and_no_route`,
 `agent_record_e2e_spoofed_contract_variables_do_not_reach_the_child`,
 `agent_env_scrub_removes_spoofed_contract_variables` and `..._case_insensitively_by_prefix_class`.
 
 **(e) Request framing and deadlines (plans 126.1-15 and 126.1-16).** The proxy parses the client's
 header block once, before method dispatch, with a strict RFC 9112 parser
-(`parse_request_headers`, `crates/nono-proxy/src/http_headers.rs:307`). Refused with
-`400 Bad Request` (empty body, `Connection: close`; `refuse_malformed`, `server.rs:1921`): non-UTF-8 or NUL bytes,
+(`parse_request_headers`, `crates/nono-proxy/src/http_headers.rs`). Refused with
+`400 Bad Request` (empty body, `Connection: close`; `refuse_malformed`, `server.rs`): non-UTF-8 or NUL bytes,
 obs-fold, a line without a colon, an empty or non-token name, whitespace before the colon, any control
 byte including a bare CR, a duplicate `Host`, `Content-Length`, `Authorization` or
 `Proxy-Authorization` (identical values included), a non-digit or overflowing `Content-Length`, any
 `Transfer-Encoding`, and data after the terminating empty line. Forward HTTP additionally requires the
 `Host` header to equal the absolute-URI authority, else `400` and nothing is connected
-(`forward_host_matches_authority`, `server.rs:1262`). The upstream request then carries the proxy's own
+(`forward_host_matches_authority`, `server.rs`). The upstream request then carries the proxy's own
 `Host: <authority>`, never the client's (plan 126.1-39, below). The reason goes to the
 audit trail (`MalformedRequest`) and the log; it never contains a header value. Tests:
 `header_strict_*` (17), `header_strict_matrix_every_entry_path`.
 
 Deadlines: the request line and header block must arrive within the header-read timeout, and every
-request body read has a deadline (`REQUEST_READ_TIMEOUT`, 30 s, `reverse.rs:51`; on a session route the
+request body read has a deadline (`REQUEST_READ_TIMEOUT`, 30 s, `reverse.rs`; on a session route the
 body deadline is capped at the key's remaining TTL). On expiry the proxy sends `408 Request Timeout`
-with `Connection: close` (`REQUEST_TIMEOUT_RESPONSE`, `server.rs:1751`). Tests:
+with `Connection: close` (`REQUEST_TIMEOUT_RESPONSE`, `server.rs`). Tests:
 `header_read_deadline_idle_connection`, `session_route_expiry_read_deadline_caps_ttl`,
 `body_read_helper_used_everywhere`, `proxy_state_dropped_after_idle_connection_deadline`.
 **Bounded head and strict request line (plan 126.1-31; R2-A-WR-02, R2-A-IN-01, R2-A-IN-02).** This
 replaces the earlier residual that the request line was read with an unbounded `read_line`.
-`read_request_head` (`server.rs:1827`) now reads BYTES, and every line goes through a `take` cap: the
-request line at `MAX_REQUEST_LINE` = 8 KiB including the terminator (`server.rs:1757`), each header
-line at the remaining header budget (`MAX_HEADER_SIZE` = 64 KiB, `server.rs:47`) plus room for the
+`read_request_head` (`server.rs`) now reads BYTES, and every line goes through a `take` cap: the
+request line at `MAX_REQUEST_LINE` = 8 KiB including the terminator (`server.rs`), each header
+line at the remaining header budget (`MAX_HEADER_SIZE` = 64 KiB, `server.rs`) plus room for the
 terminator and one detection byte, so a header block of exactly 64 KiB is accepted and one more byte is
 refused. A line with no LF stops at its cap. Responses (each with `Content-Length: 0` and
 `Connection: close`, each audited as `MalformedRequest`):
@@ -1283,10 +1263,10 @@ refused. A line with no LF stops at its cap. Responses (each with `Content-Lengt
 
 After a 414, 431, 400 or 408 (plan 126.1-37 added the last two: `refuse_malformed` and the 408 arm go
 through `reject_and_drain`) the proxy writes the response, half-closes and drains at most 256 KiB for at most 1 s
-in a fixed 4 KiB buffer (`reject_and_drain`, `server.rs:1902`), so the close is not a TCP reset that
+in a fixed 4 KiB buffer (`reject_and_drain`, `server.rs`), so the close is not a TCP reset that
 destroys the response in flight. The strict request line, `parse_request_line_strict`
-(`http_headers.rs:269`), is the single gate for CONNECT, forward and reverse requests (the reverse
-parser delegates to it; `handle_connection`, `server.rs:1948`, runs it before the header gate). It
+(`http_headers.rs`), is the single gate for CONNECT, forward and reverse requests (the reverse
+parser delegates to it; `handle_connection`, `server.rs`, runs it before the header gate). It
 requires exactly one CRLF or LF terminator, UTF-8, exactly three tokens split on single SP, a non-empty
 method made only of token characters, a non-empty target with no byte at or below 0x20 and no DEL, and
 a version of exactly `HTTP/1.0` or `HTTP/1.1`. A double SP, an extra token, a control byte or NUL in the
@@ -1301,14 +1281,14 @@ entry paths (reverse session, reverse no-credential, forward, CONNECT) with the 
 event, and zero upstream accepts and bytes. A head that ends before the blank line is refused
 (`RequestHead::Truncated`, plan 126.1-39, below). The time to receive the head is bounded by the
 header-read deadline above. The audit mode of a head rejection comes from the raw first line
-(`head_mode`, `server.rs:1804`: a line starting `CONNECT ` is `Connect`, anything else `Reverse`), so
+(`head_mode`, `server.rs`: a line starting `CONNECT ` is `Connect`, anything else `Reverse`), so
 an oversize or malformed CONNECT head is audited as `Connect`; before plan 126.1-37 it was audited as
 `Reverse` (tests `head_reject_mode_connect`, `head_reject_400_and_408_drained`).
 
 **Session-route client headers are allowlisted (plan 126.1-32; R2-A-WR-04).** On an agent session
 route (`RouteStore::is_session_route`) the proxy forwards ONLY these client headers, matched
-case-insensitively (`SESSION_ROUTE_FORWARD_ALLOWLIST`, `reverse.rs:1726`; `filter_headers`,
-`reverse.rs:1682`): `accept`, `accept-encoding`, `accept-language`, `content-type`, `content-encoding`,
+case-insensitively (`SESSION_ROUTE_FORWARD_ALLOWLIST`, `reverse.rs`; `filter_headers`,
+`reverse.rs`): `accept`, `accept-encoding`, `accept-language`, `content-type`, `content-encoding`,
 `user-agent`, `x-request-id`, `idempotency-key`. The proxy itself writes `Host`, `Content-Length` and
 the injected `Authorization`. Everything else is DROPPED, not refused: for example `Cookie`,
 `X-Api-Key`, `Forwarded`, `X-Forwarded-*`, `X-Original-URL`, `X-HTTP-Method-Override`, a client
@@ -1324,15 +1304,15 @@ session route loses them; adding a name is a reviewed code change. Tests:
 `session_header_allowlist_no_values_logged`.
 
 **The injected request is assembled in one exact-size zeroizing buffer (plan 126.1-32; R2-A-WR-03).**
-`assemble_upstream_request` (`reverse.rs:1869`) builds the whole upstream request head push-only in ONE
-`Zeroizing` buffer allocated at its exact final length (`upstream_request_len`, `reverse.rs:1798`, with
+`assemble_upstream_request` (`reverse.rs`) builds the whole upstream request head push-only in ONE
+`Zeroizing` buffer allocated at its exact final length (`upstream_request_len`, `reverse.rs`, with
 checked arithmetic: an overflow is a `ProxyError::HttpParse` refusal) on the reverse path and both
 SPIFFE handlers, so request assembly leaves no crate-owned copy of the agent key in freed, unzeroed
 heap. The credential-bearing target (`url_path` and `query_param` modes), the upstream URL and the
 wire path are exact-capacity `Zeroizing` strings; percent-encoding is done in place (byte-for-byte
 equal to `urlencoding` for every printable ASCII byte); the `credential.rs` header values (`Bearer`,
-basic-auth, formatted) are built in place by `copy_secret_exact` (`credential.rs:47`),
-`build_bearer_value` (`:58`), `build_header_value` (`:75`) and `build_basic_auth_value` (`:95`), each
+basic-auth, formatted) are built in place by `copy_secret_exact` (`credential.rs`),
+`build_bearer_value`, `build_header_value` and `build_basic_auth_value`, each
 reserving its final length first. Tests: `session_key_zeroize_capacity_stable` (and the
 `url_path_and_query_param` and `spiffe_builder` variants), `session_key_zeroize_bytes_identical`,
 `session_key_zeroize_length_overflow_is_a_refusal`,
@@ -1354,34 +1334,34 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
 - *Fixed.* Each item names the mechanism and the behavioural test that proves it (the scanner is a
   secondary guard, below).
   1. **`url_path` probe (plan 40).** The probe and its baseline are built with `build_header_value`
-     (`validate_substituted_url_path`, `credential.rs:826`), with no `str::replace`. Tests
+     (`validate_substituted_url_path`, `credential.rs`), with no `str::replace`. Tests
      `credential_load_zeroize_url_path_probe_in_place` (18-row differential against the old logic),
      `credential_load_zeroize_header_capacity_exact`, `credential_load_zeroize_basic_auth_capacity_exact`.
   2. **`path_is_ambiguous` is a non-copying consumer of that probe (plan 48, R4-A-WR-02).** It used to
      copy the credential-bearing probe four times (`to_ascii_lowercase`, `decode_binary`,
      `from_utf8_lossy`, and `resolve_dot_segments`' `map(str::to_string)` one call deeper). Now
-     (`path_is_ambiguous`, `config.rs:1809`): `#` check and `?` split on the borrowed text; a
+     (`path_is_ambiguous`, `config.rs`): `#` check and `?` split on the borrowed text; a
      `windows(3)` + `eq_ignore_ascii_case` compare for `%2e`/`%2f`; one shared zeroizing decode
-     (`decode_path_zeroizing`, `config.rs:1683`, returning `DecodedPath`, `:1636`: `Borrowed(&str)` or
+     (`decode_path_zeroizing`, `config.rs`, returning `DecodedPath`: `Borrowed(&str)` or
      `Owned(Zeroizing<String>)`; urlencoding's owned buffer is moved, not copied, and invalid UTF-8 is
      repaired into an exact-size `Zeroizing<String>`; `None` on a failed reservation is "ambiguous",
      fail closed); character checks and the `//` + `..` rule over borrowed `split('/')`; and
-     `resolve_dot_segments_borrowed` (`:1616`). The plain-`String` `resolve_dot_segments` is deleted.
+     `resolve_dot_segments_borrowed`. The plain-`String` `resolve_dot_segments` is deleted.
      Tests: `path_is_ambiguous_matches_previous` (92 paths compared one by one with the old body, at
      least 25 ambiguous and 25 not), `path_is_ambiguous_decode_failure_is_ambiguous`,
      `decode_path_zeroizing_shapes` (pointer-equal borrow, buffer reuse, exact-size repair).
-  3. **Forward-path gate (plan 40).** `forward_path_matches_policy` (`config.rs:1883`) normalises
-     through `normalize_path_zeroizing` (`config.rs:1726`), which now uses the same
+  3. **Forward-path gate (plan 40).** `forward_path_matches_policy` (`config.rs`) normalises
+     through `normalize_path_zeroizing` (`config.rs`), which now uses the same
      `decode_path_zeroizing` and reserves every buffer at exact size; it returns `None` on allocation
      failure or size overflow, which the gate treats as a mismatch (fail closed). The comparison stays on
      the post-splice path (defence in depth). Tests `normalize_path_zeroizing_matches_normalize_path`;
      secondary guard `forward_path_gate_uses_zeroizing_normalizer` (since plan 126.1-50 it rejects any
      reference to `normalize_path` in any spelling, in the gate and in the normaliser's own body).
-  4. **Buffered capture response read (plan 40).** `read_capped_response` (`reverse.rs:2968`) grows into a
-     NEW `Zeroizing` buffer (`append_zeroizing`, `:3019`) through a `Zeroizing` 8 KiB read buffer.
-  5. **OAuth capture, response side (plan 49, R4-A-WR-03).** `decode_chunked_body` (`reverse.rs:2719`)
+  4. **Buffered capture response read (plan 40).** `read_capped_response` (`reverse.rs`) grows into a
+     NEW `Zeroizing` buffer (`append_zeroizing`) through a `Zeroizing` 8 KiB read buffer.
+  5. **OAuth capture, response side (plan 49, R4-A-WR-03).** `decode_chunked_body` (`reverse.rs`)
      returns `Zeroizing<Vec<u8>>` at exact size (pass 1 sums the chunk sizes with `checked_add` over the
-     shared parser `walk_chunks`, `:2751`; pass 2 fills a `try_reserve_exact(total)` buffer).
+     shared parser `walk_chunks`; pass 2 fills a `try_reserve_exact(total)` buffer).
      `relay_response_with_capture` parses from a slice of the zeroizing read buffer or of that
      decode (the old `raw_body.to_vec()` is gone) into `ZeroizeOnDropJson`, whose
      `Drop` drains every object (keys zeroized) and zeroizes every string leaf iteratively
@@ -1437,12 +1417,12 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
      non-collision row; `backstop_error_redacts_path` and the secondary structural guard
      `backstop_builds_no_strings` (no `.clone()`, `format!(`, `.to_string()`, `.to_owned()`,
      `String::from(`, `push_str(` or `.collect::<String` in `reject_inner`) complete it.
-  6. **OAuth capture, request side (plan 49).** `resolve_request_nonce_fields` (`capture.rs:347`) moves
-     the resolved secret; `resolve_capture_request_body` (`reverse.rs:3427`) returns
+  6. **OAuth capture, request side (plan 49).** `resolve_request_nonce_fields` (`capture.rs`) moves
+     the resolved secret; `resolve_capture_request_body` (`reverse.rs`) returns
      `Zeroizing<Vec<u8>>` in every arm: a resolved body is held in `ZeroizeOnDropJson` and serialised by
-     `json_to_vec_zeroizing` (`capture.rs:491`: a counting pass, `try_reserve_exact`, then the one
-     `serde_json::to_writer` call in `write_json`, `:508`; `Err` unless capacity equals length), and an
-     unchanged body is an exact-size `Zeroizing` copy (`zeroizing_copy`, `reverse.rs:3461`) of bytes that
+     `json_to_vec_zeroizing` (`capture.rs`: a counting pass, `try_reserve_exact`, then the one
+     `serde_json::to_writer` call in `write_json`; `Err` unless capacity equals length), and an
+     unchanged body is an exact-size `Zeroizing` copy (`zeroizing_copy`, `reverse.rs`) of bytes that
      hold phantoms at most. Tests for items 5 and 6: `decode_chunked_zeroizing_capacity_exact` (14
      layouts plus 8 malformed bodies with the previous error text), `capture_relay_no_plain_body_copy`
      (identity, chunked and deny paths; the guard runs exactly once where a value was parsed),
@@ -1451,24 +1431,24 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
      `zeroize_json_strings_clears_everything`, `zeroize_json_strings_deep_nesting_is_iterative`,
      `zeroize_on_drop_json_runs_on_early_return`.
   7. **OAuth2 client-credentials and SPIFFE jwt-bearer exchange (plan 50).** Both grants send through
-     `post_token_request` (`oauth2.rs:262`) and `build_token_http_request` (`:610`): head and body are
-     built into one exact-size zeroizing buffer, the form body by `build_form_body` (`:582`: checked
+     `post_token_request` (`oauth2.rs`) and `build_token_http_request`: head and body are
+     built into one exact-size zeroizing buffer, the form body by `build_form_body` (checked
      length, `try_reserve_exact`, in-place percent-encoding; no `format!`, no `urlencoding::encode`
      temporary holds a client secret or assertion), `Content-Length` with `push_decimal`. The response
-     is read through `read_http_response` (`:470`) into `Zeroizing<Vec<u8>>` via `append_zeroizing`;
+     is read through `read_http_response` into `Zeroizing<Vec<u8>>` via `append_zeroizing`;
      `token_response_body` validates UTF-8 in place; `parse_token_response` parses through
      `capture::parse_json_zeroizing` (since plan 126.1-63; its error is the fixed `invalid JSON from
      token endpoint`, with no serde text, test `oauth2_parse_trailing_data_zeroized`) into
      `ZeroizeOnDropJson`, clamps `expires_in` to `MAX_EXPIRES_IN_SECS` = 365 days (plan 126.1-65,
      R5-A-WR-04; see "Time arithmetic on outside values" below), and `take_access_token` MOVES the token
-     out into `Zeroizing<String>`. `fetch_token` (`spiffe.rs:73`) copies the JWT-SVID once, at exact size, from
+     out into `Zeroizing<String>`. `fetch_token` (`spiffe.rs`) copies the JWT-SVID once, at exact size, from
      the `spiffe_workload` value into `Zeroizing<String>`. Tests: `oauth2_request_body_exact_and_identical`,
      `oauth2_request_head_exact`, `oauth2_request_wire_bytes_unchanged`, `oauth2_read_response_zeroizing`,
      `oauth2_access_token_is_moved` (the returned buffer is the slot's own allocation).
 - *Copies that remain* (accepted; this is the complete list for `nono-proxy`):
-  1. `KeyMaterial::duplicate_for_route` (`agent_key.rs:109`): `str::to_owned` into a `Zeroizing<String>`,
+  1. `KeyMaterial::duplicate_for_route` (`agent_key.rs`): `str::to_owned` into a `Zeroizing<String>`,
      exact size, one per injecting route. A copy of the agent key, held in zeroizing memory.
-  2. `parse_mint` (`agent_key.rs:262`): serde_json deserialises the key straight into a
+  2. `parse_mint` (`agent_key.rs`): serde_json deserialises the key straight into a
      `Zeroizing<String>`; when the JSON string contains escapes serde_json uses an internal scratch
      buffer this crate cannot zeroize. The mint response body is copied into an exact-size `Zeroizing`
      buffer, but hyper's original `Bytes` is not zeroized.
@@ -1482,9 +1462,9 @@ copies this crate is known to leave; a scanner cannot prove absence (item 12). W
      record buffers.
   5. The JWT-SVID inside the `spiffe_workload` crate's own SVID value (crate-external; this crate's one
      copy is exact-size zeroizing, Fixed item 7).
-  6. `get_or_refresh` (`TokenCache` and `SpiffeAssertionTokenCache`, `oauth2.rs:205`, `:779`) returns an
+  6. `get_or_refresh` (`TokenCache` and `SpiffeAssertionTokenCache`, `oauth2.rs`) returns an
      exact-size `Zeroizing` clone of the cached access token on each call.
-  7. `CapturePhantomStore::resolve` (`capture.rs:129`) returns an exact-size `Zeroizing` copy of the stored
+  7. `CapturePhantomStore::resolve` (`capture.rs`) returns an exact-size `Zeroizing` copy of the stored
      captured token for each resolution.
   8. The re-serialised forwarded capture response (`serde_json::to_vec` in
      `relay_response_with_capture`) is a plain buffer, but by then every token slot holds a phantom. The
@@ -1589,12 +1569,12 @@ behaviour tests (`token_cache_new_huge_expires_no_panic` and the others above) s
 three remaining copies; it points to this section for the complete list (R5-A-IN-04).
 
 **Forward HTTP closes and is time-bounded (plan 126.1-33; R2-A-WR-05).** `forward_headers`
-(`server.rs:1225`) drops every name in the shared `HOP_BY_HOP_HEADER_NAMES` list (`reverse.rs:1637`:
+(`server.rs`) drops every name in the shared `HOP_BY_HOP_HEADER_NAMES` list (`reverse.rs`:
 Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) and every header the
 client named in its `Connection` header, then appends exactly one `Connection: close`. Each upstream
 read in the relay is bounded by an idle timeout `FORWARD_UPSTREAM_IDLE_TIMEOUT` = 30 s
-(`server.rs:704`) and the whole relay, including writes to the client, by `FORWARD_RESPONSE_DEADLINE`
-= 300 s (`server.rs:708`). On expiry the relay stops, the audit event is recorded with the status seen
+(`server.rs`) and the whole relay, including writes to the client, by `FORWARD_RESPONSE_DEADLINE`
+= 300 s (`server.rs`). On expiry the relay stops, the audit event is recorded with the status seen
 so far and both sockets are dropped (the client sees a truncated response). Consequences: keep-alive to
 the origin is gone, and **Upgrade/WebSocket over the forward path no longer works**. Tests:
 `forward_close_hop_by_hop_stripped`, `forward_close_keepalive_origin_finishes`,
@@ -1603,12 +1583,12 @@ constant so the lists cannot drift). The idle timeout is the same 30 s before th
 it; the connect timeout is unchanged.
 
 **Forward HTTP: Host is pinned, the write is bounded, a hangup is audited (plans 126.1-37 and
-126.1-39; R3-A-WR-01, R3-A-WR-02, R3-A-IN-07).** `forward_headers` (`server.rs:1225`) writes
+126.1-39; R3-A-WR-01, R3-A-WR-02, R3-A-IN-07).** `forward_headers` (`server.rs`) writes
 `Host: <authority>` first and unconditionally (built with `extend_from_slice`, no `format!`) and always
 drops the client's own `host` field, so `Connection: host`, an absent `Host` or any casing cannot
 remove or replace it: the upstream request carries exactly one proxy-written `Host`, the absolute-URI
 authority. Tests: `forward_close_connection_host_nominated`, `forward_close_host_absent_and_case`. The
-upstream request is written in 64 KiB chunks (`write_upstream_request`, `server.rs:1739`,
+upstream request is written in 64 KiB chunks (`write_upstream_request`, `server.rs`,
 `UPSTREAM_WRITE_CHUNK`) under the same `FORWARD_RESPONSE_DEADLINE`, and that deadline starts BEFORE the
 write: an upstream that never reads is cut at 300 s and the relay is skipped. **Since plan 126.1-51
 (R4-A-WR-01, R4-A-IN-04)** a forward write that times out OR fails with an I/O error is ONE
@@ -1620,7 +1600,7 @@ write failed", never the error's `Display`; the log carries only `e.kind()`) and
 the timeout was recorded as an allowed L7 event with status 502 and no response was sent, and a write
 I/O error escaped through `?` with no audit event and no response. Audit readers can now treat the
 forward and reverse write failures the same way. Every forward `Instant` addition is checked: the relay
-deadline (`server.rs:1761`) and the per-read wake (`:1808`) use `checked_add`, and an unrepresentable
+deadline and the per-read wake in `handle_forward_http` (`server.rs`) use `checked_add`, and an unrepresentable
 deadline is refused with one denial "forward response deadline out of range" plus a 502. Tests:
 `forward_upstream_write_error_audited`, `forward_unrepresentable_deadline_refused`,
 `forward_close_upstream_never_reads_deadline` (now asserts the 502 and exactly one Deny with status
@@ -1631,13 +1611,13 @@ is still recorded. Tests: `forward_close_upstream_never_reads_deadline`,
 `forward_close_client_write_error_audited`.
 
 **Proxy lifetime: shutdown ends every connection (plan 126.1-37; includes a planner-found item).**
-`accept_loop` (`server.rs:973`) gives each spawned connection task a clone of the shutdown receiver and
-races `handle_connection` against `wait_for_shutdown` (`:1034`). The losing future is dropped: its
+`accept_loop` (`server.rs`) gives each spawned connection task a clone of the shutdown receiver and
+races `handle_connection` against `wait_for_shutdown`. The losing future is dropped: its
 sockets close and its `Arc<ProxyState>`, which holds the session agent key, is released;
 `active_connections` is decremented on both arms. `wait_for_shutdown` returns when the value is `true`
 OR the sender is gone, and the accept loop's own arm uses it: a dropped `ProxyHandle` is a shutdown,
 and the accept loop no longer busy-spins on a closed channel (measured before the fix: 1,300,736 loop
-iterations in 1 s). `impl Drop for ProxyHandle` (`:112`) also sends `true`; that send is belt and
+iterations in 1 s). `impl Drop for ProxyHandle` also sends `true`; that send is belt and
 braces and is not independently testable, because dropping the handle drops the sender and the
 closed-channel handling already shuts down. `connect.rs` and `external.rs` are unchanged: dropping
 their futures closes their sockets. The CLI owners keep the handle for the whole run
@@ -1652,11 +1632,11 @@ the state within 2 s while the header deadline is 30 s; its old premise, that an
 the state until the deadline, was the bug).
 
 **Accept errors back off, and a connection slot cannot leak (plan 126.1-51; R4-A-IN-02, R4-A-IN-03).**
-`accept_loop` (`server.rs:1053`) delegates to `run_accept_loop` (`:1072`). After an `accept()` error the
-loop waits `ACCEPT_ERROR_BACKOFF` = 100 ms (`:997`) in a `select!` with the shutdown signal, so a
+`accept_loop` (`server.rs`) delegates to `run_accept_loop`. After an `accept()` error the
+loop waits `ACCEPT_ERROR_BACKOFF` = 100 ms in a `select!` with the shutdown signal, so a
 persistent error no longer spins, and it warns at most once per `ACCEPT_ERROR_LOG_INTERVAL` = 5 s
-(`:1002`, `AcceptErrorLog`, with a saturating "N similar errors suppressed" count). The connection
-count is a drop guard: `ConnectionSlot` (`:1032`) increments `active_connections` in `acquire` and
+(`AcceptErrorLog`, with a saturating "N similar errors suppressed" count). The connection
+count is a drop guard: `ConnectionSlot` increments `active_connections` in `acquire` and
 decrements it in `Drop`, and the slot moves into the connection task, so a panicking task can no longer
 leak its slot. Since plan 126.1-64 (R5-A-IN-03) the limit check, `ConnectionSlot::acquire` and the
 spawn live in `spawn_connection_with` (the handler is injectable and is called INSIDE the spawned task,
@@ -1673,20 +1653,20 @@ non-delegating body compiled, the slot test still passed, and the new test faile
 
 **Reverse exchanges close and are time-bounded (plan 126.1-38; R3-A-WR-03).** Every reverse upstream
 request (plain credential routes, session routes, capture routes and both SPIFFE handlers) always
-carries `Connection: close` (`CONNECTION_CLOSE_LINE`, `reverse.rs:1794`, counted in
+carries `Connection: close` (`CONNECTION_CLOSE_LINE`, `reverse.rs`, counted in
 `upstream_request_len`; the old `connection_close` field is gone). A client's own `Connection` header
 was already stripped by the shared hop-by-hop list, so exactly one such line reaches the upstream.
-The bounds are a `Copy` struct `ReverseBounds` (`reverse.rs:69`) carried on `ReverseProxyCtx`; the
-production value `ReverseBounds::PRODUCTION` is set in one line in `server.rs` (`:2290`):
+The bounds are a `Copy` struct `ReverseBounds` (`reverse.rs`) carried on `ReverseProxyCtx`; the
+production value `ReverseBounds::PRODUCTION` is set in one line in `handle_connection` (`server.rs`):
 
 | What | Bound | Source |
 |---|---|---|
-| DNS resolution of the upstream host, then the TCP connect | **outside the exchange deadline (R4-A-IN-05, deferred).** `check_host` resolves with `tokio::net::lookup_host`, which has no timeout of its own (only the OS resolver's), and `connect_to_resolved` tries each resolved address in turn with the 30 s connect timeout per address. A name that resolves to N black-holed addresses holds a request for up to N x 30 s plus resolver time, then up to 30 s of TLS handshake, on the forward, reverse and session paths alike. Key safety does not depend on it: the session deadline is re-checked with `deadline_passed` immediately before the key is injected, so a slow connect cannot carry an expired key; shutdown cancels the task | `check_host` `crates/nono-proxy/src/filter.rs:94` (`lookup_host` `:96`), `connect_to_resolved` `reverse.rs:2509`, `connect_upstream` `:2198`, re-check `deadline_passed` (`credential.rs:685`) at `reverse.rs:806` |
-| Upstream TLS handshake | the connect timeout, 30 s; expiry is a 502 with the fixed text "TLS handshake timed out" | `UPSTREAM_CONNECT_TIMEOUT` `reverse.rs:43`, `connect_upstream_tls` `:2456` |
+| DNS resolution of the upstream host, then the TCP connect | **outside the exchange deadline (R4-A-IN-05, deferred).** `check_host` resolves with `tokio::net::lookup_host`, which has no timeout of its own (only the OS resolver's), and `connect_to_resolved` tries each resolved address in turn with the 30 s connect timeout per address. A name that resolves to N black-holed addresses holds a request for up to N x 30 s plus resolver time, then up to 30 s of TLS handshake, on the forward, reverse and session paths alike. Key safety does not depend on it: the session deadline is re-checked with `deadline_passed` immediately before the key is injected, so a slow connect cannot carry an expired key; shutdown cancels the task | `check_host` `crates/nono-proxy/src/filter.rs` (`lookup_host`), `connect_to_resolved` `reverse.rs`, `connect_upstream`, re-check `deadline_passed` (`credential.rs`) in `handle_reverse_proxy` (`reverse.rs`) |
+| Upstream TLS handshake | the connect timeout, 30 s; expiry is a 502 with the fixed text "TLS handshake timed out" | `UPSTREAM_CONNECT_TIMEOUT` `reverse.rs`, `connect_upstream_tls` |
 | Upstream request write (head, then body in 64 KiB chunks) | the exchange deadline. Since plan 126.1-51 (R4-A-WR-01) `send_upstream_request` returns a `WriteOutcome` (`Written`, `Failed`, `TimedOut`) and never propagates a write error; the single send path of all three reverse handlers, `write_upstream_or_deny`, closes the upstream and turns `Failed` or `TimedOut` into a 502 and ONE `UpstreamConnectFailed` audit event with the fixed reason "upstream request write failed" or "upstream request write timed out". The upstream's early response to a failed write is not read or relayed (T-126.1-222, accepted). **Since plan 126.1-64 (R5-A-IN-01) the 502 itself is written under `DENY_WRITE_BOUND` = 5 s**, the forward path's bound, so a client that never reads cannot pin the task on the denial; `deny_upstream_write` audits first, then writes the 502 under the bound and always returns `Ok` (a write error logs only its `io::ErrorKind`). Test `reverse_upstream_write_denial_bounded` (against a stalled client: returns after at least the bound, exactly one `UpstreamConnectFailed`; without the bound it ran 6.34 s and failed). **Evidence, by handler:** `handle_reverse_proxy` is driven end to end (`reverse_upstream_write_error_audited`); for the two SPIFFE handlers, which cannot be driven end to end, the write-failure audit is backed by **code reading + structural secondary guard**: `reverse_every_upstream_send_goes_through_helper` (since plan 126.1-64 it also discovers every binding derived from `connect_upstream(` and fails on a direct `write_all`/`write`/`flush`/`write_buf`/`write_all_buf`/`write_vectored` or a `(&mut <binding>` call on it; two in-memory probes per handler prove it can fail). It cannot see a write made through another function that takes `&mut tls_stream` | `send_upstream_request`, `write_upstream_or_deny`, `deny_upstream_write`, `WriteOutcome`, `UPSTREAM_WRITE_FAILED_REASON` / `UPSTREAM_WRITE_TIMED_OUT_REASON`, `server::DENY_WRITE_BOUND` |
-| Each upstream read | idle timeout 300 s | `REVERSE_UPSTREAM_IDLE_TIMEOUT` `:58` |
-| The whole exchange, and each client write | one absolute deadline, 3600 s, and on a session route no later than the agent key's remaining TTL | `REVERSE_RESPONSE_DEADLINE` `:64`, `ReverseBounds::start_exchange` `:90`, `relay_response_streaming` `:2599` |
-| Capture route (buffered response) | min(30 s `CAPTURE_READ_TIMEOUT`, idle) per read, and the overall deadline; denial is 502 `CaptureBufferOrRewriteFailed` | `read_capped_response` `:2968` |
+| Each upstream read | idle timeout 300 s | `REVERSE_UPSTREAM_IDLE_TIMEOUT` |
+| The whole exchange, and each client write | one absolute deadline, 3600 s, and on a session route no later than the agent key's remaining TTL | `REVERSE_RESPONSE_DEADLINE`, `ReverseBounds::start_exchange`, `relay_response_streaming` |
+| Capture route (buffered response) | min(30 s `CAPTURE_READ_TIMEOUT`, idle) per read, and the overall deadline; denial is 502 `CaptureBufferOrRewriteFailed` | `read_capped_response` |
 | Capture route: the client write of the rewritten body (plan 126.1-64, R5-A-WR-03; plan 126.1-80, R6-A-WR-01) | the exchange deadline. The audit records that the upstream was contacted and a token captured, not that the client received the response. **Since plan 126.1-80 the single `log_allowed` with the route's `capture_context` is EMITTED BEFORE the release** (record-first), so every outcome of the client write, including CANCELLATION by a proxy shutdown that drops the handler future mid-write, leaves exactly one record; the `timeout_at` match only notes the arm (`ClientWriteArm`) and debug-logs. **Withdrawn (R6-A-WR-01):** the plan-64 placement, which built the record before the write but emitted it after, so a shutdown during a stalled client write dropped the only record of an exchange that used the credential | `relay_response_with_capture`, `ClientWriteArm`; tests `capture_relay_client_reset_audited_once`, `capture_relay_client_deadline_audited_once`, `capture_audit_survives_shutdown` (stalled client, `select!` against a shutdown fired at 500 ms: the shutdown branch wins, arm delta `[0, 0, 0]`, exactly one Allow with `capture_context`, no real token in the record), `capture_audit_exactly_once_on_written` |
 | Every other upstream-contacted exchange record (plan 126.1-80, R6-A-WR-01) | **record-first or drop guard, at every site.** CONNECT (`handle_connect`) and the external tunnel (`handle_external_proxy`) emit `log_allowed` BEFORE `send_response(stream, 200, ..)`. The three reverse streaming handlers (`handle_reverse_proxy`, `handle_spiffe_route`, `handle_spiffe_assertion_credential`) and forward HTTP (`server::handle_forward_http`), whose status is known only at the first chunk, record through `AuditOnDrop` (`reverse.rs`): the guard is built right after the upstream contact, holds that site's own audit call unchanged (the SPIFFE sites keep `log_l7_request` with their `spiffe_context`; the reverse site keeps `log_reverse_proxy` with the redacted session-route path), and emits exactly once from `Drop` with the status `relay_response_streaming` wrote at the first chunk (`STREAMING_STATUS_UNSEEN` = 502 if no first chunk arrived): on completion, on every early return and on cancellation | `AuditOnDrop`, `STREAMING_STATUS_UNSEEN`, `EXCHANGE_RECORD_SITES` (7 sites: 4 `DropGuard`, 3 `RecordFirst`); tests `streaming_audit_on_cancel` (the real `handle_reverse_proxy` against a trickling TLS upstream, cancelled at 1.5 s: one Allow, status 200), `streaming_audit_exactly_once_on_complete`, `spiffe_streaming_audit_keeps_context` (the guard plus the real relay with `handle_spiffe_route`'s closure shape, and a structural read of BOTH production SPIFFE handlers: they cannot be driven end to end without SPIRE), `forward_http_audit_on_cancel` (a real proxy and `ProxyHandle::shutdown`), `connect_audit_when_200_fails` / `_cancelled`, `external_audit_when_200_fails` / `_cancelled`; secondary discovery guard `every_exchange_record_is_classified` (every word-bounded `log_allowed(` / `log_reverse_proxy(` / `log_l7_request(` in the four proxy files must be a classified row obeying its class rule; three in-memory probes). Perturbations P1 to P6 of plan 80. **Remaining cancel windows, outside this class (deferred):** a cancellation during the forward upstream request WRITE (the head may have reached the origin; no allow and no deny record: the guard is built after the write because the write-failure paths emit their own `log_denied`), the same inside `write_upstream_or_deny` and the capture relay's upstream read before its record, and the external path while draining the enterprise proxy's response headers (after its 200, before the record). The discovery test scans four files and does not follow an aliased import (`use audit::log_allowed as la;`) |
 
@@ -1726,24 +1706,24 @@ inside the helper, and each of the three handlers calls the helper), `reverse_cl
 
 **Head handling: a truncated head is refused, nominated headers are dropped by one function, head
 buffers zeroize (plan 126.1-39; R3-A-IN-01, R3-A-IN-02, R3-A-IN-03).** `read_request_head`
-(`server.rs:1827`) returns `RequestHead::Truncated(mode)` (`:1780`) when the connection reaches EOF
+(`server.rs`) returns `RequestHead::Truncated(mode)` when the connection reaches EOF
 before the blank line that ends the header block, and when the request line has no terminator;
 `handle_connection` audits `MalformedRequest`, answers `400` with `Connection: close` through
 `reject_and_drain` (harmless after EOF) and forwards nothing. This replaces the earlier residual that
 such a head was treated as complete. Tests: `head_truncated_kinds`, `head_truncated_refused` (live
 proxy, half-close, exactly one `MalformedRequest`, zero upstream accepts and bytes),
 `head_complete_still_ok`. Headers named in the client's `Connection` header
-(`http_headers::connection_nominated_names`, `http_headers.rs:129`: comma lists, optional whitespace,
+(`http_headers::connection_nominated_names`, `http_headers.rs`: comma lists, optional whitespace,
 case, empty items, several `Connection` lines) are dropped by ONE function used by the forward path
-and by the reverse `filter_headers` (`reverse.rs:1682`) on every route; a session route keeps its
+and by the reverse `filter_headers` (`reverse.rs`) on every route; a session route keeps its
 allowlist on top. Nominations only ever drop client headers: the proxy-written `Host`,
 `Content-Length`, injected credential header and `Connection` are added afterwards, so a client cannot
 nominate them away. Reverse routes that are not session routes therefore no longer forward headers
 named in the client's `Connection` header. Tests: `connection_nominated_names_unit`,
 `header_pin_nomination_never_removes_proxy_owned`, `header_pin_reverse_drops_nominated`. The
 request-line buffer, the header-block buffer and the read-ahead copy are `Zeroizing<Vec<u8>>`
-allocated at their caps (`REQUEST_LINE_BUF_CAP` = `MAX_REQUEST_LINE + 1`, `:1794`;
-`HEADER_BLOCK_BUF_CAP` = `MAX_HEADER_SIZE + 3`, `:1798`; `read_ahead_copy`, `:1889`), so they never
+allocated at their caps (`REQUEST_LINE_BUF_CAP` = `MAX_REQUEST_LINE + 1`;
+`HEADER_BLOCK_BUF_CAP` = `MAX_HEADER_SIZE + 3`; `read_ahead_copy`), so they never
 reallocate; header lines are read straight into the one header-block buffer (no per-line buffer), and
 both raw buffers are dropped (zeroed) right after their strict parse. Test
 `head_buffers_presized_no_realloc` pins the types and the capacity; zeroing on drop is not observable
@@ -1777,42 +1757,42 @@ broker, exit 0 after its removal); it has not run on the CI runners.
 
 **Network egress outside the proxy.** With an active proxy, nono sets the capability network mode to
 `ProxyOnly { port }` (`proxy_runtime.rs`). On Windows that mode is enforced by the existing WFP
-backend selection (`crates/nono-cli/src/exec_strategy_windows/network.rs:1642-1645`). That enforcement
+backend selection (`select_network_backend`, `crates/nono-cli/src/exec_strategy_windows/network.rs`). That enforcement
 is not part of this phase and no phase 126.1 test exercises it.
 
 ---
 
 ## 4. Receipt and records
 
-**Enforcement receipt.** `schema_version = 2` (`RECEIPT_SCHEMA_VERSION`, `crates/nono/src/receipt.rs:252`)
-with 14 census rows; `LayerId::AgentKeyInjection` is the 14th (`receipt.rs:131`). The row is
+**Enforcement receipt.** `schema_version = 2` (`RECEIPT_SCHEMA_VERSION`, `crates/nono/src/receipt.rs`)
+with 14 census rows; `LayerId::AgentKeyInjection` is the 14th (`receipt.rs`). The row is
 `Confirmed` for a launched agent session only when the proxy has a bound port and every `inject_on`
 route was actually installed (`agent_key_confirmed_from`, `launch.rs`; tests
 `agent_census_confirmed_needs_enforcing_facts`, `agent_key_injection_e2e_confirmed_schema2_with_14_rows`).
 It is `Unconfirmed` for a refused mint, for a session refused after the mint, and for any pre-gate
-refusal of an agent session (`census_for_pre_gate_refusal`, `launch.rs:3047`,
+refusal of an agent session (`census_for_pre_gate_refusal`, `launch.rs`,
 `agent_census_pre_gate_rows_never_not_applicable`): an agent refusal receipt never reports the session
 as non-agent. It is `NotApplicable` only for a non-agent session
 (`agent_key_injection_e2e_non_agent_session_is_not_applicable`).
 
 **`pid = 0` (D-07; sharpened by plan 126.1-30).** `pid = 0` means no process was ever created. It
-occurs only on a `Refused` receipt (`receipt.rs:289-293`; producers `build_unspawned_refusal_receipt`,
-`launch.rs:3214`, and `build_unspawned_refusal_receipt_after_mint`). Every refusal AFTER `CreateProcess`
+occurs only on a `Refused` receipt (`EnforcementReceipt::pid`, `receipt.rs`; producers `build_unspawned_refusal_receipt`,
+`launch.rs`, and `build_unspawned_refusal_receipt_after_mint`). Every refusal AFTER `CreateProcess`
 carries the child's real non-zero `pid` and its `token_arm` (section 1, `refuse_spawned_child`), and
 there is exactly one `Refused` record per session. The invariant is enforced by
 a test-only check (`receipt_pid_invariant_holds`, `launch.rs`, `cfg(test)`), not by a runtime guard.
 Liam's `validate_startup` checks `pid` before `outcome`, so a refused receipt surfaces there as a `pid`
 error. This is harmless because Liam is never launched on a refused session.
 
-**`AgentSessionRecord`** (`receipt.rs:536`, `schema_version = 1`, `AGENT_RECORD_SCHEMA_VERSION`,
-`receipt.rs:315`; 11 fields, `deny_unknown_fields`): `schema_version`, `session_id`, `agent_id`,
+**`AgentSessionRecord`** (`receipt.rs`, `schema_version = 1`, `AGENT_RECORD_SCHEMA_VERSION`,
+`receipt.rs`; 11 fields, `deny_unknown_fields`): `schema_version`, `session_id`, `agent_id`,
 `purpose`, `key_id` (lowercase UUID string), `key_expires_at_unix`, `injected_on`, `direct_gateway`
 (true only when `inject_on` contains `gateway`), `profile_version`, `proxy_port`,
 `written_at_unix` (supervisor clock). Validated against Liam's vendored
 `contracts/agent-record.schema.json` (`crates/nono-cli/tests/agent_record_schema.rs`;
 `agent_record_e2e_values_equal_exchange_response_and_profile`).
 
-**`SessionEndRecord`** (`receipt.rs:564`, `END_RECORD_SCHEMA_VERSION`, `receipt.rs:318`,
+**`SessionEndRecord`** (`receipt.rs`, `END_RECORD_SCHEMA_VERSION`, `receipt.rs`,
 `schema_version = 1`): `schema_version`, `session_id`, `key_id`, `key_revoked`, `ended_at_unix`.
 
 **When each file exists** (all under `%PROGRAMDATA%\nono\receipts\<sid>\`):
@@ -1852,14 +1832,14 @@ projections and the presence of `.end.json` show it.
 
 **A chain-write failure refuses every agent session (B-CR-02, plan 126.1-20).** For an agent session
 the gate treats the receipt as required whatever `RequireReceipts` is set to, and
-`emit_enforcement_receipt_bytes` (`launch.rs:2725`) returns bytes only when the chain write succeeded.
+`emit_enforcement_receipt_bytes` (`launch.rs`) returns bytes only when the chain write succeeded.
 The launch is refused with the `EnforcementReceiptEmitter` layer, and no `.receipt.json` or
 `.agent.json` is written. Tests: `agent_receipt_fail_chain_write_refuses_agent`,
 `agent_receipt_fail_non_agent_posture_unchanged`.
 
-Sources: `prepare_agent_launch` (`agent_session.rs:1338`), `emit_unspawned_refusal_receipt_in`,
-`emit_unspawned_refusal_receipt_after_mint`, `emit_pre_gate_refusal_receipt_in` (`launch.rs:3137`),
-`reconcile_agent_projections` (`launch.rs:2937`), tests `agent_refusal_e2e_http_500` and the eight
+Sources: `prepare_agent_launch` (`agent_session.rs`), `emit_unspawned_refusal_receipt_in`,
+`emit_unspawned_refusal_receipt_after_mint`, `emit_pre_gate_refusal_receipt_in` (`launch.rs`),
+`reconcile_agent_projections` (`launch.rs`), tests `agent_refusal_e2e_http_500` and the eight
 other `agent_refusal_e2e_*` modes, `agent_files_acl_e2e_refused_session_has_receipt_only`.
 
 **Plain projections and the chained sink (D-05).** The hash-chained sink
@@ -1974,9 +1954,9 @@ chain's last record is authoritative. Consumers that read `NONO_RECEIPT_PATH` sh
 whenever they also have the chain.
 
 How a stale projection is avoided: a failed corrective rewrite (`rewrite_receipt_json`,
-`agent_session_files.rs:633`, now `Result<(), ReceiptRewriteError>` with the kinds `TempNotWritten`,
+`agent_session_files.rs`, now `Result<(), ReceiptRewriteError>` with the kinds `TempNotWritten`,
 `SharingViolation`, `AccessDenied`, `Other`; the temp file is removed on a rename failure) and the
-no-bytes arm both fall through to `remove_stale_projection_bounded` (`launch.rs:2913`;
+no-bytes arm both fall through to `remove_stale_projection_bounded` (`launch.rs`;
 `STALE_PROJECTION_ATTEMPTS` = 5, `STALE_PROJECTION_RETRY_GAP` = 50 ms; NotFound counts as removed; it
 never reads or logs the file). Since plan 126.1-66 (R5-C-WR-01, R5-C-IN-02) `reconcile_agent_projections`
 removes `.agent.json` through the SAME bounded removal, and when the bounded removal of a held
@@ -2021,10 +2001,10 @@ agent key in tracing output, any file under the sink, the child env block or the
 
 **Session audit events carry no request path on session routes (A-WR-07, plan 126.1-17).** The
 structured network audit event store records no path for a request served by an agent session route
-(`log_reverse_proxy` is passed `None` for `is_session_route`, `crates/nono-proxy/src/audit.rs:326`;
+(`log_reverse_proxy` is passed `None` for `is_session_route`, `crates/nono-proxy/src/audit.rs`;
 test `session_route_c4_audit_events_path_free`). This is **not** a global claim: events for other
 traffic of the same session still record the request path. Forward HTTP to a non-injected host
-(`log_l7_request`, `audit.rs:280`) records the inbound path, with the
+(`log_l7_request`, `audit.rs`) records the inbound path, with the
 phantom-token redaction and the query redacted, and a profile route that is not a session route does
 the same. See section 8.
 
