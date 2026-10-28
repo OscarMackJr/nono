@@ -774,7 +774,11 @@ full gate, the 21-ID audit and the blocking operator UAT are plan 99.
     new entries only and changes no descriptor or existing entry.
 75. Gate runtime: `profile_drafts_test` took 50115 s (13 h 55 min) for 19 passed, run with stdin closed
     (`< /dev/null`), and `env_vars` took 3081 s (3 failed, the plan-53 shape). Item 40's 11718 s was exceeded
-    about 4.3x. Neither was killed. Item 40's follow-up stands and is now more urgent.
+    about 4.3x. CORRECTION (orchestrator, 2026-10-28): `profile_drafts_test` was NOT a slow run. Its
+    `nono profile promote myagent` child (PID 16044) stalled on console input from 2026-10-27 20:31 until the
+    operator killed it at about 2026-10-28 10:27, the same stall as round 7 (plan 89). Closing stdin did not prevent
+    it, so the prompt does not read only from stdin. Item 40's follow-up stands and is now urgent: the
+    promote-declined test must not wait on the console when run non-interactively.
 76. apple-darwin cross-target gate NOT RUN: `cargo-zigbuild clippy ...` exits 1 with `Error: Failed to find zig` /
     `cannot find binary path`; `zig` is not installed on this host (not on PATH, no WinGet link, no `ziglang` pip
     package). The checklist says an absent tool is not a PARTIAL->CI reason, but installing a package is outside an
