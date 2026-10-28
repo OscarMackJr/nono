@@ -745,3 +745,47 @@ full gate, the 21-ID audit and the blocking operator UAT are plan 99.
     `validate_agent_config` and `normalize_service_fqdn` text confirmed; `user_key_refusal` and `validate_user_key`
     re-filed from `profile/mod.rs` to `profile/agent.rs`); the `server.rs` env-var rows re-read at HEAD (true; the
     `managed_loopback_upstream` setter corrected from `start` to `start_inner`).
+
+### Gate footprint and gate findings (plan 99, 2026-10-28)
+
+74. Round-8 gate footprint on the real (Hardened) tree. A read-only deep snapshot of `C:\ProgramData\nono` was taken
+    with the plan-86 library (`Get-SinkSnapshot`, compared field by field through `Compare-SinkSnapshot` and
+    `ConvertFrom-UatSnapshot`) before and after the full plan-99 gate:
+    - before (2026-10-27T23:23:04Z): sha256 `1e0ceeda9e6df07d97408481fdf69d20715c9b622f2fa7bcbadabe92184f454e`, 725
+      entries, 0 unreadable;
+    - after (2026-10-28T14:34:22Z): sha256 `778c143b98d09648196189712f503492ae773ac0a7110d7878688b5038f793ea`, 745
+      entries, 0 unreadable.
+
+    The library verdict is FAIL on presence only; the plan-99 admission rule PASSES (21 admitted, 0 not admitted):
+    - 18 new top-level `receipts\<sid>.jsonl` chain files, each a regular file (attrs 8224), `links=1`,
+      `reparse=none`, one unnamed stream;
+    - 1 new session directory `receipts\83dd689dec7b3397` (attrs 8208, `reparse=none`) holding
+      `83dd689dec7b3397.receipt.json` (`links=1`, `reparse=none`, 896 bytes, stream sha256
+      `62831988d6fa63b511dd42d6dde32609da4ea05f9dd8fa10ad166865cede89d0`), plus its chain file
+      `receipts\83dd689dec7b3397.jsonl`: the item-39 class (the `agent_session_cli` control run's projection);
+    - the `receipts` directory's own LastWriteTimeUtc (its sddl hash, attributes, links and streams unchanged).
+
+    Unchanged: the root line and root SDDL
+    (`O:BAG:DUD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)`),
+    the sink's own owner+group+DACL+label SDDL hash (`c70f4dd4de4d94e04170f1511f8fefd9e65dde53b273aa7573ae7cb00bc3798e`,
+    equal to item 39's), and every one of the 725 existing entries (no field differs). Each new entry's stream hash is
+    in the plan-99 SUMMARY. `nono-agentd.exe` (PID 4948) was running throughout; no entry it could have written is
+    outside the admitted class. This re-measures the contract's section-8 real-sink row: the non-ignored suite adds
+    new entries only and changes no descriptor or existing entry.
+75. Gate runtime: `profile_drafts_test` took 50115 s (13 h 55 min) for 19 passed, run with stdin closed
+    (`< /dev/null`), and `env_vars` took 3081 s (3 failed, the plan-53 shape). Item 40's 11718 s was exceeded
+    about 4.3x. Neither was killed. Item 40's follow-up stands and is now more urgent.
+76. apple-darwin cross-target gate NOT RUN: `cargo-zigbuild clippy ...` exits 1 with `Error: Failed to find zig` /
+    `cannot find binary path`; `zig` is not installed on this host (not on PATH, no WinGet link, no `ziglang` pip
+    package). The checklist says an absent tool is not a PARTIAL->CI reason, but installing a package is outside an
+    executor's auto-fix scope, so the gate is left OPEN for the operator: install zig 0.16.0 and re-run the
+    apple-darwin gate. The linux-gnu gate ran (Docker started non-elevated, then stopped again) and exited 0.
+77. The plan's `-ParseCheck -Extra scripts/uat-126.1-r7-sink.ps1 scripts/uat-126.1-req-end-25.ps1` form does not
+    work under `powershell -File`: the second path binds to `-Only` positionally and the self-test exits 1 with
+    `REFUSED: -Only accepts D only, not scripts/uat-126.1-req-end-25.ps1`. One `-Extra` per run works (plan 96 did
+    the same); both passed (15 PASS, 0 FAIL each).
+78. The plan's `rg -h "^review_findings"` prints ripgrep's help in rg 14.1.1 (`-h` is `--help`); the audit used
+    `rg -I` (`--no-filename`).
+79. Hygiene: `git diff 879c6262^ -- crates | rg "^\+.*allow\(dead_code"` prints 2 lines, both plan 90's item-scoped
+    `#[allow(dead_code)]` on the verify-only `impl` blocks in `receipt_sink.rs` (shared by `#[path]` with nono-agentd).
+    Plan 99's hygiene line requires empty output and CLAUDE.md says to avoid it. Left for the round-8 review.
