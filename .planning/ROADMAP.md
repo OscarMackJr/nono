@@ -47,6 +47,7 @@ Ordering: 121 first (P0 advisory + audit table). 122 depends on 121 (same files)
 - [x] **Phase 125: Supervisor Approval, Prompts, Diagnostics on Windows** — 11/11 plans (completed 2026-10-20)
 - [ ] **Phase 126: Path-Semantics Adaptations** — 10/10 plans executed; 2 review rounds fixed; verification human_needed (awaiting operator close)
 - [ ] **Phase 126.1: Agent-Key Session Contract (NONO v0.4.1-v0.4.3)** (INSERTED) — 0/14 plans
+- [ ] **Phase 126.2: Agent-Key Task Binding + sit-cip/Nexus Injection (NONO v0.4.4)** (INSERTED 2026-11-10) — 0/? plans; execution gated on 126.1 close
 - [ ] **Phase 127: NEP Alignment + Release Cut** — 0/? plans
 
 </details>
@@ -626,9 +627,24 @@ Plans:
 - [ ] 126.1-13-PLAN.md - contract doc, UAT script, REQ-END-25 human checkpoint
 - [ ] 126.1-14-PLAN.md - proxy tracing audit + sentinel log test (C4)
 
+### Phase 126.2: Agent-Key Task Binding + sit-cip/Nexus Injection (NONO v0.4.4) (INSERTED)
+**Goal**: Implement the ratified (2026-11-10, jointly with POPEYE v0.4.4) NONO v0.4.4 amendment. Every agent-key exchange carries a task binding (`task_id`, `task_type`), and `sitcip` and `nexus` become injectable services. nono stays semantics-blind: it passes the binding through and injects only on declared hosts.
+**Depends on**: Phase 126.1 CLOSED. v0.4.4 amends the exact code 126.1 is still reviewing (`AgentSessionRecord`, `ServiceId`, `validate_agent_config`, the exchange client and stub). Planning may start now. Execution starts only after 126.1's round-8 review and fix round land, so 126.2 does not collide with a 126.1 fix round.
+**Requirements**: REQ-END-26..31 (from `specs/NONO_v0.4.4.md` §6; tracked in the spec, following the 126.1 precedent for REQ-END-18..25)
+**Inputs**: `C:\Users\OMack\fiskroad` @ `6e63084`: `specs/NONO_v0.4.4.md`, `specs/POPEYE_v0.4.4.md` §2/§5, `specs/decisions/DECISION_task-binding-on-agent-key.md` (D-3), `DECISION_agent-key-sitcip-nexus-reads.md` (D-4), `specs/PROGRAM_SHARED_VOCABULARY_v0.5.md` §5, `contracts/vocabulary.yaml` v0.5, `contracts/authz/task_types.yaml`. Implementation-status baseline and locked hashes: `phases/126.2-agent-key-task-binding/126.2-BRIEF.md`.
+**Out of scope**: the Cedar-backed ApprovalBackend and moving override-grant verification into Rust (access-control spec §4.3, Phase 2), and any change to minting, revocation or detection behaviour beyond v0.4.4. Unchanged from 126.1: D-13 (Windows-only), D-14 (daemon refuses agent profiles), and the D-12 no-silent-re-mint rule.
+**Success Criteria** (what must be TRUE):
+  1. `vocabulary.yaml` is re-vendored at v0.5 (LF sha256 `db1a9b13…f855`). `task_types.yaml` is vendored (LF sha256 `f24087b7…bcbe7`). Both are pinned by constant + test, like the existing `VOCABULARY_SHA256`.
+  2. The `[agent]` block requires `task_source ∈ {"session","launch_arg"}`. `session` mode mints a fresh lowercase UUID v4 with `nono.coding_session`. `launch_arg` mode takes `--task-id`/`--task-type` on `nono run` (format-validated only). An absent or unknown source, missing or malformed args, or a popeye refusal stops the session before spawn. There is no unbound-key fallback and no re-mint (REQ-END-26..28).
+  3. The exchange request sends `task_id` and `task_type`. The response's `task_expires_at` is required and recorded. The popeye stub is extended with the v0.4.4 fields plus a scripted task-type refusal.
+  4. `ServiceId` gains `Sitcip` and `Nexus`, with routes `/svc/sitcip` and `/svc/nexus` and env vars `NONO_SERVICE_SITCIP_URL` and `NONO_SERVICE_NEXUS_URL`. The same fail-secure checks apply: an `[agent.services]` entry, the FQDN on the allowlist, an exact CONNECT host, and CONNECT refusal to inject-on FQDNs (REQ-END-29).
+  5. `AgentSessionRecord` schema 2 adds `task_id: TaskId` (KeyId type rules), `task_type: TaskTypeId` (registered strings) and `task_expires_at_unix`. `SessionEndRecord` is unchanged. The content-free scan passes with no new String exception (REQ-END-30). A `TaskTypeId` ↔ `task_types.yaml` drift test with perturbation proofs passes (REQ-END-31).
+  6. Work is on a dedicated branch with a PR opened but NOT merged without operator OK. `.planning/STATE.md` records what is implemented and what each REQ-END-26..31 test shows.
+**Plans**: TBD (run `/gsd-plan-phase 126.2`; plan by class per the P117 rule: every "add a variant" touch-point (ServiceId match arms, route table, env-var emitter, CONNECT refusal set, schema JSON, scan) gets a perturbation-proven test, not just the first site found)
+
 ### Phase 127: NEP Alignment + Release Cut
 **Goal**: Record the fork's NEP-0001 stance by executing it selectively, adopt NEP-0005's surrogate-spawn matrix locally, and leapfrog to `0.81.0` for v3.5's trusted-signed release.
-**Depends on**: Phases 121-126
+**Depends on**: Phases 121-126, 126.1, 126.2
 **Requirements**: RCUT-01, RCUT-02, RCUT-03
 **Success Criteria** (what must be TRUE):
   1. The alias inventory exists, and deprecated surfaces are removed only where no Windows back-compat use exists; `nono learn` is kept.
@@ -682,4 +698,5 @@ Plans:
 | 124. Unix-Tier Security Parity | v3.8 | 8/8 | Complete | 2026-10-19 |
 | 125. Supervisor Approval, Prompts, Diagnostics on Windows | v3.8 | 11/11 | Complete | 2026-10-20 |
 | 126. Path-Semantics Adaptations | v3.8 | 10/10 | Executed — human_needed | - |
+| 126.2. Agent-Key Task Binding (NONO v0.4.4) | v3.8 | 0/? | Not started (gated on 126.1 close) | - |
 | 127. NEP Alignment + Release Cut | v3.8 | 0/? | Not started | - |
