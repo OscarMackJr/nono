@@ -47,6 +47,8 @@ olive    = "<olive-api-fqdn>"
 - a service FQDN is not on the profile's network allowlist;
 - `inject_on` is absent or empty (an agent profile with nowhere to send its key is a misconfiguration, not a session without a key).
 
+> **Superseded 2026-12-03 by `NONO_v0.4.5.md`** (ratified; intent date 2026-10-22). The next paragraph's CONNECT-host matching rule can't be built, because nono-proxy doesn't terminate TLS. It is replaced by injection on loopback service routes (`NONO_v0.4.5` §2). The checks listed above stand. The paragraph is kept unchanged for history.
+
 Matching is on the exact host the child connects to through the proxy (CONNECT host, case-insensitive, no wildcard). A host that merely resolves to the same address does not match.
 
 ---
