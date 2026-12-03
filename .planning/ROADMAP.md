@@ -642,7 +642,20 @@ Plans:
   5. A test with a TLS stub reachable under a test FQDN shows, for each `inject_on` service, SNI = FQDN, `Host` = FQDN, never `127.0.0.1`, and the `/svc/<service_id>` prefix removed (§2 item 5, REQ-END-39).
   6. TC-END-38 runs unelevated in a Windows CI suite (`scripts/windows-test-harness.ps1`): during a live session a process outside the job gets `403` on each route, the stub receives nothing, no request carries the agent key, the caller-refusal audit event is present, and the confined child's requests succeed.
   7. `proj/AGENT-KEY-SESSION-CONTRACT.md` §2 and §6.1 describe the route with no child `Authorization`, citing spec sections only. Work is on a dedicated branch with a PR opened but NOT merged without operator OK.
-**Plans**: TBD (run `/gsd-plan-phase 126.3`; plan by class per the P117 rule, with a perturbation proof on every discovery test; cross-target clippy for linux-gnu and apple-darwin because the nono-proxy seam is cross-platform)
+**Plans**: 11 plans in 6 waves (planned 2026-12-03; plan by class per the P117 rule, perturbation proof on every discovery test, cross-target clippy for linux-gnu and apple-darwin)
+
+Plans:
+- [ ] 126.3-01-PLAN.md - audit denial categories SessionRouteCallerRefused and SessionRouteUnknown
+- [ ] 126.3-02-PLAN.md - REQ-END-41 shared predicates and proxy mirror, fixture migration
+- [ ] 126.3-03-PLAN.md - REQ-END-41 CLI mirror and route-prefix resolution
+- [ ] 126.3-04-PLAN.md - session_caller gate and Windows job-membership verifier (probe first)
+- [ ] 126.3-05-PLAN.md - handler admission, empty-body 403, unknown-route close, token skip on session routes
+- [ ] 126.3-06-PLAN.md - admission discovery tests, C4 sentinels, perturbation proofs
+- [ ] 126.3-07-PLAN.md - REQ-END-36 CONNECT/forward conformance, forward gate before 407
+- [ ] 126.3-08-PLAN.md - REQ-END-39 TLS stub SNI/Host/prefix tests with test resolver seam
+- [ ] 126.3-09-PLAN.md - nono-cli binding in register_agent_job, structural and e2e tests
+- [ ] 126.3-10-PLAN.md - TC-END-38 hermetic Windows test, harness wiring, zero-test guard
+- [ ] 126.3-11-PLAN.md - contract doc, regression REQ-END-32..35/37, gates, code review, PR
 
 ### Phase 126.2: Agent-Key Task Binding + sit-cip/Nexus Injection (NONO v0.4.4) (INSERTED)
 **Goal**: Implement the ratified (2026-11-10, jointly with POPEYE v0.4.4) NONO v0.4.4 amendment. Every agent-key exchange carries a task binding (`task_id`, `task_type`), and `sitcip` and `nexus` become injectable services. nono stays semantics-blind: it passes the binding through and injects only on declared hosts.
