@@ -83,3 +83,5 @@ console input: deferred 75); use `python`, not `python3`.
 - 2026-12-03: the 126.3 plans are approved.
 - `gsd-tools gap-analysis` reports 57/57 uncovered for 126.3: ignore it; it reads the milestone's own
   requirements, while the REQ-END ids live in `specs/NONO_v0.4.5.md`.
+
+See also `WORKSTATION-SETUP.md` in this directory: tools to install and the readiness tests.
